@@ -11,13 +11,23 @@ const std::vector<int32_t>* Runtime::idle_ids(int b) const {
     return bs[(size_t) b].cached && !bs[(size_t) b].ids.empty() ? &bs[(size_t) b].ids : nullptr;
 }
 
-std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& prompt, bool media) const {
+std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& prompt, bool media,
+                                                   std::string_view scope) const {
     std::vector<SlotMeet> out(bs.size());
     const auto bytes = [this](int32_t id) { return token_bytes(id); };
+    const uint64_t now_ns = o.conversation_cache_ttl_s > 0 ? basalt::core::conversation_monotonic_ns() : 0;
     for (size_t b = 0; b < bs.size(); ++b) {
         const std::vector<int32_t>* h = idle_ids((int) b);
         if (h == nullptr) continue;
         out[b].held = (int64_t) h->size();
+        const bool is_solo = b == 0 && slot0_solo() && live_ok && !live.empty();
+        const bool no_store = !is_solo && bs[b].no_store;
+        const std::string& slot_scope = is_solo ? live_scope : bs[b].scope;
+        const uint64_t slot_ts = is_solo ? live_ts : bs[b].last_used_ns;
+        if (no_store || slot_scope != scope ||
+            !basalt::core::conversation_fresh(slot_ts, o.conversation_cache_ttl_s, now_ns)) {
+            continue;
+        }
         const int64_t n = (int64_t) prompt.size();
         const int64_t shared = shared_start(prompt.data(), n, h->data(), (int64_t) h->size());
         int64_t match = slot_cover(prompt.data(), n, h->data(), (int64_t) h->size(), shared,
@@ -25,8 +35,10 @@ std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& p
         // a checkpoint the prompt continues: the slot's canonical history, past the reply the model wrote in tokens
         // the client never sends back (its thinking), so the ids part but the bytes of the reply do not.  Counted only
         // inside what the slot's ids share, so a system prompt both conversations start with names neither.
-        const auto& cks = b == 0 && slot0_solo() && live_ok && !live.empty() ? checks : bs[b].checks;
+        const auto& cks = is_solo ? checks : bs[b].checks;
         for (const ConvCheckpoint& c : cks) {
+            if (c.scope != scope || !basalt::core::conversation_fresh(c.last_used_ns, o.conversation_cache_ttl_s, now_ns))
+                continue;
             const int64_t cl = (int64_t) c.ids.size();
             if (cl > match && cl <= shared && cl < n &&
                 basalt::core::conversation_ids_equal(c.ids.data(), c.ids.size(), prompt.data()))
@@ -68,11 +80,19 @@ void Runtime::take_prompt_ids(const std::string& cmd) {
 }
 
 void Runtime::prompt_command(const std::string& cmd) {
-    const uint64_t handle = std::strtoull(cmd.c_str() + 6, nullptr, 10);
+    char* after = nullptr;
+    const uint64_t handle = std::strtoull(cmd.c_str() + 6, &after, 10);
     if (cmd.rfind("PFREE ", 0) == 0) {
         std::lock_guard<std::mutex> lk(gent_mu);
         prompts.erase(handle);
         return;
+    }
+    std::string scope;
+    if (after != nullptr) {
+        std::istringstream is(after);
+        for (std::string tok; is >> tok;) {
+            if (tok.rfind("scope=", 0) == 0) scope = tok.substr(6);
+        }
     }
     HeldPrompt p;
     {
@@ -86,7 +106,7 @@ void Runtime::prompt_command(const std::string& cmd) {
         p = it->second;
     }
     std::string reply = "PMATCH " + std::to_string((unsigned long long) handle);
-    for (const SlotMeet& m : slot_meets(p.ids, p.media))
+    for (const SlotMeet& m : slot_meets(p.ids, p.media, scope))
         reply += " " + std::to_string((long long) m.match) + ":" + std::to_string((long long) m.held);
     std::printf("%s\n", reply.c_str());
     std::fflush(stdout);

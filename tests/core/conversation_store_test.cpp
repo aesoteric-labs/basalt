@@ -1912,6 +1912,59 @@ int main() {
         qb.push_back(-9);
         CHECK(st2.best(qb.data(), qb.size(), {}, true).tokens == 0);
         remove_dir(dir7);
+
+        // Multi-tenant scope isolation + TTL expiry in ConversationStore (both queued, on disk, and after reopen)
+        const std::string dir9 = dir + "-scope-ttl";
+        std::vector<int32_t> sc_ids(500);
+        for (size_t i = 0; i < sc_ids.size(); ++i) sc_ids[i] = 1000 + (int32_t) i;
+        std::vector<int32_t> sc_prompt = sc_ids;
+        sc_prompt.push_back(9999);
+        const uint64_t now_ns = basalt::core::conversation_monotonic_ns();
+        {
+            ConversationStore st_sc;
+            st_sc.set_row_cells(4);
+            CHECK(st_sc.open(dir9, id, 1ull << 30, err));
+            SavedConversation sa = chat(sc_ids, {{200, Src::kRoot}, {400, Src::kTurnEnd}});
+            sa.scope = "1111aaaa";
+            sa.last_used_ns = now_ns;
+            sa.live.scope = sa.scope;
+            sa.live.last_used_ns = now_ns;
+            for (auto& c : sa.checkpoints) { c.scope = sa.scope; c.last_used_ns = now_ns; }
+            SavedConversation sb = chat(sc_ids, {{200, Src::kRoot}, {400, Src::kTurnEnd}});
+            sb.scope = "2222bbbb";
+            sb.last_used_ns = now_ns;
+            sb.live.scope = sb.scope;
+            sb.live.last_used_ns = now_ns;
+            for (auto& c : sb.checkpoints) { c.scope = sb.scope; c.last_used_ns = now_ns; }
+            CHECK(st_sc.put(SavedConversation(sa), 1ull << 30));
+            CHECK(st_sc.put(SavedConversation(sb), 1ull << 30));
+            st_sc.flush();
+            CHECK(st_sc.stats().files == 2);
+            const std::vector<int32_t> sc_stored(sc_ids.begin(), sc_ids.begin() + 400);
+            CHECK(st_sc.holds(sc_stored, {}, true, "1111aaaa"));
+            CHECK(st_sc.holds(sc_stored, {}, true, "2222bbbb"));
+            CHECK(!st_sc.holds(sc_stored, {}, true, "3333cccc"));
+            CHECK(!st_sc.holds(sc_stored, {}, true, ""));
+            CHECK(st_sc.best(sc_prompt.data(), sc_prompt.size(), {}, true, "1111aaaa", 60, now_ns + 10000000000ull).tokens == 400);
+            CHECK(st_sc.best(sc_prompt.data(), sc_prompt.size(), {}, true, "3333cccc", 60, now_ns + 10000000000ull).tokens == 0);
+            CHECK(st_sc.best(sc_prompt.data(), sc_prompt.size(), {}, true, "", 60, now_ns + 10000000000ull).tokens == 0);
+            CHECK(st_sc.best(sc_prompt.data(), sc_prompt.size(), {}, true, "1111aaaa", 60, now_ns + 61000000000ull).tokens == 0);
+        }
+        // Reopen from disk: kScope section preserves tenant isolation across process restart
+        {
+            ConversationStore st_reopen;
+            st_reopen.set_row_cells(4);
+            CHECK(st_reopen.open(dir9, id, 1ull << 30, err));
+            CHECK(st_reopen.stats().files == 2);
+            const auto ma = st_reopen.best(sc_prompt.data(), sc_prompt.size(), {}, true, "1111aaaa");
+            CHECK(ma.tokens == 400);
+            CHECK(st_reopen.best(sc_prompt.data(), sc_prompt.size(), {}, true, "2222bbbb").tokens == 400);
+            CHECK(st_reopen.best(sc_prompt.data(), sc_prompt.size(), {}, true, "3333cccc").tokens == 0);
+            CHECK(st_reopen.best(sc_prompt.data(), sc_prompt.size(), {}, true, "").tokens == 0);
+            SavedConversation loaded;
+            CHECK(st_reopen.load(ma, loaded, err) && loaded.scope == "1111aaaa" && loaded.live.scope == "1111aaaa");
+        }
+        remove_dir(dir9);
     }
     std::vector<basalt::platform::DirFile> left;
     if (basalt::platform::list_files(dir, left))

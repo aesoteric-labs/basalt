@@ -30,7 +30,8 @@ faulthandler.enable()   # a segfault leaves a Python traceback on stderr, before
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # also runnable as a script
 from serve import ROOT, service  # noqa: E402
-from serve.config import (build_parser, check_engine_flags,  # noqa: E402
+from serve.config import (build_parser, check_engine_flags, effective_cache_ttl_seconds,  # noqa: E402
+                          effective_disable_vision_cache,
                           engine_flags_of, grammar_words, model_line, model_settings, more_samplers_on,
                           sampling_defaults_from_config, sampling_items, shared_line, slots_text,
                           start_items, with_spec)
@@ -385,12 +386,15 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         print(model_line(cfg["model_name"], cfg.get("name_width", 0), shown), flush=True)
         for line in cfg["start_lines"]:
             print(line, flush=True)
+        disable_vision_cache = effective_disable_vision_cache(a)
         if cfg.get("vision"):
             mode = cfg["vision"].get("mode")
             if mode == "dynamic":
-                vision = EngineVision({**cfg["vision"], "media_cache": a.media_cache})
+                vision = EngineVision({**cfg["vision"], "media_cache": a.media_cache and not disable_vision_cache,
+                                       "disable_cache": disable_vision_cache})
             else:
-                vision = Vision(cfg["vision"], log=cfg.get("log"), env=vision_env(env, mode), start=not multi)
+                vision = Vision({**cfg["vision"], "disable_cache": disable_vision_cache},
+                                log=cfg.get("log"), env=vision_env(env, mode), start=not multi)
         if a.lazy and not multi:
             print(tagged("model", "unloaded, the first request loads it"), flush=True)
         has_grammar = known is not None and "--grammar" in known
@@ -454,6 +458,8 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.thinking_loop_tokens = a.thinking_loop_tokens
     svc.thinking_max_codeblocks = a.thinking_max_codeblocks
     svc.force_call_on_reopen = a.force_call_on_reopen
+    svc.cache_ttl_seconds = effective_cache_ttl_seconds(a, engine_args(cfg) if not a.mock_engine else [])
+    svc.disable_vision_cache = effective_disable_vision_cache(a)
     svc.gpu_indices = gpus_in_play(cfg, engine_args(cfg) if not a.mock_engine else [])   # the cards /metrics reads
     svc.gpu_index = svc.gpu_indices[0]
     if multi:

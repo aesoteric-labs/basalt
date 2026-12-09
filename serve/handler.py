@@ -24,7 +24,9 @@ from serve.api.anthropic import anthropic_collect, anthropic_events
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
                                  ModelUnavailable, ServerStarting)
-from serve.engine.process import WakeEvent
+from serve.engine.flags import flag_value
+from serve.engine.process import (CACHE_NO_STORE_KEY, CACHE_RETENTION_FIELD, CACHE_SCOPE_FIELD, CACHE_SCOPE_KEY,
+                                  WakeEvent, hash_cache_scope)
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
@@ -49,7 +51,8 @@ HOSTED_TOOLS_NOTED_MAX = 64                 # cap tracked unknown hosted-tool na
 # Routes that answer only a POST. A GET on one is a client that probed the address (a connectivity check from an
 # editor or an HTTP tool) rather than a path that does not exist, so it is told the method, not "not found" (#1220).
 POST_ONLY_PATHS = frozenset({
-    "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/responses",
+    "/v1/chat/completions", "/v1/chat/completions/input_tokens", "/v1/completions", "/v1/messages",
+    "/v1/messages/count_tokens", "/v1/responses",
     "/tokenize", "/detokenize", "/api/v1/generate", "/api/extra/generate/stream", "/api/extra/tokencount",
 })
 # OpenAI families this server has no route of at all: any path in one - the family or anything under it - is refused
@@ -164,6 +167,8 @@ def make_handler(target: Service | Router):
         turn = None                                         # this request's router turn
         sse_open = False                                    # the stream's headers went out
         live = None                                         # this request's entry in router.live (answer now)
+        _req_cache_scope = None                             # domain-hashed strata_cache_scope (never logged)
+        _req_no_store = False                               # prompt_cache_retention == "none"
 
         # a request's session identity, the headers a load balancer names its flows by (tinyllb's order), then the
         # request body's own field; the slot the engine runs a conversation in follows it.  The grok build CLI names
@@ -329,12 +334,35 @@ def make_handler(target: Service | Router):
                 self._watch_client(self.cancel)
             return self.cancel
 
+        def _extract_cache_controls(self, req: dict) -> tuple[str | None, bool]:
+            """Strip strata_cache_scope from req (and extra_body) before logging/monitoring and parse
+            prompt_cache_retention. Never includes any scope value in error messages."""
+            raw_scope = req.pop(CACHE_SCOPE_FIELD, None)
+            extra = req.get("extra_body")
+            if isinstance(extra, dict):
+                extra_scope = extra.pop(CACHE_SCOPE_FIELD, None)
+                if raw_scope is None:
+                    raw_scope = extra_scope
+            if raw_scope is not None:
+                if not isinstance(raw_scope, str) or not raw_scope:
+                    raise ValueError(f"{CACHE_SCOPE_FIELD}: expected a non-empty string")
+                hashed_scope = hash_cache_scope(raw_scope)
+            else:
+                hashed_scope = None
+            retention = req.get(CACHE_RETENTION_FIELD)
+            if retention is None and isinstance(extra, dict):
+                retention = extra.pop(CACHE_RETENTION_FIELD, None)
+            if retention is not None:
+                if not isinstance(retention, str) or retention not in ("none", "in_memory", "in-memory", "24h"):
+                    raise ValueError(f"{CACHE_RETENTION_FIELD}: expected 'none', 'in_memory', or '24h'")
+            return hashed_scope, retention == "none"
+
         def _take_turn(self, stream: bool = False, *, messages=None, prompt: str = "") -> None:
             """Wait for this request's model to be loaded and its turn to come, which may take a swap. A stream gets
             its headers and keep-alives while it waits; a client that leaves gives its place up (ClientGone)."""
             live = self.live
             prefix = ""
-            if live is not None and not live.session and self.svc in router.pools:
+            if live is not None and not live.session and self.svc in router.pools and not self._req_no_store:
                 if messages is None:
                     prefix = "text\n" + prompt[:POOL_PREFIX_CHARS]
                 else:
@@ -348,6 +376,8 @@ def make_handler(target: Service | Router):
                         if remaining <= 0:
                             break
                     prefix = "".join(chunks)
+                if prefix and self._req_cache_scope:
+                    prefix = f"scope:{self._req_cache_scope}\n" + prefix
             self.turn = router.join(self.svc, generation=live is not None, session=live.session if live else None,
                                     prefix=prefix)
             if not router.wait(self.turn, 0):
@@ -643,6 +673,9 @@ def make_handler(target: Service | Router):
             elif path == "/props":
                 if self._authorized():
                     self._props()
+            elif path == "/basalt/private/capabilities":
+                if self._authorized():
+                    self._capabilities()
             elif path == "/slots":
                 if self._authorized():
                     shown = router.shown()
@@ -822,8 +855,8 @@ def make_handler(target: Service | Router):
                 requested = req.get("model")
                 # llama.cpp's tokenizer and template routes name no model: the shown one's tokenizer, as /props describes it
                 raw_model_optional = requested is None and path in (
-                    "/tokenize", "/detokenize", "/apply-template", "/v1/completions", "/api/v1/generate",
-                    "/api/extra/generate/stream", "/api/extra/tokencount")
+                    "/tokenize", "/detokenize", "/apply-template", "/v1/completions", "/v1/chat/completions/input_tokens",
+                    "/api/v1/generate", "/api/extra/generate/stream", "/api/extra/tokencount")
                 router.await_model(requested)                # a model still being registered is waited for, bounded
                 self.svc = router.shown() if raw_model_optional else router.service_for(requested)
                 if self.svc is None and not router.multi and isinstance(requested, str) and requested.strip():
@@ -834,8 +867,14 @@ def make_handler(target: Service | Router):
                 if self.svc is None:
                     self._unknown_model(path, requested)
                     return
+                # Strip strata_cache_scope BEFORE monitor.begin() so the scope never lands in monitor/logs.
+                self._req_cache_scope, self._req_no_store = self._extract_cache_controls(req)
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
                     self.svc.monitor.begin(path, req)
+                if self._req_cache_scope is not None:
+                    req[CACHE_SCOPE_KEY] = self._req_cache_scope
+                if self._req_no_store:
+                    req[CACHE_NO_STORE_KEY] = True
                 self.svc.request_ctx.path = path
                 self.svc.request_ctx.model = self.svc.model  # always the served name, never the requested one
                 self.svc.request_ctx.arrived = time.time()   # arrival timestamp for end-to-end / TTFT histograms
@@ -844,6 +883,8 @@ def make_handler(target: Service | Router):
                         self._responses(req)
                     elif path == "/v1/chat/completions":
                         self._openai(req)
+                    elif path == "/v1/chat/completions/input_tokens":
+                        self._openai_input_tokens(req)
                     elif path == "/v1/completions":
                         self._completions(req)
                     elif path == "/api/v1/generate" or path == "/api/extra/generate/stream":
@@ -948,6 +989,43 @@ def make_handler(target: Service | Router):
             props["basalt"] = {"version": str(version) if version else None,
                                "capabilities": list(CAPABILITIES) + (["video"] if svc.video_on() else [])}
             self._json(200, props)
+
+        def _capabilities(self):
+            """GET /basalt/private/capabilities: serving cache & runtime capabilities contract."""
+            name = parse_qs(urlsplit(self.path).query).get("model", [None])[0]
+            svc = router.shown() if name is None else router.service_for(name)
+            if svc is None:
+                self._json(404, {"error": {"message": "model not found"}})
+                return
+            eng = svc.engine
+            max_ctx = int(getattr(eng, "max_context", 0) or getattr(eng, "known_ctx", 0)
+                          or getattr(eng, "configured_ctx", 0) or 0)
+            max_seqs = int(getattr(eng, "batch", 0) or 1)
+            spawn_args = getattr(eng, "spawn", (None, []))[1] if hasattr(eng, "spawn") else []
+            prompt_cache_val = flag_value(spawn_args, "--prompt-cache")
+            prefix_cache_enabled = prompt_cache_val != "0"
+            info = getattr(eng, "info", None)
+            if isinstance(info, dict) and "slot_cache" in info:
+                prefix_cache_enabled = bool(info["slot_cache"])
+            multimodal_disabled = bool(getattr(svc, "disable_vision_cache", False)
+                                       or getattr(svc.vision, "disable_cache", False))
+            self._json(200, {
+                "cache_policy_version": 1,
+                "cache_ttl_seconds": int(getattr(svc, "cache_ttl_seconds", 0) or 0),
+                "no_store": True,
+                "prefix_cache_enabled": bool(prefix_cache_enabled),
+                "multimodal_cache_disabled": multimodal_disabled,
+                "max_num_seqs": max_seqs,
+                "max_model_len": max_ctx,
+                "model_id": svc.model,
+            })
+
+        def _openai_input_tokens(self, req):
+            """POST /v1/chat/completions/input_tokens: exact prompt token count without storing KV or vision state."""
+            messages, tools, kw = openai_to_messages(req)
+            tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)
+            n = self.svc.count_input_tokens(messages, tools, kw, force=force, image_access=self._image_access())
+            self._json(200, {"input_tokens": n})
 
         def _control_body(self) -> bool:
             """Read the unused body before replying so the client sees no TCP reset."""
@@ -1381,6 +1459,10 @@ def make_handler(target: Service | Router):
                 sampling[GRAMMAR_KEY] = dict(spec, think=False)      # held from the first generated token
             if stop is not None:
                 sampling["stop"] = stop
+            if CACHE_SCOPE_KEY in req:
+                sampling[CACHE_SCOPE_KEY] = req[CACHE_SCOPE_KEY]
+            if req.get(CACHE_NO_STORE_KEY):
+                sampling[CACHE_NO_STORE_KEY] = True
             sampling[BIAS_KEY] = checked_bias(req, self.svc.engine)
             self._open_live("cmpl-" + uuid.uuid4().hex[:24], req)
             self._take_turn(bool(req.get("stream")), prompt=prompt)
@@ -1424,12 +1506,14 @@ def make_handler(target: Service | Router):
                 d, full = tail
                 stop_hit = d.get("stop_sequence")
                 body_text = prompt + full + suffix if echo and suffix else (prompt + full if echo else full)
+                cached = min(int(d.get("reused") or 0), int(d["prompt_tokens"]))
                 out = {"id": self.live.id, "object": "text_completion", "created": int(time.time()),
                        "model": self.svc.model,
                        "choices": [{"index": 0, "text": body_text, "finish_reason": finish_reason(d["finish"]),
                                     "stop_reason": stop_hit}],
                        "usage": {"prompt_tokens": d["prompt_tokens"], "completion_tokens": d["completion_tokens"],
-                                 "total_tokens": d["prompt_tokens"] + d["completion_tokens"]}}
+                                 "total_tokens": d["prompt_tokens"] + d["completion_tokens"],
+                                 "prompt_tokens_details": {"cached_tokens": cached}}}
                 return self._json(200, out)
             self._sse()
             head = prompt if echo else ""                  # with echo the prompt leads the stream and the suffix closes it
@@ -1441,10 +1525,12 @@ def make_handler(target: Service | Router):
                         head = ""
                     elif done is not None:
                         d, full = done
+                        cached = min(int(d.get("reused") or 0), int(d["prompt_tokens"]))
                         last = chunk(head + tail, finish=finish_reason(d["finish"]))
                         last["choices"][0]["stop_reason"] = d.get("stop_sequence")
                         last["usage"] = {"prompt_tokens": d["prompt_tokens"], "completion_tokens": d["completion_tokens"],
-                                         "total_tokens": d["prompt_tokens"] + d["completion_tokens"]}
+                                         "total_tokens": d["prompt_tokens"] + d["completion_tokens"],
+                                         "prompt_tokens_details": {"cached_tokens": cached}}
                         self.wfile.write(b"data: " + json.dumps(last).encode() + b"\n\n")
                         self.wfile.write(b"data: [DONE]\n\n")
                     else:
@@ -1465,6 +1551,10 @@ def make_handler(target: Service | Router):
                 raise ValueError("prompt: a string")
             max_new = int(req.get("max_length") or 0)
             sampling = self._sampling_from_raw(req, kobold=True)
+            if CACHE_SCOPE_KEY in req:
+                sampling[CACHE_SCOPE_KEY] = req[CACHE_SCOPE_KEY]
+            if req.get(CACHE_NO_STORE_KEY):
+                sampling[CACHE_NO_STORE_KEY] = True
             spec = self._request_grammar(req)
             if spec is not None:
                 sampling[GRAMMAR_KEY] = dict(spec, think=False)      # held from the first generated token

@@ -111,6 +111,7 @@ void usage() {
                  "                       when a prompt starts with one, also after a restart (default 0 = off)\n"
                  "  --conversation-cache-disk-queue-mib N  --serve: the conversations on their way to the disk hold at\n"
                  "                       most N MiB of RAM at one time (default 4096); a larger one is not written\n"
+                 "  --conversation-cache-ttl-s N  --serve: expire cached KV prefixes after N seconds (default 0 = off)\n"
                  "  --conversation-cache-eviction NAME  --serve: which parked conversation leaves the RAM cache first when\n"
                  "                       it is under pressure: lru (default, the oldest) or value (the least expected\n"
                  "                       prefill saved per MiB of RAM kept)\n"

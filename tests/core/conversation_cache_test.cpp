@@ -1102,6 +1102,68 @@ int run_conversation_cache_test() {
         std::vector<int32_t> dense{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 99};
         check(cache.best(dense, {}, true).tokens == 16, "slot value: the dense old slot survived");
     }
+    {
+        // Multi-tenant cache scope isolation and TTL expiry in ConversationCache
+        ConversationCache cache(1 << 20, 8);
+        const uint64_t t0 = 100000000000ull;   // 100s in monotonic ns
+        auto scoped_img = [&](std::initializer_list<int32_t> ids, std::string sc, uint64_t ts) {
+            SavedConversation s = image(ids);
+            s.scope = sc;
+            s.last_used_ns = ts;
+            s.live.scope = sc;
+            s.live.last_used_ns = ts;
+            ConversationCheckpoint ck;
+            ck.ids.assign(s.live.ids.begin(), s.live.ids.begin() + 2);
+            ck.scope = sc;
+            ck.last_used_ns = ts;
+            ck.state_a.assign(16, 1);
+            s.checkpoints.push_back(std::move(ck));
+            return s;
+        };
+        check(cache.put(scoped_img({1, 2, 3, 4}, "aaaa1111", t0)), "scope: park tenant A");
+        check(cache.put(scoped_img({1, 2, 3, 4}, "bbbb2222", t0)), "scope: park tenant B with identical tokens");
+        const std::vector<int32_t> prompt = {1, 2, 3, 4, 5};
+        check(cache.best(prompt, {}, true, "aaaa1111", 60, t0 + 30000000000ull).tokens == 4,
+              "scope: tenant A hits within TTL");
+        check(cache.best(prompt, {}, true, "bbbb2222", 60, t0 + 30000000000ull).tokens == 4,
+              "scope: tenant B hits within TTL");
+        check(cache.best(prompt, {}, true, "cccc3333", 60, t0 + 30000000000ull).tokens == 0,
+              "scope: tenant C misses identical tokens");
+        check(cache.best(prompt, {}, true, "", 60, t0 + 30000000000ull).tokens == 0,
+              "scope: unscoped request misses scoped entries");
+        check(cache.best(prompt, {}, true, "aaaa1111", 60, t0 + 61000000000ull).tokens == 0,
+              "scope: tenant A misses after TTL expires");
+        check(cache.best(prompt, {}, true, "aaaa1111", 0, t0 + 61000000000ull).tokens == 4,
+              "scope: ttl=0 disables expiry");
+        // covers_park & drop_superseded isolate by scope
+        std::vector<ConversationCheckpoint> cks_a;
+        ConversationCheckpoint ck_a;
+        ck_a.ids = {1, 2};
+        ck_a.scope = "aaaa1111";
+        ck_a.last_used_ns = t0;
+        cks_a.push_back(ck_a);
+        check(cache.covers_park({1, 2, 3, 4}, {}, cks_a, true, "aaaa1111", 60, t0 + 10000000000ull).has_value(),
+              "scope: covers_park matches same scope within TTL");
+        check(!cache.covers_park({1, 2, 3, 4}, {}, cks_a, true, "aaaa1111", 60, t0 + 61000000000ull).has_value(),
+              "scope: covers_park rejects expired entry");
+        check(!cache.covers_park({1, 2, 3, 4}, {}, cks_a, true, "cccc3333", 60, t0 + 10000000000ull).has_value(),
+              "scope: covers_park rejects other scope");
+        check(cache.drop_superseded({1, 2, 3, 4, 5}, {}, cks_a, true, 0, false, "aaaa1111") == 1,
+              "scope: drop_superseded drops only matching scope");
+        check(cache.size() == 1 && cache.best(prompt, {}, true, "bbbb2222").tokens == 4,
+              "scope: tenant B survives tenant A supersession");
+        // untiered_shares_turn enforces scope and TTL
+        std::vector<ConversationCheckpoint> cks_b = cks_a;
+        cks_b[0].scope = "bbbb2222";
+        check(untiered_shares_turn(cks_a, cks_a, prompt, {}, 2, "aaaa1111", "aaaa1111", 60, t0 + 10000000000ull),
+              "scope: untiered_shares_turn same scope within TTL");
+        check(!untiered_shares_turn(cks_a, cks_a, prompt, {}, 2, "aaaa1111", "aaaa1111", 60, t0 + 61000000000ull),
+              "scope: untiered_shares_turn expired rejected");
+        check(!untiered_shares_turn(cks_a, cks_b, prompt, {}, 2, "aaaa1111", "bbbb2222", 60, t0 + 10000000000ull),
+              "scope: untiered_shares_turn cross scope rejected");
+        check(!untiered_shares_turn(cks_a, cks_b, prompt, {}, 2, "aaaa1111", "aaaa1111", 60, t0 + 10000000000ull),
+              "scope: untiered_shares_turn checkpoint scope mismatch rejected");
+    }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
     return 0;
 }

@@ -49,6 +49,8 @@ Flow Request::parse() {
     req_reply = -1;         // reply=N: the ids past the first N are the reply this request continues, the server's close tokens included
     req_gprompt = -1;       // gprompt=N: the first N ids are the prompt, the rest tokens the request has already generated
     req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
+    req_scope.clear();
+    req_no_store = false;
     req_relax = default_relax();   // relax=P: this request's --relaxed-drafting (0 = exact)
     // ppl=K [ppl_t=T]: quality gate (basalt/program/ppl_gate.hpp) - chunk K of --ppl-base, the rest of
     // the chunk teacher-forced through verify windows of T tokens, every token committed
@@ -84,6 +86,8 @@ Flow Request::parse() {
             else if (key == "reply") req_reply = std::atoll(tok.c_str() + eq + 1);
             else if (key == "gprompt") req_gprompt = std::atoll(tok.c_str() + eq + 1);
             else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
+            else if (key == "scope") req_scope = tok.substr(eq + 1);
+            else if (key == "no_store") req_no_store = std::atoi(tok.c_str() + eq + 1) != 0;
             else if (key == "temperature") req_temperature = fv;
             else if (key == "top_p") req_top_p = fv;
             else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
@@ -156,6 +160,7 @@ Flow Request::parse() {
     }
     else if (!(req_relax >= 0.0f && req_relax <= 1.0f)) bad = "relax: 0..1";
     else if (req_logprobs < -1 || req_logprobs > kMaxTopLogprobs) bad = "logprobs: 0 to 20 alternatives";
+    else if (req_scope.size() > 256) bad = "scope: length exceeds maximum";
     if (bad != nullptr) {
         std::printf("ERR sampling %s\n", bad);
         return Flow::next;

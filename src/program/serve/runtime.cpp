@@ -248,7 +248,7 @@ void Runtime::start_guard() {
         const size_t freed = conversations->clear();
         size_t to_disk = 0;
         for (auto& sc : conversations->take_spilled())
-            if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec) &&
+            if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec, sc.scope) &&
                 disk.put(std::move(sc), disk_queue_cap()))
                 ++to_disk;
         if (freed > 0)
@@ -284,7 +284,7 @@ void Runtime::shed_if_low() {
         const size_t freed = conversations->clear();
         size_t to_disk = 0;
         for (auto& sc : conversations->take_spilled())
-            if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec) &&
+            if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec, sc.scope) &&
                 disk.put(std::move(sc), disk_queue_cap()))
                 ++to_disk;
         if (freed > 0)
@@ -309,12 +309,12 @@ bool Runtime::admit_streamed(uint64_t need, uint64_t floor, basalt::core::Admiss
     // what holds RAM beside the parked conversations: the K/V kept for the next park, the images on their way to disk
     (void) conversations->take_reuse();
     for (auto& sc : conversations->take_spilled())
-        if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec)) disk.put(std::move(sc), disk_queue_cap());
+        if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec, sc.scope)) disk.put(std::move(sc), disk_queue_cap());
     disk.flush(beat);
     const auto moved = basalt::core::conversation_cache_to_store(
         *conversations, disk, std::max<int64_t>(disk_min_floor(), o.conversation_cache_min_tokens),
         [&](const basalt::core::SavedConversation& c) {
-            return disk_has(c.live.ids, c.live.imgs, c.checkpoints, c.cvec);
+            return disk_has(c.live.ids, c.live.imgs, c.checkpoints, c.cvec, c.scope);
         },
         [&] {   // with what was just given up back at the OS
             (void) basalt::core::CheckpointBytes::allocator_type::release_pooled();
@@ -370,8 +370,9 @@ void Runtime::ckd_finish() {
 
 bool Runtime::touch_check(int64_t to, ConvCheckpoint::Source source) {
     for (ConvCheckpoint& c : checks)
-        if ((int64_t) c.ids.size() == to) {   // a turn end or the root outranks a stride that landed on it
+        if ((int64_t) c.ids.size() == to && c.scope == live_scope) {   // a turn end or the root outranks a stride that landed on it
             c.used = ++check_clock;
+            c.last_used_ns = basalt::core::conversation_monotonic_ns();
             if (source > c.source) c.source = source;
             return true;
         }
@@ -396,8 +397,10 @@ void Runtime::keep_check(ConvCheckpoint&& c) {
 }
 
 bool Runtime::capture_check(basalt::model::ModelSession& s, int64_t to, ConvCheckpoint::Source source, const int32_t* ids,
-                            std::vector<ImgKey> imgs, ConvCheckpoint& c) {
+                            std::vector<ImgKey> imgs, ConvCheckpoint& c, std::string_view scope) {
     c.source = source;
+    c.scope = std::string(scope);
+    c.last_used_ns = basalt::core::conversation_monotonic_ns();
     c.ids.assign(ids, ids + to);
     c.imgs = std::move(imgs);
     basalt::core::RunningState rs;
@@ -482,10 +485,10 @@ void Runtime::note_state_refused(const char* what, const std::string& why) {
 
 bool Runtime::slot_turn_checkpoint(int b) {
     BSlot& sl = bs[(size_t) b];
-    if (o.prompt_cache <= 0) return true;
+    if (o.prompt_cache <= 0 || sl.no_store) return true;
     ckd_finish();   // the save before this one lands first
     ConvCheckpoint c;
-    if (!capture_check(slot_session(b), sl.p, ConvCheckpoint::kTurnEnd, sl.ids.data(), sl.imgs, c)) {
+    if (!capture_check(slot_session(b), sl.p, ConvCheckpoint::kTurnEnd, sl.ids.data(), sl.imgs, c, sl.scope)) {
         if (!state_refused) return false;
         note_state_refused("a turn checkpoint", err);
         err.clear();
@@ -604,12 +607,13 @@ int Runtime::run_requests() {
 // or a stored prefix of it reaches within
 // kDiskStaleTokens of the chain's deepest checkpoint (the point its next turn goes on from; a restore
 // from that copy reads the rest again).  Each turn of a growing conversation is not written again in full.
-bool Runtime::disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec) {
+bool Runtime::disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec,
+                       std::string_view scope) {
     if ((int64_t) ids.size() < std::max<int64_t>(disk_min_floor(), o.conversation_cache_min_tokens)) return true;
     int64_t deepest = 0;
     for (const ConvCheckpoint& c : cks) deepest = std::max<int64_t>(deepest, (int64_t) c.ids.size());
     if (deepest <= 0) deepest = (int64_t) ids.size();
-    const auto m = disk.best(ids.data(), ids.size(), imgs, cvec);
+    const auto m = disk.best(ids.data(), ids.size(), imgs, cvec, scope, o.conversation_cache_ttl_s);
     return m.tokens > 0 && m.tokens + kDiskStaleTokens >= deepest;
 }
 

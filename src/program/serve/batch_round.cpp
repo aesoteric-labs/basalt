@@ -512,8 +512,10 @@ void Runtime::end_slot(int b, const char* fin) {
     sl.swap_state.clear();
     sl.active = false;
     sl.gap_armed = false;   // the slot's next request starts its gaps afresh (its first window is never judged)
-    sl.cached = !was_swapped && o.prompt_cache > 0;
-    if (!sl.cached) drop_slot(b);
+    sl.cached = !was_swapped && !sl.no_store && o.prompt_cache > 0;
+    sl.no_store = false;
+    if (sl.cached) sl.last_used_ns = basalt::core::conversation_monotonic_ns();
+    else drop_slot(b);
     sl.idle_busy = busy_now();
     sl.guard.reset();
     sl.decode_timing.reset();
@@ -524,6 +526,9 @@ void Runtime::drop_slot(int b) {
     sl.ids.clear();
     sl.imgs.clear();
     sl.checks.clear();
+    sl.scope.clear();
+    sl.last_used_ns = 0;
+    sl.no_store = false;
     slot_session(b).kv_trim(0);
     if (b == 0 && slot0_solo()) clear_solo_book();
 }

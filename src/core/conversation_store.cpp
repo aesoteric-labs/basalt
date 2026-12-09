@@ -53,7 +53,7 @@ const char* const kExt = ".bcs";
 enum FileKind : uint32_t { kConversationFile = 0, kBlockFile = 1, kStateFile = 2 };
 
 enum Kind : uint32_t {
-    kIds = 1, kImgs = 2, kCheck = 3, kRefs = 4,
+    kIds = 1, kImgs = 2, kCheck = 3, kRefs = 4, kScope = 5,
     kGdn = 10, kPle = 11, kTails = 12, kDead = 13, kBlockPos = 14,
     kKvHead = 20, kK = 21, kV = 22, kKs = 23, kVs = 24, kPooled = 25, kKvRate = 26,
 };
@@ -128,18 +128,21 @@ struct ReadFd {
     ReadFd& operator=(const ReadFd&) = delete;
 };
 
-uint64_t key_of(const int32_t* ids, size_t n, const std::vector<ConversationImageKey>& imgs, bool cvec) {
+uint64_t key_of(const int32_t* ids, size_t n, const std::vector<ConversationImageKey>& imgs, bool cvec,
+                std::string_view scope = {}) {
     uint64_t h = conversation_store_hash(ids, n * sizeof(int32_t), cvec ? 1 : 2);
     for (const auto& k : imgs) {
         if (k.start >= (int64_t) n) continue;
         h = conversation_store_hash(&k.start, sizeof k.start, h);
         h = conversation_store_hash(&k.hash, sizeof k.hash, h);
     }
+    if (!scope.empty()) h = conversation_store_hash(scope.data(), scope.size(), h ^ 0x9e3779b97f4a7c15ull);
     return h;
 }
 
-uint64_t key_of(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec) {
-    return key_of(ids.data(), ids.size(), imgs, cvec);
+uint64_t key_of(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec,
+                std::string_view scope = {}) {
+    return key_of(ids.data(), ids.size(), imgs, cvec, scope);
 }
 
 // the images of `all` that start before `tokens`
@@ -240,6 +243,8 @@ ConversationSource image_source(const SavedConversation& img) {
     s.layer_lo = img.layer_lo;
     s.layer_hi = img.layer_hi;
     s.cvec = img.cvec;
+    s.scope = img.scope;
+    s.last_used_ns = img.last_used_ns;
     s.ids = &img.live.ids;
     s.imgs = &img.live.imgs;
     for (const auto& c : img.checkpoints) s.checkpoints.push_back(&c);
@@ -422,8 +427,10 @@ struct ConversationStore::Entry {
     uint64_t id = 0;                          ///< monotonic entry identity (stable across vector erasures)
     std::string name;                         ///< file name in the directory
     uint64_t key = 0, bytes = 0, used = 0;
+    uint64_t last_used_ns = 0;                ///< monotonic timestamp of last use (for TTL expiry)
     bool mine = true;                         ///< written under this identity (others count for the budget only)
     bool cvec = true;
+    std::string scope;                        ///< tenant/caller cache scope (empty when unscoped)
     std::vector<int32_t> ids;                 ///< live tokens
     std::vector<ConversationImageKey> imgs;   ///< live pictures
     std::vector<int64_t> checks;              ///< checkpoint lengths, in stored order
@@ -637,6 +644,7 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
     }
     std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) { return a.mtime < b.mtime; });
     const int64_t now = basalt::platform::file_time_now();
+    const uint64_t now_mono = conversation_monotonic_ns();
     const std::string prefix = hex16(identity_) + "-";
     for (const auto& f : files) {
         const std::string path = dir_ + "/" + f.name;
@@ -669,10 +677,12 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
                 const Section* ids = nullptr;
                 const Section* imgs = nullptr;
                 const Section* refs = nullptr;
+                const Section* scope_sec = nullptr;
                 for (const Section& s : e->table) {
                     if (s.kind == kIds) ids = &s;
                     if (s.kind == kImgs) imgs = &s;
                     if (s.kind == kRefs) refs = &s;
+                    if (s.kind == kScope) scope_sec = &s;
                     if (s.kind == kCheck) {
                         e->checks.push_back(s.meta[0]);
                         e->check_keys.push_back((uint64_t) s.meta[2]);
@@ -684,6 +694,7 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
                 ok = ids && imgs && refs && ids->bytes == (uint64_t) e->head.n_ids * 4 &&
                      imgs->bytes == (uint64_t) e->head.n_imgs * sizeof(ConversationImageKey) &&
                      refs->bytes == (uint64_t) e->head.n_blocks * 8 &&
+                     (!scope_sec || scope_sec->bytes <= 256) &&
                      (int64_t) e->checks.size() == e->head.n_checks;
                 if (ok) {
                     e->ids.resize((size_t) e->head.n_ids);
@@ -699,6 +710,12 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
                     parts[2] = {0, refs, refs->bytes, [&](uint64_t at, const uint8_t* p, uint64_t n) {
                                     std::memcpy(reinterpret_cast<uint8_t*>(e->blocks.data()) + at, p, n);
                                     return true; }};
+                    if (scope_sec && scope_sec->bytes > 0) {
+                        e->scope.resize((size_t) scope_sec->bytes);
+                        parts.push_back({0, scope_sec, scope_sec->bytes, [&](uint64_t at, const uint8_t* p, uint64_t n) {
+                                             std::memcpy(e->scope.data() + at, p, n);
+                                             return true; }});
+                    }
                     uint64_t read = 0;
                     size_t bad = 0;
                     const Read end = read_parts({Source{rf.fd, &hashes}}, parts, read, why, bad, read_bufs_);
@@ -708,7 +725,7 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
                     }
                     ok = end == Read::kDone;
                 }
-                ok = ok && key_of(e->ids, e->imgs, e->head.cvec != 0) == e->head.key;
+                ok = ok && key_of(e->ids, e->imgs, e->head.cvec != 0, e->scope) == e->head.key;
                 for (int64_t c : e->checks) ok = ok && c > 0 && c <= e->head.n_ids;
             }
             if (!ok) {   // fail closed: a file of this identity that does not check out is removed
@@ -721,6 +738,9 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
             }
             e->key = e->head.key;
             e->cvec = e->head.cvec != 0;
+            const int64_t age_s = now > f.mtime ? now - f.mtime : 0;
+            const uint64_t max_age_s = now_mono / 1000000000ull;
+            e->last_used_ns = (uint64_t) age_s < max_age_s ? now_mono - (uint64_t) age_s * 1000000000ull : 0;
             for (uint64_t k : e->blocks) e->refs.push_back(part_name(identity_, 'b', k));
             for (uint64_t k : e->check_keys) e->refs.push_back(part_name(identity_, 's', k));
         }
@@ -755,14 +775,17 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
 // ------------------------------------------------------------------------------------------------ matching
 
 ConversationStore::Match ConversationStore::best(const int32_t* prompt, size_t n,
-                                                 const std::vector<ConversationImageKey>& images, bool cvec) const {
+                                                 const std::vector<ConversationImageKey>& images, bool cvec,
+                                                 std::string_view scope, int64_t ttl_s, uint64_t now_ns) const {
     Match best;
     if (!open_ || n < 2) return best;
+    if (ttl_s > 0 && now_ns == 0) now_ns = conversation_monotonic_ns();
     std::lock_guard<std::mutex> lk(mu_);
     uint64_t best_used = 0;
     for (size_t i = 0; i < entries_.size(); ++i) {
         const Entry& e = *entries_[i];
-        if (!e.mine || e.cvec != cvec || e.ids.empty()) continue;
+        if (!e.mine || e.cvec != cvec || e.scope != scope || e.ids.empty()) continue;
+        if (!conversation_fresh(e.last_used_ns, ttl_s, now_ns)) continue;
         // the common prefix, in bulk first
         const size_t lim = std::min(e.ids.size(), n - 1);
         size_t common = 0;
@@ -792,12 +815,15 @@ ConversationStore::Match ConversationStore::best(const int32_t* prompt, size_t n
 }
 
 bool ConversationStore::holds(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
-                              bool cvec) const {
+                              bool cvec, std::string_view scope, int64_t ttl_s, uint64_t now_ns) const {
     if (!open_) return false;
-    const uint64_t key = key_of(ids, images, cvec);
+    const uint64_t key = key_of(ids, images, cvec, scope);
+    if (ttl_s > 0 && now_ns == 0) now_ns = conversation_monotonic_ns();
     std::lock_guard<std::mutex> lk(mu_);
     for (const auto& e : entries_)
-        if (e->mine && e->key == key && e->ids == ids && e->imgs == images && e->cvec == cvec) return true;
+        if (e->mine && e->key == key && e->scope == scope && e->ids == ids && e->imgs == images && e->cvec == cvec &&
+            conversation_fresh(e->last_used_ns, ttl_s, now_ns))
+            return true;
     return false;
 }
 
@@ -1027,8 +1053,8 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
                              std::unique_ptr<ConversationKvRead>* kv_read) {
     std::shared_lock<std::shared_mutex> publication(publish_mu_);   // the files are the indexed ones while they open
     std::shared_ptr<Job> job;
-    std::string name;
-    uint64_t entry_id = 0;
+    std::string name, scope;
+    uint64_t entry_id = 0, last_used_ns = 0;
     Header head{};
     std::vector<Section> table;
     std::vector<int32_t> all_ids, ids;
@@ -1042,8 +1068,11 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         if (ep == nullptr) { error = "conversation store: no such entry"; return false; }
         Entry& e = *ep;
         e.used = ++clock_;
+        e.last_used_ns = conversation_monotonic_ns();
         job = e.job;
         name = e.name;
+        scope = e.scope;
+        last_used_ns = e.last_used_ns;
         entry_id = e.id;
         head = e.head;
         table = e.table;
@@ -1059,8 +1088,12 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
     const int64_t P = m.tokens;
     if ((size_t) P != ids.size()) { error = "conversation store: the match is longer than the image"; return false; }
     SavedConversation img;
+    img.scope = scope;
+    img.last_used_ns = last_used_ns;
     img.live.ids = ids;
     img.live.imgs = imgs;
+    img.live.scope = scope;
+    img.live.last_used_ns = last_used_ns;
     if (job) {
         // still queued: the parts come out of the image in RAM (the writer only reads it too)
         const SavedConversation& src = job->image;
@@ -1082,6 +1115,8 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         if (cut.root >= 0) {
             ConversationCheckpoint root = src.checkpoints[(size_t) cut.root];
             root.used = 0;
+            root.scope = scope;
+            root.last_used_ns = last_used_ns;
             img.checkpoints.push_back(std::move(root));
         }
         if (cut.live >= 0) {
@@ -1089,6 +1124,8 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
             at.ids = img.live.ids;
             at.imgs = img.live.imgs;
             at.source = state.source;
+            at.scope = scope;
+            at.last_used_ns = last_used_ns;
             copy_state(state, at);
             img.checkpoints.push_back(std::move(at));
         }
@@ -1161,7 +1198,7 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
     auto open_part = [&](char kind, uint64_t key, int64_t prefix_tokens, int64_t position) -> bool {
         if (!open_file(part_name(identity_, kind, key), kind == 'b' ? kBlockFile : kStateFile, key)) return false;
         const Opened& f = opened.back();
-        const uint64_t prefix = key_of(all_ids.data(), (size_t) prefix_tokens, all_imgs, cvec);
+        const uint64_t prefix = key_of(all_ids.data(), (size_t) prefix_tokens, all_imgs, cvec, scope);
         if (f.h.prefix_key != prefix || f.h.position != position ||
             content_key(f.tab, f.hashes, prefix) != key) {
             error = "its bytes or its tokens do not match its key";
@@ -1375,7 +1412,11 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
                                                       : ConversationCheckpoint::kTurnEnd;
     };
     root.source = source_of(cut.root);
+    root.scope = scope;
+    root.last_used_ns = last_used_ns;
     at.source = source_of(cut.live);
+    at.scope = scope;
+    at.last_used_ns = last_used_ns;
     if (cut.root >= 0) img.checkpoints.push_back(std::move(root));
     if (cut.live >= 0) {
         at.ids = img.live.ids;
@@ -1452,7 +1493,9 @@ size_t stored_end(const std::vector<int32_t>& ids, const Checks& checks) {
 // The entry of a conversation of `bytes`, not indexed yet: what its indexing allocates, allocated.
 std::unique_ptr<ConversationStore::Entry> ConversationStore::entry_of(const ConversationSource& c, uint64_t bytes) const {
     auto e = std::make_unique<Entry>();
-    e->key = key_of(*c.ids, *c.imgs, c.cvec);
+    e->scope = c.scope;
+    e->last_used_ns = c.last_used_ns ? c.last_used_ns : conversation_monotonic_ns();
+    e->key = key_of(*c.ids, *c.imgs, c.cvec, c.scope);
     e->name = conversation_name(identity_, e->key);
     e->bytes = bytes;
     e->cvec = c.cvec;
@@ -1478,8 +1521,9 @@ std::vector<const ConversationStore::Entry*> ConversationStore::superseded_locke
         const Entry& old = *p;
         int64_t deepest = 0;
         for (int64_t k : old.checks) deepest = std::max(deepest, k);
-        const bool same = old.mine && old.key == e.key;
-        const bool superseded = old.mine && old.cvec == e.cvec && deepest > 0 && held(old.ids, deepest) &&
+        const bool same = old.mine && old.key == e.key && old.scope == e.scope;
+        const bool superseded = old.mine && old.cvec == e.cvec && old.scope == e.scope && deepest > 0 &&
+                                held(old.ids, deepest) &&
                                 imgs_below(old.imgs, deepest) == imgs_below(e.imgs, deepest);
         if (same || superseded) out.push_back(&old);
     }
@@ -1602,7 +1646,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
         img.live = {};
     }
     Job job;
-    job.key = key_of(*img.ids, *img.imgs, img.cvec);
+    job.key = key_of(*img.ids, *img.imgs, img.cvec, img.scope);
     job.name = conversation_name(identity_, job.key);
     job.bytes = img.bytes();
     if (job.bytes > budget_) {   // the eviction after it would remove it again
@@ -2013,7 +2057,7 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
         Header h;
         std::memset(&h, 0, sizeof h);
         h.file_kind = kBlockFile;
-        h.prefix_key = key_of(ids.data(), (size_t) (c0 + kBlockCells), imgs, img.cvec);
+        h.prefix_key = key_of(ids.data(), (size_t) (c0 + kBlockCells), imgs, img.cvec, img.scope);
         h.n_kv = (int64_t) img.kv.size();
         h.block_cells = kBlockCells;
         h.position = b;
@@ -2029,7 +2073,7 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
         Header h;
         std::memset(&h, 0, sizeof h);
         h.file_kind = kStateFile;
-        h.prefix_key = key_of(ids.data(), c->ids.size(), imgs, img.cvec);
+        h.prefix_key = key_of(ids.data(), c->ids.size(), imgs, img.cvec, img.scope);
         h.n_ids = 0;
         h.position = (int64_t) c->ids.size();
         uint64_t key = 0;
@@ -2038,10 +2082,11 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
     }
     // the conversation file: tokens, pictures, the live state, the checkpoints, the K/V shapes and its tail
     Srcs srcs;
-    srcs.reserve(16 + img.checkpoints.size() + img.kv.size() * 7);
+    srcs.reserve(17 + img.checkpoints.size() + img.kv.size() * 7);
     add(srcs, kIds, 0, ids.size() * 4, host_bytes(ids.data(), ids.size() * 4));
     add(srcs, kImgs, 0, imgs.size() * sizeof(ConversationImageKey),
         host_bytes(imgs.data(), imgs.size() * sizeof(ConversationImageKey)));
+    if (!img.scope.empty()) add(srcs, kScope, 0, img.scope.size(), host_bytes(img.scope.data(), img.scope.size()));
     bool live_checked = false;   // a checkpoint at the live end: its state file holds the live state
     for (const ConversationCheckpoint* c : img.checkpoints)
         live_checked = live_checked || (int64_t) c->ids.size() == n_ids;

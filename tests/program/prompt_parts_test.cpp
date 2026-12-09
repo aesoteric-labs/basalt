@@ -439,6 +439,53 @@ int run_prompt_parts_test() {
         check(slot_root_checkpoint(*s.chain, s.at, s.at->ids, no_imgs, below, same) == 0,
               "from another slot: the root comes from that slot's chain");
     }
+    {
+        // Multi-tenant scope isolation, no_store exclusion, and TTL expiry in slot_start / chain_or_slot
+        struct ScopedCk {
+            std::vector<int32_t> ids;
+            std::vector<int32_t> imgs;
+            std::string scope;
+            uint64_t last_used_ns = 0;
+        };
+        struct ScopedSlot {
+            bool active = false, cached = false, cvec = true, no_store = false;
+            std::string scope;
+            uint64_t last_used_ns = 0;
+            std::vector<int32_t> ids, imgs;
+            std::vector<ScopedCk> checks;
+        };
+        const uint64_t t0 = 50000000000ull;
+        const std::vector<int32_t> prompt = {1, 2, 3, 4, 5, 6, 7};
+        const auto eligible = [&](int, const auto& ids, const auto& imgs) {
+            return imgs.empty() && ids.size() < prompt.size() && std::equal(ids.begin(), ids.end(), prompt.begin());
+        };
+        std::vector<ScopedSlot> slots(3);
+        slots[0].cached = true;
+        slots[0].scope = "scope_a";
+        slots[0].last_used_ns = t0;
+        slots[0].ids = {1, 2, 3, 4, 5, 6};
+        slots[0].checks = {{{1, 2, 3, 4}, {}, "scope_a", t0}};
+        slots[2].cached = true;
+        slots[2].no_store = true;
+        slots[2].scope = "scope_a";
+        slots[2].last_used_ns = t0;
+        slots[2].ids = {1, 2, 3, 4, 5, 6};
+        slots[2].checks = {{{1, 2, 3, 4, 5}, {}, "scope_a", t0}};
+
+        auto hit = basalt::program::serve::slot_start(slots, 1, true, 0, true, eligible, "scope_a", 60, t0 + 10000000000ull);
+        check(hit.slot == 0 && hit.tokens == 6, "slot_start: same scope hits cached slot and skips no_store slot");
+        auto cross = basalt::program::serve::slot_start(slots, 1, true, 0, true, eligible, "scope_b", 60, t0 + 10000000000ull);
+        check(cross.slot == -1, "slot_start: different scope misses");
+        auto expired = basalt::program::serve::slot_start(slots, 1, true, 0, true, eligible, "scope_a", 60, t0 + 61000000000ull);
+        check(expired.slot == -1, "slot_start: expired slot misses under TTL");
+        const std::vector<ScopedCk> solo_chain = {{{1, 2, 3, 4, 5}, {}, "scope_b", t0}};
+        auto co_miss = basalt::program::serve::chain_or_slot(basalt::program::serve::SlotStart<ScopedCk>{}, 0, solo_chain, 0,
+                                                             eligible, "scope_a", 60, t0 + 10000000000ull);
+        check(co_miss.slot == -1, "chain_or_slot: different scope in solo chain misses");
+        auto co_hit = basalt::program::serve::chain_or_slot(basalt::program::serve::SlotStart<ScopedCk>{}, 0, solo_chain, 0,
+                                                            eligible, "scope_b", 60, t0 + 10000000000ull);
+        check(co_hit.slot == 0 && co_hit.tokens == 5, "chain_or_slot: same scope in solo chain hits");
+    }
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }

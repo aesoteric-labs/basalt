@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from serve import ROOT
+from serve.engine.flags import flag_value
 from serve.engine.image_source import parse_url_host
 from serve.engine.vision import VIDEO_MAX_TOKENS, VISION_MODES, VISION_USAGE, vision_mode
 from serve.util.console import tagged
@@ -314,6 +315,14 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
         (cli_words if a_cli.max_running else file_words).extend(["--max-running", str(a.max_running)])
     if not a.kv_pool:   # every slot's KV its own, fixed at start at the whole --max-context
         (cli_words if a_cli.kv_pool is False else file_words).extend(["--kv-pool", "off"])
+    if a.cache_ttl_seconds is not None:
+        (cli_words if a_cli.cache_ttl_seconds is not None else file_words).extend(
+            ["--conversation-cache-ttl-s", str(a.cache_ttl_seconds)])
+    else:
+        env_ttl = env_cache_ttl_seconds()
+        if env_ttl is not None and flag_value(file_words, "--conversation-cache-ttl-s") is None and \
+                flag_value(cli_words, "--conversation-cache-ttl-s") is None:
+            file_words.extend(["--conversation-cache-ttl-s", str(env_ttl)])
     return a, file_argv + cli, file_words, cli_words
 
 
@@ -580,6 +589,47 @@ def budget_count(text: str) -> int:
     return n
 
 
+def env_cache_ttl_seconds() -> int | None:
+    """BASALT_PREFIX_CACHE_TTL_SECONDS as a nonnegative int, or None when unset."""
+    raw = os.environ.get("BASALT_PREFIX_CACHE_TTL_SECONDS")
+    if raw is None or not raw.strip():
+        return None
+    try:
+        n = int(raw.strip())
+    except ValueError:
+        raise ValueError(f"BASALT_PREFIX_CACHE_TTL_SECONDS: expected a whole number >= 0, not {raw!r}") from None
+    if n < 0:
+        raise ValueError(f"BASALT_PREFIX_CACHE_TTL_SECONDS: expected a whole number >= 0, not {n}")
+    return n
+
+
+def env_disable_vision_cache() -> bool:
+    """Whether BASALT_DISABLE_VISION_CACHE enables cross-request vision cache bypass."""
+    raw = (os.environ.get("BASALT_DISABLE_VISION_CACHE") or "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def effective_cache_ttl_seconds(a, engine_words=()) -> int:
+    """Resolved KV prefix cache TTL in seconds (CLI/config > env > engine flag > 0)."""
+    val = getattr(a, "cache_ttl_seconds", None)
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    env_ttl = env_cache_ttl_seconds()
+    if env_ttl is not None:
+        return env_ttl
+    raw = flag_value(list(engine_words), "--conversation-cache-ttl-s")
+    try:
+        return max(0, int(raw)) if raw is not None else 0
+    except ValueError:
+        return 0
+
+
+def effective_disable_vision_cache(a) -> bool:
+    """Resolved multimodal cache disable flag (CLI/config or BASALT_DISABLE_VISION_CACHE)."""
+    val = getattr(a, "disable_vision_cache", False)
+    return (val is True) or env_disable_vision_cache()
+
+
 def answer_room(text: str) -> str | int:
     """argparse type: auto, or a whole number of tokens >= 0 (0: none)."""
     if text == "auto":
@@ -647,6 +697,12 @@ def build_parser() -> argparse.ArgumentParser:
                          "default: basalt-vision beside the engine binary")
     ap.add_argument("--media-cache", action="store_true", default=False,
                     help="reuse in-memory image embeddings with --vision dynamic when the engine supports it")
+    ap.add_argument("--cache-ttl-seconds", type=budget_count, default=None, metavar="N",
+                    help="expire cached KV prefixes after N seconds (0 = off; forwarded as --conversation-cache-ttl-s; "
+                         "also BASALT_PREFIX_CACHE_TTL_SECONDS)")
+    ap.add_argument("--disable-vision-cache", action="store_true", default=False,
+                    help="bypass cross-request vision disk/RAM cache and delete temp .sve files after use "
+                         "(also BASALT_DISABLE_VISION_CACHE=1)")
     ap.add_argument("--image-url-host", action="append", default=[], metavar="HOST[:PORT]", type=image_url_host,
                     help="let requests from other machines name http(s) image URLs on exactly this host (repeatable; "
                          "without a port, 80 and 443). A name must resolve to public addresses; an IP address is "

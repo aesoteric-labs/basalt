@@ -176,6 +176,9 @@ struct CommonOptions {
     /// --serve: the RAM, in MiB, the conversations on their way to the disk hold at one time (each is whole in RAM from
     /// its copy off the card until its files are written).  A conversation whose image is larger is not written.
     int64_t conversation_cache_disk_queue_mib = 4096;
+    /// --serve: expire cached KV prefixes (live state, slots, RAM and disk conversations) after N seconds of
+    /// inactivity (0 = off, no TTL expiry).
+    int64_t conversation_cache_ttl_s = 0;
     /// --serve: which parked conversation leaves the RAM cache first when it is under pressure: Lru (the default,
     /// the oldest) or Value (the one expected to save the least prefill per MiB of RAM it keeps, weighted by how
     /// often it was reused and how long it has sat idle since)

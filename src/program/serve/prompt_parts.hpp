@@ -1,16 +1,44 @@
 // src/program/serve/prompt_parts.hpp - where a prompt's read stops for a checkpoint (header-only, no GPU).
 #pragma once
 
+#include "basalt/core/conversation_cache.hpp"
 #include "basalt/program/conv_cache.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace basalt::program::serve {
+
+namespace detail {
+template <class T, class = void> struct has_scope : std::false_type {};
+template <class T> struct has_scope<T, std::void_t<decltype(std::declval<const T&>().scope)>> : std::true_type {};
+template <class T, class = void> struct has_last_used_ns : std::false_type {};
+template <class T> struct has_last_used_ns<T, std::void_t<decltype(std::declval<const T&>().last_used_ns)>> : std::true_type {};
+template <class T, class = void> struct has_no_store : std::false_type {};
+template <class T> struct has_no_store<T, std::void_t<decltype(std::declval<const T&>().no_store)>> : std::true_type {};
+
+template <class T> bool scope_matches(const T& x, std::string_view scope) {
+    if constexpr (has_scope<T>::value) return x.scope == scope;
+    else { (void) x; (void) scope; return true; }
+}
+template <class A, class B> bool same_scope(const A& a, const B& b) {
+    if constexpr (has_scope<A>::value && has_scope<B>::value) return a.scope == b.scope;
+    else { (void) a; (void) b; return true; }
+}
+template <class T> bool ttl_fresh(const T& x, int64_t ttl_s, uint64_t now_ns) {
+    if constexpr (has_last_used_ns<T>::value) return basalt::core::conversation_fresh(x.last_used_ns, ttl_s, now_ns);
+    else { (void) x; (void) ttl_s; (void) now_ns; return true; }
+}
+template <class T> bool is_no_store(const T& x) {
+    if constexpr (has_no_store<T>::value) return x.no_store;
+    else { (void) x; return false; }
+}
+}  // namespace detail
 
 /// The last complete part of a stopped prompt. The session may have advanced past it, so its running state
 /// must be mounted before its tokens can become a live conversation again.
@@ -146,16 +174,22 @@ struct SlotStart {
 /// change), or with `live_ends` an idle slot's whole conversation. `eligible(slot, ids, imgs)` checks the prompt match
 /// and whether the source can be copied. The first eligible slot wins a tie.
 template <class Slot, class Eligible>
-auto slot_start(const std::vector<Slot>& slots, int own, bool cvec, int64_t floor, bool live_ends, Eligible eligible) {
+auto slot_start(const std::vector<Slot>& slots, int own, bool cvec, int64_t floor, bool live_ends, Eligible eligible,
+                std::string_view scope = {}, int64_t ttl_s = 0, uint64_t now_ns = 0) {
     using Checkpoint = typename std::decay_t<decltype(std::declval<const Slot&>().checks)>::value_type;
     SlotStart<Checkpoint> best;
+    if (ttl_s > 0 && now_ns == 0) now_ns = basalt::core::conversation_monotonic_ns();
     for (int b = 0; b < (int) slots.size(); ++b) {
         const Slot& sl = slots[(size_t) b];
-        if (b == own || (!sl.active && !sl.cached) || sl.cvec != cvec) continue;
-        if (live_ends && !sl.active && (int64_t) sl.ids.size() > std::max(floor, best.tokens) && eligible(b, sl.ids, sl.imgs))
+        if (b == own || (!sl.active && !sl.cached) || sl.cvec != cvec || detail::is_no_store(sl) ||
+            !detail::scope_matches(sl, scope))
+            continue;
+        if (live_ends && !sl.active && detail::ttl_fresh(sl, ttl_s, now_ns) &&
+            (int64_t) sl.ids.size() > std::max(floor, best.tokens) && eligible(b, sl.ids, sl.imgs))
             best = {b, (int64_t) sl.ids.size(), nullptr, &sl.checks};
         for (const Checkpoint& c : sl.checks)
-            if ((int64_t) c.ids.size() > std::max(floor, best.tokens) && eligible(b, c.ids, c.imgs))
+            if (detail::scope_matches(c, scope) && detail::ttl_fresh(c, ttl_s, now_ns) &&
+                (int64_t) c.ids.size() > std::max(floor, best.tokens) && eligible(b, c.ids, c.imgs))
                 best = {b, (int64_t) c.ids.size(), &c, &sl.checks};
     }
     return best;
@@ -164,10 +198,13 @@ auto slot_start(const std::vector<Slot>& slots, int own, bool cvec, int64_t floo
 /// The longest checkpoint of a chain past `floor` tokens that begins the prompt (`starts(ids, imgs)`), the first of
 /// equals; null when none.
 template <class Checkpoint, class Starts>
-const Checkpoint* chain_start(const std::vector<Checkpoint>& checks, int64_t floor, Starts starts) {
+const Checkpoint* chain_start(const std::vector<Checkpoint>& checks, int64_t floor, Starts starts,
+                              std::string_view scope = {}, int64_t ttl_s = 0, uint64_t now_ns = 0) {
     const Checkpoint* best = nullptr;
+    if (ttl_s > 0 && now_ns == 0) now_ns = basalt::core::conversation_monotonic_ns();
     for (const Checkpoint& c : checks)
-        if ((int64_t) c.ids.size() > floor && starts(c.ids, c.imgs)) {
+        if (detail::scope_matches(c, scope) && detail::ttl_fresh(c, ttl_s, now_ns) &&
+            (int64_t) c.ids.size() > floor && starts(c.ids, c.imgs)) {
             best = &c;
             floor = (int64_t) c.ids.size();
         }
@@ -178,9 +215,10 @@ const Checkpoint* chain_start(const std::vector<Checkpoint>& checks, int64_t flo
 /// solo chain is slot 0's conversation, kept apart from slot 0's own chain).
 template <class Checkpoint, class Eligible>
 SlotStart<Checkpoint> chain_or_slot(SlotStart<Checkpoint> best, int slot, const std::vector<Checkpoint>& checks,
-                                    int64_t floor, Eligible eligible) {
+                                    int64_t floor, Eligible eligible, std::string_view scope = {},
+                                    int64_t ttl_s = 0, uint64_t now_ns = 0) {
     const auto starts = [&](const auto& ids, const auto& imgs) { return eligible(slot, ids, imgs); };
-    if (const Checkpoint* c = chain_start(checks, std::max(floor, best.tokens), starts))
+    if (const Checkpoint* c = chain_start(checks, std::max(floor, best.tokens), starts, scope, ttl_s, now_ns))
         best = {slot, (int64_t) c->ids.size(), c, &checks};
     return best;
 }
@@ -194,7 +232,7 @@ template <class Checkpoint, class IdsEqual>
 void merge_slot_checkpoints(std::vector<Checkpoint>& src, std::vector<Checkpoint>& dst, IdsEqual ids_equal) {
     for (Checkpoint& c : src) {
         const bool have = std::any_of(dst.begin(), dst.end(), [&](const Checkpoint& k) {
-            return k.ids.size() == c.ids.size() && k.imgs == c.imgs &&
+            return detail::same_scope(k, c) && k.ids.size() == c.ids.size() && k.imgs == c.imgs &&
                    ids_equal(k.ids.data(), k.ids.size(), c.ids.data());
         });
         if (!have) dst.push_back(std::move(c));
@@ -210,13 +248,14 @@ void merge_slot_checkpoints(std::vector<Checkpoint>& src, std::vector<Checkpoint
 template <class Checkpoint, class ImgKey, class ImgsBelow, class IdsEqual>
 void merge_prefix_checkpoints(std::vector<Checkpoint>& src, std::vector<Checkpoint>& dst,
                               const std::vector<int32_t>& live, const std::vector<ImgKey>& live_imgs,
-                              ImgsBelow imgs_below, IdsEqual ids_equal) {
+                              ImgsBelow imgs_below, IdsEqual ids_equal, std::string_view scope = {}) {
     for (Checkpoint& c : src) {
+        if (!detail::scope_matches(c, scope)) continue;
         if (c.ids.empty() || c.ids.size() > live.size()) continue;
         if (!ids_equal(c.ids.data(), c.ids.size(), live.data())) continue;
         if (c.imgs != imgs_below(live_imgs, (int64_t) c.ids.size())) continue;
         const bool have = std::any_of(dst.begin(), dst.end(), [&](const Checkpoint& k) {
-            return k.ids.size() == c.ids.size() && k.imgs == c.imgs &&
+            return detail::same_scope(k, c) && k.ids.size() == c.ids.size() && k.imgs == c.imgs &&
                    ids_equal(k.ids.data(), k.ids.size(), c.ids.data());
         });
         if (!have) dst.push_back(std::move(c));
@@ -233,11 +272,11 @@ void merge_prefix_checkpoints(std::vector<Checkpoint>& src, std::vector<Checkpoi
 template <class Checkpoint, class ImgKey, class ImgsBelow, class IdsEqual>
 size_t slot_root_checkpoint(const std::vector<Checkpoint>& checks, const Checkpoint* from,
                             const std::vector<int32_t>& resumed, const std::vector<ImgKey>& resumed_imgs,
-                            ImgsBelow imgs_below, IdsEqual ids_equal) {
+                            ImgsBelow imgs_below, IdsEqual ids_equal, std::string_view scope = {}) {
     size_t root = checks.size();
     for (size_t i = 0; i < checks.size(); ++i) {
         const Checkpoint& c = checks[i];
-        if (&c == from || c.ids.empty() || c.ids.size() >= resumed.size()) continue;
+        if (&c == from || !detail::scope_matches(c, scope) || c.ids.empty() || c.ids.size() >= resumed.size()) continue;
         if (!ids_equal(c.ids.data(), c.ids.size(), resumed.data())) continue;
         if (c.imgs != imgs_below(resumed_imgs, (int64_t) c.ids.size())) continue;
         if (root == checks.size() || c.ids.size() < checks[root].ids.size()) root = i;

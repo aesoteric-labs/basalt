@@ -273,6 +273,8 @@ class Service:
         self.thinking_loop_tokens = 256                  # one token repeated this often in the thinking ends it (0: off)
         self.thinking_max_codeblocks = 0                 # complete ``` code blocks in thinking before ending it (0: off)
         self.force_call_on_reopen = False                # tools offered, no call or answer yet, and the model opens a second thinking block: close it and force a call
+        self.cache_ttl_seconds = 0                       # KV prefix cache TTL in seconds (0 = off)
+        self.disable_vision_cache = False                # bypass cross-request vision disk/RAM cache
         self.anthropic_think_unasked = True               # "anthropic_thinking": "on_request" -> False
         self._stop_ids = None
 
@@ -1494,7 +1496,48 @@ class Service:
             ids = self._expand_images(ids, [r for r in results if isinstance(r, int)])
         return self._fit(ids, kwargs, max_new)
 
-    def _encode_media(self, media, images, videos, image_access) -> list:
+    def count_input_tokens(self, messages, tools, kwargs, force=None, image_access=None) -> int:
+        """Exact input token count for /v1/chat/completions/input_tokens: renders and tokenizes identically to
+        prepare() (including image token expansion and video splicing) without storing KV or vision cache state."""
+        self.embeddings.path = None
+        kwargs = self.thinking_kwargs(kwargs)
+        access = image_access or self.image_sources
+        try:
+            media = media_of(messages)
+            images = [item["source"] for item in media if item["type"] == "image"]
+            videos = [item for item in media if item["type"] == "video"]
+            if images:
+                self._check_images(messages, images)
+            if videos:
+                self._check_videos(videos)
+            if not media:
+                text, plain, cuts = self.render_text(messages, tools, kwargs)
+                tail = self.dialect.nothink_lead + force if force and kwargs.get("enable_thinking", True) is False else ""
+                return len(PromptText(self.tok, text + tail, plain, tail, cuts=cuts).ids())
+            results = self._encode_media(media, images, videos, access, no_cache=True)
+            spliced = [self.dialect.video_text(r.times, r.rows) for r in results if not isinstance(r, int)] if videos else None
+            ids = self.encode_prompt(messages, tools, kwargs, spliced)
+            if force and kwargs.get("enable_thinking", True) is False:
+                ids = ids + self.tok.encode(self.dialect.nothink_lead + force, parse_special=True)
+            if images:
+                ids = self._expand_images(ids, [r for r in results if isinstance(r, int)])
+            return len(ids)
+        finally:
+            if self.embeddings.path:
+                Path(self.embeddings.path).unlink(missing_ok=True)
+                self.embeddings.path = None
+
+    @staticmethod
+    def _call_vision(fn, *args, bypass: bool = False):
+        if bypass:
+            try:
+                if "no_cache" in inspect.signature(fn).parameters:
+                    return fn(*args, no_cache=True)
+            except (TypeError, ValueError):
+                pass
+        return fn(*args)
+
+    def _encode_media(self, media, images, videos, image_access, *, no_cache: bool = False) -> list:
         """The request's images and videos read and encoded into one embeddings file in prompt order
         (self.embeddings.path); per item its result: an image's token count, a video's VideoRows."""
         if videos and getattr(self.vision, "in_engine", False):   # the engine's encoder says whether it reads video
@@ -1502,8 +1545,12 @@ class Service:
                 self.ensure_loaded()
         if videos:
             self._video_state_check()
+        bypass = bool(no_cache or getattr(self, "disable_vision_cache", False))
         try:                                            # before the fifo: a slow source must not hold the turn
-            read = iter(self.vision.read(images, image_access)) if images else iter(())
+            if images:
+                read = iter(self._call_vision(self.vision.read, images, image_access, bypass=bypass))
+            else:
+                read = iter(())
             datas, video_bytes = [], 0
             for item in media:
                 if item["type"] == "image":
@@ -1533,12 +1580,12 @@ class Service:
                 try:
                     started = time.monotonic()
                     if not videos:
-                        self.embeddings.path, results = self.vision.encode(datas)
+                        self.embeddings.path, results = self._call_vision(self.vision.encode, datas, bypass=bypass)
                     else:
                         jobs = [(item["type"], data, None if item["type"] == "image" else
                                  {"max_tokens": self.video_max_tokens, **{k: item[k] for k in ("fps", "max_frames") if k in item}})
                                 for item, data in zip(media, datas)]
-                        self.embeddings.path, results = self.vision.encode_media(jobs)
+                        self.embeddings.path, results = self._call_vision(self.vision.encode_media, jobs, bypass=bypass)
                     ms = (time.monotonic() - started) * 1000
                 except ValueError as e:                 # a refused image or video: the client gets the 400, the log says why
                     print(f"[server] error: {e}", flush=True)

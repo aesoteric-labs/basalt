@@ -32,12 +32,16 @@ bool Request::leave_in_slot() {
         runtime_.solo_out = nullptr;
         runtime_.live = std::move(solo_book.live);
         runtime_.live_imgs = std::move(solo_book.live_imgs);
+        runtime_.live_scope = std::move(solo_book.scope);
+        runtime_.live_ts = solo_book.ts;
         runtime_.live_ok = solo_book.live_ok;
         runtime_.cvec_cached = solo_book.cvec;
         runtime_.checks = std::move(solo_book.checks);
         if (solo_moved) {   // its cells went to this request (hold_slot)
             runtime_.live.clear();
             runtime_.live_imgs.clear();
+            runtime_.live_scope.clear();
+            runtime_.live_ts = 0;
             runtime_.live_ok = false;
             runtime_.checks.clear();
         }
@@ -54,12 +58,21 @@ Flow Request::complete() {
         // (the checkpoints taken while reading it are still good)
         runtime_.live.swap(consumed);
         runtime_.live_imgs = runtime_.imgs_below(runtime_.req_imgs, (int64_t) runtime_.live.size());
-        runtime_.live_ok = runtime_.o.prompt_cache > 0;
+        if (req_no_store) {
+            runtime_.live_scope.clear();
+            runtime_.live_ts = 0;
+            runtime_.live_ok = false;
+            runtime_.checks.clear();
+        } else {
+            runtime_.live_scope = req_scope;
+            runtime_.live_ts = basalt::core::conversation_monotonic_ns();
+            runtime_.live_ok = runtime_.o.prompt_cache > 0;
+        }
     }
     runtime_.ckd_finish();
     // A stopped read still owns the cells before its completed checkpoints. Rewind its running state before its
     // slot keeps them, rather than holding those checkpoints with an invalid live conversation (which no park moves out).
-    if (cancelled && yielded_at < 0 && runtime_.o.prompt_cache > 0) {
+    if (cancelled && yielded_at < 0 && !req_no_store && runtime_.o.prompt_cache > 0) {
         if (const ConvCheckpoint* c = stopped_prompt_checkpoint(runtime_.checks)) {
             if (!checkpoint_mount(*c)) {
                 basalt::log::warn("basalt serve", "restoring a stopped prompt checkpoint failed (%s); the slot's prefix is dropped",
@@ -67,11 +80,15 @@ Flow Request::complete() {
                 runtime_.err.clear();
                 runtime_.live.clear();
                 runtime_.live_imgs.clear();
+                runtime_.live_scope.clear();
+                runtime_.live_ts = 0;
                 runtime_.live_ok = false;
                 runtime_.checks.clear();
             } else {
                 runtime_.live = c->ids;
                 runtime_.live_imgs = c->imgs;
+                runtime_.live_scope = c->scope;
+                runtime_.live_ts = c->last_used_ns ? c->last_used_ns : basalt::core::conversation_monotonic_ns();
                 runtime_.live_ok = true;
             }
         }
@@ -168,7 +185,7 @@ Flow Request::complete() {
             sl.p = p;
             if (defer_read >= 0) {   // the slot reads the rest of the prompt in its windows, then takes the turn checkpoint
                 sl.pend.assign(ids32.begin() + defer_read + 1, ids32.begin() + n);
-                sl.pend_check = part_checkpoint(n - 1);
+                sl.pend_check = !req_no_store && part_checkpoint(n - 1);
             }
             sl.produced = batch_first ? 0 : 1;
             sl.drawn0 = reply_drawn();
@@ -190,18 +207,35 @@ Flow Request::complete() {
             sl.ids = runtime_.live;
             sl.cvec = runtime_.cvec_cached;
             sl.imgs = runtime_.live_imgs;
+            sl.no_store = req_no_store;
+            if (req_no_store) {
+                sl.scope.clear();
+                sl.last_used_ns = 0;
+                if (runtime_.slot0_solo() && runtime_.admit_slot == 0) {
+                    runtime_.live.clear();
+                    runtime_.live_imgs.clear();
+                    runtime_.live_scope.clear();
+                    runtime_.live_ts = 0;
+                    runtime_.live_ok = false;
+                    runtime_.checks.clear();
+                }
+            } else {
+                sl.scope = req_scope;
+                sl.last_used_ns = runtime_.live_ts ? runtime_.live_ts : basalt::core::conversation_monotonic_ns();
+            }
             sl.lp_top = req_logprobs;
                             sl.guard = std::move(gguard);   // the request's grammar, already past the tokens the request decoded here
                             sl.script_guard = script_guard;
                             sl.bias = req_bias_present ? req_bias : std::vector<float>{};
             // the slot keeps its conversation's shortest checkpoint (the system prompt, which other requests may
             // share) and its longest ones (its next turn, and the turn before it for a turn after a side request)
-            select_slot_checkpoints(runtime_.checks, runtime_.live,
-                                    [](const int32_t* a, size_t n_ids, const int32_t* b) {
-                                        return basalt::core::conversation_ids_equal(a, n_ids, b);
-                                    },
-                                    sl.checks, runtime_.req_imgs.size() > 1 ? runtime_.req_imgs.back().start : -1,
-                                    media_end_boundary(runtime_.req_imgs, ids, runtime_.o.image_pad_id, runtime_.o.video_pad_id));
+            if (!req_no_store)
+                select_slot_checkpoints(runtime_.checks, runtime_.live,
+                                        [](const int32_t* a, size_t n_ids, const int32_t* b) {
+                                            return basalt::core::conversation_ids_equal(a, n_ids, b);
+                                        },
+                                        sl.checks, runtime_.req_imgs.size() > 1 ? runtime_.req_imgs.back().start : -1,
+                                        media_end_boundary(runtime_.req_imgs, ids, runtime_.o.image_pad_id, runtime_.o.video_pad_id));
             basalt::log::info("basalt batch", "slot %d takes %lld tokens (copied in %.1f ms)", runtime_.admit_slot,
                          (long long) runtime_.live.size(), std::chrono::duration<double, std::milli>(Clock::now() - tc0).count());
         }
@@ -213,6 +247,14 @@ Flow Request::complete() {
         std::fflush(stdout);
         runtime_.admit_slot = -1;
     }
+    if (req_no_store && !in_batch) {
+        runtime_.live.clear();
+        runtime_.live_imgs.clear();
+        runtime_.live_scope.clear();
+        runtime_.live_ts = 0;
+        runtime_.live_ok = false;
+        runtime_.checks.clear();
+    }
     if (in_slot && !in_batch) {   // the conversation stays in the slot it ran in (a batch admission's too, ended here)
         slot_state_back(slot_b);
         if (yielded_at < 0) {   // (a read that gave way was parked in the slot already)
@@ -220,15 +262,19 @@ Flow Request::complete() {
             auto sfx = std::move(sb.sfx);
             sb = BSlot{};
             sb.sfx = std::move(sfx);
-            sb.ids = runtime_.live;
-            sb.cvec = runtime_.cvec_cached;
-            sb.imgs = runtime_.live_imgs;
-            sb.cached = runtime_.live_ok && runtime_.o.prompt_cache > 0;
-            sb.idle_busy = runtime_.busy_now();
-            if (sb.cached) sb.checks = std::move(runtime_.checks);
-            if (sb.cached && !slot_draft_keep(slot_b)) {
-                runtime_.err.clear();
-                sb.cached = false;
+            if (!req_no_store) {
+                sb.ids = runtime_.live;
+                sb.cvec = runtime_.cvec_cached;
+                sb.imgs = runtime_.live_imgs;
+                sb.scope = runtime_.live_scope;
+                sb.last_used_ns = runtime_.live_ts;
+                sb.cached = runtime_.live_ok && runtime_.o.prompt_cache > 0;
+                sb.idle_busy = runtime_.busy_now();
+                if (sb.cached) sb.checks = std::move(runtime_.checks);
+                if (sb.cached && !slot_draft_keep(slot_b)) {
+                    runtime_.err.clear();
+                    sb.cached = false;
+                }
             }
         }
     }

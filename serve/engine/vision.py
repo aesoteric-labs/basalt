@@ -221,7 +221,8 @@ class Vision:
         self.lock = threading.Lock()
         self.cache: dict[str, tuple[Path, int, int, str]] = {}  # LRU cache: file, image tokens, bytes, publish digest
         self.cache_bytes = 0
-        self.media_cache = bool(cfg.get("media_cache", False))
+        self.disable_cache = bool(cfg.get("disable_cache", False))
+        self.media_cache = bool(cfg.get("media_cache", False)) and not self.disable_cache
         self._verified_blobs: dict[str, bytes] = {}
         self._media_handles: dict[str, str] = {}
         self.pinned: dict[str, int] = {}                # image -> requests using it
@@ -329,11 +330,15 @@ class Vision:
         self._cleanup_proc()
         self._start()
 
-    def read(self, sources: list, allowed: ImageSources | None = None) -> list[bytes]:
+    def _bypass_cache(self, no_cache: bool = False) -> bool:
+        return bool(no_cache or getattr(self, "disable_cache", False))
+
+    def read(self, sources: list, allowed: ImageSources | None = None, *, no_cache: bool = False) -> list[bytes]:
         """The request's images, read under its policy and normalized, each source once. Called outside the request
         turn, so a slow source holds up only its own request."""
         seen: dict[str, bytes] = {}
         out, total = [], 0
+        bypass = self._bypass_cache(no_cache)
         lock = getattr(self, "lock", None)
         raw_keys = getattr(self, "raw_keys", None)
         cache = getattr(self, "cache", None)
@@ -342,7 +347,7 @@ class Vision:
                 raw = load_image(source, allowed)
                 hit = False
                 rkey = None
-                if lock is not None and raw_keys is not None and cache is not None:
+                if not bypass and lock is not None and raw_keys is not None and cache is not None:
                     rkey = hashlib.sha256(raw).hexdigest()[:32]
                     with lock:
                         nkey = raw_keys.get(rkey)
@@ -351,7 +356,7 @@ class Vision:
                     data = raw
                 else:
                     data = self.normalize(raw)
-                    if data is not raw and rkey is not None and lock is not None and raw_keys is not None:
+                    if not bypass and data is not raw and rkey is not None and lock is not None and raw_keys is not None:
                         nkey = hashlib.sha256(data).hexdigest()[:32]
                         with lock:
                             raw_keys[rkey] = nkey
@@ -426,12 +431,12 @@ class Vision:
         im.save(out, format="PNG", compress_level=1)
         return out.getvalue()
 
-    def encode(self, images: list[bytes]) -> tuple[Path, list[int]]:
+    def encode(self, images: list[bytes], *, no_cache: bool = False) -> tuple[Path, list[int]]:
         """Encode a request's images (from read) into one embeddings file; return it and each image's token count."""
         pins = []
         try:
-            encoded = self._encode_pinned(images, pins)
-            return self._combine(encoded), [n for _, n in encoded]
+            encoded = self._encode_pinned(images, pins, no_cache=True) if no_cache else self._encode_pinned(images, pins)
+            return self._combine(encoded, no_cache=no_cache), [n for _, n in encoded]
         finally:
             with self.lock:
                 for k in pins:
@@ -440,20 +445,21 @@ class Vision:
                         del self.pinned[k]
                 self._evict()
 
-    def encode_media(self, jobs: list) -> tuple[Path, list]:
+    def encode_media(self, jobs: list, *, no_cache: bool = False) -> tuple[Path, list]:
         """Encode a request's images and videos, (kind, bytes, video options) in prompt order, into one embeddings
         file; return it and per item an image's token count or a video's VideoRows."""
         pins = []
         try:
-            images = self._encode_pinned([data for kind, data, _ in jobs if kind == "image"], pins)
+            img_list = [data for kind, data, _ in jobs if kind == "image"]
+            images = self._encode_pinned(img_list, pins, no_cache=True) if no_cache else self._encode_pinned(img_list, pins)
             parts, k = [], 0
             for kind, data, opts in jobs:
                 if kind == "image":
                     parts.append(images[k])             # (verified bytes, token count)
                     k += 1
                 else:
-                    parts.append(self._encode_video(data, opts or {}, pins))   # (verified bytes, VideoRows)
-            return self._combine(parts), [r for _, r in parts]
+                    parts.append(self._encode_video(data, opts or {}, pins, no_cache=no_cache))   # (verified bytes, VideoRows)
+            return self._combine(parts, no_cache=no_cache), [r for _, r in parts]
         finally:
             with self.lock:
                 for k in pins:
@@ -462,11 +468,11 @@ class Vision:
                         del self.pinned[k]
                 self._evict()
 
-    def _combine(self, parts):
+    def _combine(self, parts, *, no_cache: bool = False):
         combined = self.dir / f"req-{uuid.uuid4().hex[:12]}.sve"
         blobs = [blob for blob, _ in parts]
         handles = []
-        if getattr(self, "media_cache", False) and getattr(self, "in_engine", False):
+        if not self._bypass_cache(no_cache) and getattr(self, "media_cache", False) and getattr(self, "in_engine", False):
             with self.lock:
                 by_blob = {id(blob): self._media_handles.get(k) for k, blob in self._verified_blobs.items()}
                 handles = [by_blob.get(id(blob)) for blob in blobs]
@@ -491,10 +497,24 @@ class Vision:
             return MediaManifest(combined, blobs, invalidate)
         return combined
 
-    def _encode_video(self, data: bytes, opts: dict, pins: list[str]) -> tuple[bytes, VideoRows]:
+    def _encode_video(self, data: bytes, opts: dict, pins: list[str], *, no_cache: bool = False) -> tuple[bytes, VideoRows]:
         """One video through ENCV, cached by its bytes and the sampling asked for."""
         words = " ".join(f"{k}={opts[k]!r}" if isinstance(opts[k], float) else f"{k}={opts[k]}" for k in sorted(opts))
         key = hashlib.sha256(data + b"\0" + words.encode()).hexdigest()[:32]
+        if self._bypass_cache(no_cache):
+            with self.lock:
+                tag = uuid.uuid4().hex[:8]
+                vid, part = self.dir / f"{key}-{tag}.vid", self.dir / f"{key}-{tag}.part"
+                vid.write_bytes(data)
+                try:
+                    line = self._encv(vid, part, words)
+                    if not line.startswith("OK"):
+                        raise ValueError("the video could not be read: " + (line[4:] if line.startswith("ERR") else
+                                                                             "the vision encoder stopped"))
+                    return part.read_bytes(), video_rows(line)
+                finally:
+                    _unlink_quietly(vid)
+                    _unlink_quietly(part)
         with self.lock:
             self._pin(key, pins)
             blob = self._read_verified(key)
@@ -546,10 +566,25 @@ class Vision:
         if key in self.cache:
             self.cache[key] = self.cache.pop(key)
 
-    def _encode_pinned(self, images: list[bytes], pins: list[str]) -> list[tuple[bytes, int]]:
-        return [self._encode_one(data, pins) for data in images]
+    def _encode_pinned(self, images: list[bytes], pins: list[str], *, no_cache: bool = False) -> list[tuple[bytes, int]]:
+        return [self._encode_one(data, pins, no_cache=no_cache) for data in images]
 
-    def _encode_one(self, data: bytes, pins: list[str]) -> tuple[bytes, int]:
+    def _encode_one(self, data: bytes, pins: list[str], *, no_cache: bool = False) -> tuple[bytes, int]:
+        if self._bypass_cache(no_cache):
+            key = hashlib.sha256(data).hexdigest()[:32]
+            with self.lock:
+                tag = uuid.uuid4().hex[:8]
+                img, part = self.dir / f"{key}-{tag}.img", self.dir / f"{key}-{tag}.part"
+                img.write_bytes(data)
+                try:
+                    line = self._enc(img, part)
+                    if not line.startswith("OK"):
+                        raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
+                                                                             "the vision encoder stopped"))
+                    return part.read_bytes(), int(line.split()[1])
+                finally:
+                    _unlink_quietly(img)
+                    _unlink_quietly(part)
         rkey = hashlib.sha256(data).hexdigest()[:32]
         raw_keys = getattr(self, "raw_keys", {})
         with self.lock:
@@ -709,7 +744,8 @@ class EngineVision(Vision):
         self.lock = threading.Lock()
         self.cache: dict[str, tuple[Path, int, int, str]] = {}
         self.cache_bytes = 0
-        self.media_cache = bool(cfg.get("media_cache", False))
+        self.disable_cache = bool(cfg.get("disable_cache", False))
+        self.media_cache = bool(cfg.get("media_cache", False)) and not self.disable_cache
         self._verified_blobs: dict[str, bytes] = {}
         self._media_handles: dict[str, str] = {}
         self.pinned: dict[str, int] = {}
@@ -743,8 +779,23 @@ class EngineVision(Vision):
         getattr(self, "_verified_blobs", {}).clear()
         shutil.rmtree(self.dir, ignore_errors=True)
 
-    def _encode_pinned(self, images: list[bytes], pins: list[str]) -> list[tuple[bytes, int]]:
+    def _encode_pinned(self, images: list[bytes], pins: list[str], *, no_cache: bool = False) -> list[tuple[bytes, int]]:
         """Every image not cached yet goes to the engine in one ENC, so it borrows its slots once."""
+        if self._bypass_cache(no_cache):
+            if not images:
+                return []
+            with self.lock:
+                tag = uuid.uuid4().hex[:8]
+                jobs = [(self.dir / f"nc-{i}-{tag}.img", self.dir / f"nc-{i}-{tag}.part") for i in range(len(images))]
+                try:
+                    for (img, _), data in zip(jobs, images):
+                        img.write_bytes(data)
+                    lines = self.engine.encode_images(jobs)
+                    return [(part.read_bytes(), int(line.split()[1])) for (_, part), line in zip(jobs, lines)]
+                finally:
+                    for img, part in jobs:
+                        _unlink_quietly(img)
+                        _unlink_quietly(part)
         keys, datas = [], {}
         raw_keys = getattr(self, "raw_keys", {})
         rkeys = [hashlib.sha256(data).hexdigest()[:32] for data in images]
