@@ -50,10 +50,15 @@ CONTROL_BODY_MAX = 64 << 10                 # the body limit for control routes 
 HOSTED_TOOLS_NOTED_MAX = 64                 # cap tracked unknown hosted-tool names per service
 # Routes that answer only a POST. A GET on one is a client that probed the address (a connectivity check from an
 # editor or an HTTP tool) rather than a path that does not exist, so it is told the method, not "not found" (#1220).
+PRIVATE_POST_PREFIX = "/basalt/private"
+PRIVATE_POST_PATHS = frozenset({
+    "/v1/chat/completions", "/v1/chat/completions/input_tokens", "/v1/completions", "/tokenize",
+})
 POST_ONLY_PATHS = frozenset({
     "/v1/chat/completions", "/v1/chat/completions/input_tokens", "/v1/completions", "/v1/messages",
     "/v1/messages/count_tokens", "/v1/responses",
     "/tokenize", "/detokenize", "/api/v1/generate", "/api/extra/generate/stream", "/api/extra/tokencount",
+    *(PRIVATE_POST_PREFIX + p for p in PRIVATE_POST_PATHS),
 })
 # OpenAI families this server has no route of at all: any path in one - the family or anything under it - is refused
 # as not implemented (501), the same way, rather than as an unknown URL. A family it partly serves is not here
@@ -701,6 +706,10 @@ def make_handler(target: Service | Router):
             if not self._authorized():
                 return
             path = request_path(self.path)   # clients post /v1/messages?beta=true
+            if path.startswith(PRIVATE_POST_PREFIX + "/"):
+                candidate = path[len(PRIVATE_POST_PREFIX):]
+                if candidate in PRIVATE_POST_PATHS:
+                    path = candidate
             if (path.startswith("/v1/") or path in ("/tokenize", "/detokenize")) and self._foreign_page():
                 return
             # own page and JSON only before reading any body: a form POST from any site must not control the server
@@ -1616,14 +1625,25 @@ def make_handler(target: Service | Router):
                 pass
 
         def _tokenize(self, req):
-            """llama.cpp's /tokenize: the model's token ids for `content`, special-token text read as its token unless
-            `parse_special` is false."""
-            content, parse = req.get("content"), req.get("parse_special", True)
+            """llama.cpp's /tokenize (and /basalt/private/tokenize): the model's token ids for `content` (or
+            `prompt`), special-token text read as its token unless `parse_special` is false."""
+            content = req.get("content")
+            if content is None and "prompt" in req:
+                content = req.get("prompt")
+            parse = req.get("parse_special", True)
+            add_special = req.get("add_special_tokens", req.get("add_special", False))
             if not isinstance(content, str):
                 raise ValueError("content: a string")
             if not isinstance(parse, bool):
                 raise ValueError("parse_special: true or false")
-            self._json(200, {"tokens": self.svc.tok.encode(content, parse_special=parse)})
+            if not isinstance(add_special, bool):
+                raise ValueError("add_special_tokens: true or false")
+            ids = self.svc.tok.encode(content, parse_special=parse)
+            if add_special:
+                bos = getattr(self.svc.tok, "bos", None)
+                if isinstance(bos, int) and bos >= 0 and (not ids or ids[0] != bos):
+                    ids = [bos, *ids]
+            self._json(200, {"tokens": ids, "count": len(ids)})
 
         def _detokenize(self, req):
             """llama.cpp's /detokenize: the text of `tokens`, a list of the model's token ids."""

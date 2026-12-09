@@ -545,6 +545,49 @@ class TestEndToEndMultiTenantHTTP(unittest.TestCase):
         for trace in forbidden:
             self.assertNotIn(trace, haystack, f"Forbidden scope trace leaked into logs/monitor!")
 
+    def test_private_routes_and_tokenize_contract(self):
+        # Private POST routes mirror public routes for the port-8001 adapter transport
+        for p in ("/basalt/private/v1/chat/completions", "/basalt/private/v1/chat/completions/input_tokens",
+                  "/basalt/private/v1/completions", "/basalt/private/tokenize"):
+            st, _ = _http_json(f"{self.base}{p}", "GET")
+            self.assertEqual(st, 405, f"GET {p} should return 405")
+
+        st, tok = _http_json(f"{self.base}/basalt/private/tokenize", "POST", {
+            "model": "test-qwen",
+            "prompt": "Hello private tokenize!",
+            "add_special_tokens": False,
+        })
+        self.assertEqual(st, 200)
+        self.assertIsInstance(tok["tokens"], list)
+        self.assertEqual(tok["count"], len(tok["tokens"]))
+        self.assertGreater(tok["count"], 0)
+
+        st_cnt, cnt = _http_json(f"{self.base}/basalt/private/v1/chat/completions/input_tokens", "POST", {
+            "model": "test-qwen",
+            "messages": [{"role": "user", "content": "Hello private count"}],
+            CACHE_SCOPE_FIELD: "tool:private-route",
+        })
+        self.assertEqual(st_cnt, 200)
+        self.assertGreater(cnt["input_tokens"], 0)
+
+        st_chat, chat = _http_json(f"{self.base}/basalt/private/v1/chat/completions", "POST", {
+            "model": "test-qwen",
+            "messages": [{"role": "user", "content": "Hello private chat"}],
+            "max_tokens": 4,
+            CACHE_SCOPE_FIELD: "tool:private-route",
+        })
+        self.assertEqual(st_chat, 200)
+        self.assertEqual(chat["usage"]["prompt_tokens_details"]["cached_tokens"], 0)
+
+        st_cmp, cmp_body = _http_json(f"{self.base}/basalt/private/v1/completions", "POST", {
+            "model": "test-qwen",
+            "prompt": "Hello private completion",
+            "max_tokens": 4,
+            CACHE_SCOPE_FIELD: "tool:private-route",
+        })
+        self.assertEqual(st_cmp, 200)
+        self.assertIn("cached_tokens", cmp_body["usage"]["prompt_tokens_details"])
+
 
 if __name__ == "__main__":
     unittest.main()
