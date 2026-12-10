@@ -823,6 +823,90 @@ int main() {
                         std::printf("expert_tier_test: v8 3-class VRAM cache ok (vram=%llu < 2class=%llu < uniform=%llu)\n",
                                     (unsigned long long) actual_3, (unsigned long long) two_class_3, (unsigned long long) uniform_3);
                     }
+                    {
+                        // Permanent VRAM homes (homes_.main > 0, homes_.file == 0) on a v8 per-expert pack
+                        // size each pinned home slot to its exact 256B-aligned blob rather than max_b.
+                        core::ExpertTierSpec sh;
+                        sh.area = "basalt test";
+                        sh.name = "test-v8-compact-homes";
+                        sh.n_layers = k3Layers;
+                        sh.n_expert = kExperts;
+                        sh.top_k = 4;
+                        sh.n_embd = kDim;
+                        sh.n_ff = kDim;
+                        sh.layers = v3_layers;
+                        sh.path = v3_path;
+                        sh.fd = v3_fd;
+                        sh.range = core::FileRange(v3_path, 0, v3_data.size());
+                        sh.keep_homes = true;
+                        sh.diag_tier_vram = 24;
+                        sh.diag_tier_ram = kExperts - 24;
+                        core::ExpertTier tier_home(sh);
+                        core::LoadPlan plan_h;
+                        core::ExpertTier::Reserve res_h;
+                        bool ok_h = tier_home.open(res_h, h_rows, plan_h, err);
+                        if (ok_h) {
+                            core::Loader loader_h;
+                            ok_h = loader_h.run(plan_h, err) && tier_home.attach(err);
+                        }
+                        if (!ok_h) std::fprintf(stderr, "v8 compact homes: %s\n", err.c_str());
+                        CHECK(ok_h);
+                        if (ok_h) {
+                            const uint64_t uniform_h = (uint64_t) k3Layers * 24ull * a_xl;
+                            // Top 24 experts per layer are 6 XL + 10 MD + 8 SM (default rank is 0..kExperts-1).
+                            const uint64_t exact_h = (uint64_t) k3Layers * (6ull * a_xl + 10ull * a_md + 8ull * a_sm);
+                            const uint64_t actual_h = tier_home.slots_by_card()[0].bytes;
+                            CHECK(tier_home.slots() == (int64_t) k3Layers * 24);
+                            CHECK(actual_h == exact_h && actual_h < uniform_h);
+                            auto check_home_bytes = [&]() {
+                                int n_dev = 0;
+                                std::vector<uint8_t> buf(L_xl.bytes);
+                                for (int l = 0; l < k3Layers; ++l) {
+                                    const auto& ly = v3_layers[(size_t) l];
+                                    for (int e = 0; e < kExperts; ++e) {
+                                        const core::ExpertTier::Source src = tier_home.locate(l, e);
+                                        if (e < 24) {
+                                            CHECK(src.dev != nullptr);
+                                            if (!src.dev) continue;
+                                            ++n_dev;
+                                            const uint64_t sz = ly.expert_bytes[(size_t) e];
+                                            const uint8_t* want = v3_data.data() + ly.offset + ly.expert_offset[(size_t) e];
+                                            CHECK(cudaMemcpy(buf.data(), src.dev, sz, cudaMemcpyDeviceToHost) == cudaSuccess);
+                                            CHECK(std::memcmp(buf.data(), want, sz) == 0);
+                                        } else {
+                                            CHECK(src.dev == nullptr && src.pinned != nullptr);
+                                        }
+                                    }
+                                }
+                                CHECK(n_dev == k3Layers * 24);
+                            };
+                            check_home_bytes();
+                            Lcg rh{98765};
+                            for (int t = 0; t < 100; ++t) {
+                                tier_home.begin_token(1);
+                                for (int l = 0; l < k3Layers; ++l) {
+                                    int32_t ids[4];
+                                    int n = 0;
+                                    while (n < 4) {
+                                        const int32_t e = (int32_t) (rh.next() % kExperts);
+                                        bool dup = false;
+                                        for (int j = 0; j < n; ++j) dup = dup || ids[j] == e;
+                                        if (!dup) ids[n++] = e;
+                                    }
+                                    core::ExpertTier::Lookup lk;
+                                    CHECK(tier_home.lookup(l, ids, 4, lk, err));
+                                    if (tier_home.fetch(l, lk) > 0) tier_home.await_fetch(nullptr);
+                                    tier_home.promote(l, lk);
+                                    tier_home.mark_gap(nullptr);
+                                    tier_home.pump(l, 4);
+                                }
+                            }
+                            tier_home.settle();
+                            check_home_bytes();
+                            std::printf("expert_tier_test: v8 compact permanent homes ok (vram=%llu == exact=%llu < uniform=%llu)\n",
+                                        (unsigned long long) actual_h, (unsigned long long) exact_h, (unsigned long long) uniform_h);
+                        }
+                    }
                     platform::close_fd(v3_fd);
                 }
             }

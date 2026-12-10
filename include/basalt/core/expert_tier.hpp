@@ -486,6 +486,10 @@ private:
     bool any_per_expert() const;
     /// Maximum average base slots per layer (<= cap) fitting into `free_b - room_reserve - floor_b` under multi-class sizing.
     int64_t fit_tiered_slots(uint64_t free_b, uint64_t room_reserve, uint64_t floor_b, int64_t cap) const;
+    /// Total 256B-aligned VRAM bytes for the hottest `per_layer` permanent home experts per layer under exact per-expert sizing.
+    uint64_t compact_home_bytes(int64_t per_layer) const;
+    /// Maximum permanent home experts per layer (<= cap) fitting into `free_b - room_reserve - floor_b` under exact per-expert sizing.
+    int64_t fit_home_slots(uint64_t free_b, uint64_t room_reserve, uint64_t floor_b, int64_t cap) const;
     /// Moves (layer, e) into the second card when the expert it replaces there was last used core::policy::kPeerMoveAge
     /// lookups before the main card's oldest.
     bool move_to_peer(int layer, int e, const uint8_t* src);

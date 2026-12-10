@@ -917,7 +917,8 @@ public:
         // caches are small) the largest chunk the context allows
         const uint64_t prompt_room = std::max(m_.context_bytes(card_) + prefillp::workspace_bytes(d, prefillp::kHomeChunk),
                                               prefillp::workspace_bytes(d, std::min(prefillp::kMaxChunk, ctx_)));
-        r.homes = prompt_room + prefillp::ahead_bytes(d) + prefillp::kMargin + mod_room +
+        // STQ/EXL3 packs do not run the MMQ read-ahead ring (see prefill_plan.hpp), so they do not reserve ahead_bytes.
+        r.homes = prompt_room + (d.stq_dq_bytes > 0 ? 0 : prefillp::ahead_bytes(d)) + prefillp::kMargin + mod_room +
                   (card_ == 0 && m_.pack().vision.bytes ? kVisionRoom : 0);
         r.beside_homes = prefillp::workspace_bytes(d, prefillp::kShortChunk) + prefillp::kShortMargin;
         r.modules = mod_room;
