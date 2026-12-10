@@ -983,7 +983,7 @@ void set_smem() {
 #define STQ_PAIR_RATES(X) X(24) X(26) X(28) X(30) X(32) X(34) X(36) X(38) X(40) X(42) \
                           X(44) X(46) X(48) X(50) X(52) X(54) X(56) X(58) X(60) X(62) X(64)
 
-// a band's warps: pick a divisor of the input's 128-value blocks (e.g. 6 for DeepSeek-V4.1 Down nb=18), else eight
+// a band's warps: pick a divisor of the input's 128-value blocks (4, 5, or 6), else eight
 template<int NWARP>
 void launch_rows_w(int k2, dim3 grid, cudaStream_t s, const RowsArgs& a) {
     switch (k2) {
