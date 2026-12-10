@@ -10,7 +10,8 @@
 #include <cuda_runtime.h>
 
 #if defined(__CUDACC_VER_MAJOR__) && \
-    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
+    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2)) && \
+    (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1000)
 #define BASALT_CVT_BF16X2_NARROW 1
 #else
 #define BASALT_CVT_BF16X2_NARROW 0
@@ -44,6 +45,20 @@ __device__ __forceinline__ unsigned e4m3x2_bf16x2_via_f16(unsigned x) {
 
 /// the four bytes of w, each two E2M1 codes (the low nibble the lower half), as bf16x2 through f16x2
 __device__ __forceinline__ void e2m1x8_bf16x2_via_f16(unsigned w, unsigned (&h)[4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+    // sm_90a lacks cvt.rn.f16x2.e2m1x2: decode 8 E2M1 nibbles bit-exactly into 4 bf16x2 words via byte-perm LUTs.
+    // Magnitudes {0..7} -> BF16 {0x0000, 0x3F00, 0x3F80, 0x3FC0, 0x4000, 0x4040, 0x4080, 0x40C0}; bit 3 -> 0x8000 (incl. -0.0).
+    const unsigned s0 = w & 0x7777u;
+    const unsigned s1 = (w >> 16) & 0x7777u;
+    const unsigned hi0 = __byte_perm(0x3F3F3F00u, 0x40404040u, s0);
+    const unsigned lo0 = __byte_perm(0xC0800000u, 0xC0804000u, s0);
+    const unsigned hi1 = __byte_perm(0x3F3F3F00u, 0x40404040u, s1);
+    const unsigned lo1 = __byte_perm(0xC0800000u, 0xC0804000u, s1);
+    h[0] = __byte_perm(lo0, hi0, 0x5140u) | ((w & 0x00000008u) << 12) | ((w & 0x00000080u) << 24);
+    h[1] = __byte_perm(lo0, hi0, 0x7362u) | ((w & 0x00000800u) << 4)  | ((w & 0x00008000u) << 16);
+    h[2] = __byte_perm(lo1, hi1, 0x5140u) | ((w & 0x00080000u) >> 4)  | ((w & 0x00800000u) << 8);
+    h[3] = __byte_perm(lo1, hi1, 0x7362u) | ((w & 0x08000000u) >> 12) | (w & 0x80000000u);
+#else
     unsigned f[4];
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
@@ -57,6 +72,7 @@ __device__ __forceinline__ void e2m1x8_bf16x2_via_f16(unsigned w, unsigned (&h)[
         : "r"(w));
 #pragma unroll
     for (int i = 0; i < 4; ++i) h[i] = f16x2_bf16x2(f[i]);
+#endif
 }
 
 /// two E4M3 bytes (the low 16 bits of x, the low byte the lower half) as bf16x2 (exact)

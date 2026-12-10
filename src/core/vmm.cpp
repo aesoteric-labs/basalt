@@ -100,6 +100,7 @@ namespace {
 constexpr uint64_t kHostPieceBytes = 2ull << 30;
 
 bool host_prop(CUmemAllocationProp& prop, size_t& g) {
+#if defined(CUDA_VERSION) && CUDA_VERSION >= 13000
     const Fns& v = fns();
     int dev = 0, supported = 0, node = -1;
     CUdevice cu;
@@ -109,6 +110,11 @@ bool host_prop(CUmemAllocationProp& prop, size_t& g) {
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop.location = {CU_MEM_LOCATION_TYPE_HOST_NUMA, node < 0 ? 0 : node};
     return v.granularity(&g, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) == CUDA_SUCCESS && g;
+#else
+    (void) prop;
+    (void) g;
+    return false;
+#endif
 }
 }
 
