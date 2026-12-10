@@ -1,5 +1,16 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
+**A local inference engine for running DeepSeek-V4.1 and frontier MoE models on single NVIDIA Blackwell GPUs (`sm_120`/`sm_121`) with unified KV pooling and RAM-streamed experts — part of the inference stack behind [Aesoteric](https://aesoteric.ai).**
+
+This is [Aesoteric Labs'](https://aesoteric.ai) fork of [jesdga95/basalt](https://github.com/jesdga95/basalt) (v0.7.2). On top of upstream Basalt, this fork adds:
+
+- **Multi-tenant KV cache isolation & TTL**: per-tenant `cache_scope` isolation, `no_store` cache opt-out, bounded conversation-cache TTL (`--cache-ttl-seconds`), and `/capabilities` introspection.
+- **Serving adapter compatibility**: private route aliases and token-count endpoints for multi-tenant serving.
+
+> Looking for uncensored local quants? See [huggingface.co/aesoteric](https://huggingface.co/aesoteric). Looking for hosted unrestricted inference? Try [aesoteric.ai](https://aesoteric.ai).
+
+---
+
 Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4** and **GLM-5.3-Flash**. It runs
 on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integrated Blackwell of the DGX Spark and the RTX Spark
 (Arm64, sm_121), with what does not fit in VRAM
