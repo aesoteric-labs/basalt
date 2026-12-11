@@ -109,16 +109,21 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     int copies = slots_in(free_b, reserve.copies + asked_free);
     if (any_per_expert)
         copies = (int) std::max<int64_t>(copies, fit_tiered_slots(free_b, reserve.copies, asked_free, n_expert_));
-    int main_homes = slots_in(free_b, reserve.homes + asked_free);
+    const int uniform_main_homes = slots_in(free_b, reserve.homes + asked_free);
+    int main_homes = uniform_main_homes;
+    if (any_per_expert)
+        main_homes = (int) std::max<int64_t>(main_homes, fit_home_slots(free_b, reserve.homes, asked_free, n_expert_));
     start_floor_ = free_floor_ = asked_free;
     if (s_.expert_cache > 0) {
         cap_per_layer_ = s_.expert_cache / n_layers_;
         exact_per_layer_ = std::min<int64_t>(cap_per_layer_, n_expert_);   // honoured or refused (plan_ext), never trimmed
     }
     if (s_.diag_tier_vram >= 0) cap_per_layer_ = cap_per_layer_ >= 0 ? std::min<int64_t>(cap_per_layer_, s_.diag_tier_vram) : s_.diag_tier_vram;
+    int uniform_main_homes_capped = uniform_main_homes;
     if (cap_per_layer_ >= 0) {
         copies = (int) std::min<int64_t>(copies, cap_per_layer_);
         main_homes = (int) std::min<int64_t>(main_homes, cap_per_layer_);
+        uniform_main_homes_capped = (int) std::min<int64_t>(uniform_main_homes_capped, cap_per_layer_);
     }
 
     // The second cards (model::PeerHooks): each owns a block of layers and holds that block's second-card homes, so every
@@ -210,6 +215,13 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                                       (uint64_t) (homes_.ram + homes_.file + 1) * one_each_ram, cache),
                 hm.available - hm.pinnable);
         ram_slots = ram_in();
+        homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
+    }
+    if (any_per_expert && homes_.main > 0 && homes_.file > 0 && main_homes > uniform_main_homes_capped) {
+        // Exact per-expert home slot sizing relies on spare_[l] = -1 (zero file spill, homes never swap);
+        // fall back to uniform max-blob sizing if file spill remains so home swaps always fit.
+        main_homes = uniform_main_homes_capped;
+        main_homes_ = main_homes;
         homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
     }
     const bool use_compact_est = any_per_expert && homes_.ram > 0 && homes_.file == 0;
@@ -1028,6 +1040,38 @@ int64_t ExpertTier::fit_tiered_slots(uint64_t free_b, uint64_t room_reserve, uin
     while (lo < hi) {
         const int64_t mid = lo + (hi - lo + 1) / 2;
         if (tiered_base_bytes(mid) <= avail_b) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
+}
+
+uint64_t ExpertTier::compact_home_bytes(int64_t per_layer) const {
+    const int64_t N = std::clamp<int64_t>(per_layer, 0, n_expert_);
+    uint64_t total = 0;
+    for (int l = 0; l < n_layers_; ++l) {
+        const uint64_t max_b = (s_.layers[(size_t) l].blob_bytes + 255) / 256 * 256;
+        if (!has_per_expert(l)) {
+            total += (uint64_t) N * max_b;
+            continue;
+        }
+        for (int64_t r = 0; r < N; ++r) {
+            const uint64_t b = (blob_bytes_at(l, ranked(l, (int) r)) + 255) / 256 * 256;
+            total += b > 0 ? b : max_b;
+        }
+    }
+    return total;
+}
+
+int64_t ExpertTier::fit_home_slots(uint64_t free_b, uint64_t room_reserve, uint64_t floor_b, int64_t cap) const {
+    if (cap <= 0 || free_b <= room_reserve + floor_b) return 0;
+    const uint64_t kVmmHeadroom = 4ull << 20;
+    const uint64_t room = free_b - (room_reserve + floor_b);
+    const uint64_t avail_b = room > kVmmHeadroom ? room - kVmmHeadroom : 0;
+    if (cap >= n_expert_ && compact_home_bytes(n_expert_) <= avail_b) return n_expert_;
+    int64_t lo = 0, hi = std::min<int64_t>(cap, n_expert_ - 1);
+    while (lo < hi) {
+        const int64_t mid = lo + (hi - lo + 1) / 2;
+        if (compact_home_bytes(mid) <= avail_b) lo = mid;
         else hi = mid - 1;
     }
     return lo;
@@ -2044,6 +2088,21 @@ bool ExpertTier::open_base(int64_t per_layer, std::string& err) {
                 return lhs != rhs ? lhs < rhs : a.cap > b.cap;
             });
             for (int64_t k = 0; k < N; ++k) caps[(size_t) (base_lo_[(size_t) l] + k)] = tags[(size_t) k].cap;
+        }
+        if (any_tiered) base_cap_ = std::move(caps);
+    } else if (homes_.main > 0 && homes_.file == 0 && any_per_expert() && nb > 0) {
+        // Permanent VRAM homes with zero file spill never swap (spare_[l] = -1), so each home slot only needs
+        // its pinned expert's exact 256B-aligned blob size rather than the layer's worst-case max blob.
+        std::vector<uint64_t> caps((size_t) nb, 0);
+        for (int l = 0; l < n_layers_; ++l) {
+            const int64_t N = base_n(l);
+            const uint64_t max_b = (s_.layers[(size_t) l].blob_bytes + 255) / 256 * 256;
+            for (int64_t k = 0; k < N; ++k) {
+                const uint64_t b = (blob_bytes_at(l, ranked(l, (int) k)) + 255) / 256 * 256;
+                const uint64_t cap_b = b > 0 ? b : max_b;
+                caps[(size_t) (base_lo_[(size_t) l] + k)] = cap_b;
+                if (cap_b < max_b) any_tiered = true;
+            }
         }
         if (any_tiered) base_cap_ = std::move(caps);
     }
