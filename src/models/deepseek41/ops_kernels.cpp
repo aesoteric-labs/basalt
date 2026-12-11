@@ -526,19 +526,26 @@ public:
         for (int attempt = 0; attempt < 3; ++attempt) {
             std::string e;
             bool ok = true;
+            bool usable = true;
             const uint64_t keep = tier_ ? tier_->free_floor() : 0;
             if (fixed_.backed() < 1) {
                 bool refused = false;
                 ok = fixed_.back(1, pool, nullptr, refused, e, keep);
+                usable = usable && fixed_.usable();
             }
             for (int il = 0; il < g_.n_layers && ok; ++il) {
                 if (pk_[(size_t) il].empty()) continue;
                 bool refused = false;
                 ok = pk_[(size_t) il].back(rows_of(il, positions), pool, nullptr, refused, e, keep);
+                usable = usable && pk_[(size_t) il].usable();
             }
             if (ok) {
                 backed_positions_ = positions;
                 return true;
+            }
+            if (!usable) {
+                err = "deepseek41: the compressed caches cannot be mapped: " + e;
+                return false;
             }
             if (attempt == 0 && tier_) {
                 cudaDeviceSynchronize();
@@ -556,6 +563,19 @@ public:
                 }
                 continue;
             }
+            // Roll back any layers already grown during the failed attempt so refused mappings leave no leaked pages.
+            for (int il = 0; il < g_.n_layers; ++il)
+                if (!pk_[(size_t) il].empty())
+                    pk_[(size_t) il].trim(backed_positions_ > 0 ? rows_of(il, backed_positions_) : 0, pool);
+            if (backed_positions_ <= 0) fixed_.trim(0, pool);
+            if (lent_here_ && tier_) {
+                std::string r;
+                if (!tier_->reclaim(r))
+                    basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed after KV refusal: %s", r.c_str());
+                lent_here_ = false;
+            }
+            if (tier_) tier_->grow();
+            pool_short_ = true;
             err = "deepseek41: not enough free device memory for a context of " + std::to_string(positions) +
                   " tokens (" + e + "); a smaller --max-context leaves more for the expert tier";
             return false;
