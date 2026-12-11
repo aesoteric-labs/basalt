@@ -666,7 +666,8 @@ public:
             if (r.n_tokens > kMaxWindow) return {model::Status::Error, "deepseek41: the decode window is too long"};
             std::string err;
             if (!prepare_draw(r, err)) return {model::Status::Error, err};
-            if (!step(r.tokens, r.n_tokens, r.pos, true, r.row_tokens, r.logits, err)) return {model::Status::Error, err};
+            if (!step(r.tokens, r.n_tokens, r.pos, true, r.row_tokens, r.logits, err))
+                return {any_kv_pool_short() ? model::Status::Refused : model::Status::Error, err};
             return {};
         }
         for (int i = 0; i < r.n_tokens; ++i) {
@@ -674,7 +675,7 @@ public:
             std::string err;
             if (last && !prepare_draw(r, err)) return {model::Status::Error, err};
             if (!step(r.tokens + i, 1, r.pos + i, last, last ? r.next_token : nullptr, last ? r.logits : nullptr, err))
-                return {model::Status::Error, err};
+                return {any_kv_pool_short() ? model::Status::Refused : model::Status::Error, err};
         }
         return {};
     }
@@ -703,10 +704,10 @@ public:
             // instead of lending the tier and reopening a wide prompt workspace just for a handful of tokens
             const int step_tail = m_.prompt_dims().stq_dq_bytes > 0 ? kStqStepTailTokens : kStepTailTokens;
             if (!prefill_ && !r.more && r.n_tokens < step_tail && plan_tokens >= kLendTierTokens) {
-                if (!ensure_positions(r.pos + r.n_tokens, err)) return prompt_failed(err);
+                if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
                 if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
                     in_prompt_ = false;
-                    return {model::Status::Error, err};
+                    return {any_kv_pool_short() ? model::Status::Refused : model::Status::Error, err};
                 }
                 return {};
             }
@@ -728,7 +729,7 @@ public:
                         }
                         if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
                             in_prompt_ = false;
-                            return {model::Status::Error, err};
+                            return {any_kv_pool_short() ? model::Status::Refused : model::Status::Error, err};
                         }
                         return {};
                     }
@@ -761,7 +762,7 @@ public:
             std::string err;
             if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
                 in_prompt_ = false;
-                return {model::Status::Error, err};
+                return {any_kv_pool_short() ? model::Status::Refused : model::Status::Error, err};
             }
         }
         return {};
@@ -960,7 +961,8 @@ public:
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override {
         if (!ops_) return {model::Status::Error, "no state yet"};
         std::string e;
-        if (!ensure_positions(positions, e)) return {model::Status::Error, e};
+        if (!ensure_positions(positions, e))
+            return {any_kv_pool_short() ? model::Status::Refused : model::Status::Error, e};
         if (!op_[(size_t) 0]->restore_cache(stream_on(0), kv, e)) return {model::Status::Error, e};
         if (split_) {
             size_t n0 = 0;
@@ -1164,9 +1166,7 @@ public:
         if (positions > m_.context()) return {model::Status::Refused, "deepseek41: positions past the context"};
         std::string e;
         if (ensure_positions(positions, e)) return {};
-        for (int c = 0; c < nc_; ++c)
-            if (op_[(size_t) c]->kv_pool_short()) return {model::Status::Refused, e};
-        return {model::Status::Error, e};
+        return {any_kv_pool_short() ? model::Status::Refused : model::Status::Error, e};
     }
     void kv_trim(int64_t positions) override {
         const int64_t keep = std::max<int64_t>(0, positions);
@@ -1518,12 +1518,15 @@ private:
         }
         return {status, err};
     }
+    bool any_kv_pool_short() const {
+        for (int c = 0; c < nc_; ++c)
+            if (op_[(size_t) c] && op_[(size_t) c]->kv_pool_short()) return true;
+        return false;
+    }
     // The caches' positions or the prompt workspaces found no room: refused, as kv_back refuses a short pool.
     model::Result prompt_no_room(const std::string& err) { return prompt_failed(err, model::Status::Refused); }
     model::Result positions_failed(const std::string& err) {
-        for (int c = 0; c < nc_; ++c)
-            if (op_[(size_t) c]->kv_pool_short()) return prompt_no_room(err);
-        return prompt_failed(err);
+        return any_kv_pool_short() ? prompt_no_room(err) : prompt_failed(err);
     }
 
     void open_prompt_path(int n_tokens) {
