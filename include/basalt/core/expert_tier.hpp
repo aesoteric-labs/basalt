@@ -346,6 +346,8 @@ public:
     int64_t gpu_slots() const;
     /// The bytes of the pinned RAM tier's places, every layer's.
     uint64_t ram_bytes() const;
+    /// The bytes currently allocated for non-evicting PCIe fetch scratch (0 when off or all experts stay on-device).
+    uint64_t fetch_scratch_bytes() const { return (uint64_t) fetch_scratch_banks_ * fetch_scratch_bank_bytes_; }
 
     /// The lossy routing flags (ExpertTierSpec::route_*) this tier applies: 0 when off, or when every expert is held by a
     /// GPU (attach switches them off then, as nothing would be skipped and a bonus for every expert changes a biased choice).

@@ -907,6 +907,78 @@ int main() {
                                         (unsigned long long) actual_h, (unsigned long long) exact_h, (unsigned long long) uniform_h);
                         }
                     }
+                    {
+                        // 100% permanent VRAM homes (homes_.main == kExperts, homes_.ram == 0, homes_.file == 0)
+                        // on a v8 per-expert pack: exact compact VRAM sizing, zero host RAM, and zero fetch scratch.
+                        core::ExpertTierSpec sf;
+                        sf.area = "basalt test";
+                        sf.name = "test-v8-all-vram-homes";
+                        sf.n_layers = k3Layers;
+                        sf.n_expert = kExperts;
+                        sf.top_k = 4;
+                        sf.n_embd = kDim;
+                        sf.n_ff = kDim;
+                        sf.layers = v3_layers;
+                        sf.path = v3_path;
+                        sf.fd = v3_fd;
+                        sf.range = core::FileRange(v3_path, 0, v3_data.size());
+                        sf.keep_homes = true;
+                        sf.fetch_scratch = 6;
+                        sf.diag_tier_vram = kExperts;
+                        sf.diag_tier_ram = 0;
+                        core::ExpertTier tier_full(sf);
+                        core::LoadPlan plan_f;
+                        core::ExpertTier::Reserve res_f;
+                        bool ok_f = tier_full.open(res_f, h_rows, plan_f, err);
+                        if (ok_f) {
+                            core::Loader loader_f;
+                            ok_f = loader_f.run(plan_f, err) && tier_full.attach(err);
+                        }
+                        if (!ok_f) std::fprintf(stderr, "v8 all-vram homes: %s\n", err.c_str());
+                        CHECK(ok_f);
+                        if (ok_f) {
+                            const uint64_t uniform_f = (uint64_t) k3Layers * (uint64_t) kExperts * a_xl;
+                            const uint64_t exact_f = (uint64_t) k3Layers * (6ull * a_xl + 10ull * a_md + 32ull * a_sm);
+                            const uint64_t actual_f = tier_full.slots_by_card()[0].bytes;
+                            CHECK(tier_full.slots() == (int64_t) k3Layers * kExperts);
+                            CHECK(actual_f == exact_f && actual_f < uniform_f);
+                            CHECK(tier_full.ram_bytes() == 0);
+                            CHECK(tier_full.fetch_scratch_bytes() == 0);
+                            std::vector<uint8_t> buf(L_xl.bytes);
+                            for (int l = 0; l < k3Layers; ++l) {
+                                const auto& ly = v3_layers[(size_t) l];
+                                for (int e = 0; e < kExperts; ++e) {
+                                    const core::ExpertTier::Source src = tier_full.locate(l, e);
+                                    CHECK(src.dev != nullptr && src.pinned == nullptr);
+                                    if (!src.dev) continue;
+                                    const uint64_t sz = ly.expert_bytes[(size_t) e];
+                                    const uint8_t* want = v3_data.data() + ly.offset + ly.expert_offset[(size_t) e];
+                                    CHECK(cudaMemcpy(buf.data(), src.dev, sz, cudaMemcpyDeviceToHost) == cudaSuccess);
+                                    CHECK(std::memcmp(buf.data(), want, sz) == 0);
+                                }
+                            }
+                            Lcg rf{13579};
+                            for (int t = 0; t < 100; ++t) {
+                                tier_full.begin_token(1);
+                                for (int l = 0; l < k3Layers; ++l) {
+                                    int32_t ids[4];
+                                    int n = 0;
+                                    while (n < 4) {
+                                        const int32_t e = (int32_t) (rf.next() % kExperts);
+                                        bool dup = false;
+                                        for (int j = 0; j < n; ++j) dup = dup || ids[j] == e;
+                                        if (!dup) ids[n++] = e;
+                                    }
+                                    core::ExpertTier::Lookup lk;
+                                    CHECK(tier_full.lookup(l, ids, 4, lk, err));
+                                    for (int j = 0; j < 4; ++j) CHECK(lk.dev[j] != nullptr);
+                                    CHECK(tier_full.fetch(l, lk) == 0);
+                                }
+                            }
+                            std::printf("expert_tier_test: v8 100%% VRAM permanent homes ok (vram=%llu == exact=%llu < uniform=%llu, ram=0, scratch=0)\n",
+                                        (unsigned long long) actual_f, (unsigned long long) exact_f, (unsigned long long) uniform_f);
+                        }
+                    }
                     platform::close_fd(v3_fd);
                 }
             }
