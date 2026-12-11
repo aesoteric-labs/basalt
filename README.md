@@ -1,13 +1,51 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
-**A local inference engine for running DeepSeek-V4.1 and frontier MoE models on single NVIDIA Blackwell GPUs (`sm_120`/`sm_121`) with unified KV pooling and RAM-streamed experts — part of the inference stack behind [Aesoteric](https://aesoteric.ai).**
+**A local DeepSeek-V4.1 & frontier MoE inference engine for NVIDIA Hopper and Blackwell GPUs (`sm_90a`, `sm_100a`, `sm_120`, `sm_121`) with unified KV pooling and RAM-streamed experts — partly what [Aesoteric](https://aesoteric.ai) uses.**
 
 This is [Aesoteric Labs'](https://aesoteric.ai) fork of [jesdga95/basalt](https://github.com/jesdga95/basalt) (v0.7.2). On top of upstream Basalt, this fork adds:
 
-- **Multi-tenant KV cache isolation & TTL**: per-tenant `cache_scope` isolation, `no_store` cache opt-out, bounded conversation-cache TTL (`--cache-ttl-seconds`), and `/capabilities` introspection.
-- **Serving adapter compatibility**: private route aliases and token-count endpoints for multi-tenant serving.
+- **Hopper (`sm_90a` H200) & Datacenter Blackwell (`sm_100a` B200) support for DeepSeek-V4.1**: CUDA 12.8+ builds via `-DBASALT_MODELS=deepseek41 -DCMAKE_CUDA_ARCHITECTURES=90` or `100`, with bit-exact LUT E2M1 decoders on Hopper.
+- **STQ-Trellis (`v8`) memory & kernel optimizations**: compact permanent VRAM homes, skipped STQ `ahead_bytes`, and EXL3 `NWARP=6` kernels.
+- **Multi-tenant KV cache isolation & TTL**: per-tenant `cache_scope` isolation, `no_store` cache opt-out, bounded conversation-cache TTL (`--cache-ttl-seconds`), `/capabilities` introspection, and private serving route aliases / token-count endpoints.
 
-> Looking for uncensored local quants? See [huggingface.co/aesoteric](https://huggingface.co/aesoteric). Looking for hosted unrestricted inference? Try [aesoteric.ai](https://aesoteric.ai).
+> Looking for quants optimized for local uncensored serving? See [huggingface.co/aesoteric](https://huggingface.co/aesoteric). Want hosted unrestricted 1M-context inference without provisioning GPUs? Try [aesoteric.ai](https://aesoteric.ai).
+
+## Quick start (DeepSeek-V4.1-Flash STQ)
+
+Build from source (add `-DCMAKE_CUDA_ARCHITECTURES=90` for Hopper H200 or `100` for Blackwell B200; x86-64 defaults to `120` for RTX PRO 6000 / RTX 5090):
+
+```sh
+git clone https://github.com/aesoteric-labs/basalt.git && cd basalt
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=deepseek41
+cmake --build build
+pip install -r requirements.txt
+```
+
+Download the local uncensored STQ pack (~279 GiB / ~299 GB) and start the server:
+
+```sh
+hf download aesoteric/DeepSeek-V4.1-Flash-1017-Basalt-STQ \
+  DeepSeek-V4.1-Flash-1017-STQ-FullLoopCoda.basalt --local-dir models
+
+bin/basalt serve models/DeepSeek-V4.1-Flash-1017-STQ-FullLoopCoda.basalt \
+  --alias deepseek-v4.1-flash \
+  --kv fp8 \
+  --max-context 262144 \
+  --max-running 8 \
+  --host 127.0.0.1 \
+  --port 8000
+```
+
+Send an OpenAI-compatible request (Anthropic Messages API is also supported):
+
+```sh
+curl http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "deepseek-v4.1-flash",
+    "messages": [{"role": "user", "content": "Explain unified KV pooling in one sentence."}]
+  }'
+```
 
 ---
 
