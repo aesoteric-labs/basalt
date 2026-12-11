@@ -275,7 +275,7 @@ struct ConversationCheckpoint {
     size_t bytes() const {
         size_t n = ids.capacity() * sizeof(int32_t) + imgs.capacity() * sizeof(ConversationImageKey) +
                state_a.capacity() + state_b.capacity() + state_c.capacity() + state_d.capacity() + state_e.capacity() +
-               scope.capacity() + stage_parts.capacity() * sizeof(ConversationCheckpoint);
+               (scope.empty() ? size_t(0) : scope.capacity()) + stage_parts.capacity() * sizeof(ConversationCheckpoint);
         for (const auto& part : stage_parts) n += part.bytes();
         return n;
     }
@@ -400,7 +400,7 @@ struct SavedConversation {
 
     size_t bytes() const {
         size_t n = live.bytes() + checkpoints.capacity() * sizeof(ConversationCheckpoint) +
-                   kv.capacity() * sizeof(ConversationKv) + scope.capacity();
+                   kv.capacity() * sizeof(ConversationKv) + (scope.empty() ? size_t(0) : scope.capacity());
         for (const auto& s : stage_images) n += s.bytes();
         for (const auto& c : checkpoints) n += c.bytes();
         for (const auto& k : kv) n += k.bytes();
@@ -674,6 +674,7 @@ public:
     /// distinct conversations within `budget_` so serial multi-session workflows (e.g. planner/worker hand-offs with
     /// `max-running=1`) keep waiting conversations parked; the longest parked leaves first (to disk when spilling).
     void put_slot(SavedConversation&& image, size_t keep, size_t recycle_limit = 0) {
+        if (image.live.scope.empty() && !image.scope.empty()) image.live.scope = image.scope;
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, recycle_limit, false, image.scope);
         const size_t limit = keep == 0 ? 0 : (enabled() ? std::max(keep, slots_) : keep);
         const size_t n = image.bytes();
@@ -688,7 +689,6 @@ public:
         const uint64_t now = conversation_monotonic_ns();
         image.parked_at = image.last_hit = now;
         if (image.last_used_ns == 0) image.last_used_ns = now;
-        if (image.live.scope.empty() && !image.scope.empty()) image.live.scope = image.scope;
         if (image.live.last_used_ns == 0) image.live.last_used_ns = image.last_used_ns;
         entries_.push_back(std::move(image));
         bytes_ += n;
@@ -779,6 +779,7 @@ public:
     }
 
     bool put(SavedConversation&& image, size_t held = 0) {
+        if (image.live.scope.empty() && !image.scope.empty()) image.live.scope = image.scope;
         const size_t n = image.bytes();
         if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, 0, false, image.scope);
@@ -787,7 +788,6 @@ public:
         const uint64_t now = conversation_monotonic_ns();
         image.parked_at = image.last_hit = now;   // a re-park after take() keeps `hits`
         if (image.last_used_ns == 0) image.last_used_ns = now;
-        if (image.live.scope.empty() && !image.scope.empty()) image.live.scope = image.scope;
         if (image.live.last_used_ns == 0) image.live.last_used_ns = image.last_used_ns;
         entries_.push_back(std::move(image));
         bytes_ += n;
