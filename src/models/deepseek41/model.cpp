@@ -20,6 +20,7 @@
 #include "basalt/platform/memory.hpp"
 #include "models/deepseek41/attn_batch.hpp"
 #include "models/deepseek41/context_policy.hpp"
+#include "models/deepseek41/dfly_meta.hpp"
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
 #include "models/deepseek41/session.hpp"
@@ -494,7 +495,17 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
     head_side += vproxy_bytes;
     const uint64_t ws_bytes = ctxp::workspace_bytes(want);
     split_dsp_head_ = split_dsp_card0_ = 0;
-    if (req_ && req_->draft && !pack_.dspark.empty()) {
+    if (req_ && req_->draft && !req_->dfly_model.empty()) {
+        uint64_t dfb = 0;
+        std::string derr;
+        if (dfly_dir_weight_bytes(req_->dfly_model, dfb, derr)) {
+            // DFly2 always rides on the head card (shares target KV layers 20/28/32/36 and output.weight locally)
+            split_dsp_head_ = dfb + kDrafterScratch;
+            split_dsp_card0_ = split_dsp_head_;
+            head_side += split_dsp_head_;
+        } else
+            basalt::log::warn("basalt deepseek41", "the DFly2 drafter's bytes cannot be counted: %s", derr.c_str());
+    } else if (req_ && req_->draft && !pack_.dspark.empty()) {
         uint64_t dsp = 0;
         std::string derr;
         if (dspark_weight_bytes(pack_, req_->draft_experts, req_->profile_dir, dsp, derr)) {
@@ -605,11 +616,12 @@ bool DsModel::split_place(const model::SplitCut& cut, const std::vector<int>& de
     // in place, and card 0 can take it with a copy when that leaves the larger expert slots per layer on the bottleneck
     // card. `count` gives the mandatory non-expert bytes for both snapped and unsnapped cuts consistently.
     count(cut_l, need);
-    const bool forced_card0 = req_ && req_->drafter_device >= 0 && devices.size() > 1 &&
+    const bool dfly_pinned_head = req_ && req_->draft && !req_->dfly_model.empty();
+    const bool forced_card0 = !dfly_pinned_head && req_ && req_->drafter_device >= 0 && devices.size() > 1 &&
                               req_->drafter_device == devices[0] && req_->drafter_device != devices[1];
-    const bool forced_card1 = req_ && req_->drafter_device >= 0 && devices.size() > 1 &&
-                              req_->drafter_device == devices[1];
-    const bool forced_other = req_ && req_->drafter_device >= 0 && !forced_card0 && !forced_card1;
+    const bool forced_card1 = dfly_pinned_head || (req_ && req_->drafter_device >= 0 && devices.size() > 1 &&
+                              req_->drafter_device == devices[1]);
+    const bool forced_other = !dfly_pinned_head && req_ && req_->drafter_device >= 0 && !forced_card0 && !forced_card1;
     const uint64_t base_no_drafter[2] = {
         forced_card0 && need[0] > split_dsp_card0_ ? need[0] - split_dsp_card0_ : need[0],
         (!forced_card0 && !forced_other && need[1] > split_dsp_head_) ? need[1] - split_dsp_head_ : need[1],

@@ -1163,6 +1163,24 @@ int run_conversation_cache_test() {
               "scope: untiered_shares_turn cross scope rejected");
         check(!untiered_shares_turn(cks_a, cks_b, prompt, {}, 2, "aaaa1111", "aaaa1111", 60, t0 + 10000000000ull),
               "scope: untiered_shares_turn checkpoint scope mismatch rejected");
+        // Empty SSO scopes contribute 0 bytes; propagating image.scope to live.scope keeps cache byte accounting exact.
+        check(ConversationCheckpoint{}.bytes() == 0 && SavedConversation{}.bytes() == 0,
+              "scope: empty SSO scope contributes 0 bytes");
+        {
+            ConversationCache acct(1 << 20, 4);
+            const std::string long_scope(64, 'a');
+            SavedConversation s1 = image({10, 20, 30});
+            s1.scope = long_scope;
+            check(acct.put(std::move(s1)), "scope: put with unpropagated heap scope");
+            (void) acct.take(0);
+            check(acct.bytes() == 0 && acct.size() == 0, "scope: put/take byte accounting exact after live.scope propagation");
+            SavedConversation s2 = image({10, 20, 31});
+            s2.scope = long_scope;
+            acct.put_slot(std::move(s2), 2);
+            (void) acct.take(0);
+            check(acct.bytes() == 0 && acct.slot_bytes() == 0 && acct.slot_size() == 0,
+                  "scope: put_slot/take byte accounting exact after live.scope propagation");
+        }
     }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
     return 0;

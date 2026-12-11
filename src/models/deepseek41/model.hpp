@@ -51,6 +51,7 @@ inline void dense_f32(const DevTensor& w, const float* x, void* scratch_q8_1, fl
 }
 
 class DsparkDrafter;
+class DflyDrafter;
 
 /// The most second cards whose expert tiers a start uses (gpu-mode peer takes no more cards than the main card and these).
 constexpr int kMaxSecondCards = 4;
@@ -127,6 +128,7 @@ public:
     model::BatchShared& batch_shared() const { return batch_; }
     /// The drafter the sessions share, while one holds it.
     std::weak_ptr<DsparkDrafter>& shared_drafter() const { return shared_drafter_; }
+    std::weak_ptr<DflyDrafter>& shared_dfly() const { return shared_dfly_; }
     /// The sessions that will hold a context each.
     int sessions() const { return tiers_.sessions > 0 ? tiers_.sessions : 1; }
     /// Rows of the sessions' batch windows (model::batch_window_rows): every session's window side by side, at most kMaxRows.
@@ -213,6 +215,7 @@ private:
     mutable void* short_holder_ = nullptr;
     mutable std::shared_ptr<kernels::cpu::ExpertPool> split_pool_;   // gpu-mode split: one CPU pool both cards' tiers join
     mutable std::weak_ptr<DsparkDrafter> shared_drafter_;
+    mutable std::weak_ptr<DflyDrafter> shared_dfly_;
     mutable model::BatchShared batch_;
     mutable std::array<core::SharedKvPool, 2> kv_pool_;
     mutable VisionBlas vision_blas_;
