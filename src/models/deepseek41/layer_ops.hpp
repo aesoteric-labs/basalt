@@ -4,10 +4,12 @@
 
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/models/deepseek41/attn_index.hpp"
 
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace basalt::core {
 class ExpertTier;
@@ -128,6 +130,29 @@ public:
                                       std::string& err) = 0;
     /// True when attention, the staging and shared_expert only enqueue work on the stream (graph capturable).
     virtual bool graph_capable() const { return false; }
+
+    /// Read-only view of one target layer's KV ring, compressed KV cache, and tapped top-k indexer selection for DFly2.
+    struct DflyView {
+        const void* win = nullptr;
+        const void* comp = nullptr;
+        const int32_t* sel = nullptr;
+        CacheFormat fmt = CacheFormat::Fp8;
+        int win_cap = kWindowSlots;
+    };
+    /// Enables per-window tapping of top-k indexer selections for `index_layers` on this card.
+    virtual bool enable_dfly_tap(const std::vector<int>& index_layers, std::string& err) {
+        (void) index_layers;
+        (void) err;
+        return true;
+    }
+    /// Returns the target KV ring/compressed cache and tapped selection for window row `row` (0..kMaxT-1).
+    virtual bool dfly_view(int kv_layer, int idx_slot, int row, DflyView& out) const {
+        (void) kv_layer;
+        (void) idx_slot;
+        (void) row;
+        (void) out;
+        return false;
+    }
 };
 
 /// Ops built from the kernel groups' entry points (ops_kernels.cpp). With gpu-mode split, `card` says which card's layers

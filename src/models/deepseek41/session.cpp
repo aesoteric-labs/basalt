@@ -22,6 +22,7 @@
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "models/deepseek41/attn_batch.hpp"
 #include "models/deepseek41/context_policy.hpp"
+#include "models/deepseek41/dfly.hpp"
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
 #include "models/deepseek41/layer_ops.hpp"
@@ -149,6 +150,7 @@ public:
         if (eng_st_) cudaStreamDestroy(eng_st_);
         if (feat_ev_) cudaEventDestroy(feat_ev_);
         if (feat_xfer_ev_) cudaEventDestroy(feat_xfer_ev_);
+        if (c == head_ && dfly_ev_) { cudaEventDestroy(dfly_ev_); dfly_ev_ = nullptr; }
         for (cudaEvent_t e : row_ev_)
             if (e) cudaEventDestroy(e);
         if (row_st_) cudaStreamDestroy(row_st_);
@@ -261,6 +263,14 @@ public:
         if (logits_b) logits_ = (float*) ops_->fixed_extra();
         if (head_q8_b) head_q8_ = (uint8_t*) ops_->fixed_extra() + logits_b;
         if (dfeat_b) dfeat_ = (float*) ((uint8_t*) ops_->fixed_extra() + logits_b + head_q8_b);
+        if (dfly_ && card == head_) {
+            if (!ops_->enable_dfly_tap(dfly_->config().target_index_layers, err)) return false;
+            if (!buf(dfly_hid_, (size_t) W * n) ||
+                cudaEventCreateWithFlags(&dfly_ev_, cudaEventDisableTiming) != cudaSuccess) {
+                err = "out of device memory for DFly2 hidden tap";
+                return false;
+            }
+        }
         const EngramInfo& en = m_.pack().engram;
         const size_t cols = (size_t) en.hash.n_cols() * 256;
         // the card's window rows, made by the first session on it
@@ -352,7 +362,26 @@ public:
     // The shared drafter, once, on its card (where its stages read the target rows): the split's own choice from the
     // model, or the device --drafter-device names when it gives one.
     bool init_drafter(std::string& err) {
-        if (!m_.tiers().draft || m_.pack().dspark.empty()) return true;
+        if (!m_.tiers().draft) return true;
+        if (!m_.tiers().dfly_model.empty()) {
+            drafter_card_ = head_;
+            drafter_dev_ = m_.card_device(head_);
+            core::OnDevice here(drafter_dev_);
+            dfly_ = m_.shared_dfly().lock();
+            if (!dfly_) {
+                dfly_ = DflyDrafter::create(m_, m_.tiers().dfly_model, drafter_dev_, err);
+                if (!dfly_) return false;
+                m_.shared_dfly() = dfly_;
+                const DflyConfig& c = dfly_->config();
+                basalt::log::info("basalt deepseek41",
+                                  "DFly2 drafter on GPU %d: %.2f GiB, %d layers (target KV/index %d..%d), windows of at most %d tokens (--spec 0: off)",
+                                  drafter_dev_, (double) dfly_->device_bytes() / (1ull << 30), c.n_layers,
+                                  c.target_kv_layers.front(), c.target_kv_layers.back(),
+                                  std::min(max_window(), kDflyBlock));
+            }
+            return true;
+        }
+        if (m_.pack().dspark.empty()) return true;
         if (m_.tiers().drafter_device >= 0) {
             drafter_dev_ = m_.tiers().drafter_device;
             drafter_card_ = split_ && drafter_dev_ == cs_[(size_t) 1].dev   ? 1
@@ -403,6 +432,61 @@ public:
     bool copy_drafts() const override { return max_window() > 1; }
 
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override {
+        if (dfly_) {
+            holding_ = false;
+            last_drawn_.drawn = false;
+            dfly_pending_ = false;
+            const int cap = std::min(max_window() - 1, kDflyDrafts);
+            if (cap < 1) return {model::Status::Error, "deepseek41: drafting requires a decode window of at least 2"};
+            const int row = dfly_source_row(dfly_tap_pos0_, dfly_tap_n_, pos);
+            bool started = false;
+            if (row >= 0 && dfly_hid_) {
+                const DflyConfig& cfg = dfly_->config();
+                DflyTargetLayerView views[kDflyMaxLayers];
+                bool views_ok = true;
+                for (int l = 0; l < cfg.n_layers; ++l) {
+                    LayerOps::DflyView lv;
+                    if (!op_[(size_t) head_]->dfly_view(cfg.target_kv_layers[(size_t) l], l, row, lv)) {
+                        views_ok = false;
+                        break;
+                    }
+                    views[l] = {lv.win, lv.comp, lv.sel, lv.fmt, lv.win_cap};
+                }
+                if (views_ok) {
+                    {
+                        ToCard hc(*this, head_);
+                        cudaEventRecord(dfly_ev_, stream_);
+                    }
+                    DsparkDrawMeta dm{};
+                    const bool use_drawn =
+                        has_sampling_ && !sampling_.greedy && sampling_.temperature > 0.0f && sampling_.draw_drafts;
+                    if (use_drawn) {
+                        dm.pos = pos;
+                        dm.seed = sampling_.seed;
+                        dm.top_k = sampling_.top_k;
+                        dm.min_keep = sampling_.min_keep;
+                        dm.temperature = sampling_.temperature;
+                        dm.top_p = sampling_.top_p;
+                        dm.min_p = sampling_.min_p;
+                    }
+                    std::string err;
+                    if (!dfly_->draft_begin(anchor, pos, std::clamp(n, 1, cap),
+                                            dfly_hid_ + (size_t) row * g_.n_embd, views, dfly_ev_, err,
+                                            use_drawn ? &dm : nullptr))
+                        return {model::Status::Error, err};
+                    started = true;
+                }
+            }
+            dfly_pending_ = started;
+            const int c_end = split_ && split_pipe_overlap_ ? 1 : nc_;
+            for (int c = 0; c < c_end; ++c) {
+                ToCard there(*this, c);
+                op_[(size_t) c]->commit_window(pos, stream_);
+                op_[(size_t) c]->end_window();
+            }
+            prepare_row0(anchor, pos);
+            return {};
+        }
         if (!drafter_) return {model::Status::NotImplemented, "deepseek41: no drafter is loaded"};
         holding_ = false;   // drafts a batch left unread are another round's
         last_drawn_.drawn = false;
@@ -440,12 +524,28 @@ public:
         if (count == 1) return peers[0]->draft_begin(anchors[0], pos[0], n[0]);
         std::vector<Session*> ss((size_t) count);
         DsparkDrafter* d0 = nullptr;
+        bool has_dfly = false;
         for (int i = 0; i < count; ++i) {
             Session* s = dynamic_cast<Session*>(peers[i]);
             if (s == nullptr) return {model::Status::Error, "deepseek41: a draft batch of sessions of another model"};
-            if (!s->drafter_) return {model::Status::NotImplemented, "deepseek41: no drafter is loaded"};
+            if (!s->drafter_ && !s->dfly_) return {model::Status::NotImplemented, "deepseek41: no drafter is loaded"};
+            if (s->dfly_) has_dfly = true;
             if (i == 0) d0 = s->drafter_.get();
             ss[(size_t) i] = s;
+        }
+        if (has_dfly) {
+            for (int i = 0; i < count; ++i) {
+                if (model::Result r = ss[(size_t) i]->draft_begin(anchors[i], pos[i], n[i]); !r.ok()) return r;
+                std::string err;
+                DsparkDraft d{};
+                if (ss[(size_t) i]->dfly_pending_) {
+                    ss[(size_t) i]->dfly_pending_ = false;
+                    if (!ss[(size_t) i]->dfly_->draft_end(d, err)) return {model::Status::Error, err};
+                }
+                ss[(size_t) i]->held_ = d;
+                ss[(size_t) i]->holding_ = true;
+            }
+            return {};
         }
         bool shared_drafter = d0 != nullptr;
         for (int i = 1; i < count && shared_drafter; ++i) shared_drafter = ss[(size_t) i]->drafter_.get() == d0;
@@ -507,6 +607,22 @@ public:
     }
 
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) override {
+        if (dfly_) {
+            std::string err;
+            DsparkDraft d{};
+            if (holding_) {
+                d = held_;
+                holding_ = false;
+            } else if (dfly_pending_) {
+                dfly_pending_ = false;
+                if (!dfly_->draft_end(d, err)) return {model::Status::Error, err};
+            }
+            last_drawn_ = d;
+            n = std::min(max_n, d.n);
+            std::copy(d.token, d.token + n, ids);
+            std::copy(d.conf, d.conf + n, conf);
+            return {};
+        }
         if (!drafter_) return {model::Status::NotImplemented, "deepseek41: no drafter is loaded"};
         std::string err;
         DsparkDraft d;
@@ -564,6 +680,7 @@ public:
     }
 
     model::Result prefill_chunk(const model::PrefillRequest& r) override {
+        invalidate_dfly_tap();
         if (!prefillp::may_resume(r.pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
         sync_rewind(r.pos);
         settle_tier();
@@ -859,6 +976,7 @@ public:
         last_drawn_.drawn = false;
         has_sampling_ = false;
         if (drafter_) drafter_->reset(dwin_);
+        invalidate_dfly_tap();
         return {};
     }
 
@@ -1064,6 +1182,7 @@ public:
             staged_ = false;
             last_drawn_.drawn = false;
             if (drafter_) drafter_->forget_from(dwin_, keep);
+            invalidate_dfly_tap();
         }
     }
     std::string kv_pool_line() const override {
@@ -1133,7 +1252,7 @@ protected:
     cudaStream_t batch_stream() const override { return stream_on(head_); }
     bool batch_captured() const override { return false; }
     bool batch_stage0_capable() const override {
-        return split_ && (!drafter_ || drafter_card_ == 0) && cs_[0].dev != cs_[(size_t) head_].dev;
+        return split_ && !dfly_ && (!drafter_ || drafter_card_ == 0) && cs_[0].dev != cs_[(size_t) head_].dev;
     }
     cudaStream_t batch_stream_stage0() const override { return stream_on(0); }
     cudaStream_t batch_stream_stage1() const override { return stream_on(head_); }
@@ -1982,6 +2101,7 @@ private:
             whole_from_ = 0;
             for (int c = 0; c < c_end; ++c) op_[(size_t) c]->reset();
             if (drafter_) drafter_->reset(dwin_);
+            invalidate_dfly_tap();
         }
         {
             // the driver waits for the batch stream only, the head card's: with a split the first card's staged rows
@@ -2212,6 +2332,17 @@ private:
         hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
         hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
         rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
+        for (int i = 0; i < v.n; ++i) {
+            Session* s = static_cast<Session*>(v.ss[i]);
+            if (s->dfly_ && s->dfly_hid_) {
+                const int nr = v.w.segs[(size_t) i].rows;
+                const size_t r0 = (size_t) v.w.segs[(size_t) i].row0;
+                DS_CUDA(cudaMemcpyAsync(s->dfly_hid_, normed_ + r0 * n, (size_t) nr * n * sizeof(float),
+                                        cudaMemcpyDeviceToDevice, stream_));
+                s->dfly_tap_pos0_ = v.reqs[i].pos;
+                s->dfly_tap_n_ = nr;
+            }
+        }
         batch_head_screened_ = run_head_logits(normed_, q8_, blogits_, R, batch_want_exact(v), st);
         for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
         return true;   // the leader stays on the head card, where its take and draw are served from
@@ -2240,6 +2371,17 @@ private:
         hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
         hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
         rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
+        for (int i = 0; i < v.n; ++i) {
+            Session* s = static_cast<Session*>(v.ss[i]);
+            if (s->dfly_ && s->dfly_hid_) {
+                const int nr = v.w.segs[(size_t) i].rows;
+                const size_t r0 = (size_t) v.w.segs[(size_t) i].row0;
+                DS_CUDA(cudaMemcpyAsync(s->dfly_hid_, normed_ + r0 * n, (size_t) nr * n * sizeof(float),
+                                        cudaMemcpyDeviceToDevice, stream_));
+                s->dfly_tap_pos0_ = v.reqs[i].pos;
+                s->dfly_tap_n_ = nr;
+            }
+        }
         batch_head_screened_ = run_head_logits(normed_, q8_, blogits_, R, batch_want_exact(v), st);
         op_[(size_t) head_]->end_window();
         return true;   // the leader stays on the head card, where its take and draw are served from
@@ -2262,6 +2404,7 @@ private:
             whole_from_ = 0;
             for (int c = 0; c < nc_; ++c) op_[(size_t) c]->reset();
             if (drafter_) drafter_->reset(dwin_);
+            invalidate_dfly_tap();
         }
         {
             std::string se;
@@ -2410,6 +2553,11 @@ private:
         dump("hc_out", -1, pos, cur_, n * sizeof(float));
         rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, T, (int) n, g_.rms_eps, normed_, st);
         dump("result_norm", -1, pos, normed_, n * sizeof(float));
+        if (dfly_ && dfly_hid_) {
+            DS_CUDA(cudaMemcpyAsync(dfly_hid_, normed_, (size_t) T * n * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+            dfly_tap_pos0_ = pos;
+            dfly_tap_n_ = T;
+        }
         const bool want_exact = logits_out != nullptr || needs_exact_head();
         head_screened_ = run_head_logits(normed_, head_q8_, logits_, T, want_exact, st);
         head_screened_t_ = T;
@@ -2725,8 +2873,20 @@ private:
     float* h_emb4_ = nullptr;   // a window's embeddings in the four streams, pinned
     bool fused_ = false;
     void* q8_ = nullptr;
+    void invalidate_dfly_tap() {
+        dfly_tap_pos0_ = -1;
+        dfly_tap_n_ = 0;
+        dfly_pending_ = false;
+    }
+
     // the drafter and the main model's side of its feature hand-off
     std::shared_ptr<DsparkDrafter> drafter_;
+    std::shared_ptr<DflyDrafter> dfly_;
+    float* dfly_hid_ = nullptr;          // [kMaxWindow][n_embd] post-output_norm hidden tap on head_ card
+    cudaEvent_t dfly_ev_ = nullptr;      // head_ stream event signaling dfly_hid_ and dfly_sel_ ready
+    int64_t dfly_tap_pos0_ = -1;
+    int dfly_tap_n_ = 0;
+    bool dfly_pending_ = false;
     int dwin_ = 0;               // this session's window in the drafter
     DsparkDraft held_;           // the drafts of a draft_batch, which draft_end returns
     DsparkDraft last_drawn_{};   // last completed draft block (token + proposal distribution for drawn_drafts)

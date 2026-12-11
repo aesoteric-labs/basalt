@@ -143,6 +143,7 @@ void usage() {
                  "                       dflash2 (the plain block drafter; not with a layer split) or mtp (the default\n"
                  "                       with several cards)\n"
                  "  --draft-experts N    a DSpark drafter keeps each stage's N most routed experts by the shipped ranking\n"
+                 "  --dfly-model DIR     standalone DFly2 block drafter checkpoint directory (overrides pack drafter)\n"
                  "                       (32, 64, 96 or 128; default 32; 0 = all)\n"
                  "  --relaxed-drafting [P]  sampled requests keep a draft the target gives probability >= P even when\n"
                  "                       the target's own draw differs: faster, but NOT the exact sampling distribution\n"

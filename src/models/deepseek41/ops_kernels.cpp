@@ -772,6 +772,14 @@ public:
             for (int i = 0; i < n_segs; ++i) {
                 if (i > 0) index_seg(i);
                 indexer_rank(ia, qr_ + (size_t) row0[i] * kAttnQRank, dpos(i), nr[i], iws_, br_[1]);
+                if (seg[i]->dfly_sel_) {
+                    for (size_t s = 0; s < seg[i]->dfly_idx_layers_.size(); ++s) {
+                        if (seg[i]->dfly_idx_layers_[s] == il) {
+                            cudaMemcpyAsync(seg[i]->dfly_sel_ + s * (size_t) kMaxT * kTopK, ia.out_ids,
+                                            (size_t) nr[i] * kTopK * sizeof(int32_t), cudaMemcpyDeviceToDevice, br_[1]);
+                        }
+                    }
+                }
             }
         }
         q_heads(qw, R, qpos, rope_[kind], xq2_, q_, stream);
@@ -1646,7 +1654,36 @@ private:
     int staged_T_ = 1;
     int win_n_ = 0;
     int64_t win_pos0_ = 0;
+    bool enable_dfly_tap(const std::vector<int>& index_layers, std::string& err) override {
+        core::OnDevice here(dev_);
+        dfly_idx_layers_ = index_layers;
+        if (dfly_idx_layers_.empty()) return true;
+        if (!dfly_sel_) {
+            const size_t n_ints = dfly_idx_layers_.size() * (size_t) kMaxT * kTopK;
+            if (!alloc((void**) &dfly_sel_, n_ints * sizeof(int32_t))) {
+                err = "deepseek41: out of device memory for DFly2 indexer tap";
+                return false;
+            }
+        }
+        return true;
+    }
+    bool dfly_view(int kv_layer, int idx_slot, int row, DflyView& out) const override {
+        if (!dfly_sel_ || kv_layer < 0 || kv_layer >= g_.n_layers || idx_slot < 0 ||
+            (size_t) idx_slot >= dfly_idx_layers_.size() || row < 0 || row >= kMaxT)
+            return false;
+        const int ks = kv_source(kv_layer);
+        if (!ring_[(size_t) kv_layer] || !comp_kv_[(size_t) ks]) return false;
+        out.win = ring_[(size_t) kv_layer];
+        out.comp = comp_kv_[(size_t) ks];
+        out.sel = dfly_sel_ + ((size_t) idx_slot * kMaxT + (size_t) row) * kTopK;
+        out.fmt = fmt_;
+        out.win_cap = kWindowSlots;
+        return true;
+    }
+
     int32_t *dpos_ = nullptr, *ids_ = nullptr, *idn_ = nullptr, *cand_ = nullptr, *cand_n_ = nullptr;
+    int32_t* dfly_sel_ = nullptr;
+    std::vector<int> dfly_idx_layers_;
 };
 
 }  // namespace
