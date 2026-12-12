@@ -7,6 +7,7 @@
 
 namespace basalt::prefill::detail {
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
 __device__ __forceinline__ uint32_t f32_to_e2m1_rtne(float v) {
     const float a = fabsf(v);
     uint32_t m;
@@ -20,6 +21,7 @@ __device__ __forceinline__ uint32_t f32_to_e2m1_rtne(float v) {
     else m = 7u;
     return m | ((__float_as_uint(v) >> 31) << 3);
 }
+#endif
 
 __device__ __forceinline__ unsigned short f32x2_to_e2m1x2(float lo, float hi) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
@@ -28,13 +30,18 @@ __device__ __forceinline__ unsigned short f32x2_to_e2m1x2(float lo, float hi) {
         : "=h"(c)
         : "f"(lo), "f"(hi));
     return c;
-#else
+#elif defined(__CUDA_ARCH__)
     return static_cast<unsigned short>(f32_to_e2m1_rtne(lo) | (f32_to_e2m1_rtne(hi) << 4));
+#else
+    (void)lo;
+    (void)hi;
+    return 0;
 #endif
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
 __device__ __forceinline__ unsigned e2m1x2_to_f16x2(unsigned byte) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+#if __CUDA_ARCH__ >= 1000
     unsigned out;
     const unsigned short tmp = static_cast<unsigned short>(byte);
     asm("{ .reg .b8 lo, hi;\n"
@@ -105,5 +112,6 @@ __device__ __forceinline__ void mma_fp4_emulated(float* c, const unsigned* a, un
         c[3] += t3 * (sa1 * sb1);
     }
 }
+#endif
 
 }  // namespace basalt::prefill::detail

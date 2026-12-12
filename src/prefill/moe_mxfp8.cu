@@ -53,10 +53,12 @@ __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_grou
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
 __device__ __forceinline__ int swa(int rr, int lb) { return rr * kBK + (lb ^ ((rr & 7) << 4)); }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
 __device__ __forceinline__ float ue8m0_to_f32(unsigned e) {
     // UE8M0: 0x00 -> 2^-127 (FP32 subnormal 0x00400000), 1..254 -> 2^(e-127), 0xff -> NaN (already masked to 0 by caller).
     return e ? __uint_as_float(e << 23) : __uint_as_float(0x00400000u);
 }
+#endif
 
 template <int KS>
 __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
