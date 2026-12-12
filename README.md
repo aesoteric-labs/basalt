@@ -4,7 +4,7 @@
 
 This is [Aesoteric Labs'](https://aesoteric.ai) fork of [jesdga95/basalt](https://github.com/jesdga95/basalt) (v0.7.2). On top of upstream Basalt, this fork adds:
 
-- **Hopper (`sm_90a` H200) & Datacenter Blackwell (`sm_100a` B200) support for DeepSeek-V4.1**: CUDA 12.8+ builds via `-DBASALT_MODELS=deepseek41 -DCMAKE_CUDA_ARCHITECTURES=90` or `100`, with bit-exact LUT E2M1 decoders on Hopper.
+- **Hopper (`sm_90a` H200) & Datacenter Blackwell (`sm_100a` B200) support across all built-in models**: CUDA 12.8+ builds via `-DBASALT_MODELS=all` (or `deepseek41`) with `-DCMAKE_CUDA_ARCHITECTURES=90` or `100`, porting FP8 TMA, FP8 prefill, MXFP8 MoE, and NVFP4 dense/MoE MMA kernels off SM120-only `kind::mxf*` instructions (with bit-exact LUT E2M1 decoders on Hopper).
 - **STQ-Trellis (`v8`) memory & kernel optimizations**: compact permanent VRAM homes, skipped STQ `ahead_bytes`, and EXL3 `NWARP=6` kernels.
 - **Multi-tenant KV cache isolation & TTL**: per-tenant `cache_scope` isolation, `no_store` cache opt-out, bounded conversation-cache TTL (`--cache-ttl-seconds`), `/capabilities` introspection, and private serving route aliases / token-count endpoints.
 
