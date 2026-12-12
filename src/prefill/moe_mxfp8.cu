@@ -53,9 +53,39 @@ __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_grou
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
 __device__ __forceinline__ int swa(int rr, int lb) { return rr * kBK + (lb ^ ((rr & 7) << 4)); }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+__device__ __forceinline__ float ue8m0_to_f32(unsigned e) {
+    // UE8M0: 0x00 -> 2^-127 (FP32 subnormal 0x00400000), 1..254 -> 2^(e-127), 0xff -> NaN (already masked to 0 by caller).
+    return e ? __uint_as_float(e << 23) : __uint_as_float(0x00400000u);
+}
+#endif
+
 template <int KS>
 __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                           unsigned sfb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+    // sm_90a / sm_100a: run plain full-rate FP8 m16n8k32 and apply the exact UE8M0 scales in FP32.
+    float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(t0), "+f"(t1), "+f"(t2), "+f"(t3)
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    const int lane = threadIdx.x & 31;
+    const int g0 = lane & ~3;
+    const int tig = lane & 3;
+    const unsigned sa0_pack = __shfl_sync(0xffffffffu, sfa, g0);
+    const unsigned sa1_pack = __shfl_sync(0xffffffffu, sfa, g0 | 1);
+    const unsigned sb0_pack = __shfl_sync(0xffffffffu, sfb, tig * 8);
+    const unsigned sb1_pack = __shfl_sync(0xffffffffu, sfb, tig * 8 + 4);
+    const float sa0 = ue8m0_to_f32((sa0_pack >> (8 * KS)) & 0xFFu);
+    const float sa1 = ue8m0_to_f32((sa1_pack >> (8 * KS)) & 0xFFu);
+    const float sb0 = ue8m0_to_f32((sb0_pack >> (8 * KS)) & 0xFFu);
+    const float sb1 = ue8m0_to_f32((sb1_pack >> (8 * KS)) & 0xFFu);
+    c[0] += t0 * (sa0 * sb0);
+    c[1] += t1 * (sa0 * sb1);
+    c[2] += t2 * (sa1 * sb0);
+    c[3] += t3 * (sa1 * sb1);
+#else
     constexpr unsigned short kBid = (unsigned short) KS;
     constexpr unsigned short kTid = 0;
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
@@ -63,6 +93,7 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
                    "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
+#endif
 }
 
 // ---------------------------------------------------------------------------------------- planning & quantizer
