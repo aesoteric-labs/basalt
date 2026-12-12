@@ -259,13 +259,43 @@ int run_batch_plan_test() {
     check(batch_shares(Joint(20), 16) == Rows(20, 16), "more slots than rows: each may take the cap");
 
     using basalt::program::serve::batch_confident_shares;
+    check(batch_confident_shares({{0.9, 0.85, 0.8, 0.7, 0.6, 0.55}, {0.4, 0.2, 0.1}}, 2, 16) == Rows{6, 3},
+          "drafts while all of them stay above half, at least two, at most five");
     check(batch_confident_shares({{0.9, 0.8, 0.7, 0.6, 0.5}, {0.4, 0.2, 0.1}}, 2, 16) == Rows{5, 3},
-          "drafts while all of them stay above half, at least two, at most four");
+          "a fifth draft at exactly half is not taken (strict threshold)");
     check(batch_confident_shares({{0.9, 0.8, 0.3}, {0.9, 0.8, 0.3}}, 8, 16) == Rows{4, 4},
           "a quarter of the slots busy: the bar falls to an eighth");
     check(batch_confident_shares({{0.9}, {}}, 2, 16) == Rows{2, 1}, "no more drafts than the slot has");
     check(batch_confident_shares({{0.9, 0.8, 0.7, 0.6}, {0.9, 0.8, 0.65, 0.55}}, 2, 8) == Rows{4, 4},
           "past the cap the least likely drafts beyond the first two come off first");
+    check(batch_confident_shares({{0.9, 0.85, 0.8, 0.7, 0.6}, {0.9, 0.85, 0.8, 0.65, 0.55}}, 2, 10) == Rows{5, 5},
+          "past the cap trims fifth drafts from least likely first down to cap");
+    check(batch_confident_shares({{0.9, 0.85, 0.8, 0.7, 0.65}, {0.9, 0.85, 0.8, 0.6, 0.55}}, 2, 11) == Rows{6, 5},
+          "under cap 11 the likelier slot keeps its fifth draft while the other trims to four");
+    {
+        // High concurrency (C=16, cap=64): confident slots can use up to 6 rows (kSpecMax + 1) while
+        // low-confidence slots keep 3 rows (kSpecMin + 1), staying strictly within cap=64.
+        Joint j16;
+        for (int i = 0; i < 8; ++i) j16.push_back({0.95, 0.9, 0.85, 0.8, 0.75, 0.7});
+        for (int i = 0; i < 8; ++i) j16.push_back({0.4, 0.2, 0.1, 0.05, 0.02});
+        const Rows r16 = batch_confident_shares(j16, 16, 64);
+        int sum16 = 0;
+        bool ok16 = r16.size() == 16;
+        for (size_t i = 0; i < 16; ++i) {
+            sum16 += r16[i];
+            ok16 = ok16 && r16[i] <= basalt::program::serve::kSpecMax + 1;
+        }
+        // 8 confident slots want 6 rows (48) + 8 unconfident want 3 rows (24) = 72 > 64 -> trimmed to 64
+        check(ok16 && sum16 == 64 && r16[0] == 5 && r16[8] == 3,
+              "C=16 cap=64: trims excess fifth drafts cleanly within cap and kSpecMax + 1");
+        // 4 confident slots (24 rows) + 12 unconfident slots (36 rows) = 60 <= 64: confident slots keep all 5 drafts
+        Joint j16_spare;
+        for (int i = 0; i < 4; ++i) j16_spare.push_back({0.95, 0.9, 0.85, 0.8, 0.75, 0.7});
+        for (int i = 0; i < 12; ++i) j16_spare.push_back({0.4, 0.2, 0.1, 0.05, 0.02});
+        const Rows r16_spare = batch_confident_shares(j16_spare, 16, 64);
+        check(r16_spare.size() == 16 && r16_spare[0] == 6 && r16_spare[3] == 6 && r16_spare[4] == 3,
+              "C=16 cap=64: confident slots take 6 rows when unconfident slots leave headroom");
+    }
     check(batch_confident_shares({{0.9, 0.8, 0.7}, {0.9, 0.8, 0.7}, {0.9, 0.8, 0.7}}, 3, 7) == Rows{3, 2, 2},
           "then a row at a time from the slot with most, the later slot first");
     check(batch_confident_shares(Joint(20), 20, 16) == Rows(20, 16), "more slots than rows: each may take the cap");

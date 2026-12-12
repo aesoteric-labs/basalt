@@ -54,7 +54,7 @@ window): a start asking for more slots (`--max-running`) is refused, naming the 
 `model::batch_window_rows(slots, a slot's window, cap)` rows, the cap only at enough slots to fill it, so the buffers a window's
 rows take are paid for the slots the start runs. Each round, every busy slot drafts its next window. With no more
 slots than rows one pass serves every slot (`batch_confident_shares`, after ingine-batch): each slot verifies its leading drafts
-while the joint of their calibrated chances stays above half the busy share of the slots, at least 2 and at most 4; past the cap
+while the joint of their calibrated chances stays above half the busy share of the slots, at least 2 and at most 5; past the cap
 the least likely drafts beyond each slot's first 2 come off first. A lone slot takes the policy's window (`batch_shares`). A
 drafter that sets its own windows' length (`own_window`: a stop rule in its chain) states no chances to weigh: each window
 takes the rows it would take alone, shared max-min fairly when they do not fit (`batch_fair_shares`: the windows wanting

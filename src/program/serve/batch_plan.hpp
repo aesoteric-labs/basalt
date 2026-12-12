@@ -49,10 +49,11 @@ inline std::vector<int> batch_shares(const std::vector<std::vector<double>>& joi
 
 /// Drafts with stated chances in a batch round: each slot verifies its leading drafts while the chance that all of them
 /// are kept stays above kConfident x the busy share of the slots (with fewer slots busy a round's tokens fall while a row
-/// costs about the same), at least kSpecMin and at most kSpecMax of them (as many as it has). After ingine-batch's
-/// batch_engine.cpp (Apache-2.0).
+/// costs about the same), at least kSpecMin and at most kSpecMax of them (as many as it has). kSpecMax = 5 matches the
+/// 5-draft block of block-parallel drafters so batched rounds can verify the full drafted block without discarding the
+/// fifth draft. After ingine-batch's batch_engine.cpp (Apache-2.0).
 constexpr double kConfident = 0.5;
-constexpr int kSpecMin = 2, kSpecMax = 4;
+constexpr int kSpecMin = 2, kSpecMax = 5;
 
 /// The rows of each slot's window by that rule (joint[i][k]: the chance slot i's drafts 0..k are all kept; `slots` the
 /// batch slots there are), within `cap`: past it the least likely drafts beyond each slot's first kSpecMin come off first,
