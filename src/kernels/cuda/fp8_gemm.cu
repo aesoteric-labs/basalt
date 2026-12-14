@@ -119,6 +119,7 @@ using Bulk = Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1>;
 // same K order per output
 using Narrow = Fp8A8TmaMmaSchedule<64, 128, 128, 1, 4, 2, 2, Fp8MmaRaster::RowFast>;
 
+#if BASALT_CUDA_CC >= 90
 template <class Output>
 void gemm(const Fp8A8Gemm& g, Output out, cudaStream_t s) {
     const Fp8A8Operands p{g.x, g.x_scales, g.w, reinterpret_cast<const __nv_bfloat16*>(g.w_scales), g.rows, g.k, g.tokens};
@@ -134,6 +135,7 @@ void gemm(const Fp8A8Gemm& g, Output out, cudaStream_t s) {
     } else
         launch_fp8_a8_tma_mma<Bulk>(p, out, LinearIdentityEpilogue{}, s);
 }
+#endif
 
 void check(const Fp8A8Gemm& g) {
     if (g.x == nullptr || g.x_scales == nullptr || g.w == nullptr || g.w_scales == nullptr || g.tokens <= 0 ||
@@ -156,16 +158,33 @@ void fp8_a8_quantize_f32(const float* x, int k, int tokens, std::uint8_t* codes,
 }
 
 void fp8_a8_gemm_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream) {
+#if BASALT_CUDA_CC < 90
+    (void) g; (void) y; (void) stream;
+    basalt::log::error("basalt", "fp8 gemm: TMA GEMM requires Hopper (sm_90) or newer");
+    std::abort();
+#else
     check(g);
     gemm(g, LinearBf16Output{reinterpret_cast<__nv_bfloat16*>(y), g.rows}, (cudaStream_t) stream);
+#endif
 }
 
 void fp8_a8_gemm_f32(const Fp8A8Gemm& g, float* y, void* stream) {
+#if BASALT_CUDA_CC < 90
+    (void) g; (void) y; (void) stream;
+    basalt::log::error("basalt", "fp8 gemm: TMA GEMM requires Hopper (sm_90) or newer");
+    std::abort();
+#else
     check(g);
     gemm(g, LinearF32Output{y, g.rows}, (cudaStream_t) stream);
+#endif
 }
 
 void fp8_a8_swiglu_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream_) {
+#if BASALT_CUDA_CC < 90
+    (void) g; (void) y; (void) stream_;
+    basalt::log::error("basalt", "fp8 gemm: TMA GEMM requires Hopper (sm_90) or newer");
+    std::abort();
+#else
     check(g);
     const auto stream = (cudaStream_t) stream_;
     const Fp8A8Operands p{g.x, g.x_scales, g.w, reinterpret_cast<const __nv_bfloat16*>(g.w_scales), g.rows, g.k, g.tokens};
@@ -187,9 +206,15 @@ void fp8_a8_swiglu_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream_) {
         launch.template operator()<Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 2, 2>>();
     else
         launch.template operator()<Fp8A8TmaMmaSchedule<128, 128, 128, 4, 4, 2, 1>>();
+#endif
 }
 
 void fp8_a8_shared_down_f32(const Fp8A8Gemm& g, const float* beta, const float* routed, float* y, void* stream_) {
+#if BASALT_CUDA_CC < 90
+    (void) g; (void) beta; (void) routed; (void) y; (void) stream_;
+    basalt::log::error("basalt", "fp8 gemm: TMA GEMM requires Hopper (sm_90) or newer");
+    std::abort();
+#else
     check(g);
     const auto stream = (cudaStream_t) stream_;
     const Fp8A8Operands p{g.x, g.x_scales, g.w, reinterpret_cast<const __nv_bfloat16*>(g.w_scales), g.rows, g.k, g.tokens};
@@ -204,6 +229,7 @@ void fp8_a8_shared_down_f32(const Fp8A8Gemm& g, const float* beta, const float* 
         using S = Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 2, 2>;
         launch_fp8_a8_tma_mma<S>(p, out, SharedA8Epilogue{}, stream, nullptr);
     }
+#endif
 }
 
 }  // namespace basalt::kernels

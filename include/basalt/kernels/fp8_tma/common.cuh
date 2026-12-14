@@ -114,6 +114,7 @@ __device__ __forceinline__ void mma_bf16(float& c0, float& c1, float& c2, float&
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 890
 // On RTX 5090 (sm_120+), block-scaled FP8 avoids the plain form's half-rate FP32 accumulation.
 // UE8M0 0x7f is exactly 1: preserve the raw E4M3 dot product and keep the callers'
 // existing row scales in FP32 after the MMA. No operand repacking is needed.
@@ -139,6 +140,7 @@ __device__ __forceinline__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, fl
                    "h"(kScaleThreadId), "r"(kUnitScale8), "h"(kScaleBlockId), "h"(kScaleThreadId));
 #endif
 }
+#endif
 
 // ---- pipeline -----------------------------------------------------------------------------------------------------
 
@@ -178,6 +180,7 @@ __device__ __forceinline__ void cp_wait() {
     asm volatile("cp.async.wait_group %0;\n" : : "n"(Groups));
 }
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
 __device__ __forceinline__ void cta_mbarrier_init(std::uint64_t* barrier, std::uint32_t arrivals) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" : : "r"(smem_addr(barrier)), "r"(arrivals) : "memory");
 }
@@ -227,6 +230,7 @@ __device__ __forceinline__ void tma_load_2d(void* destination, const CUtensorMap
                  : "r"(smem_addr(destination)), "l"(map), "r"(c0), "r"(c1), "r"(smem_addr(barrier))
                  : "memory");
 }
+#endif
 
 // ---- reductions ---------------------------------------------------------------------------------------------------
 

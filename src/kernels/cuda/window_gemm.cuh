@@ -94,9 +94,7 @@ __device__ __forceinline__ unsigned s8x2_bf16(unsigned x) {
     return h;
 }
 __device__ __forceinline__ unsigned bf16x2_mul(unsigned a, unsigned b) {
-    unsigned d;
-    asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
-    return d;
+    return basalt::kernels::bf16x2_mul(a, b);
 }
 __device__ __forceinline__ uint4 ld_nc16(const void* p) {
     uint4 v;

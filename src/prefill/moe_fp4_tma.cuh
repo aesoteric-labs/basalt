@@ -28,11 +28,30 @@ namespace {
 // Adapted from NInfer (Neroued and contributors), Apache-2.0: see THIRD_PARTY_LICENSES.
 namespace tma {
 
+constexpr int kGateTiles = 3;   // 64-token tiles a gate/up block (the down keeps two)
+
+struct Args {
+    const uint8_t* blob[kMaxBatch];
+    int n, rows, half, k;
+    const uint8_t* a4;      // GATE: token codes; down: tiled H planes
+    const uint8_t* a4s;     // GATE: token scales
+    const float* gs;
+    const int32_t* bounds;
+    const int32_t* tile_off;
+    const int32_t* blk_off;     // the down's two-tile blocks
+    const int32_t* blk_gate;    // the gate/up's blocks of kGateTiles tiles
+    const int32_t* ids;
+    uint16_t* h;
+    float* dm;
+    int64_t ld;
+    size_t tail_off;
+    uint16_t* dm16;           // down: BF16 rows, else FP32 rows in dm
+};
+
+#if BASALT_CUDA_CC >= 90
 constexpr int kStep = 256;                      // K values a stage
 constexpr int kStepBytes = kStep / 64 * 36;     // a weight row's four blocks of one stage
 constexpr int kStages = 2;
-
-constexpr int kGateTiles = 3;   // 64-token tiles a gate/up block (the down keeps two)
 
 template <bool GATE> struct Shape {
     static constexpr int bt = GATE ? kGateTiles : 2;   // 64-token tiles a block
@@ -64,24 +83,6 @@ struct Maps {
     MapBytes w[kMaxBatch];
 };
 static_assert(sizeof(CUtensorMap) == 16 * sizeof(unsigned long long), "a map slot is the descriptor's size");
-
-struct Args {
-    const uint8_t* blob[kMaxBatch];
-    int n, rows, half, k;
-    const uint8_t* a4;      // GATE: token codes; down: tiled H planes
-    const uint8_t* a4s;     // GATE: token scales
-    const float* gs;
-    const int32_t* bounds;
-    const int32_t* tile_off;
-    const int32_t* blk_off;     // the down's two-tile blocks
-    const int32_t* blk_gate;    // the gate/up's blocks of kGateTiles tiles
-    const int32_t* ids;
-    uint16_t* h;
-    float* dm;
-    int64_t ld;
-    size_t tail_off;
-    uint16_t* dm16;           // down: BF16 rows, else FP32 rows in dm
-};
 
 __device__ __forceinline__ void mbar_init(uint64_t* b, uint32_t n) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_addr(b)), "r"(n) : "memory");
@@ -426,6 +427,15 @@ template <bool GATE> void launch(const Args& a, int map_rows, size_t w_off, int6
     kernel<GATE><<<grid, S::threads, S::smem, s>>>(maps, a);
     ck(cudaGetLastError(), "tma expert gemm");
 }
+#else
+inline bool fits(int, int) { return false; }
+
+template <bool GATE>
+void launch(const Args&, int, size_t, int64_t, cudaStream_t) {
+    basalt::log::error("basalt", "prefill fp4: TMA expert batch requires Hopper (sm_90) or newer");
+    core::end_engine(1);
+}
+#endif
 
 }  // namespace tma
 }  // namespace

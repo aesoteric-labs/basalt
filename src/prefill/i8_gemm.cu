@@ -120,6 +120,7 @@ __device__ __forceinline__ void mma_s8(int (&c)[4], unsigned a0, unsigned a1, un
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
+#if BASALT_CUDA_CC >= 90
 __device__ __forceinline__ void mb_init(unsigned long long* b, unsigned n) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su(b)), "r"(n) : "memory");
 }
@@ -411,6 +412,7 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
             }
     });
 }
+#endif  // BASALT_CUDA_CC >= 90
 
 // The splits' sums of a split-K product added (exact in int32, so in any order) and stored as the GEMM's epilogue would:
 // the same bits as one CTA over the whole K. Two rows a thread.
@@ -617,6 +619,12 @@ struct StreamK {
 template <class C>
 void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, cudaStream_t stream,
             int splits = 1, int* part = nullptr, StreamK sk = {}, bool persist = false) {
+#if BASALT_CUDA_CC < 90
+    (void) seg; (void) nseg; (void) w_cols; (void) act; (void) tokens; (void) epi; (void) stream;
+    (void) splits; (void) part; (void) sk; (void) persist;
+    basalt::log::error("basalt", "i8 gemm: TMA GEMM requires Hopper (sm_90) or newer");
+    std::exit(1);
+#else
     static std::atomic<bool> raised[64];
     int dev = 0;
     cudaGetDevice(&dev);
@@ -676,6 +684,7 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
                                                                        seg[i].ld_dst, (int) epi);
         ck("finish");
     }
+#endif
 }
 
 }  // namespace

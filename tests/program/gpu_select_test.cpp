@@ -200,10 +200,12 @@ int main() {
         two.mode = GpuMode::Peer;
         CHECK_STR(check_gpu_modes(two, "Hy4-flash", hy4, ada), "gpu-mode peer: GPU 1 (RTX 4060 Ti) is sm_89; Hy4-flash runs peer on " + kOurs + " cards");
         CHECK_STR(check_gpu_modes(two, "Qwen3.8-Flash-Next", GpuModes{4, 8, 0, true}, ada), "");
-        // an sm_86 peer (a -DPEER_AMPERE=ON build) is refused by the same models
-        const std::vector<GpuCard> ampere = {card(0, "RTX 5090", kOursMajor, kOursMinor, 1792, 32), card(1, "RTX 3090", 8, 6, 936, 24)};
-        CHECK_STR(check_gpu_modes(two, "Hy4-flash", hy4, ampere), "gpu-mode peer: GPU 1 (RTX 3090) is sm_86; Hy4-flash runs peer on " + kOurs + " cards");
-        CHECK_STR(check_gpu_modes(two, "Qwen3.8-Flash-Next", GpuModes{4, 8, 0, true}, ampere), "");
+        // an sm_86 peer (a -DPEER_AMPERE=ON build) is refused by the same models when built for sm_90+
+        if (!basalt::core::cuda_cc_is_ours(8, 6)) {
+            const std::vector<GpuCard> ampere = {card(0, "RTX 5090", kOursMajor, kOursMinor, 1792, 32), card(1, "RTX 3090", 8, 6, 936, 24)};
+            CHECK_STR(check_gpu_modes(two, "Hy4-flash", hy4, ampere), "gpu-mode peer: GPU 1 (RTX 3090) is sm_86; Hy4-flash runs peer on " + kOurs + " cards");
+            CHECK_STR(check_gpu_modes(two, "Qwen3.8-Flash-Next", GpuModes{4, 8, 0, true}, ampere), "");
+        }
     }
     // The same cards with the slower one first.
     {
@@ -212,8 +214,8 @@ int main() {
         CHECK_STR(cards(pick("1,0", v, "split")), "1,0");
         CHECK_STR(cards(pick("", v)), "0");
     }
-    // Four mixed cards, one of them not Blackwell: all takes them all and refuses the one that cannot run.
-    {
+    // Four mixed cards, one of them not our arch: all takes them all and refuses the one that cannot run.
+    if (!basalt::core::cuda_cc_is_ours(8, 6)) {
         const std::vector<GpuCard> v = {card(0, "RTX 5070 Ti", kOursMajor, kOursMinor, 896, 16), card(1, "RTX 3090", 8, 6, 936, 24),
                                         card(2, "RTX 5090", kOursMajor, kOursMinor, 1792, 32), card(3, "RTX 5060 Ti", kOursMajor, kOursMinor, 448, 16)};
 #if defined(BASALT_PEER_AMPERE)
@@ -236,6 +238,15 @@ int main() {
 #endif
         CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (RTX 3090) is sm_86; the main card must be " + kOurs);
         CHECK_STR(pick("1,0", v, "peer").error, "gpu 1,0: GPU 1 (RTX 3090) is sm_86; the main card must be " + kOurs);
+    } else {
+        // 3x RTX A6000 (sm_86) alongside a Turing card (sm_75): sm_86 cards run main/peer/split/tensor; sm_75 is refused.
+        const std::vector<GpuCard> v = {card(0, "RTX A6000", 8, 6, 768, 48), card(1, "Quadro RTX 8000", 7, 5, 672, 48),
+                                        card(2, "RTX A6000", 8, 6, 768, 48), card(3, "RTX A6000", 8, 6, 768, 48)};
+        CHECK_STR(cards(pick("0,2,3", v, "peer")), "0,2,3");
+        CHECK_STR(cards(pick("0,2,3", v, "split")), "0,2,3");
+        CHECK_STR(cards(pick("0,2,3", v, "tensor")), "0,2,3");
+        CHECK_STR(pick("all", v, "peer").error, "gpu-mode peer: GPU 1 (Quadro RTX 8000) is sm_75; peer runs on sm_86 cards");
+        CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (Quadro RTX 8000) is sm_75; the main card must be sm_86");
     }
     // An Ada (sm_89) card: never the main card; a peer only in a -DPEER_ADA=ON build; never in split or tensor
     {

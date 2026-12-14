@@ -53,8 +53,27 @@ void ck(cudaError_t e, const char* what) {
     }
 }
 
-// ------------------------------------------------------------------------------------------------- device
+struct alignas(64) TmaDesc {
+    unsigned long long w[16];
+};
+static_assert(sizeof(TmaDesc) == sizeof(CUtensorMap), "a descriptor argument is the descriptor's size");
+static_assert(alignof(CUtensorMap) >= 64, "CUtensorMap lost its alignas: the build needs /Zc:__cplusplus");
 
+struct Params {
+    TmaDesc a_codes, a_scales, b_codes[2], b_scales[2];
+    TmaDesc out;          // the BF16 output rows (SwiGLU's H, a BF16 product's rows or the BF16 add's residual)
+    const float* gs;
+    const float* ws[2];   // the matrix scales (SwiGLU: gate, up)
+    float* dst;           // the plain product's output (FP32, or BF16 under BF)
+    __nv_bfloat16* hdst;  // SwiGLU's output (BF16)
+    int64_t ld;
+    int tokens, K, tok_tiles;
+    float* amax;          // SwiGLU (optional): each token's largest |output|, raised with atomicMax (zeroed by the caller)
+};
+static_assert(offsetof(Params, a_codes) % 64 == 0 && sizeof(TmaDesc) % 64 == 0, "descriptors sit on the map boundary");
+
+// ------------------------------------------------------------------------------------------------- device
+#if BASALT_CUDA_CC >= 90
 __device__ __forceinline__ uint32_t smem_addr(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
 
 __device__ __forceinline__ void mbar_init(uint64_t* b, uint32_t n) {
@@ -127,27 +146,7 @@ __device__ __forceinline__ void mma_fp4(float* c, const unsigned* a, unsigned b0
 #endif
 }
 
-// A tensor map as a kernel argument: the descriptor type is aligned more strictly than the hardware needs on newer
-// toolkits and a by-value argument with that alignment is not representable on every host compiler, so the argument
-// carries the bytes at the boundary the hardware requires and the kernel reads them as descriptors.
-struct alignas(64) TmaDesc {
-    unsigned long long w[16];
-};
-static_assert(sizeof(TmaDesc) == sizeof(CUtensorMap), "a descriptor argument is the descriptor's size");
-static_assert(alignof(CUtensorMap) >= 64, "CUtensorMap lost its alignas: the build needs /Zc:__cplusplus");
-
-struct Params {
-    TmaDesc a_codes, a_scales, b_codes[2], b_scales[2];
-    TmaDesc out;          // the BF16 output rows (SwiGLU's H, a BF16 product's rows or the BF16 add's residual)
-    const float* gs;
-    const float* ws[2];   // the matrix scales (SwiGLU: gate, up)
-    float* dst;           // the plain product's output (FP32, or BF16 under BF)
-    __nv_bfloat16* hdst;  // SwiGLU's output (BF16)
-    int64_t ld;
-    int tokens, K, tok_tiles;
-    float* amax;          // SwiGLU (optional): each token's largest |output|, raised with atomicMax (zeroed by the caller)
-};
-static_assert(offsetof(Params, a_codes) % 64 == 0 && sizeof(TmaDesc) % 64 == 0, "descriptors sit on the map boundary");
+// A tensor map as a kernel argument: TmaDesc and Params are defined above for all architectures.
 
 struct alignas(128) Shared {
     alignas(128) uint8_t a_codes[kStages][kBT * 64];
@@ -472,6 +471,7 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
             }
     }
 }
+#endif  // BASALT_CUDA_CC >= 90
 
 // One warp per token row (and per padding row of the last scale tile).  Token scale g = amax / (6 * 448); per 16 values
 // a UE4M3 scale of block amax / (6 g); codes round to nearest even on x / (scale * g), value 2b in byte b's low nibble.
@@ -629,6 +629,11 @@ int64_t padded(int64_t tokens) { return (tokens + kBT - 1) / kBT * kBT; }
 
 template <bool SWIGLU, bool ADD, bool BF = false> void launch(Params p, const void* w0, const void* w1, int64_t rows, int64_t K,
                                              const void* act, int64_t tokens, cudaStream_t s) {
+#if BASALT_CUDA_CC < 90
+    (void) p; (void) w0; (void) w1; (void) rows; (void) K; (void) act; (void) tokens; (void) s;
+    basalt::log::error("basalt", "fp4 dense: TMA GEMM requires Hopper (sm_90) or newer");
+    std::exit(1);
+#else
     constexpr int loaded_rows = kBR / (SWIGLU ? 2 : 1);
     static std::atomic<bool> configured[64];   // the shared-memory opt-in is per device and per kernel
     int dev = 0;
@@ -661,6 +666,7 @@ template <bool SWIGLU, bool ADD, bool BF = false> void launch(Params p, const vo
     const int64_t row_tiles = rows / loaded_rows;
     kernel<SWIGLU, ADD, BF><<<(unsigned) (row_tiles * p.tok_tiles), kThreads, kSmem, s>>>(p);
     ck(cudaGetLastError(), "product");
+#endif
 }
 
 // `bf16`: the output rows are BF16, written by tensor stores (16-byte aligned, a multiple of 16 bytes apart).

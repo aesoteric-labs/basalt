@@ -16,6 +16,14 @@
 // 200, 300, 1024, 4096 and 16743 tokens, us a call.  --tiers (with --bench): at each of those lengths, tile schedules
 // timed through the same launcher, each checked bitwise against the public entry.  Exit 77 without a GPU.
 #include "basalt/kernels/fp8_gemm.hpp"
+#include <cstdio>
+
+#if BASALT_CUDA_CC < 90
+int main() {
+    std::printf("fp8_a8_gemm_test: skipped on sm_%d (requires TMA, sm_90+)\n", BASALT_CUDA_CC);
+    return 77;
+}
+#else
 #include "basalt/kernels/fp8_tma/fp8_gemm.cuh"
 
 #include <cuda_fp8.h>
@@ -394,3 +402,4 @@ int main(int argc, char** argv) {
     std::printf("fp8_a8_gemm_test: passed\n");
     return 0;
 }
+#endif

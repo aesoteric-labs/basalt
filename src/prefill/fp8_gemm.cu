@@ -89,6 +89,7 @@ __device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, 
 __device__ __forceinline__ void ldsm2(unsigned& r0, unsigned& r1, unsigned a) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(a));
 }
+#if BASALT_CUDA_CC >= 90
 // m16n8k32 e4m3 x e4m3 -> f32: on sm_120+ use block-scaled with unit scales 0x7f for full FP32 accumulate rate;
 // on sm_90a/sm_100a plain m16n8k32 e4m3 already runs at full FP32 accumulate rate.
 __device__ __forceinline__ void mma_e4m3(float& c0, float& c1, float& c2, float& c3, unsigned a0, unsigned a1, unsigned a2,
@@ -344,6 +345,7 @@ __global__ void __launch_bounds__(NT, 1) gemm_kernel(const __grid_constant__ Arg
             }
     }
 }
+#endif  // BASALT_CUDA_CC >= 90
 
 size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols + 15) & ~(size_t) 15; }
 
@@ -516,6 +518,11 @@ void tmap_out(TmaDesc* out, void* dst, int64_t rows, int64_t tokens, int64_t ld)
 }  // namespace
 
 void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi, void* stream) {
+#if BASALT_CUDA_CC < 90
+    (void) seg; (void) nseg; (void) w_cols; (void) act; (void) rows; (void) epi; (void) stream;
+    basalt::log::error("basalt", "prefill fp8: TMA GEMM requires Hopper (sm_90) or newer");
+    std::exit(1);
+#else
     if (rows <= 0 || nseg < 1) return;
     if (nseg > MAX_SEG || w_cols % 64 != 0) {
         basalt::log::error("basalt", "prefill fp8: %d segments of %lld columns", nseg, (long long) w_cols);
@@ -562,6 +569,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     else
         gemm_kernel<false><<<(unsigned) (tiles * p.tok_tiles), NT, SMEM, (cudaStream_t) stream>>>(p);
     ck("gemm");
+#endif
 }
 
 void gemm(const uint8_t* w, int64_t w_rows, int64_t w_cols, const float* w_scale, const void* act, int64_t rows, void* dst,

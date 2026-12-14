@@ -7,6 +7,8 @@
 // tests/kernels/narrow_bf16_parity.cu compares the two ways on every input.
 #pragma once
 
+#include "basalt/kernels/narrow_lut.hpp"
+
 #include <cuda_runtime.h>
 
 #if defined(__CUDACC_VER_MAJOR__) && \
@@ -35,29 +37,40 @@ __device__ __forceinline__ unsigned f16x2_bf16x2(unsigned f) {
     return h;
 }
 
+/// bf16x2 multiply, rounded to nearest even (exact on sm_86 via f32 since 8+8 <= 24 significand bits)
+__device__ __forceinline__ unsigned bf16x2_mul(unsigned a, unsigned b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    const float a0 = __uint_as_float(a << 16);
+    const float a1 = __uint_as_float(a & 0xFFFF0000u);
+    const float b0 = __uint_as_float(b << 16);
+    const float b1 = __uint_as_float(b & 0xFFFF0000u);
+    unsigned d;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(d) : "f"(a1 * b1), "f"(a0 * b0));
+    return d;
+#else
+    unsigned d;
+    asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
+    return d;
+#endif
+}
+
 /// two E4M3 bytes (the low 16 bits of x, the low byte the lower half) as bf16x2 through f16x2
 __device__ __forceinline__ unsigned e4m3x2_bf16x2_via_f16(unsigned x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
+    return f16x2_bf16x2(detail::e4m3x2_to_f16x2_lut(x));
+#else
     unsigned f;
     const unsigned short v = (unsigned short) x;
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(f) : "h"(v));
     return f16x2_bf16x2(f);
+#endif
 }
 
 /// the four bytes of w, each two E2M1 codes (the low nibble the lower half), as bf16x2 through f16x2
 __device__ __forceinline__ void e2m1x8_bf16x2_via_f16(unsigned w, unsigned (&h)[4]) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
-    // sm_90a lacks cvt.rn.f16x2.e2m1x2: decode 8 E2M1 nibbles bit-exactly into 4 bf16x2 words via byte-perm LUTs.
-    // Magnitudes {0..7} -> BF16 {0x0000, 0x3F00, 0x3F80, 0x3FC0, 0x4000, 0x4040, 0x4080, 0x40C0}; bit 3 -> 0x8000 (incl. -0.0).
-    const unsigned s0 = w & 0x7777u;
-    const unsigned s1 = (w >> 16) & 0x7777u;
-    const unsigned hi0 = __byte_perm(0x3F3F3F00u, 0x40404040u, s0);
-    const unsigned lo0 = __byte_perm(0xC0800000u, 0xC0804000u, s0);
-    const unsigned hi1 = __byte_perm(0x3F3F3F00u, 0x40404040u, s1);
-    const unsigned lo1 = __byte_perm(0xC0800000u, 0xC0804000u, s1);
-    h[0] = __byte_perm(lo0, hi0, 0x5140u) | ((w & 0x00000008u) << 12) | ((w & 0x00000080u) << 24);
-    h[1] = __byte_perm(lo0, hi0, 0x7362u) | ((w & 0x00000800u) << 4)  | ((w & 0x00008000u) << 16);
-    h[2] = __byte_perm(lo1, hi1, 0x5140u) | ((w & 0x00080000u) >> 4)  | ((w & 0x00800000u) << 8);
-    h[3] = __byte_perm(lo1, hi1, 0x7362u) | ((w & 0x08000000u) >> 12) | (w & 0x80000000u);
+    // sm_86 / sm_90a lack cvt.rn.f16x2.e2m1x2: decode 8 E2M1 nibbles bit-exactly into 4 bf16x2 words via byte-perm LUTs.
+    detail::e2m1x8_to_bf16x2_lut(w, h);
 #else
     unsigned f[4];
     asm("{\n"
@@ -82,6 +95,8 @@ __device__ __forceinline__ unsigned e4m3x2_bf16x2(unsigned x) {
     const unsigned short v = (unsigned short) x;
     asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(h) : "h"(v));
     return h;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
+    return detail::e4m3x2_to_bf16x2_lut(x);
 #else
     return e4m3x2_bf16x2_via_f16(x);
 #endif
@@ -110,7 +125,7 @@ __device__ __forceinline__ void e2m1x8_bf16x2_scaled(unsigned w, unsigned sc, un
     unsigned t[4];
     e2m1x8_bf16x2_via_f16(w, t);
 #pragma unroll
-    for (int i = 0; i < 4; ++i) asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(h[i]) : "r"(t[i]), "r"(sc));
+    for (int i = 0; i < 4; ++i) h[i] = bf16x2_mul(t[i], sc);
 #endif
 }
 

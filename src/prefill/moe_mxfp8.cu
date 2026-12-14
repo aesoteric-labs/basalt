@@ -1,5 +1,6 @@
 // src/prefill/moe_mxfp8.cu - see include/basalt/prefill/moe_mxfp8.hpp.
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "basalt/kernels/narrow_lut.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -64,12 +65,36 @@ template <int KS>
 __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                           unsigned sfb) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
-    // sm_90a / sm_100a: run plain full-rate FP8 m16n8k32 and apply the exact UE8M0 scales in FP32.
+    // sm_86 / sm_90a / sm_100a: compute the raw k32 E4M3 dot product and apply the exact UE8M0 scales in FP32.
     float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+#if __CUDA_ARCH__ < 890
+    // sm_86 lacks FP8 MMA: decode E4M3 -> FP16 via bit-exact LUT and run two k16 FP16 MMAs (zero warp shuffles).
+    const unsigned a0_lo = basalt::kernels::detail::e4m3x2_to_f16x2_lut(a[0] & 0xFFFFu);
+    const unsigned a0_hi = basalt::kernels::detail::e4m3x2_to_f16x2_lut(a[0] >> 16);
+    const unsigned a1_lo = basalt::kernels::detail::e4m3x2_to_f16x2_lut(a[1] & 0xFFFFu);
+    const unsigned a1_hi = basalt::kernels::detail::e4m3x2_to_f16x2_lut(a[1] >> 16);
+    const unsigned b0_lo = basalt::kernels::detail::e4m3x2_to_f16x2_lut(b0 & 0xFFFFu);
+    const unsigned b0_hi = basalt::kernels::detail::e4m3x2_to_f16x2_lut(b0 >> 16);
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(t0), "+f"(t1), "+f"(t2), "+f"(t3)
+                 : "r"(a0_lo), "r"(a1_lo), "r"(a0_hi), "r"(a1_hi), "r"(b0_lo), "r"(b0_hi));
+    const unsigned a2_lo = basalt::kernels::detail::e4m3x2_to_f16x2_lut(a[2] & 0xFFFFu);
+    const unsigned a2_hi = basalt::kernels::detail::e4m3x2_to_f16x2_lut(a[2] >> 16);
+    const unsigned a3_lo = basalt::kernels::detail::e4m3x2_to_f16x2_lut(a[3] & 0xFFFFu);
+    const unsigned a3_hi = basalt::kernels::detail::e4m3x2_to_f16x2_lut(a[3] >> 16);
+    const unsigned b1_lo = basalt::kernels::detail::e4m3x2_to_f16x2_lut(b1 & 0xFFFFu);
+    const unsigned b1_hi = basalt::kernels::detail::e4m3x2_to_f16x2_lut(b1 >> 16);
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(t0), "+f"(t1), "+f"(t2), "+f"(t3)
+                 : "r"(a2_lo), "r"(a3_lo), "r"(a2_hi), "r"(a3_hi), "r"(b1_lo), "r"(b1_hi));
+#else
     asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(t0), "+f"(t1), "+f"(t2), "+f"(t3)
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
     const int lane = threadIdx.x & 31;
     const int g0 = lane & ~3;
     const int tig = lane & 3;
