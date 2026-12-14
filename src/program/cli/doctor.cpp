@@ -37,6 +37,7 @@ std::string number_or_null(unsigned long long v) { return v ? std::to_string(v) 
 
 std::string arch_hint(int build_cc) {
     switch (build_cc) {
+        case 86: return "an NVIDIA Ampere GPU (SM86)";
         case 90: return "an NVIDIA Hopper GPU (SM90)";
         case 100: return "an NVIDIA Blackwell datacenter GPU (SM100)";
         case 121: return "the integrated GPU of a DGX Spark or RTX Spark (SM121)";

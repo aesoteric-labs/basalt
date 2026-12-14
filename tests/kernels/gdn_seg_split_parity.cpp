@@ -5,9 +5,16 @@
 // Exit 77 without a GPU.
 #include "basalt/kernels/gdn_window.hpp"
 
+#include <cstdio>
+
+#if BASALT_CUDA_CC < 90
+int main() {
+    std::printf("gdn_seg_split_parity: skipped on sm_%d (compares against sm_90+ cluster recurrence)\n", BASALT_CUDA_CC);
+    return 77;
+}
+#else
 #include <cuda_runtime.h>
 
-#include <cstdio>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -177,3 +184,4 @@ int main() {
     std::printf("%s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
 }
+#endif

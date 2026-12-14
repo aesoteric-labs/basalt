@@ -302,7 +302,7 @@ void run_batch(const Batch& b, void* stream) {
     dn.w_off = b.down_off; dn.w_cols = kFF; dn.half = kN / 2; dn.n = b.n;
     dn.a4 = (const uint8_t*) b.a4h; dn.gs = b.gsh;
     dn.bounds = b.bounds; dn.tile_off = b.tile_off; dn.blk_off = b.blk_off;
-    dn.dst = b.dm; dn.ld_dst = kN;
+    dn.dst = b.dm; dn.dst_bf16 = b.dm16; dn.ld_dst = kN;
     launch_batch<false, false>(dn, dim3((unsigned) (kN / kRowsPerBlock), (unsigned) blocks, 1), s);
 }
 

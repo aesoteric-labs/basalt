@@ -37,7 +37,7 @@ __device__ __forceinline__ unsigned f16x2_bf16x2(unsigned f) {
     return h;
 }
 
-/// bf16x2 multiply, rounded to nearest even (exact on sm_86 via f32 since 8+8 <= 24 significand bits)
+/// bf16x2 multiply, rounded to nearest even (exact on sm_86 via mul.rn.f32, immune to --ftz=true / --use_fast_math)
 __device__ __forceinline__ unsigned bf16x2_mul(unsigned a, unsigned b) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
     const float a0 = __uint_as_float(a << 16);
@@ -45,7 +45,14 @@ __device__ __forceinline__ unsigned bf16x2_mul(unsigned a, unsigned b) {
     const float b0 = __uint_as_float(b << 16);
     const float b1 = __uint_as_float(b & 0xFFFF0000u);
     unsigned d;
-    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(d) : "f"(a1 * b1), "f"(a0 * b0));
+    asm("{\n"
+        ".reg .f32 p0, p1;\n"
+        "mul.rn.f32 p0, %1, %2;\n"
+        "mul.rn.f32 p1, %3, %4;\n"
+        "cvt.rn.bf16x2.f32 %0, p1, p0;\n"
+        "}\n"
+        : "=r"(d)
+        : "f"(a0), "f"(b0), "f"(a1), "f"(b1));
     return d;
 #else
     unsigned d;

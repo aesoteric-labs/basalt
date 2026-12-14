@@ -162,6 +162,13 @@ __global__ __launch_bounds__(kThreads, 1) void batch_gemm_kernel(const BatchGemm
                     const __nv_bfloat162 bf2 = __floats2bfloat162_rn(v0, v1);
                     *reinterpret_cast<uint32_t*>(out + 8 * r) = *reinterpret_cast<const uint32_t*>(&bf2);
                 }
+            } else if (a.dst_bf16 != nullptr) {
+                uint16_t* out = a.dst_bf16 + (row0 + t) * a.ld_dst + rb * kRowsPerBlock + warp_n * 32 + 2 * tig;
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const __nv_bfloat162 bf2 = __floats2bfloat162_rn(acc[mt][r][2 * h] * g, acc[mt][r][2 * h + 1] * g);
+                    *reinterpret_cast<uint32_t*>(out + 8 * r) = *reinterpret_cast<const uint32_t*>(&bf2);
+                }
             } else {
                 float* out = a.dst + (row0 + t) * a.ld_dst + rb * kRowsPerBlock + warp_n * 32 + 2 * tig;
 #pragma unroll

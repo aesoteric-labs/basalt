@@ -53,6 +53,7 @@ __global__ void rows_bf16_kernel(const float* __restrict__ x, int words, uint32_
     xh[i] = *reinterpret_cast<const uint32_t*>(&h);
 }
 
+#if BASALT_CUDA_CC >= 90
 // Gate/up: below kWideGateUp pairs 32 gate and 32 up rows an item by 8 entries over four stages (twice the items: a
 // small window's few experts still fill a card of many SMs) on the FP32 rows themselves, from there 64 + 64 rows by 16
 // entries over three (a wide window reads an expert's rows once) on the rows kernel's f16 rows. Down (its K is two stages): 64 rows by 8 entries, or 128 rows by 16 from
@@ -67,6 +68,7 @@ constexpr int kMidGateUp = 1024;
 using Down = xt::TmaCfg<kFf, 4, 8, 2, false, 256, 4>;
 using DownWide = xt::TmaCfg<kFf, 8, 16, 2>;
 constexpr int kWideDown = 1024;
+#endif
 
 // MXFP8 (expert_tile.cuh's kernels; rows twice NVFP4's bytes): below kMxNarrow pairs 64 weight rows an item by 8 entries
 // over three stages (more items: a few experts' rows still fill the card), then 128 rows by 8, 128 rows by 16 over two
@@ -139,6 +141,7 @@ void mx_down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* 
                false);
 }
 
+#if BASALT_CUDA_CC >= 90
 // the kernel's shared memory set and its persistent grid (resident blocks on every SM), once per device
 template<class C>
 int grid_of(const void* kern, int items) {
@@ -165,6 +168,14 @@ void gate_up_one(const Experts& e, const TilePlan& p, const void* xh, uint16_t* 
     launch_pdl(kern, dim3((unsigned) grid_of<C>((const void*) kern, gate_up_items<C>(e, p))), dim3(C::NT), (size_t) C::SMEM, s,
                plan_of(p), layout_of(e), xh, h);
 }
+#else
+template<int TY, int KH, int KF>
+void layout_gate_up_by_pairs(const NativeExpertLayout& L, int n_expert, const TilePlan& p, const uint16_t* xh, uint16_t* h,
+                             cudaStream_t s);
+template<int TY, int KH, int KF>
+void layout_down_by_pairs(const NativeExpertLayout& L, int n_expert, const TilePlan& p, const uint16_t* h, float* y,
+                          cudaStream_t s);
+#endif
 
 void check_shape(const Experts& e, const TilePlan& p, const char* what) {
     if (e.hidden != kHidden || e.ff != kFf || e.n_expert > xt::kMaxGroups || p.pairs > kPlanMaxPairs ||
@@ -192,6 +203,12 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
         check("moe gate_up_tile");
         return;
     }
+#if BASALT_CUDA_CC < 90
+    // sm_86 lacks TMA: run the cp.async NVFP4 kernels from expert_tile.cuh with f16 activations at xh_pos.
+    const int words = rows * kHidden / 2;
+    launch_pdl(rows_kernel, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words, reinterpret_cast<uint32_t*>(xh));
+    layout_gate_up_by_pairs<xt::kNvfp4, kHidden, kFf>(layout_of(e), e.n_expert, p, xh, h, s);
+#else
     if (p.pairs < kWideGateUp) {
         gate_up_one<GateUpSmall>(e, p, x, h, s);
     } else {
@@ -200,9 +217,11 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
         if (p.pairs <= kMidGateUp) gate_up_one<GateUpMid>(e, p, xh, h, s);
         else gate_up_one<GateUp>(e, p, xh, h, s);
     }
+#endif
     check("moe gate_up_tile");
 }
 
+#if BASALT_CUDA_CC >= 90
 namespace {
 template<class C>
 void down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
@@ -212,6 +231,7 @@ void down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, 
                layout_of(e), h, y);
 }
 }  // namespace
+#endif
 
 void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, void* stream) {
     if (p.pairs <= 0) return;
@@ -225,8 +245,12 @@ void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y,
         check("moe down_tile");
         return;
     }
+#if BASALT_CUDA_CC < 90
+    layout_down_by_pairs<xt::kNvfp4, kHidden, kFf>(layout_of(e), e.n_expert, p, h, y, (cudaStream_t) stream);
+#else
     if (p.pairs < kWideDown) down_one<Down>(e, p, h, y, (cudaStream_t) stream);
     else down_one<DownWide>(e, p, h, y, (cudaStream_t) stream);
+#endif
     check("moe down_tile");
 }
 

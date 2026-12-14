@@ -489,19 +489,43 @@ __global__ void __launch_bounds__(256) swiglu_q8_1_entries_pdl_kernel(const floa
     }
 }
 
+inline bool gu2_device_sm90() {
+#if BASALT_CUDA_CC < 90
+    return false;
+#else
+    static int ok[64] = {};   // 0 unknown, 1 no, 2 yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (ok[dev] == 0) {
+        int major = 0;
+        ok[dev] = (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 9) ? 2 : 1;
+    }
+    return ok[dev] == 2;
+#endif
+}
+
 template<typename... KArgs, typename... Args>
 void launch_dependent_smem(void (*kernel)(KArgs...), dim3 grid, size_t smem, cudaStream_t s, Args... args) {
-    cudaLaunchAttribute at[1];
-    at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-    at[0].val.programmaticStreamSerializationAllowed = 1;
-    cudaLaunchConfig_t cfg{};
-    cfg.gridDim = grid;
-    cfg.blockDim = dim3(256);
-    cfg.dynamicSmemBytes = smem;
-    cfg.stream = s;
-    cfg.attrs = at;
-    cfg.numAttrs = 1;
-    (void) cudaLaunchKernelEx(&cfg, kernel, args...);   // an error stays for the caller's check
+#if BASALT_CUDA_CC >= 90
+    if (gu2_device_sm90()) {
+        cudaLaunchAttribute at[1];
+        at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        at[0].val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = grid;
+        cfg.blockDim = dim3(256);
+        cfg.dynamicSmemBytes = smem;
+        cfg.stream = s;
+        cfg.attrs = at;
+        cfg.numAttrs = 1;
+        (void) cudaLaunchKernelEx(&cfg, kernel, args...);   // an error stays for the caller's check
+        return;
+    }
+#endif
+    kernel<<<grid, dim3(256), smem, s>>>(args...);
 }
 
 template<typename... KArgs, typename... Args>

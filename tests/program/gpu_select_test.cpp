@@ -239,14 +239,14 @@ int main() {
         CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (RTX 3090) is sm_86; the main card must be " + kOurs);
         CHECK_STR(pick("1,0", v, "peer").error, "gpu 1,0: GPU 1 (RTX 3090) is sm_86; the main card must be " + kOurs);
     } else {
-        // 3x RTX A6000 (sm_86) alongside a Turing card (sm_75): sm_86 cards run main/peer/split/tensor; sm_75 is refused.
-        const std::vector<GpuCard> v = {card(0, "RTX A6000", 8, 6, 768, 48), card(1, "Quadro RTX 8000", 7, 5, 672, 48),
-                                        card(2, "RTX A6000", 8, 6, 768, 48), card(3, "RTX A6000", 8, 6, 768, 48)};
+        // Mixed Ampere (sm_86) and Turing (sm_75) cards: sm_86 runs main/peer/split/tensor; sm_75 is refused.
+        const std::vector<GpuCard> v = {card(0, "RTX 3090", 8, 6, 936, 24), card(1, "RTX 2080 Ti", 7, 5, 616, 11),
+                                        card(2, "RTX 3090", 8, 6, 936, 24), card(3, "RTX 3080 Ti", 8, 6, 912, 12)};
         CHECK_STR(cards(pick("0,2,3", v, "peer")), "0,2,3");
         CHECK_STR(cards(pick("0,2,3", v, "split")), "0,2,3");
         CHECK_STR(cards(pick("0,2,3", v, "tensor")), "0,2,3");
-        CHECK_STR(pick("all", v, "peer").error, "gpu-mode peer: GPU 1 (Quadro RTX 8000) is sm_75; peer runs on sm_86 cards");
-        CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (Quadro RTX 8000) is sm_75; the main card must be sm_86");
+        CHECK_STR(pick("all", v, "peer").error, "gpu-mode peer: GPU 1 (RTX 2080 Ti) is sm_75; peer runs on sm_86 cards");
+        CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (RTX 2080 Ti) is sm_75; the main card must be sm_86");
     }
     // An Ada (sm_89) card: never the main card; a peer only in a -DPEER_ADA=ON build; never in split or tensor
     {
