@@ -189,6 +189,17 @@ class ConfigFile(unittest.TestCase):
         self.assertEqual(flag_value(qfile, "--max-context"), "262144")     # every slot reaches the whole context
         self.assertEqual(flag_value(dfile, "--max-context"), "1048576")
 
+    def test_weight_override_forwarding(self):
+        _, _, _, cli_words = parse(["--weight-override", "/tmp/overrides"])
+        self.assertEqual(cli_words, ["--weight-override", "/tmp/overrides"])
+        _, _, _, eq_words = parse(["--weight-override=/tmp/patch.safetensors"])
+        self.assertEqual(eq_words, ["--weight-override", "/tmp/patch.safetensors"])
+        p = conf({"version": 2, "models": [{"model": "ds.basalt", "weight-override": "/tmp/patch_dir"}]})
+        (_, _, file_words, _), = model_settings(build_parser(), ["--config", p])
+        self.assertEqual(flag_value(file_words, "--weight-override"), "/tmp/patch_dir")
+        self.assertIn("--weight-override", engine_flags_for_models({"deepseek41"}))
+        self.assertNotIn("--weight-override", engine_flags_for_models({"qwen4exp"}))
+
     def test_model_entry_boolean_false_overrides_engine_true(self):
         p = conf({
             "version": 2,

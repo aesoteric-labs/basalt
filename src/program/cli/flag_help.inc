@@ -133,6 +133,8 @@
 "  --dfly-model DIR     standalone DFly2 block drafter checkpoint directory (overrides\n"
 "                       the pack's drafter)\n"
 "  --dfly2-model DIR    alias for --dfly-model\n"
+"  --weight-override PATH  safetensors file or directory overriding dense tensors at load time\n"
+"                       (pack stays read-only on disk)\n"
 "  --relaxed-drafting [P]  sampled requests keep a draft the target gives probability >= P even when\n"
 "                       the target's own draw differs: faster, but NOT the exact sampling distribution\n"
 "                       (docs/precision/qwen38-flash-next.md#relaxed-drafting).\n"

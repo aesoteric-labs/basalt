@@ -25,6 +25,7 @@
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
 #include "models/deepseek41/session.hpp"
+#include "models/deepseek41/weight_override.hpp"
 
 #include <cuda_runtime.h>
 
@@ -127,9 +128,30 @@ DsModel::~DsModel() {
     if (experts_fd_ >= 0) platform::close_fd(experts_fd_);
 }
 
-bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
+bool DsModel::load(core::LoadPlan& plan, bool ple_ram, const std::string& weight_override, std::string& err) {
+    WeightOverrideSet overrides;
+    const bool has_overrides = !weight_override.empty();
+    if (has_overrides) {
+        if (!open_weight_overrides(weight_override, overrides, err)) return false;
+        std::map<std::string, OverrideTarget> targets;
+        for (const auto& [name, t] : pack_.tensors) {
+            OverrideTarget ot;
+            ot.type = t.type;
+            ot.shape = t.shape;
+            ot.bytes = t.bytes;
+            const bool widen = t.type == 30 && name.find("ffn_gate_inp.weight") != std::string::npos;
+            if (widen) {
+                ot.type = 0;
+                ot.bytes = t.bytes * 2;
+            }
+            targets.emplace(name, std::move(ot));
+        }
+        if (!validate_weight_overrides(overrides, targets, err)) return false;
+    }
+
     // dense tensors to the device; the token embedding and the Engram table stay in the file
     uint64_t total = 0;
+    size_t n_overridden = 0;
     const int dense_file = plan.file_fd(embd_fd_);
     for (const auto& [name, t] : pack_.tensors) {
         if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") continue;
@@ -151,16 +173,40 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
             err = "out of device memory loading " + name;
             return false;
         }
-        core::LoadItem it;
-        it.file = dense_file;
-        it.off = t.offset;
-        it.bytes = t.bytes;
-        it.dev = d.ptr;
-        it.device = d.device;
-        it.conv = widen ? core::Conv::Bf16ToF32 : core::Conv::Copy;
-        plan.add(it);
-        total += d.bytes;
-        dev_.emplace(name, std::move(d));
+        auto [it_dev, inserted] = dev_.emplace(name, std::move(d));
+        (void) inserted;
+        const DevTensor& dt = it_dev->second;
+        total += dt.bytes;
+
+        auto ov_it = has_overrides ? overrides.overrides.find(name) : overrides.overrides.end();
+        if (has_overrides && ov_it != overrides.overrides.end()) {
+            std::vector<uint8_t> host_buf;
+            const OverrideTarget ot{dt.type, dt.shape, dt.bytes};
+            if (!materialize_weight_override(overrides, ov_it->second, ot, host_buf, err)) return false;
+            if (cudaMemcpy(dt.ptr, host_buf.data(), dt.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "device copy failed for overridden tensor " + name;
+                return false;
+            }
+            ++n_overridden;
+        } else {
+            core::LoadItem it;
+            it.file = dense_file;
+            it.off = t.offset;
+            it.bytes = t.bytes;
+            it.dev = dt.ptr;
+            it.device = dt.device;
+            it.conv = widen ? core::Conv::Bf16ToF32 : core::Conv::Copy;
+            plan.add(it);
+        }
+    }
+    if (has_overrides && n_overridden != overrides.overrides.size()) {
+        err = "weight-override: expected to replace " + std::to_string(overrides.overrides.size()) +
+              " dense tensors, replaced " + std::to_string(n_overridden);
+        return false;
+    }
+    if (n_overridden > 0) {
+        basalt::log::info("basalt deepseek41", "weight-override: replaced %zu dense tensors from %s",
+                          n_overridden, weight_override.c_str());
     }
     basalt::log::info("basalt deepseek41", "%zu dense tensors, %.2f GiB on the GPU", dev_.size(),
                  (double) total / (1024.0 * 1024.0 * 1024.0));
@@ -756,7 +802,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     const bool split_ok = split_open(req.gpus, err);
     req_ = nullptr;   // the request is the caller's: only the hooks above read it, through this pointer
     if (!split_ok) return {model::Status::Error, "deepseek41: " + err};
-    if (!load(reads, req.ple_io == "ram", err)) return {model::Status::Error, "deepseek41: " + err};
+    if (!load(reads, req.ple_io == "ram", req.weight_override, err)) return {model::Status::Error, "deepseek41: " + err};
     if (!resolve_context(req.max_context, err)) return {model::Status::Error, err};
     // the first session (the drafter takes its memory with it), then the KV pool and the expert tier, sized from what it
     // leaves, opened by the first session; what those share queues its reads in the start's plan. The slots beside it are

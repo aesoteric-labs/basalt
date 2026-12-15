@@ -18,6 +18,7 @@
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/meta.hpp"
 #include "models/deepseek41/model.hpp"
+#include "models/deepseek41/weight_override.hpp"
 
 #include <cuda_runtime.h>
 
@@ -92,6 +93,10 @@ public:
             o.dfly_model = value.text;
             return true;
         }
+        if (row.id == model::Flag::weight_override) {
+            o.weight_override = value.text;
+            return true;
+        }
         return false;
     }
 
@@ -138,6 +143,41 @@ public:
             o.spec = 0;
         }
         const bool meta = opened && file.load_meta(err);
+        if (!o.weight_override.empty()) {
+            WeightOverrideSet overrides;
+            std::string werr;
+            if (!open_weight_overrides(o.weight_override, overrides, werr)) {
+                basalt::log::error("basalt deepseek41", "--weight-override %s: %s", o.weight_override.c_str(), werr.c_str());
+                return 2;
+            }
+            if (meta) {
+                if (const core::Json* tj = file.meta().get("tensors"); tj && tj->is_object()) {
+                    std::map<std::string, OverrideTarget> targets;
+                    for (const auto& [name, t] : tj->members) {
+                        if (!t.is_object()) continue;
+                        OverrideTarget ot;
+                        const core::Json* tid = t.get("type_id");
+                        ot.type = tid && tid->is_number() ? (int) tid->num() : 0;
+                        const core::Json* bytes_j = t.get("bytes");
+                        ot.bytes = bytes_j && bytes_j->type == core::Json::Type::Int && !bytes_j->neg ? bytes_j->u64() : 0;
+                        if (const core::Json* sh = t.get("shape"); sh && sh->is_array() && sh->count == sh->items.size()) {
+                            for (const core::Json& d : sh->items) ot.shape.push_back(d.u64());
+                        }
+                        if (ot.type == 30 && name.find("ffn_gate_inp.weight") != std::string::npos) {
+                            ot.type = 0;
+                            ot.bytes *= 2;
+                        }
+                        targets.emplace(name, std::move(ot));
+                    }
+                    if (!validate_weight_overrides(overrides, targets, werr)) {
+                        basalt::log::error("basalt deepseek41", "--weight-override %s: %s", o.weight_override.c_str(), werr.c_str());
+                        return 2;
+                    }
+                }
+            }
+            o.lossy.push_back({"--weight-override",
+                               "--weight-override " + o.weight_override + " replaces dense model weights at load time"});
+        }
         const core::Json* kv = meta ? file.meta().get("gguf_kv") : nullptr;
         const core::Json* geo = meta ? file.meta().get("geometry") : nullptr;
         const core::Json* used = geo ? geo->get("expert_used_count") : nullptr;

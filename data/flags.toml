@@ -241,6 +241,9 @@ dfly-model.help = "standalone DFly2 block drafter checkpoint directory (override
 dfly-model.doc = {type = "directory", default = "none (pack's DSpark drafter)", text = "DeepSeek-V4.1 only. Standalone DFly2 block drafter checkpoint directory (overrides the pack's DSpark drafter)."}
 dfly2-model.flag = {value = "DIR", type = "string", models = ["deepseek41"]}
 dfly2-model.help = "alias for --dfly-model"
+weight-override.flag = {value = "PATH", type = "string", models = ["deepseek41"]}
+weight-override.help = "safetensors file or directory overriding dense tensors at load time\n(pack stays read-only on disk)"
+weight-override.doc = {type = "file or directory", default = "off", text = "DeepSeek-V4.1 only. **Changes output.** Load-time dense tensor override from a `.safetensors` file or directory of `.safetensors` files; the `.basalt` pack stays read-only on disk."}
 relaxed-drafting.flag = {value = "[P]", form = "optional", type = "custom", models = ["qwen4exp"]}
 relaxed-drafting.help = "sampled requests keep a draft the target gives probability >= P even when\nthe target's own draw differs: faster, but NOT the exact sampling distribution\n(docs/precision/qwen38-flash-next.md#relaxed-drafting).\nP in (0, 1]; lower is faster and further from exact; the flag alone = 0.5.  Tool calls,\ncontrol tokens, logit_bias and greedy requests stay exact.  Default off (exact)"
 relaxed-drafting.doc = {type = "`true` or 0 to 1", default = "off", text = "Flash-Next only. **Changes output.** Under sampling, keeps a draft the model gives probability P or more. Greedy, `logit_bias`, JSON and tool calls stay exact. [precision](../precision/qwen38-flash-next.md#relaxed-drafting)"}

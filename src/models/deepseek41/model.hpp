@@ -181,8 +181,8 @@ private:
     bool split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override;
     std::string split_part(size_t card) const override;
 
-    /// Opens the pack and allocates every dense tensor, their reads queued in `reads`.
-    bool load(core::LoadPlan& reads, bool ple_ram, std::string& err);
+    /// Opens the pack and allocates every dense tensor, their reads queued in `reads` (or overridden in place).
+    bool load(core::LoadPlan& reads, bool ple_ram, const std::string& weight_override, std::string& err);
 
     core::LoadPlan* planning_ = nullptr;
     CacheFormat cache_format_ = CacheFormat::Fp8;

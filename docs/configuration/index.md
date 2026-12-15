@@ -131,6 +131,7 @@ namespace, supply its `namespace` alongside its `name`. The server offers only t
 | `gpu-mode` | entry | `"peer"`, `"split"`, `"pool"` (server only); `"tensor"` parses but every model refuses it | none | What the cards do together. Required when `gpu` names two or more cards, an error with one. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#modes) |
 | `gpu-share` | entry | `"3,1"` | by the mode | Relative shares, one positive number per card in the order of `gpu`. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#shares) |
 | `peer-reserve-mib` | engine | MiB | 600 | VRAM the second card keeps free after its experts and prompt buffers. Raise it when the start says the peer's buffers do not fit. [GPUs](gpus.md#two-16-gb-cards) |
+| `weight-override` | engine | file or directory | off | DeepSeek-V4.1 only. **Changes output.** Load-time dense tensor override from a `.safetensors` file or directory of `.safetensors` files; the `.basalt` pack stays read-only on disk. |
 
 ## Context and KV cache
 
