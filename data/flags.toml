@@ -241,6 +241,9 @@ dfly-model.help = "standalone DFly2 block drafter checkpoint directory (override
 dfly-model.doc = {type = "directory", default = "none (pack's DSpark drafter)", text = "DeepSeek-V4.1 only. Standalone DFly2 block drafter checkpoint directory (overrides the pack's DSpark drafter)."}
 dfly2-model.flag = {value = "DIR", type = "string", models = ["deepseek41"]}
 dfly2-model.help = "alias for --dfly-model"
+proj-edit.flag = {value = "FILE", type = "string", models = ["deepseek41"]}
+proj-edit.help = "runtime rank-r output-projection edit (.npz or .safetensors) applied\nin FP32 after attn_output_b and ffn_down_shexp (zero disk mutation)"
+proj-edit.doc = {type = "file", default = "off", text = "DeepSeek-V4.1 only. **Changes output.** Runtime rank-r output-projection edit (`.npz` or `.safetensors`) applied in FP32 after `attn_output_b` and `ffn_down_shexp`."}
 weight-override.flag = {value = "PATH", type = "string", models = ["deepseek41"]}
 weight-override.help = "safetensors file or directory overriding dense tensors at load time\n(pack stays read-only on disk)"
 weight-override.doc = {type = "file or directory", default = "off", text = "DeepSeek-V4.1 only. **Changes output.** Load-time dense tensor override from a `.safetensors` file or directory of `.safetensors` files; the `.basalt` pack stays read-only on disk."}

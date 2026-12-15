@@ -410,6 +410,7 @@ add_library(model_deepseek41 STATIC src/models/deepseek41/adapter.cpp src/models
   src/models/deepseek41/prefill.cpp src/models/deepseek41/prefill_ffn.cpp src/models/deepseek41/prefill_ffn_ahead.cpp src/models/deepseek41/prefill_ffn_stq.cpp src/models/deepseek41/stq_peer_prefill.cpp src/models/deepseek41/prefill_ffn.cu src/models/deepseek41/attn_batch.cpp src/models/deepseek41/attn_dense.cu
   src/models/deepseek41/dspark.cpp src/models/deepseek41/dspark_load.cpp src/models/deepseek41/dspark_run.cpp src/models/deepseek41/dspark_kernels.cu
   src/models/deepseek41/dfly_meta.cpp src/models/deepseek41/dfly.cpp src/models/deepseek41/dfly_kernels.cu
+  src/models/deepseek41/proj_edit.cpp src/models/deepseek41/proj_edit.cu
   src/models/deepseek41/weight_override.cpp)
 target_include_directories(model_deepseek41 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_deepseek41 PUBLIC model tokenizer serve_shared deepseek41_kernels deepseek41_attn deepseek41_vision expert_tier tiers mmq peer_share session_core kernels core ${_gpu_runtime_target})
@@ -626,6 +627,17 @@ if(BUILD_TESTING)
   target_include_directories(ds41_dfly_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(ds41_dfly_test PRIVATE core warnings)
   basalt_cpu_test(NAME ds41_dfly_test COMMAND ds41_dfly_test)
+  # runtime output-projection edit (.npz and .safetensors) loader and identity checks (no GPU)
+  add_executable(ds41_proj_edit_test tests/models/deepseek41/proj_edit_test.cpp src/models/deepseek41/proj_edit.cpp)
+  target_include_directories(ds41_proj_edit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(ds41_proj_edit_test PRIVATE core warnings)
+  basalt_cpu_test(NAME ds41_proj_edit_test COMMAND ds41_proj_edit_test)
+  # runtime output-projection edit CUDA kernel parity, invariance, and microbench (GPU)
+  add_executable(ds41_proj_edit_parity tests/models/deepseek41/proj_edit_parity.cu src/models/deepseek41/proj_edit.cu)
+  target_include_directories(ds41_proj_edit_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(ds41_proj_edit_parity PRIVATE ${_gpu_runtime_target} warnings)
+  basalt_gpu_test(NAME ds41_proj_edit_parity COMMAND ds41_proj_edit_parity)
+  set_tests_properties(ds41_proj_edit_parity PROPERTIES SKIP_RETURN_CODE 77)
   # load-time dense tensor overrides: safetensors parsing, name mapping, FP8 block-scale decode, and Q8_0/Q6_K/float requant (no GPU)
   add_executable(ds41_weight_override_test tests/models/deepseek41/weight_override_test.cpp src/models/deepseek41/weight_override.cpp)
   target_include_directories(ds41_weight_override_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
