@@ -851,16 +851,26 @@ bool DsModel::load_proj_edit_device(const std::string& path, std::string& err) {
     }
     const size_t bytes = host.bases.size() * sizeof(float);
     const int nc = cards();
+    auto cleanup = [&] {
+        for (size_t j = 0; j < proj_edit_.d_bases.size(); ++j) {
+            if (!proj_edit_.d_bases[j]) continue;
+            core::OnDevice here(proj_edit_.devices[j]);
+            cudaFree(proj_edit_.d_bases[j]);
+        }
+        proj_edit_ = {};
+    };
     for (int c = 0; c < nc; ++c) {
         const int dev = card_device(c);
         core::OnDevice here(dev);
         float* ptr = nullptr;
         if (cudaMalloc(&ptr, bytes) != cudaSuccess) {
+            cleanup();
             err = "out of device memory for --proj-edit";
             return false;
         }
         if (cudaMemcpy(ptr, host.bases.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
             cudaFree(ptr);
+            cleanup();
             err = "failed uploading --proj-edit to GPU";
             return false;
         }
@@ -882,6 +892,11 @@ bool DsModel::load_proj_edit_device(const std::string& path, std::string& err) {
                       path.c_str(), rank_str.c_str(), host.shared_basis ? "shared basis" : "per-layer bases",
                       host.n_bases, host.n_bases == 1 ? "basis" : "bases", (double) bytes / (1024.0 * 1024.0),
                       nc > 1 ? " x2 cards" : "", host.active_wo_b, host.active_shexp);
+    if (host.max_norm_err > 1e-2 || host.max_orth_err > 1e-2) {
+        basalt::log::warn("basalt deepseek41",
+                          "proj-edit %s: basis is not orthonormal (max |norm-1|=%.3g, max |dot|=%.3g)",
+                          path.c_str(), host.max_norm_err, host.max_orth_err);
+    }
     return true;
 }
 

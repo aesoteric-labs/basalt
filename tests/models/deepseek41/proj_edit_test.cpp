@@ -64,7 +64,19 @@ struct ZipEntryIn {
     std::string name;
     std::vector<uint8_t> data;
     uint16_t method = 0;
+    uint16_t flags = 0;
 };
+
+std::vector<uint8_t> make_raw_npy(const std::string& raw_hdr, const std::vector<float>& vals) {
+    std::vector<uint8_t> out;
+    out.insert(out.end(), {0x93, 'N', 'U', 'M', 'P', 'Y', 1, 0});
+    push_u16(out, (uint16_t) raw_hdr.size());
+    out.insert(out.end(), raw_hdr.begin(), raw_hdr.end());
+    const size_t base = out.size();
+    out.resize(base + vals.size() * 4);
+    std::memcpy(out.data() + base, vals.data(), vals.size() * 4);
+    return out;
+}
 
 std::vector<uint8_t> build_zip(const std::vector<ZipEntryIn>& entries, bool zip64_eocd = false) {
     std::vector<uint8_t> out;
@@ -73,7 +85,7 @@ std::vector<uint8_t> build_zip(const std::vector<ZipEntryIn>& entries, bool zip6
         lfh_offs.push_back((uint32_t) out.size());
         push_u32(out, 0x04034b50u);
         push_u16(out, 20);
-        push_u16(out, 0);
+        push_u16(out, e.flags);
         push_u16(out, e.method);
         push_u16(out, 0);
         push_u16(out, 0);
@@ -91,7 +103,7 @@ std::vector<uint8_t> build_zip(const std::vector<ZipEntryIn>& entries, bool zip6
         push_u32(out, 0x02014b50u);
         push_u16(out, 20);
         push_u16(out, 20);
-        push_u16(out, 0);
+        push_u16(out, e.flags);
         push_u16(out, e.method);
         push_u16(out, 0);
         push_u16(out, 0);
@@ -171,6 +183,7 @@ void test_npz_orders_and_v2(const TempDir& tmp) {
     check(load_proj_edit(p1, L, D, h1, err), "npz F/C load");
     check(h1.shared_basis && h1.n_bases == 1 && h1.min_rank == r && h1.max_rank == r, "npz F/C metadata");
     check(h1.active_wo_b == 2 && h1.active_shexp == 2, "npz F/C active counts");
+    check(h1.max_norm_err > 1e-2 && h1.max_orth_err > 1e-2, "npz non-orthonormal diagnostics populated");
     check(h1.bases == B_col, "npz F/C column-major basis exact match");
     check(h1.scale_wo_b[0] == 0.5f && h1.scale_wo_b[2] == 0.75f && h1.scale_shexp[1] == 1.25f &&
               h1.scale_shexp[2] == 0.25f,
@@ -451,6 +464,39 @@ void test_error_cases(const TempDir& tmp) {
         "{\"basis.layer0\":{\"dtype\":\"F32\",\"shape\":[8,1],\"data_offsets\":[0,32]},"
         "\"random.weight\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[32,36]}}",
         st_pay)), 2, 8, "safetensors unrecognized key");
+
+    // Safetensors aliased / overlapping tensor spans (memory amplification DoS guard)
+    expect_fail(tmp.write("aliased.safetensors", build_safetensors(
+        "{\"basis.layer0\":{\"dtype\":\"F32\",\"shape\":[8,1],\"data_offsets\":[0,32]},"
+        "\"basis.layer1\":{\"dtype\":\"F32\",\"shape\":[8,1],\"data_offsets\":[0,32]},"
+        "\"strength.layer0.attn.wo_b\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[32,36]}}",
+        st_pay)), 2, 8, "safetensors aliased offsets");
+    expect_fail(tmp.write("partial_overlap.safetensors", build_safetensors(
+        "{\"basis.layer0\":{\"dtype\":\"F32\",\"shape\":[8,1],\"data_offsets\":[0,32]},"
+        "\"strength.layer0.attn.wo_b\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[28,32]}}",
+        st_pay)), 2, 8, "safetensors partially overlapping offsets");
+
+    // Directory path rejected cleanly (not a regular file)
+    expect_fail(tmp.dir.string(), 2, 8, "directory path");
+
+    // Encrypted ZIP entry (general-purpose bit 0)
+    expect_fail(tmp.write("encrypted.npz", build_zip({
+        {"Q.npy", make_npy_2d_f32(8, 2, true, q), 0, 1},
+        {"scales.npy", make_npy_2d_f32(2, 2, false, sc_ok), 0, 0},
+    })), 2, 8, "encrypted npz entry");
+
+    // NPY header dict strictness: unclosed dict, missing comma, duplicate key, trailing garbage, 3D shape
+    auto expect_bad_npy = [&](const char* fname, const std::string& raw_hdr, const char* label) {
+        expect_fail(tmp.write(fname, build_zip({
+            {"Q.npy", make_raw_npy(raw_hdr, q)},
+            {"scales.npy", make_npy_2d_f32(2, 2, false, sc_ok)},
+        })), 2, 8, label);
+    };
+    expect_bad_npy("npy_unclosed.npz", "{'descr': '<f4', 'fortran_order': False, 'shape': (8, 2)", "npy unclosed dict");
+    expect_bad_npy("npy_nocomma.npz", "{'descr': '<f4' 'fortran_order': False, 'shape': (8, 2)}", "npy missing comma");
+    expect_bad_npy("npy_dupkey.npz", "{'descr': '<f4', 'descr': '<f4', 'fortran_order': False, 'shape': (8, 2)}", "npy duplicate key");
+    expect_bad_npy("npy_trailing.npz", "{'descr': '<f4', 'fortran_order': False, 'shape': (8, 2)} JUNK", "npy trailing garbage");
+    expect_bad_npy("npy_3d.npz", "{'descr': '<f4', 'fortran_order': False, 'shape': (8, 2, 1)}", "npy 3d shape");
 }
 
 }  // namespace
@@ -472,31 +518,11 @@ int main(int argc, char** argv) {
             ++g_fail;
             continue;
         }
-        double max_norm_err = 0.0, max_orth_err = 0.0;
-        for (int b = 0; b < h.n_bases; ++b) {
-            const int r = h.basis_rank[(size_t) b];
-            const size_t off = h.basis_offset[(size_t) b];
-            for (int k = 0; k < r; ++k) {
-                double n2 = 0.0;
-                for (int j = 0; j < h.n_embd; ++j) {
-                    const double v = h.bases[off + (size_t) k * h.n_embd + j];
-                    n2 += v * v;
-                }
-                max_norm_err = std::max(max_norm_err, std::abs(std::sqrt(n2) - 1.0));
-                for (int k2 = k + 1; k2 < r; ++k2) {
-                    double dot = 0.0;
-                    for (int j = 0; j < h.n_embd; ++j)
-                        dot += (double) h.bases[off + (size_t) k * h.n_embd + j] *
-                               (double) h.bases[off + (size_t) k2 * h.n_embd + j];
-                    max_orth_err = std::max(max_orth_err, std::abs(dot));
-                }
-            }
-        }
         std::printf("real file %s: layers=%d embd=%d rank=%d..%d %s bases=%d active_wo_b=%d active_shexp=%d "
                     "max_|norm-1|=%.3e max_|dot|=%.3e\n",
                     argv[i], h.n_layers, h.n_embd, h.min_rank, h.max_rank,
                     h.shared_basis ? "shared" : "per-layer", h.n_bases, h.active_wo_b, h.active_shexp,
-                    max_norm_err, max_orth_err);
+                    h.max_norm_err, h.max_orth_err);
     }
 
     if (g_fail) {

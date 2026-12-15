@@ -21,7 +21,7 @@ __device__ __forceinline__ double warp_sum_f64(double v) {
 
 // One CTA per token row. B is column-major [r][D] so warp loads B[k * D + i] are 100% coalesced along i.
 // Each thread accumulates its 20 elements in FP32 FMA and reduces across the 256 threads in FP64 for exact
-// orthogonality without stalling on 1/64-rate FP64 pipelines.
+// orthogonality without stalling on low-throughput FP64 pipelines.
 template <int kStaticR>
 __device__ __forceinline__ void proj_edit_row_stage(float* __restrict__ row, const float* __restrict__ B, int D, int r,
                                                     float s, int tid) {

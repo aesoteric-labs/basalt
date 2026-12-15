@@ -33,6 +33,8 @@ struct ProjEditHost {
     int min_rank = 0;
     int max_rank = 0;
     int n_bases = 0;
+    double max_norm_err = 0.0;         ///< max_b,k | ||b_k||_2 - 1 | across loaded bases
+    double max_orth_err = 0.0;         ///< max_b,j<k | b_j . b_k | across loaded bases
 };
 
 /// Device-resident copy of a loaded projection edit, replicated onto each active compute card (1 or 2 in split mode).

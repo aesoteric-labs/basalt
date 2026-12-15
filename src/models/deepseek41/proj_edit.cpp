@@ -2,21 +2,23 @@
 #include "models/deepseek41/proj_edit.hpp"
 
 #include "basalt/core/model_file.hpp"
+#include "basalt/platform/file.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstring>
-#include <fstream>
 #include <limits>
 #include <map>
 #include <string_view>
+#include <utility>
 
 namespace basalt::models::deepseek41 {
 namespace {
 
 constexpr uint64_t kMaxEditFileBytes = 128ull << 20;
 constexpr uint64_t kMaxSafetensorsHeaderBytes = 16ull << 20;
+constexpr size_t kMaxNpyHeaderBytes = 64u << 10;
 constexpr int kMaxLayersCap = 4096;
 
 uint16_t rd_u16(const uint8_t* p) {
@@ -47,17 +49,11 @@ bool ends_with_ci(std::string_view s, std::string_view suffix) {
 }
 
 bool read_file_bytes(const std::string& path, std::vector<uint8_t>& out, std::string& err) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f) {
-        err = "cannot open file";
+    uint64_t sz = 0;
+    if (!platform::file_size(path, sz)) {
+        err = "cannot stat regular file";
         return false;
     }
-    const std::streamoff end = f.tellg();
-    if (end < 0) {
-        err = "cannot determine file size";
-        return false;
-    }
-    const uint64_t sz = (uint64_t) end;
     if (sz < 8) {
         err = "file is too small (" + std::to_string(sz) + " bytes)";
         return false;
@@ -66,9 +62,16 @@ bool read_file_bytes(const std::string& path, std::vector<uint8_t>& out, std::st
         err = "file exceeds " + std::to_string(kMaxEditFileBytes >> 20) + " MiB limit";
         return false;
     }
-    f.seekg(0, std::ios::beg);
+    const int fd = platform::open_fd_utf8(path);
+    if (fd < 0) {
+        err = "cannot open file";
+        return false;
+    }
     out.resize((size_t) sz);
-    if (!f.read(reinterpret_cast<char*>(out.data()), (std::streamsize) sz)) {
+    const bool ok = platform::pread_all(fd, out.data(), sz, 0);
+    platform::close_fd(fd);
+    if (!ok) {
+        out.clear();
         err = "short read";
         return false;
     }
@@ -151,6 +154,7 @@ bool parse_uncompressed_zip(const std::vector<uint8_t>& buf, std::map<std::strin
             err = "corrupt ZIP central directory entry";
             return false;
         }
+        const uint16_t cd_flags = rd_u16(buf.data() + pos + 8);
         const uint16_t method = rd_u16(buf.data() + pos + 10);
         const uint32_t comp_sz = rd_u32(buf.data() + pos + 20);
         const uint32_t uncomp_sz = rd_u32(buf.data() + pos + 24);
@@ -165,6 +169,10 @@ bool parse_uncompressed_zip(const std::vector<uint8_t>& buf, std::map<std::strin
         }
         const std::string name(reinterpret_cast<const char*>(buf.data() + pos + 46), name_len);
         pos += (size_t) rec_len;
+        if ((cd_flags & 1u) != 0) {
+            err = "encrypted .npz entry '" + name + "' is not supported";
+            return false;
+        }
         if (method != 0) {
             err = "compressed .npz entry '" + name + "' (method " + std::to_string(method) +
                   ") is not supported; save with uncompressed numpy.savez";
@@ -183,9 +191,14 @@ bool parse_uncompressed_zip(const std::vector<uint8_t>& buf, std::map<std::strin
             err = "corrupt ZIP local header for '" + name + "'";
             return false;
         }
+        const uint16_t l_flags = rd_u16(buf.data() + lfh_off + 6);
         const uint16_t l_method = rd_u16(buf.data() + lfh_off + 8);
         const uint16_t l_name_len = rd_u16(buf.data() + lfh_off + 26);
         const uint16_t l_extra_len = rd_u16(buf.data() + lfh_off + 28);
+        if ((l_flags & 1u) != 0) {
+            err = "encrypted local header for .npz entry '" + name + "'";
+            return false;
+        }
         if (l_method != 0) {
             err = "compressed local header for .npz entry '" + name + "'";
             return false;
@@ -250,8 +263,8 @@ bool parse_npy_2d_f32(const uint8_t* ptr, size_t len, const char* label, NpyArra
         err = std::string(label) + ": unsupported .npy version " + std::to_string(major);
         return false;
     }
-    if (hdr_len == 0 || hdr_len > len - hdr_off) {
-        err = std::string(label) + ": truncated .npy header";
+    if (hdr_len == 0 || hdr_len > kMaxNpyHeaderBytes || hdr_len > len - hdr_off) {
+        err = std::string(label) + ": invalid or truncated .npy header";
         return false;
     }
     const std::string_view hdr(reinterpret_cast<const char*>(ptr + hdr_off), hdr_len);
@@ -263,6 +276,8 @@ bool parse_npy_2d_f32(const uint8_t* ptr, size_t len, const char* label, NpyArra
     }
     ++i;
     bool got_descr = false, got_order = false, got_shape = false;
+    bool closed = false;
+    bool need_comma = false;
     std::string descr;
     bool fortran = false;
     int d0 = 0, d1 = 0;
@@ -270,7 +285,21 @@ bool parse_npy_2d_f32(const uint8_t* ptr, size_t len, const char* label, NpyArra
         skip_ws(hdr, i);
         if (i < hdr.size() && hdr[i] == '}') {
             ++i;
+            closed = true;
             break;
+        }
+        if (need_comma) {
+            if (i >= hdr.size() || hdr[i] != ',') {
+                err = std::string(label) + ": expected ',' or '}' in .npy header";
+                return false;
+            }
+            ++i;
+            skip_ws(hdr, i);
+            if (i < hdr.size() && hdr[i] == '}') {
+                ++i;
+                closed = true;
+                break;
+            }
         }
         std::string key;
         if (!parse_py_string(hdr, i, key)) {
@@ -285,12 +314,20 @@ bool parse_npy_2d_f32(const uint8_t* ptr, size_t len, const char* label, NpyArra
         ++i;
         skip_ws(hdr, i);
         if (key == "descr") {
+            if (got_descr) {
+                err = std::string(label) + ": duplicate 'descr' key in .npy header";
+                return false;
+            }
             if (!parse_py_string(hdr, i, descr)) {
                 err = std::string(label) + ": invalid descr in .npy header";
                 return false;
             }
             got_descr = true;
         } else if (key == "fortran_order") {
+            if (got_order) {
+                err = std::string(label) + ": duplicate 'fortran_order' key in .npy header";
+                return false;
+            }
             if (hdr.substr(i, 4) == "True") {
                 fortran = true;
                 i += 4;
@@ -303,6 +340,10 @@ bool parse_npy_2d_f32(const uint8_t* ptr, size_t len, const char* label, NpyArra
             }
             got_order = true;
         } else if (key == "shape") {
+            if (got_shape) {
+                err = std::string(label) + ": duplicate 'shape' key in .npy header";
+                return false;
+            }
             if (i >= hdr.size() || hdr[i] != '(') {
                 err = std::string(label) + ": invalid shape tuple in .npy header";
                 return false;
@@ -314,6 +355,10 @@ bool parse_npy_2d_f32(const uint8_t* ptr, size_t len, const char* label, NpyArra
                 if (i < hdr.size() && hdr[i] == ')') {
                     ++i;
                     break;
+                }
+                if (dims.size() >= 2) {
+                    err = std::string(label) + ": expected 2D array in .npy shape";
+                    return false;
                 }
                 const size_t start = i;
                 while (i < hdr.size() && hdr[i] >= '0' && hdr[i] <= '9') ++i;
@@ -346,8 +391,16 @@ bool parse_npy_2d_f32(const uint8_t* ptr, size_t len, const char* label, NpyArra
             err = std::string(label) + ": unexpected .npy header key '" + key + "'";
             return false;
         }
-        skip_ws(hdr, i);
-        if (i < hdr.size() && hdr[i] == ',') ++i;
+        need_comma = true;
+    }
+    if (!closed) {
+        err = std::string(label) + ": unclosed .npy header dict";
+        return false;
+    }
+    skip_ws(hdr, i);
+    if (i != hdr.size()) {
+        err = std::string(label) + ": trailing garbage after .npy header dict";
+        return false;
     }
     if (!got_descr || !got_order || !got_shape) {
         err = std::string(label) + ": incomplete .npy header";
@@ -548,6 +601,7 @@ bool load_safetensors(const std::vector<uint8_t>& buf, int expected_layers, int 
     std::map<int, StTensor> layer_bases;
     std::map<int, float> wo_b_scales;
     std::map<int, float> shexp_scales;
+    std::vector<std::pair<uint64_t, uint64_t>> spans;
     int max_layer = -1;
     int inferred_embd = expected_embd;
 
@@ -556,6 +610,7 @@ bool load_safetensors(const std::vector<uint8_t>& buf, int expected_layers, int 
         std::vector<uint64_t> shape;
         uint64_t lo = 0, hi = 0;
         if (!read_st_meta(val, payload_bytes, shape, lo, hi, err, name)) return false;
+        if (lo < hi) spans.emplace_back(lo, hi);
         const size_t abs_off = data_base + (size_t) lo;
 
         const std::string_view sv(name);
@@ -634,6 +689,15 @@ bool load_safetensors(const std::vector<uint8_t>& buf, int expected_layers, int 
         return false;
     }
 
+    // Reject overlapping/aliased tensor byte spans (safetensors spec forbids aliasing and prevents amplification).
+    std::sort(spans.begin(), spans.end());
+    for (size_t i = 1; i < spans.size(); ++i) {
+        if (spans[i - 1].second > spans[i].first) {
+            err = "overlapping safetensors data_offsets";
+            return false;
+        }
+    }
+
     if (!has_shared_basis && layer_bases.empty()) {
         err = "safetensors edit contains no basis tensors";
         return false;
@@ -674,7 +738,13 @@ bool load_safetensors(const std::vector<uint8_t>& buf, int expected_layers, int 
         const size_t off = out.bases.size();
         const int D = t.dim0;
         const int r = t.rank;
-        out.bases.resize(off + (size_t) r * (size_t) D);
+        const uint64_t add_elems = (uint64_t) r * (uint64_t) D;
+        const uint64_t new_bytes = ((uint64_t) off + add_elems) * sizeof(float);
+        if (new_bytes > kMaxEditFileBytes) {
+            err = "cumulative basis storage exceeds " + std::to_string(kMaxEditFileBytes >> 20) + " MiB limit";
+            return -1;
+        }
+        out.bases.resize(off + (size_t) add_elems);
         const uint8_t* src = buf.data() + t.offset;
         // Safetensors stores [D, r] in C-order (row-major); transpose to column-major [r][D].
         for (int i = 0; i < D; ++i) {
@@ -717,6 +787,34 @@ bool load_safetensors(const std::vector<uint8_t>& buf, int expected_layers, int 
     return true;
 }
 
+void compute_orthonormality(ProjEditHost& h) {
+    double max_norm_err = 0.0;
+    double max_orth_err = 0.0;
+    const int D = h.n_embd;
+    for (int b = 0; b < h.n_bases; ++b) {
+        const int r = h.basis_rank[(size_t) b];
+        const size_t off = h.basis_offset[(size_t) b];
+        for (int k = 0; k < r; ++k) {
+            double n2 = 0.0;
+            for (int i = 0; i < D; ++i) {
+                const double v = h.bases[off + (size_t) k * (size_t) D + (size_t) i];
+                n2 += v * v;
+            }
+            max_norm_err = std::max(max_norm_err, std::abs(std::sqrt(n2) - 1.0));
+            for (int k2 = k + 1; k2 < r; ++k2) {
+                double dot = 0.0;
+                for (int i = 0; i < D; ++i) {
+                    dot += (double) h.bases[off + (size_t) k * (size_t) D + (size_t) i] *
+                           (double) h.bases[off + (size_t) k2 * (size_t) D + (size_t) i];
+                }
+                max_orth_err = std::max(max_orth_err, std::abs(dot));
+            }
+        }
+    }
+    h.max_norm_err = max_norm_err;
+    h.max_orth_err = max_orth_err;
+}
+
 }  // namespace
 
 bool load_proj_edit(const std::string& path, int expected_layers, int expected_embd, ProjEditHost& out,
@@ -731,14 +829,17 @@ bool load_proj_edit(const std::string& path, int expected_layers, int expected_e
 
     const bool is_zip_magic = buf.size() >= 4 && buf[0] == 'P' && buf[1] == 'K' &&
                               ((buf[2] == 0x03 && buf[3] == 0x04) || (buf[2] == 0x05 && buf[3] == 0x06));
+    bool ok = false;
     if (is_zip_magic) {
-        return load_npz(buf, expected_layers, expected_embd, out, err);
-    }
-    if (ends_with_ci(path, ".npz")) {
+        ok = load_npz(buf, expected_layers, expected_embd, out, err);
+    } else if (ends_with_ci(path, ".npz")) {
         err = "file has .npz extension but lacks ZIP magic bytes";
         return false;
+    } else {
+        ok = load_safetensors(buf, expected_layers, expected_embd, out, err);
     }
-    return load_safetensors(buf, expected_layers, expected_embd, out, err);
+    if (ok) compute_orthonormality(out);
+    return ok;
 }
 
 }  // namespace basalt::models::deepseek41
