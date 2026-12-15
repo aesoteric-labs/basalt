@@ -1,9 +1,12 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
-**A local DeepSeek-V4.1 & frontier MoE inference engine for NVIDIA Hopper and Blackwell GPUs (`sm_90a`, `sm_100a`, `sm_120`, `sm_121`) with unified KV pooling and RAM-streamed experts — partly what [Aesoteric](https://aesoteric.ai) uses.**
+**A local DeepSeek-V4.1 & frontier MoE inference engine for NVIDIA Ampere (`sm_86` for `deepseek41`), Hopper (`sm_90a`), and Blackwell (`sm_100a`, `sm_120`, `sm_121`) GPUs with unified KV pooling and RAM-streamed experts — partly what [Aesoteric](https://aesoteric.ai) uses.**
 
 This is [Aesoteric Labs'](https://aesoteric.ai) fork of [jesdga95/basalt](https://github.com/jesdga95/basalt) (v0.7.3+). On top of upstream Basalt, this fork adds:
 
+- **NVIDIA Ampere (`sm_86`) support for `deepseek41`** ([`#11`](https://github.com/aesoteric-labs/basalt/pull/11)): run `DeepSeek-V4.1` natively on Ampere cards (e.g. `RTX A6000`, `RTX 3090`; single GPU, `split`, or multi-GPU `peer`) via `-DBASALT_MODELS=deepseek41 -DCMAKE_CUDA_ARCHITECTURES=86`, with bit-exact PRMT LUT decoders (`E4M3`/`E2M1`), non-cluster indexer/GDN ports, and emulated `MXFP8` MMA.
+- **Runtime FP32 `--proj-edit` hook for `deepseek41`** ([`#12`](https://github.com/aesoteric-labs/basalt/pull/12)): apply low-rank output-projection edits (`y' = y - s B (B^T y)`) from uncompressed `.npz` or `.safetensors` files live in FP32 after `attn_output_b` and `ffn_down_shexp` across prefill, decode, and single/`peer`/`split` GPU modes — zero double-quantization noise while keeping `.basalt` packs read-only on disk.
+- **Load-time `--weight-override` for `deepseek41`** ([`#13`](https://github.com/aesoteric-labs/basalt/pull/13)): stream full-rank dense `.safetensors` overrides (single file or sorted directory; `F32`/`F16`/`BF16`/`F8_E4M3` sources targeting `Q8_0`/`Q6_K`/`BF16`/`F16`/`F32` dense tensors) directly into VRAM at load time with zero inference overhead while keeping `.basalt` packs read-only.
 - **Hopper (`sm_90a` H200) & Datacenter Blackwell (`sm_100a` B200) support across all built-in models**: CUDA 12.8+/13.0+ builds via `-DBASALT_MODELS=all` (or `deepseek41`) with `-DCMAKE_CUDA_ARCHITECTURES=90` or `100`, porting FP8 TMA, FP8 prefill, MXFP8 MoE, NVFP4 dense/MoE MMA, and DeepSeek-V4.1 MXFP4 indexer kernels off SM120-only `kind::mxf*` instructions (with bit-exact LUT E2M1 decoders on Hopper).
 - **DeepSeek-V4.1 DFly2 speculative decoding & batched drafting**: standalone `--dfly-model` block drafter (`DS-V4.1-Flash-DFly2-B6`) alongside DSpark, plus `kSpecMax = 5` batched verification ceiling.
 - **STQ-Trellis (`v8`) memory & kernel optimizations**: compact permanent VRAM homes, skipped unused fetch scratch for 100% on-device experts, skipped STQ `ahead_bytes`, EXL3 `NWARP=6` kernels, and graceful `Refused` handling on KV VRAM reserve exhaustion.
@@ -11,31 +14,35 @@ This is [Aesoteric Labs'](https://aesoteric.ai) fork of [jesdga95/basalt](https:
 
 > Looking for quants optimized for local uncensored serving? See [huggingface.co/aesoteric](https://huggingface.co/aesoteric). Want hosted unrestricted 1M-context inference without provisioning GPUs? Try [aesoteric.ai](https://aesoteric.ai).
 
-## Quick start (DeepSeek-V4.1-Flash STQ)
+## Quick start (DeepSeek-V4.1-Flash-1214 STQ)
 
-Build from source (add `-DCMAKE_CUDA_ARCHITECTURES=90` for Hopper H200 or `100` for Blackwell B200; x86-64 defaults to `120` for RTX PRO 6000 / RTX 5090):
+Build from source (x86-64 defaults to `120` for RTX PRO 6000 / RTX 5090; add `-DCMAKE_CUDA_ARCHITECTURES=86` for Ampere RTX A6000 / RTX 3090, `90` for Hopper H200, or `100` for Blackwell B200):
 
 ```sh
 git clone https://github.com/aesoteric-labs/basalt.git && cd basalt
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=deepseek41
 cmake --build build
-uv sync
 ```
 
-Download the local uncensored STQ pack (~279 GiB / ~299 GB) and start the server:
+Download [`aesoteric/DeepSeek-V4.1-Flash-1214-Uncensored-STQ-2.7bpw-Basalt`](https://huggingface.co/aesoteric/DeepSeek-V4.1-Flash-1214-Uncensored-STQ-2.7bpw-Basalt) (`379.08 GiB` stock read-only `.basalt` pack: `2.724 bpw` dynamic STQ `pair1` routed experts from `beamster` + lossless native `MXFP8` Engram and `1214` vision/DSpark from `mixture88` + optional bundled `Piecrust` `abliteration-edit.npz`) and start the server:
 
 ```sh
-hf download aesoteric/DeepSeek-V4.1-Flash-1017-Basalt-STQ \
-  DeepSeek-V4.1-Flash-1017-STQ-FullLoopCoda.basalt --local-dir models
+hf download aesoteric/DeepSeek-V4.1-Flash-1214-Uncensored-STQ-2.7bpw-Basalt \
+  DeepSeek-V4.1-Flash-1214-STQ-2.7bpw-Basalt.basalt abliteration-edit.npz \
+  --local-dir models
 
-bin/basalt serve models/DeepSeek-V4.1-Flash-1017-STQ-FullLoopCoda.basalt \
-  --alias deepseek-v4.1-flash \
+bin/basalt serve models/DeepSeek-V4.1-Flash-1214-STQ-2.7bpw-Basalt.basalt \
+  --alias deepseek-v4.1-flash-1214 \
   --kv fp8 \
-  --max-context 262144 \
-  --max-running 8 \
+  --max-context 1048576 \
+  --max-running 16 \
+  --vision dynamic \
+  --proj-edit models/abliteration-edit.npz \
   --host 127.0.0.1 \
   --port 8000
 ```
+
+Omit `--proj-edit` to serve stock `DeepSeek-V4.1-Flash-1214` from the same read-only pack. On multi-GPU Ampere (e.g. `3× RTX A6000` built with `-DCMAKE_CUDA_ARCHITECTURES=86`), add `--gpu 0,1,2 --gpu-mode peer --max-running 8`.
 
 ---
 

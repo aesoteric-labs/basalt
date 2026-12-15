@@ -30,6 +30,7 @@ STQ-Trellis (`PAIR1`, `experts.layout` v8) packs quantize each routed expert ind
 |---|---:|---:|---:|---|
 | `DeepSeek-V4.1-Flash-1017-STQ-1.75bpw-Q8Trunk.basalt` | 1.75 | 254.1 GiB | 121.0 GiB | 128 to 192 GB |
 | `DeepSeek-V4.1-Flash-1017-STQ-FullLoopCoda.basalt` | 2.14 | 278.7 GiB | 145.6 GiB | 192 GB |
+| [`DeepSeek-V4.1-Flash-1214-STQ-2.7bpw-Basalt.basalt`](https://huggingface.co/aesoteric/DeepSeek-V4.1-Flash-1214-Uncensored-STQ-2.7bpw-Basalt) (`MXFP8` Engram) | 2.724 | 379.08 GiB | 183.3 GiB | 192 to 256 GB (or multi-GPU) |
 
 Run on one GPU, two GPUs in `split` mode (matched pairs), or two or more GPUs in `peer` mode (asymmetric pairs or 3+ cards):
 
@@ -102,6 +103,7 @@ modes it runs.
 - **Quality:** against one card a peer differs at CPU-against-GPU expert rounding (KLD 0.01 on the reference's own picks, BF16 KLD gate
   0.2805 against 0.2794); the same text with the tier frozen.
 - **STQ (`v8`) packs:** supported on single GPU, two-GPU `split`, and multi-GPU `peer` (including `-DPEER_ADA=ON` for sm_89 peer cards). When host RAM holds the remaining experts with zero file spill, peer slots pack to each expert's exact 256-byte-aligned blob size; prompts >= 64 tokens split peer-homed and rate-balanced RAM experts across the cards in parallel (`StqPeerPrefill`), falling back to single-card staging if peer VRAM is tight.
+- **Ampere (`sm_86`), Hopper (`sm_90a`), and Blackwell (`sm_100a`) builds:** in this fork, `deepseek41` also builds for `sm_86` (e.g. RTX A6000 / RTX 3090, `-DBASALT_MODELS=deepseek41 -DCMAKE_CUDA_ARCHITECTURES=86`), `sm_90a` (`90`), and `sm_100a` (`100`) across single GPU, `split`, and `peer` modes.
 
 ## Long prompts
 
@@ -177,6 +179,13 @@ compressed caches come from the same pool as the conversation grows; the expert 
 context, as with one slot. A slot's prompt reads in 4,096-token chunks of the canonical grid with the other slots' windows between
 them ([continuous batching](../architecture/continuous.md#experts-in-ram)). With experts in RAM a batch's rows reach other experts
 than one slot's window, so a request's tokens are not the same alone and batched.
+
+## Runtime edits and weight overrides
+
+Two flags modify `deepseek41` dense outputs or weights without mutating the `.basalt` pack on disk (both change model output and default to off):
+
+- **`--proj-edit FILE`:** loads a rank-r output-projection edit from an uncompressed `.npz` or `.safetensors` file and applies `y' = y - s B (B^T y)` live in FP32 after `attn_output_b` and `ffn_down_shexp` across prefill, decode, and single/`peer`/`split` GPU modes. Avoids dequantizing and re-quantizing dense projections.
+- **`--weight-override PATH`:** loads full-rank dense tensor overrides from a `.safetensors` file or sorted directory of `.safetensors` files (`F32`, `F16`, `BF16`, or `F8_E4M3` with block scales targeting `Q8_0`, `Q6_K`, `BF16`, `F16`, or `F32` dense tensors) directly into VRAM at load time with zero inference overhead.
 
 ## Lossy flags
 
