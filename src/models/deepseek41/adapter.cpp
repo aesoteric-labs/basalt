@@ -18,6 +18,7 @@
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/meta.hpp"
 #include "models/deepseek41/model.hpp"
+#include "models/deepseek41/proj_edit.hpp"
 
 #include <cuda_runtime.h>
 
@@ -92,6 +93,10 @@ public:
             o.dfly_model = value.text;
             return true;
         }
+        if (row.id == model::Flag::proj_edit) {
+            o.proj_edit = value.text;
+            return true;
+        }
         return false;
     }
 
@@ -141,6 +146,19 @@ public:
         const core::Json* kv = meta ? file.meta().get("gguf_kv") : nullptr;
         const core::Json* geo = meta ? file.meta().get("geometry") : nullptr;
         const core::Json* used = geo ? geo->get("expert_used_count") : nullptr;
+        if (!o.proj_edit.empty()) {
+            const core::Json* nl = geo ? geo->get("block_count") : nullptr;
+            const core::Json* ne = geo ? geo->get("embedding_length") : nullptr;
+            const int exp_layers = nl ? (int) nl->num() : 0;
+            const int exp_embd = ne ? (int) ne->num() : 0;
+            ProjEditHost pe;
+            std::string perr;
+            if (!load_proj_edit(o.proj_edit, exp_layers, exp_embd, pe, perr)) {
+                basalt::log::error("basalt deepseek41", "--proj-edit %s: %s", o.proj_edit.c_str(), perr.c_str());
+                return 2;
+            }
+            o.lossy.push_back({"--proj-edit", "--proj-edit: runtime output-projection edit active (changes model output)"});
+        }
         if (const std::optional<int> c = model::finish_route_flags(o, used ? (int) used->num() : 0, kRoutePriorBare, "basalt deepseek41"))
             return c;
         if (!meta) return std::nullopt;

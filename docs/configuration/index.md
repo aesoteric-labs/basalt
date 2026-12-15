@@ -271,3 +271,4 @@ A split or a peer's prompt stage keeps it on every card: each stage applies the 
 | `control-vector-layer-range` | engine | `A B` | 1 to last layer | Flash-Next only. Layers it applies to, inclusive. |
 | `cvec-mode` | engine | `add`, `project` | `add` | Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v. |
 | `cvec-dir` | engine | `per-layer`, `single:L` | `per-layer` | Flash-Next only. Each layer's own direction, or layer L's everywhere. |
+| `proj-edit` | engine | file | off | DeepSeek-V4.1 only. **Changes output.** Runtime rank-r output-projection edit (`.npz` or `.safetensors`) applied in FP32 after `attn_output_b` and `ffn_down_shexp`. |
