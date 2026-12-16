@@ -22,6 +22,8 @@
 // SOFTWARE.
 #include "basalt/kernels/mhc.hpp"
 
+#include "basalt/kernels/pdl.hpp"
+
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -52,7 +54,7 @@ __device__ __forceinline__ float block_sum(float v, float* red) {
 }
 
 // Stage: partial dot of one hc_fn row slice with one token's flattened streams (and, for mix 0, the sum of squares).
-__device__ void hc_partial(const float* __restrict__ x, const float* __restrict__ fn, int flat, int split, int mix,
+__device__ void hc_partial(const float* x, const float* __restrict__ fn, int flat, int split, int mix,
                            float* __restrict__ part, float* red) {
     const int len = flat / kHcSplits;
     const int base = split * len;
@@ -72,8 +74,10 @@ __device__ void hc_partial(const float* __restrict__ x, const float* __restrict_
     }
 }
 
-__global__ void hc_partial_kernel(const float* __restrict__ x, const float* __restrict__ fn, int flat,
+__global__ void hc_partial_kernel(const float* x, const float* __restrict__ fn, int flat,
                                   float* __restrict__ ws) {
+    pdl_wait();
+    pdl_launch_dependents();
     __shared__ float red[kThreads / 32];
     const int split = blockIdx.x, mix = blockIdx.y, t = blockIdx.z;
     hc_partial(x + (size_t) t * flat, fn, flat, split, mix, ws + ((size_t) t * kHcSplits + split) * kSlots, red);
@@ -85,8 +89,10 @@ __global__ void hc_partial_kernel(const float* __restrict__ x, const float* __re
 constexpr int kHcTok = 8;
 constexpr int kHcMaxV = 3;   // float4 a thread holds per token: flat / kHcSplits / 4 <= kHcMaxV * kThreads
 constexpr int kHcTokMin = 64;  // tokens from which hc_mixes takes this kernel
-__global__ void __launch_bounds__(kThreads) hc_partial_tok_kernel(const float* __restrict__ x, const float* __restrict__ fn,
+__global__ void __launch_bounds__(kThreads) hc_partial_tok_kernel(const float* x, const float* __restrict__ fn,
                                                                   int flat, float* __restrict__ ws) {
+    pdl_wait();
+    pdl_launch_dependents();
     __shared__ float red[kSlots][kHcTok][kThreads / 32];
     const int split = blockIdx.x, t0 = blockIdx.y * kHcTok;
     const int len = flat / kHcSplits, base = split * len, n4 = len / 4;
@@ -145,7 +151,7 @@ __global__ void __launch_bounds__(kThreads) hc_partial_tok_kernel(const float* _
 // hc_fn slice once for all tokens instead of n_tokens times. Preserves hc_partial's exact per-thread/warp sum order.
 constexpr int kHcDec1MaxT = 12;
 __global__ void __launch_bounds__(kThreads)
-hc_partial_decode_1mix_kernel(const float* __restrict__ x, const float* __restrict__ fn, int flat, int n_tokens,
+hc_partial_decode_1mix_kernel(const float* x, const float* __restrict__ fn, int flat, int n_tokens,
                               float* __restrict__ ws) {
     __shared__ float red[kHcDec1MaxT][kThreads / 32];
     __shared__ float red_ss[kHcDec1MaxT][kThreads / 32];
@@ -160,6 +166,8 @@ hc_partial_decode_1mix_kernel(const float* __restrict__ x, const float* __restri
         const int i = tid + c * kThreads;
         if (i < n4) w[c] = wv[i];
     }
+    pdl_wait();
+    pdl_launch_dependents();
     for (int t = 0; t < n_tokens; ++t) {
         const float4* xv = reinterpret_cast<const float4*>(x + (size_t) t * flat + base);
         float dot = 0.f, ss = 0.f;
@@ -205,7 +213,7 @@ hc_partial_decode_1mix_kernel(const float* __restrict__ x, const float* __restri
 constexpr int kHcDec3Mix = 3;
 constexpr int kHcDec3Tok = 8;
 __global__ void __launch_bounds__(kThreads)
-hc_partial_decode_3mix_kernel(const float* __restrict__ x, const float* __restrict__ fn, int flat, int n_tokens,
+hc_partial_decode_3mix_kernel(const float* x, const float* __restrict__ fn, int flat, int n_tokens,
                               float* __restrict__ ws) {
     static_assert(kHcCoef % kHcDec3Mix == 0, "kHcCoef must divide by kHcDec3Mix");
     __shared__ float red[kHcDec3Mix + 1][kHcDec3Tok][kThreads / 32];
@@ -224,6 +232,8 @@ hc_partial_decode_3mix_kernel(const float* __restrict__ x, const float* __restri
             if (i < n4) w[m][c] = wv[i];
         }
     }
+    pdl_wait();
+    pdl_launch_dependents();
     for (int t = 0; t < nt; ++t) {
         const float4* xv = reinterpret_cast<const float4*>(x + (size_t) (t0 + t) * flat + base);
         float4 a[kHcMaxV];
@@ -381,7 +391,7 @@ hc_partial_tiled_kernel(const float* __restrict__ x, const float* __restrict__ f
 __device__ __forceinline__ float sigmoidf(float v) { return 1.f / (1.f + expf(-v)); }
 
 // Stage: one token, one warp. Lanes 0..23 own a mix each; lanes 0..15 (mirrored on 16..31) run the Sinkhorn on comb.
-__device__ void hc_coef_token(const float* __restrict__ ws, const float* __restrict__ scale,
+__device__ void hc_coef_token(const float* ws, const float* __restrict__ scale,
                               const float* __restrict__ base, int flat, float rms_eps, float hc_eps, int iters,
                               float* __restrict__ coef, float* mix_s) {
     const int lane = threadIdx.x & 31;
@@ -421,8 +431,10 @@ __device__ void hc_coef_token(const float* __restrict__ ws, const float* __restr
 }
 
 __global__ void __launch_bounds__(128)
-hc_coef_kernel(const float* __restrict__ ws, const float* __restrict__ scale, const float* __restrict__ base,
+hc_coef_kernel(const float* ws, const float* __restrict__ scale, const float* __restrict__ base,
                int flat, int n_tokens, float rms_eps, float hc_eps, int iters, float* __restrict__ coef) {
+    pdl_wait();
+    pdl_launch_dependents();
     __shared__ float mix_s[4][32];
     const int warp = (int) (threadIdx.x >> 5);
     const int t = (int) blockIdx.x * 4 + warp;
@@ -432,7 +444,7 @@ hc_coef_kernel(const float* __restrict__ ws, const float* __restrict__ scale, co
 }
 
 // Stage: one float4 column of one token.
-__device__ __forceinline__ void hc_pre_col(const float* __restrict__ x, const float* __restrict__ pre, int n_embd,
+__device__ __forceinline__ void hc_pre_col(const float* x, const float* pre, int n_embd,
                                            int i, float* __restrict__ out) {
     const float4* xv = reinterpret_cast<const float4*>(x);
     const int n4 = n_embd >> 2;
@@ -447,8 +459,10 @@ __device__ __forceinline__ void hc_pre_col(const float* __restrict__ x, const fl
     reinterpret_cast<float4*>(out)[i] = acc;
 }
 
-__global__ void hc_pre_kernel(const float* __restrict__ x, const float* __restrict__ pre, int pre_stride, int n_embd,
+__global__ void hc_pre_kernel(const float* x, const float* pre, int pre_stride, int n_embd,
                               float* __restrict__ out) {
+    pdl_wait();
+    pdl_launch_dependents();
     const int t = blockIdx.y;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (n_embd >> 2)) return;
@@ -459,8 +473,8 @@ __global__ void hc_pre_kernel(const float* __restrict__ x, const float* __restri
 }
 
 // Stage: one float4 column of one token, all four destination streams.
-__device__ __forceinline__ void hc_post_col(const float* __restrict__ f, const float* __restrict__ x,
-                                            const float* __restrict__ coef, int n_embd, int i,
+__device__ __forceinline__ void hc_post_col(const float* f, const float* x,
+                                            const float* coef, int n_embd, int i,
                                             float* __restrict__ out) {
     const int n4 = n_embd >> 2;
     const float4 fv = reinterpret_cast<const float4*>(f)[i];
@@ -481,8 +495,10 @@ __device__ __forceinline__ void hc_post_col(const float* __restrict__ f, const f
     }
 }
 
-__global__ void hc_post_kernel(const float* __restrict__ f, const float* __restrict__ x,
-                               const float* __restrict__ coef, int coef_stride, int n_embd, float* __restrict__ out) {
+__global__ void hc_post_kernel(const float* f, const float* x,
+                               const float* coef, int coef_stride, int n_embd, float* __restrict__ out) {
+    pdl_wait();
+    pdl_launch_dependents();
     const int t = blockIdx.y;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (n_embd >> 2)) return;
@@ -500,24 +516,26 @@ void hc_mixes(const float* x, const float* hc_fn, const float* hc_scale, const f
     cudaStream_t st = (cudaStream_t) stream;
     if (n_tokens >= kHcTokMin && flat / kHcSplits / 4 <= kHcMaxV * kThreads) {
         const int full = n_tokens / kHcTok, rem = n_tokens - full * kHcTok;   // whole blocks, then the tail
-        hc_partial_tok_kernel<<<dim3(kHcSplits, full), kThreads, 0, st>>>(x, hc_fn, flat, workspace);
+        launch_pdl(hc_partial_tok_kernel, dim3(kHcSplits, full), dim3(kThreads), 0, st, x, hc_fn, flat, workspace);
         if (rem)
-            hc_partial_decode_1mix_kernel<<<dim3(kHcSplits, kHcCoef), kThreads, 0, st>>>(
-                x + (size_t) full * kHcTok * flat, hc_fn, flat, rem,
-                workspace + (size_t) full * kHcTok * kHcSplits * kSlots);
+            launch_pdl(hc_partial_decode_1mix_kernel, dim3(kHcSplits, kHcCoef), dim3(kThreads), 0, st,
+                       x + (size_t) full * kHcTok * flat, hc_fn, flat, rem,
+                       workspace + (size_t) full * kHcTok * kHcSplits * kSlots);
     } else if (n_tokens >= 2 && flat / kHcSplits / 4 <= kHcMaxV * kThreads) {
         if (n_tokens <= kHcDec1MaxT) {
-            hc_partial_decode_1mix_kernel<<<dim3(kHcSplits, kHcCoef), kThreads, 0, st>>>(x, hc_fn, flat, n_tokens,
-                                                                                         workspace);
+            launch_pdl(hc_partial_decode_1mix_kernel, dim3(kHcSplits, kHcCoef), dim3(kThreads), 0, st, x, hc_fn, flat,
+                       n_tokens, workspace);
         } else {
-            hc_partial_decode_3mix_kernel<<<dim3(kHcSplits, kHcCoef / kHcDec3Mix, (n_tokens + kHcDec3Tok - 1) / kHcDec3Tok),
-                                            kThreads, 0, st>>>(x, hc_fn, flat, n_tokens, workspace);
+            launch_pdl(hc_partial_decode_3mix_kernel,
+                       dim3(kHcSplits, kHcCoef / kHcDec3Mix, (n_tokens + kHcDec3Tok - 1) / kHcDec3Tok), dim3(kThreads),
+                       0, st, x, hc_fn, flat, n_tokens, workspace);
         }
     } else {
-        hc_partial_kernel<<<dim3(kHcSplits, kHcCoef, n_tokens), kThreads, 0, st>>>(x, hc_fn, flat, workspace);
+        launch_pdl(hc_partial_kernel, dim3(kHcSplits, kHcCoef, n_tokens), dim3(kThreads), 0, st, x, hc_fn, flat,
+                   workspace);
     }
-    hc_coef_kernel<<<(n_tokens + 3) / 4, 128, 0, st>>>(workspace, hc_scale, hc_base, flat, n_tokens, a.rms_eps, a.hc_eps,
-                                                       a.sinkhorn_iters, coef);
+    launch_pdl(hc_coef_kernel, dim3((n_tokens + 3) / 4), dim3(128), 0, st, workspace, hc_scale, hc_base, flat, n_tokens,
+               a.rms_eps, a.hc_eps, a.sinkhorn_iters, coef);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
@@ -545,16 +563,16 @@ void hc_mixes_prompt(const float* x, const float* hc_fn, const float* hc_scale, 
 
 void hc_pre(const float* x, const float* pre, int pre_stride, int n_tokens, int n_embd, float* out, void* stream) {
     const int n4 = n_embd / 4;
-    hc_pre_kernel<<<dim3((n4 + 127) / 128, n_tokens), 128, 0, (cudaStream_t) stream>>>(x, pre, pre_stride, n_embd,
-                                                                                         out);
+    launch_pdl(hc_pre_kernel, dim3((n4 + 127) / 128, n_tokens), dim3(128), 0, (cudaStream_t) stream, x, pre, pre_stride,
+               n_embd, out);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
 void hc_post(const float* f, const float* x, const float* coef, int coef_stride, int n_tokens, int n_embd,
              float* out, void* stream) {
     const int n4 = n_embd / 4;
-    hc_post_kernel<<<dim3((n4 + 127) / 128, n_tokens), 128, 0, (cudaStream_t) stream>>>(f, x, coef, coef_stride,
-                                                                                         n_embd, out);
+    launch_pdl(hc_post_kernel, dim3((n4 + 127) / 128, n_tokens), dim3(128), 0, (cudaStream_t) stream, f, x, coef,
+               coef_stride, n_embd, out);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 

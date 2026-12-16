@@ -46,7 +46,7 @@ constexpr int kGemvAhead = 4;   // weight chunks a lane loads before it sums the
 
 // Stage: output `row` of token `t`, one warp. Lane l sums the 8-wide chunks l, l + 32, ... in order and the warp then
 // sums the lanes, so a (row, token) pair has the same sum whichever warp computes it.
-__device__ __forceinline__ void gemv_bf16_row(const uint16_t* __restrict__ w, const float* __restrict__ x, int in,
+__device__ __forceinline__ void gemv_bf16_row(const uint16_t* __restrict__ w, const float* x, int in,
                                               int out, int row, int t, float* __restrict__ y) {
     const int lane = threadIdx.x & 31, n8 = in / 8;
     const uint4* wr = reinterpret_cast<const uint4*>(w + (size_t) row * in);
@@ -84,8 +84,10 @@ __device__ __forceinline__ void gemv_bf16_row(const uint16_t* __restrict__ w, co
 
 // A warp per (output row, token): the tokens of a row run on neighbouring warps and share its weight reads in cache.
 __global__ void __launch_bounds__(32 * kGemvWarps)
-gemv_bf16_kernel(const uint16_t* __restrict__ w, const float* __restrict__ x, int n_tokens, int in, int out,
+gemv_bf16_kernel(const uint16_t* __restrict__ w, const float* x, int n_tokens, int in, int out,
                  float* __restrict__ y) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int g = blockIdx.x * kGemvWarps + (threadIdx.x >> 5);
     const int row = g / n_tokens;
     if (row >= out) return;
@@ -122,7 +124,7 @@ __device__ __forceinline__ void put_idx(float o, int c, uint8_t* rows0, size_t r
 
 // ---- window ring ----------------------------------------------------------------------------------------------
 
-__device__ __forceinline__ void kv_window_row(const float* __restrict__ raw, const float* __restrict__ norm_w,
+__device__ __forceinline__ void kv_window_row(const float* raw, const float* __restrict__ norm_w,
                                               int32_t p, float eps, const float* __restrict__ freq,
                                               float* __restrict__ kv_out, uint8_t* __restrict__ ring, bool packed) {
     __shared__ float sh[kLatent];
@@ -145,17 +147,21 @@ __device__ __forceinline__ void kv_window_row(const float* __restrict__ raw, con
     put_win(o, c, ring, (size_t) (p % kWindowSlots), packed);
 }
 
-__global__ void kv_window_kernel(const float* __restrict__ raw, const float* __restrict__ norm_w,
-                                 const int32_t* __restrict__ pos, float eps, const float* __restrict__ freq,
+__global__ void kv_window_kernel(const float* raw, const float* __restrict__ norm_w,
+                                 const int32_t* pos, float eps, const float* __restrict__ freq,
                                  float* __restrict__ kv_out, uint8_t* __restrict__ ring, bool packed) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int t = blockIdx.x;
     kv_window_row(raw + (size_t) t * kLatent, norm_w, pos[t], eps, freq,
                   kv_out ? kv_out + (size_t) t * kLatent : nullptr, ring, packed);
 }
 
-__global__ void kv_window_batch_kernel(const float* __restrict__ raw, const float* __restrict__ norm_w,
-                                       const int32_t* __restrict__ pos, float eps, const float* __restrict__ freq,
+__global__ void kv_window_batch_kernel(const float* raw, const float* __restrict__ norm_w,
+                                       const int32_t* pos, float eps, const float* __restrict__ freq,
                                        KvWindowBatch batch, bool packed) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int t = blockIdx.x;
     kv_window_row(raw + (size_t) t * kLatent, norm_w, pos[t], eps, freq, nullptr, batch.ring[batch.row_seg[t]], packed);
 }
@@ -164,12 +170,14 @@ __global__ void kv_window_batch_kernel(const float* __restrict__ raw, const floa
 
 // One block, 512 threads (a channel each); tokens run in order so a group closed inside the call sees the rows of
 // the call and of earlier calls alike.
-__global__ void compress_kernel(const float* __restrict__ ckv, const float* __restrict__ csc,
-                                const int32_t* __restrict__ pos, int n_tokens, int ratio, float eps,
+__global__ void compress_kernel(const float* ckv, const float* csc,
+                                const int32_t* pos, int n_tokens, int ratio, float eps,
                                 const float* __restrict__ norm_w, const float* __restrict__ freq,
-                                float* __restrict__ state_kv, float* __restrict__ state_score,
+                                float* state_kv, float* state_score,
                                 uint8_t* __restrict__ comp_kv, float* __restrict__ comp_pre,
                                 int32_t* __restrict__ row_of, bool packed) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     __shared__ float sh[kLatent];
     __shared__ float red[32];
     const int c = threadIdx.x;
@@ -242,10 +250,12 @@ __global__ void __cluster_dims__(kKeyBlocks, 1, 1) __launch_bounds__(32 * kKeyRo
 #else
 __global__ void __launch_bounds__(32 * kKeyRows)
 #endif
-index_key_kernel(const float* __restrict__ comp_pre, const int32_t* __restrict__ row_of,
-                 const int32_t* __restrict__ pos, int ratio, float eps,
+index_key_kernel(const float* comp_pre, const int32_t* row_of,
+                 const int32_t* pos, int ratio, float eps,
                  const uint16_t* __restrict__ w, const float* __restrict__ norm_w,
                  const float* __restrict__ freq, uint8_t* __restrict__ comp_ik, bool packed) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int t = blockIdx.y;
     const int row = row_of[t];
     if (row < 0) return;   // the whole cluster (or block): it is one token's

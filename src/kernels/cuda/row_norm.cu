@@ -4,6 +4,7 @@
 #include "basalt/kernels/row_norm.hpp"
 
 #include "basalt/kernels/mhc.hpp"
+#include "basalt/kernels/pdl.hpp"
 
 #include <cuda_runtime.h>
 
@@ -56,8 +57,10 @@ __device__ __forceinline__ void rms_scale_store(float4 (&v)[kMaxVec], int n, con
 }
 
 __global__ void __launch_bounds__(kThreads)
-rms_norm_rows_kernel(const float* __restrict__ x, const float* __restrict__ w, int n, float eps,
+rms_norm_rows_kernel(const float* x, const float* __restrict__ w, int n, float eps,
                      float* __restrict__ out) {
+    pdl_wait();
+    pdl_launch_dependents();
     __shared__ float red[kThreads / 32];
     const int n4 = n >> 2;
     const float4* xr = reinterpret_cast<const float4*>(x + (size_t) blockIdx.x * n);
@@ -73,9 +76,11 @@ rms_norm_rows_kernel(const float* __restrict__ x, const float* __restrict__ w, i
 // Stage: collapse the four hyper-connection streams of one token with pre[0..3] (the arithmetic of hc_pre), store
 // the collapsed row, and normalise it.
 __global__ void __launch_bounds__(kThreads)
-hc_pre_rms_norm_kernel(const float* __restrict__ x, const float* __restrict__ pre, int pre_stride,
+hc_pre_rms_norm_kernel(const float* x, const float* pre, int pre_stride,
                        const float* __restrict__ w, int n, float eps, float* __restrict__ cur,
                        float* __restrict__ out) {
+    pdl_wait();
+    pdl_launch_dependents();
     __shared__ float red[kThreads / 32];
     const int t = blockIdx.x, n4 = n >> 2;
     float p[kHcMult];
@@ -103,9 +108,11 @@ hc_pre_rms_norm_kernel(const float* __restrict__ x, const float* __restrict__ pr
 }
 
 // One thread a row, in double and in index order: the arithmetic of the host loop this replaced, term for term.
-__global__ void layernorm_affine_rows_kernel(const float* __restrict__ x, const float* __restrict__ w,
+__global__ void layernorm_affine_rows_kernel(const float* x, const float* __restrict__ w,
                                             const float* __restrict__ b, int n_tokens, int n, float eps,
                                             float* __restrict__ out) {
+    pdl_wait();
+    pdl_launch_dependents();
     const int t = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
     if (t >= n_tokens) return;
     const float* r = x + (size_t) t * n;
@@ -131,14 +138,15 @@ void check_geometry(int n) {
 
 void rms_norm_rows(const float* x, const float* w, int n_tokens, int n, float eps, float* out, void* stream) {
     check_geometry(n);
-    rms_norm_rows_kernel<<<n_tokens, kThreads, 0, (cudaStream_t) stream>>>(x, w, n, eps, out);
+    launch_pdl(rms_norm_rows_kernel, dim3(n_tokens), dim3(kThreads), 0, (cudaStream_t) stream, x, w, n, eps, out);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
 void hc_pre_rms_norm(const float* x, const float* pre, int pre_stride, const float* w, int n_tokens, int n, float eps,
                      float* cur, float* out, void* stream) {
     check_geometry(n);
-    hc_pre_rms_norm_kernel<<<n_tokens, kThreads, 0, (cudaStream_t) stream>>>(x, pre, pre_stride, w, n, eps, cur, out);
+    launch_pdl(hc_pre_rms_norm_kernel, dim3(n_tokens), dim3(kThreads), 0, (cudaStream_t) stream, x, pre, pre_stride, w, n,
+               eps, cur, out);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
@@ -146,7 +154,8 @@ void layernorm_affine_rows(const float* x, const float* w, const float* b, int n
                            void* stream) {
     if (n <= 0 || n > 4096) throw std::invalid_argument("layernorm: unsupported width");
     const int threads = 128, blocks = (n_tokens + threads - 1) / threads;
-    layernorm_affine_rows_kernel<<<blocks, threads, 0, (cudaStream_t) stream>>>(x, w, b, n_tokens, n, eps, out);
+    launch_pdl(layernorm_affine_rows_kernel, dim3(blocks), dim3(threads), 0, (cudaStream_t) stream, x, w, b, n_tokens, n,
+               eps, out);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 

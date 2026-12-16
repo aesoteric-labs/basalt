@@ -1,6 +1,8 @@
 // src/models/deepseek41/proj_edit.cu - single-pass rank-r output-side projection edit kernel.
 #include "models/deepseek41/proj_edit.hpp"
 
+#include "basalt/kernels/pdl.hpp"
+
 #include <cuda_runtime.h>
 
 namespace basalt::models::deepseek41 {
@@ -23,7 +25,7 @@ __device__ __forceinline__ double warp_sum_f64(double v) {
 // Each thread accumulates its 20 elements in FP32 FMA and reduces across the 256 threads in FP64 for exact
 // orthogonality without stalling on low-throughput FP64 pipelines.
 template <int kStaticR>
-__device__ __forceinline__ void proj_edit_row_stage(float* __restrict__ row, const float* __restrict__ B, int D, int r,
+__device__ __forceinline__ void proj_edit_row_stage(float* row, const float* __restrict__ B, int D, int r,
                                                     float s, int tid) {
     constexpr int kAccN = kStaticR > 0 ? kStaticR : kProjEditMaxRank;
 
@@ -112,7 +114,9 @@ __device__ __forceinline__ void proj_edit_row_stage(float* __restrict__ row, con
 
 template <int kStaticR>
 __global__ void __launch_bounds__(kThreads)
-proj_edit_rows_kernel(float* __restrict__ y, const float* __restrict__ B, int D, int r, float s) {
+proj_edit_rows_kernel(float* y, const float* __restrict__ B, int D, int r, float s) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     proj_edit_row_stage<kStaticR>(y + (size_t) blockIdx.x * D, B, D, r, s, threadIdx.x);
 }
 
@@ -122,10 +126,10 @@ void proj_edit_rows(float* y, const float* B, int T, int D, int r, float s, void
     if (!y || !B || T <= 0 || D <= 0 || r <= 0 || r > kProjEditMaxRank || s == 0.0f) return;
     cudaStream_t st = (cudaStream_t) stream;
     switch (r) {
-        case 1: proj_edit_rows_kernel<1><<<T, kThreads, 0, st>>>(y, B, D, 1, s); break;
-        case 2: proj_edit_rows_kernel<2><<<T, kThreads, 0, st>>>(y, B, D, 2, s); break;
-        case 4: proj_edit_rows_kernel<4><<<T, kThreads, 0, st>>>(y, B, D, 4, s); break;
-        default: proj_edit_rows_kernel<0><<<T, kThreads, 0, st>>>(y, B, D, r, s); break;
+        case 1: kernels::launch_pdl(proj_edit_rows_kernel<1>, dim3(T), dim3(kThreads), 0, st, y, B, D, 1, s); break;
+        case 2: kernels::launch_pdl(proj_edit_rows_kernel<2>, dim3(T), dim3(kThreads), 0, st, y, B, D, 2, s); break;
+        case 4: kernels::launch_pdl(proj_edit_rows_kernel<4>, dim3(T), dim3(kThreads), 0, st, y, B, D, 4, s); break;
+        default: kernels::launch_pdl(proj_edit_rows_kernel<0>, dim3(T), dim3(kThreads), 0, st, y, B, D, r, s); break;
     }
 }
 

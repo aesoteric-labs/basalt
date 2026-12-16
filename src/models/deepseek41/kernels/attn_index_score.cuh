@@ -43,8 +43,10 @@ namespace {
 
 // Rotates the last kRopeDim dims of every query head, then (`round`) rounds the head as an index key, in place.
 // Block (token, head), a thread per dim.
-__global__ void idx_rope_round_kernel(float* __restrict__ iq, const int32_t* __restrict__ pos, const float* __restrict__ freq,
+__global__ void idx_rope_round_kernel(float* iq, const int32_t* pos, const float* __restrict__ freq,
                                       bool round) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int t = blockIdx.x, c = threadIdx.x;
     float* v = iq + ((size_t) t * kIdxHeads + blockIdx.y) * kIdxDim;
     float o = v[c];
@@ -64,10 +66,12 @@ __device__ __forceinline__ int eff_rows(const int32_t* pos, int n_tokens, int ra
 
 // score[t][j] over j < n_comp for CacheFormat::Fp16 (only rows visible to a token of the call are written);
 // -inf where the row is not visible to the token or its block is not a candidate.
-__global__ void idx_score_kernel(const float* __restrict__ iq, const float* __restrict__ iw,
-                                 const int32_t* __restrict__ pos, const uint8_t* __restrict__ ik, int n_comp,
-                                 int ratio, int block_size, const uint8_t* __restrict__ blk_ok, int blk_ld,
+__global__ void idx_score_kernel(const float* iq, const float* iw,
+                                 const int32_t* pos, const uint8_t* ik, int n_comp,
+                                 int ratio, int block_size, const uint8_t* blk_ok, int blk_ld,
                                  float w_scale, float* __restrict__ scores) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     __shared__ __align__(16) float q[kIdxHeads * kIdxDim];
     __shared__ float w[kIdxHeads];
     const int t = blockIdx.y;
@@ -315,10 +319,12 @@ __device__ __forceinline__ void load_q_mxfp4(const float* iq, int tok_idx, int h
 
 template <int kTok>
 __global__ void __launch_bounds__(kTok * 64, kTok == 2 ? 6 : kTok == 4 ? 4 : 2)
-idx_score_tc_kernel(const float* __restrict__ iq, const float* __restrict__ iw,
-                    const int32_t* __restrict__ pos, int n_tokens,
-                    const uint8_t* __restrict__ ik, int n_comp, int ratio,
+idx_score_tc_kernel(const float* iq, const float* iw,
+                    const int32_t* pos, int n_tokens,
+                    const uint8_t* ik, int n_comp, int ratio,
                     float w_scale, float* __restrict__ scores) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     constexpr int kThreads = kTok * 64;
     extern __shared__ __align__(128) unsigned char tc_smem[];
     uint32_t* Bs = reinterpret_cast<uint32_t*>(tc_smem);
@@ -440,10 +446,12 @@ constexpr int kL2Blocks = 64;
 constexpr size_t kL2Smem = (size_t) kBsStages * kTcRows * kIdxRowBytes + (size_t) kTcRows * sizeof(float);
 
 __global__ void __launch_bounds__(kL2Threads, 6) idx_score_l2_tc_kernel(
-    const float* __restrict__ iq, const float* __restrict__ iw, const int32_t* __restrict__ pos,
-    const uint8_t* __restrict__ ik, int n_comp, int ratio, int block_size,
-    const int32_t* __restrict__ cand_ids, const int32_t* __restrict__ cand_n, float w_scale,
+    const float* iq, const float* iw, const int32_t* pos,
+    const uint8_t* ik, int n_comp, int ratio, int block_size,
+    const int32_t* cand_ids, const int32_t* cand_n, float w_scale,
     float* __restrict__ scores) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     extern __shared__ __align__(128) unsigned char l2_smem[];
     uint32_t* Bs = reinterpret_cast<uint32_t*>(l2_smem);
     float* part = reinterpret_cast<float*>(Bs + (size_t) kBsStages * kTcRows * kIdxRowWords);
@@ -568,8 +576,10 @@ __global__ void __launch_bounds__(kL2Threads, 6) idx_score_l2_tc_kernel(
 }
 
 // Best score per block, plus 1e30 on the block holding the newest visible row.
-__global__ void block_max_kernel(const float* __restrict__ scores, const int32_t* __restrict__ pos, int n_comp,
+__global__ void block_max_kernel(const float* scores, const int32_t* pos, int n_comp,
                                  int ratio, int block_size, float* __restrict__ bscore) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int t = blockIdx.y;
     const int n_blk = (n_comp + block_size - 1) / block_size;
     const int n_eff = eff_rows(pos, gridDim.y, ratio, n_comp);
@@ -582,9 +592,11 @@ __global__ void block_max_kernel(const float* __restrict__ scores, const int32_t
     bscore[(size_t) t * n_blk + b] = m;
 }
 
-__global__ void mark_blocks_kernel(const int32_t* __restrict__ cand, const int32_t* __restrict__ cand_n, int n_blk,
-                                   const int32_t* __restrict__ pos, int n_comp, int ratio, int block_size,
+__global__ void mark_blocks_kernel(const int32_t* cand, const int32_t* cand_n, int n_blk,
+                                   const int32_t* pos, int n_comp, int ratio, int block_size,
                                    uint8_t* __restrict__ ok) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int t = blockIdx.x;
     const int n_eff = (eff_rows(pos, gridDim.x, ratio, n_comp) + block_size - 1) / block_size;
     for (int i = threadIdx.x; i < n_eff; i += blockDim.x) ok[(size_t) t * n_blk + i] = 0;

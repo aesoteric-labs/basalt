@@ -159,12 +159,14 @@ __global__ void kv_window_stage_kernel(const float* __restrict__ raw, const floa
 
 // One block per token; a token closing a group reads its group's rows from the call, or from the carried state for
 // the part of the group before the call. Same arithmetic as compress_kernel.
-__global__ void compress_batch_kernel(const float* __restrict__ ckv, const float* __restrict__ csc,
-                                      const int32_t* __restrict__ pos, int ratio, float eps,
+__global__ void compress_batch_kernel(const float* ckv, const float* csc,
+                                      const int32_t* pos, int ratio, float eps,
                                       const float* __restrict__ norm_w, const float* __restrict__ freq,
-                                      const float* __restrict__ state_kv, const float* __restrict__ state_score,
+                                      const float* state_kv, const float* state_score,
                                       uint8_t* __restrict__ comp_kv, float* __restrict__ comp_pre,
                                       int32_t* __restrict__ row_of, bool packed) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     __shared__ float sh[kLatent];
     __shared__ float red[32];
     const int t = blockIdx.x, c = threadIdx.x;
@@ -208,9 +210,11 @@ __global__ void compress_batch_kernel(const float* __restrict__ ckv, const float
 }
 
 // The carried state after the call: the last token of each slot.
-__global__ void compress_state_kernel(const float* __restrict__ ckv, const float* __restrict__ csc,
-                                      const int32_t* __restrict__ pos, int n_tokens, int ratio,
-                                      float* __restrict__ state_kv, float* __restrict__ state_score) {
+__global__ void compress_state_kernel(const float* ckv, const float* csc,
+                                      const int32_t* pos, int n_tokens, int ratio,
+                                      float* state_kv, float* state_score) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int c = threadIdx.x;
     for (int d = 0; d < ratio; ++d) {
         const int tj = n_tokens - 1 - d;
@@ -241,7 +245,8 @@ void launch_idx_score_tc(dim3 g, cudaStream_t s, const float* iq, const float* i
                          const uint8_t* ik, int n_comp, int ratio, float w_scale, float* scores) {
     constexpr size_t kSmem = tc_smem_bytes<kTok>();
     static_assert(kSmem <= 49152, "MXFP4 indexer smem fits in default 48 KB dynamic shared memory");
-    idx_score_tc_kernel<kTok><<<g, kTok * 64, kSmem, s>>>(iq, iw, pos, n_tokens, ik, n_comp, ratio, w_scale, scores);
+    kernels::launch_pdl(idx_score_tc_kernel<kTok>, g, dim3(kTok * 64), kSmem, s, iq, iw, pos, n_tokens, ik, n_comp,
+                        ratio, w_scale, scores);
 }
 
 void run_level2_tc(const IndexerArgs& a, const float* iq, const float* iw, const int32_t* pos, int n_tokens,
@@ -250,11 +255,11 @@ void run_level2_tc(const IndexerArgs& a, const float* iq, const float* iw, const
     const int n_tiles = (max_cand + kTcRows - 1) / kTcRows;
     const int target = std::max(kL2Blocks, (6 * device_sms()) / n_tokens);
     const dim3 g(std::max(1, std::min(n_tiles, target)), n_tokens);
-    idx_score_l2_tc_kernel<<<g, kL2Threads, kL2Smem, s>>>(
-        iq, iw, pos, a.comp_ik, a.n_comp, a.ratio, a.block_size, a.cand_ids, a.cand_n, w_scale, scores);
+    kernels::launch_pdl(idx_score_l2_tc_kernel, g, dim3(kL2Threads), kL2Smem, s, iq, iw, pos, a.comp_ik, a.n_comp,
+                        a.ratio, a.block_size, a.cand_ids, a.cand_n, w_scale, scores);
     check_launch("idx_score_l2_tc");
-    topk_l2_kernel<<<n_tokens, kTopkThreads, 0, s>>>(
-        scores, a.n_comp, kTopK, a.out_ids, kTopK, a.out_n, pos, a.ratio, a.block_size, a.cand_ids, a.cand_n);
+    kernels::launch_pdl(topk_l2_kernel, dim3(n_tokens), dim3(kTopkThreads), 0, s, scores, a.n_comp, kTopK, a.out_ids,
+                        kTopK, a.out_n, pos, a.ratio, a.block_size, a.cand_ids, a.cand_n);
     check_launch("idx_topk_l2");
 }
 

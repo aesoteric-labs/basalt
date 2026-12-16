@@ -1,6 +1,7 @@
 // src/models/deepseek41/ops.cu - small device helpers for the DeepSeek layer loop.
 #include "models/deepseek41/ops.hpp"
 
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -12,11 +13,15 @@ namespace basalt::models::deepseek41 {
 namespace {
 
 __global__ void k_add(const float* a, const float* b, float* out, int n) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = a[i] + b[i];
 }
 
 __global__ void k_wsum(const float* rows, const float* w, int n_rows, int n, float* out) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     float s = 0.f;
@@ -25,6 +30,8 @@ __global__ void k_wsum(const float* rows, const float* w, int n_rows, int n, flo
 }
 
 __global__ void k_wsum_ptrs(RowPtrs r, const float* w, int n_rows, int n, float* out, const float* add) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     float v[8];
@@ -38,6 +45,8 @@ __global__ void k_wsum_ptrs(RowPtrs r, const float* w, int n_rows, int n, float*
 }
 
 __global__ void k_wsum_window(WindowRowPtrs r, const float* w, int n_rows, int n, float* out, const float* add) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const int t = blockIdx.y;
@@ -52,6 +61,8 @@ __global__ void k_wsum_window(WindowRowPtrs r, const float* w, int n_rows, int n
 }
 
 __global__ void k_copy_words(const int* src, int* dst, int n) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
 }
 
@@ -62,10 +73,14 @@ struct PutWords {
 
 template <int N>
 __global__ void k_put_words(const PutWords<N> s, int* dst, int n) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = s.w[i];
 }
 
-__global__ void k_copy_rows(const float4* __restrict__ src, float4* __restrict__ dst, int n) {
+__global__ void k_copy_rows(const float4* src, float4* __restrict__ dst, int n) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = src[i];
 }
@@ -82,6 +97,8 @@ __device__ __forceinline__ bool better(float v, int i, float bv, int bi) { retur
 
 // Each block scans a strided slice; the last block to finish reduces the block results.
 __global__ void k_argmax(const float* x, int n, int* out, ArgmaxWs* ws) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     __shared__ float sv[32];
     __shared__ int si[32];
     __shared__ bool last;
@@ -135,12 +152,13 @@ __global__ void k_argmax(const float* x, int n, int* out, ArgmaxWs* ws) {
 size_t argmax_workspace_bytes() { return sizeof(ArgmaxWs); }
 
 void argmax_index(const float* x, int n, int32_t* out, void* ws, void* stream) {
-    k_argmax<<<kArgmaxBlocks, 256, 0, (cudaStream_t) stream>>>(x, n, out, (ArgmaxWs*) ws);
+    kernels::launch_pdl(k_argmax, dim3(kArgmaxBlocks), dim3(256), 0, (cudaStream_t) stream, x, n, out, (ArgmaxWs*) ws);
 }
 
 void weighted_sum_window(const WindowRowPtrs& rows, const float* w, int n_tokens, int n_rows, int n, float* out,
                          void* stream, const float* add) {
-    k_wsum_window<<<dim3((n + 255) / 256, n_tokens), 256, 0, (cudaStream_t) stream>>>(rows, w, n_rows, n, out, add);
+    kernels::launch_pdl(k_wsum_window, dim3((n + 255) / 256, n_tokens), dim3(256), 0, (cudaStream_t) stream, rows, w,
+                        n_rows, n, out, add);
 }
 
 void argmax_rows(const float* x, int n_rows, int n, int32_t* out, void* ws, void* stream) {
@@ -148,37 +166,41 @@ void argmax_rows(const float* x, int n_rows, int n, int32_t* out, void* ws, void
 }
 
 void copy_words(const void* src, void* dst, int n_words, void* stream) {
-    k_copy_words<<<1, 64, 0, (cudaStream_t) stream>>>((const int*) src, (int*) dst, n_words);
+    kernels::launch_pdl(k_copy_words, dim3(1), dim3(64), 0, (cudaStream_t) stream, (const int*) src, (int*) dst,
+                        n_words);
 }
 
 void put_words(const void* src, void* dst, int n_words, void* stream) {
     if (n_words <= kPutWords) {
         PutWords<kPutWords> s{};
         std::memcpy(s.w, src, (size_t) n_words * 4);
-        k_put_words<kPutWords><<<1, kPutWords, 0, (cudaStream_t) stream>>>(s, (int*) dst, n_words);
+        kernels::launch_pdl(k_put_words<kPutWords>, dim3(1), dim3(kPutWords), 0, (cudaStream_t) stream, s, (int*) dst,
+                            n_words);
         return;
     }
     for (int w0 = 0; w0 < n_words; w0 += kPutWordsWide) {
         const int n = std::min(kPutWordsWide, n_words - w0);
         PutWords<kPutWordsWide> s;
         std::memcpy(s.w, (const int*) src + w0, (size_t) n * 4);
-        k_put_words<kPutWordsWide><<<1, 1024, 0, (cudaStream_t) stream>>>(s, (int*) dst + w0, n);
+        kernels::launch_pdl(k_put_words<kPutWordsWide>, dim3(1), dim3(1024), 0, (cudaStream_t) stream, s,
+                            (int*) dst + w0, n);
     }
 }
 
 void copy_rows(const float* src, float* dst, int n, void* stream) {
     const int n4 = n / 4;
-    k_copy_rows<<<(n4 + 255) / 256, 256, 0, (cudaStream_t) stream>>>(reinterpret_cast<const float4*>(src),
-                                                                      reinterpret_cast<float4*>(dst), n4);
+    kernels::launch_pdl(k_copy_rows, dim3((n4 + 255) / 256), dim3(256), 0, (cudaStream_t) stream,
+                        reinterpret_cast<const float4*>(src), reinterpret_cast<float4*>(dst), n4);
 }
 
 void weighted_sum_row_ptrs(const RowPtrs& rows, const float* w, int n_rows, int n, float* out, void* stream,
                            const float* add) {
-    k_wsum_ptrs<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(rows, w, n_rows, n, out, add);
+    kernels::launch_pdl(k_wsum_ptrs, dim3((n + 255) / 256), dim3(256), 0, (cudaStream_t) stream, rows, w, n_rows, n,
+                        out, add);
 }
 
 void weighted_sum_rows(const float* rows, const float* w, int n_rows, int n, float* out, void* stream) {
-    k_wsum<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(rows, w, n_rows, n, out);
+    kernels::launch_pdl(k_wsum, dim3((n + 255) / 256), dim3(256), 0, (cudaStream_t) stream, rows, w, n_rows, n, out);
 }
 
 void rms_norm(const float* x, const float* w, int n_tokens, int n, float eps, float* out, void* stream) {
@@ -188,7 +210,7 @@ void rms_norm(const float* x, const float* w, int n_tokens, int n, float eps, fl
 void add_inplace(float* out, const float* a, int n, void* stream) { add(out, a, out, n, stream); }
 
 void add(const float* a, const float* b, float* out, int n, void* stream) {
-    k_add<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(a, b, out, n);
+    kernels::launch_pdl(k_add, dim3((n + 255) / 256), dim3(256), 0, (cudaStream_t) stream, a, b, out, n);
 }
 
 }  // namespace basalt::models::deepseek41

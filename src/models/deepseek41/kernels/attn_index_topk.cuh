@@ -69,8 +69,8 @@ __device__ int block_scan(int flag, int& total, int* wsum) {
 // Stage: one token's top-k from one block over its first n scores s[0..n). Keeps the K highest finite scores (ties to
 // the lower index), sorted by index ascending, and pads out[0..out_ld) with -1; *out_n gets the count. A score of
 // -inf is never kept. Uses 2-pass coalesced float4 scans with 11-bit (2048-bin) histogram + smem compaction.
-__device__ void topk_block_impl(const float* __restrict__ s, int n, int K, int32_t* __restrict__ out, int out_ld,
-                                int32_t* __restrict__ out_n, const int32_t* __restrict__ cids = nullptr,
+__device__ void topk_block_impl(const float* s, int n, int K, int32_t* __restrict__ out, int out_ld,
+                                int32_t* __restrict__ out_n, const int32_t* cids = nullptr,
                                 int block_size = 1) {
     constexpr int kHistBins = 2048;  // top 11 bits of order_key (shift 21)
     __shared__ uint32_t hist[kHistBins];
@@ -92,7 +92,7 @@ __device__ void topk_block_impl(const float* __restrict__ s, int n, int K, int32
     const int head = min(n, (4 - misalign) & 3);
     const int n4 = (n - head) >> 2;
     const int tail_start = head + (n4 << 2);
-    const float4* __restrict__ s4 = reinterpret_cast<const float4*>(s + head);
+    const float4* s4 = reinterpret_cast<const float4*>(s + head);
 
     auto hist_add_warp = [&](bool valid, uint32_t bin) {
         const uint32_t key = valid ? bin : 0xffffffffu;
@@ -337,16 +337,18 @@ __device__ void topk_block_impl(const float* __restrict__ s, int n, int K, int32
     if (tid == 0) *out_n = cnt;
 }
 
-__device__ void topk_block(const float* __restrict__ s, int n, int K, int32_t* __restrict__ out, int out_ld,
+__device__ void topk_block(const float* s, int n, int K, int32_t* __restrict__ out, int out_ld,
                            int32_t* __restrict__ out_n) {
     topk_block_impl(s, n, K, out, out_ld, out_n);
 }
 
 // One block per token: topk_block over the rows the call's last position sees (all of n without `pos`).
-__global__ void __launch_bounds__(kTopkThreads) topk_kernel(const float* __restrict__ scores, int n, int K,
+__global__ void __launch_bounds__(kTopkThreads) topk_kernel(const float* scores, int n, int K,
                                                             int32_t* __restrict__ out, int out_ld,
-                                                            int32_t* __restrict__ out_n, const int32_t* __restrict__ pos,
+                                                            int32_t* __restrict__ out_n, const int32_t* pos,
                                                             int ratio, int block_size) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int t = blockIdx.x;
     const float* s = scores + (size_t) t * n;   // rows are n apart; the call may see fewer
     if (pos) {
@@ -358,9 +360,11 @@ __global__ void __launch_bounds__(kTopkThreads) topk_kernel(const float* __restr
 
 // Level-2 compact top-k: reads compact scores[t * n_comp + 0..n_cand) and maps winning indices back to row IDs.
 __global__ void __launch_bounds__(kTopkThreads) topk_l2_kernel(
-    const float* __restrict__ scores, int n_comp, int K, int32_t* __restrict__ out, int out_ld,
-    int32_t* __restrict__ out_n, const int32_t* __restrict__ pos, int ratio, int block_size,
-    const int32_t* __restrict__ cand_ids, const int32_t* __restrict__ cand_n) {
+    const float* scores, int n_comp, int K, int32_t* __restrict__ out, int out_ld,
+    int32_t* __restrict__ out_n, const int32_t* pos, int ratio, int block_size,
+    const int32_t* cand_ids, const int32_t* cand_n) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int t = blockIdx.x;
     const int nv = (pos[t] + 1) / ratio;
     const int n_blk = (n_comp + block_size - 1) / block_size;
@@ -441,7 +445,7 @@ __device__ __forceinline__ int pick_bin(int c, int need, uint32_t prefix, int sh
     return total;
 }
 
-__device__ void topk_one(const float* __restrict__ s, int n, int K, int32_t* __restrict__ out, int out_ld,
+__device__ void topk_one(const float* s, int n, int K, int32_t* __restrict__ out, int out_ld,
                          int32_t* __restrict__ out_n) {
     __shared__ uint32_t wh[kOneWarps][256];
     __shared__ int ws[kOneWarps];
@@ -544,11 +548,13 @@ __device__ __forceinline__ SelState* sel_state(SelState* st, size_t stride) {
 }
 
 // A token with few rows gets its list here and the passes leave it alone; otherwise its histograms start at zero.
-__global__ void __launch_bounds__(kTopkThreads) select_begin_kernel(const float* __restrict__ s, int n, int K,
+__global__ void __launch_bounds__(kTopkThreads) select_begin_kernel(const float* s, int n, int K,
                                                                     int32_t* __restrict__ out, int out_ld,
                                                                     int32_t* __restrict__ out_n,
-                                                                    const int32_t* __restrict__ pos, int ratio,
+                                                                    const int32_t* pos, int ratio,
                                                                     int block_size, SelState* st, size_t stride) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int rows = sel_rows(n, pos + blockIdx.y, ratio, block_size);
     if (rows <= kSelOneBlock) {
         topk_one(s + (size_t) n * blockIdx.y, rows, K, out + (size_t) out_ld * blockIdx.y, out_ld, out_n + blockIdx.y);
@@ -567,9 +573,11 @@ __device__ __forceinline__ int sel_pick(SelState* st, int done, int K, uint32_t&
                     24 - 8 * done, s_prefix, s_need, ws);
 }
 
-__global__ void __launch_bounds__(kSelThreads) select_pass_kernel(const float* __restrict__ s, int n, int K,
-                                                                  const int32_t* __restrict__ pos, int ratio, int block_size,
+__global__ void __launch_bounds__(kSelThreads) select_pass_kernel(const float* s, int n, int K,
+                                                                  const int32_t* pos, int ratio, int block_size,
                                                                   int pass, SelState* st, size_t stride) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     // a histogram per warp: no warp waits on another's atomics
     __shared__ uint32_t wh[kSelThreads / 32][256];
     __shared__ uint32_t s_prefix;
@@ -609,9 +617,11 @@ __global__ void __launch_bounds__(kSelThreads) select_pass_kernel(const float* _
 }
 
 // Row bits per group: above the threshold in `gt`, equal to it in `eq`; `gc` counts both.
-__global__ void __launch_bounds__(kSelThreads) select_mask_kernel(const float* __restrict__ s, int n, int K,
-                                                                  const int32_t* __restrict__ pos, int ratio, int block_size,
+__global__ void __launch_bounds__(kSelThreads) select_mask_kernel(const float* s, int n, int K,
+                                                                  const int32_t* pos, int ratio, int block_size,
                                                                   SelState* st, size_t stride) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     __shared__ uint32_t w_gt[8], w_eq[8];
     __shared__ uint32_t s_thr;
     __shared__ int s_need;
@@ -657,8 +667,10 @@ __global__ void __launch_bounds__(kSelThreads) select_mask_kernel(const float* _
 }
 
 __global__ void __launch_bounds__(kTopkThreads) select_final_kernel(int n, int32_t* __restrict__ out, int out_ld,
-                                                                    int32_t* __restrict__ out_n, const int32_t* __restrict__ pos,
+                                                                    int32_t* __restrict__ out_n, const int32_t* pos,
                                                                     int ratio, int block_size, SelState* st, size_t stride) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     __shared__ int list[kSelGroups], cgt[kSelGroups], ceq[kSelGroups], at[kSelGroups];
     __shared__ int wsum[32];
     __shared__ int s_cnt, s_total, s_left;

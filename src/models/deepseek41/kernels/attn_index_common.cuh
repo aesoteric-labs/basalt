@@ -23,6 +23,7 @@
 // SOFTWARE.
 #pragma once
 
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "cache_rows.cuh"
 

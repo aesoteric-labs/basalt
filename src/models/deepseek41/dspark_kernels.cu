@@ -1,6 +1,8 @@
 // src/models/deepseek41/dspark_kernels.cu - device kernels of the DSpark drafter (see dspark_kernels.hpp).
 #include "models/deepseek41/dspark_kernels.hpp"
 
+#include "basalt/kernels/pdl.hpp"
+
 #include "basalt/kernels/mxfp4_scale.hpp"
 #include "basalt/kernels/q8_1_fm.cuh"
 #include "../../kernels/cuda/philox.cuh"
@@ -233,7 +235,9 @@ __global__ void k_kv_rope(const float* __restrict__ raw, const float* __restrict
     if (ring) ring[(size_t) (pos[t] % ring_slots) * kLatentW + c] = __float2half(o);
 }
 
-__global__ void k_hc_mean(const float* __restrict__ x, int n, float* __restrict__ out, int out_stride) {
+__global__ void k_hc_mean(const float* x, int n, float* __restrict__ out, int out_stride) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const size_t r = blockIdx.y;
     if (i >= n) return;
@@ -570,7 +574,8 @@ void dspark_commit_rows(const uint16_t* staged, int stage_slots, uint16_t* ring0
 }
 
 void dspark_hc_mean(const float* x, int n_rows, int n, float* out, int out_stride, void* stream) {
-    k_hc_mean<<<dim3((n + 255) / 256, n_rows), 256, 0, (cudaStream_t) stream>>>(x, n, out, out_stride);
+    kernels::launch_pdl(k_hc_mean, dim3((n + 255) / 256, n_rows), dim3(256), 0, (cudaStream_t) stream, x, n, out,
+                        out_stride);
     check("dspark_hc_mean");
 }
 

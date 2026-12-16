@@ -1,6 +1,7 @@
 // src/kernels/cuda/route_tail_skip.cu - see basalt/kernels/route_lossy.hpp.
 #include "basalt/kernels/route_lossy.hpp"
 
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
 
 #include <cuda_runtime.h>
@@ -11,9 +12,11 @@ namespace basalt::kernels {
 namespace {
 
 // One block, one thread per window entry.
-__global__ void __launch_bounds__(kRouteTailSkipMax) route_tail_skip_kernel(int32_t* __restrict__ ids, float* __restrict__ w,
+__global__ void __launch_bounds__(kRouteTailSkipMax) route_tail_skip_kernel(int32_t* ids, float* w,
                                                                            ResidentTabs held, int n, int k, int R,
                                                                            int n_expert, unsigned long long* counts) {
+    pdl_wait();
+    pdl_launch_dependents();
     __shared__ int32_t s_ids[kRouteTailSkipMax];
     __shared__ uint8_t s_tail[kRouteTailSkipMax];   // the entry's weight rank in its token is R or lower
     const int tid = threadIdx.x;
@@ -43,8 +46,8 @@ __global__ void __launch_bounds__(kRouteTailSkipMax) route_tail_skip_kernel(int3
 void route_tail_skip(int32_t* ids, float* weights, const ResidentTabs& held, int n_entries, int k, int rank, int n_expert,
                      unsigned long long* counts, void* stream) {
     if (rank < 1 || rank >= k || n_entries < 1 || n_entries > kRouteTailSkipMax || k < 1) return;
-    route_tail_skip_kernel<<<1, kRouteTailSkipMax, 0, (cudaStream_t) stream>>>(ids, weights, held, n_entries, k, rank,
-                                                                               n_expert, counts);
+    launch_pdl(route_tail_skip_kernel, dim3(1), dim3(kRouteTailSkipMax), 0, (cudaStream_t) stream, ids, weights, held,
+               n_entries, k, rank, n_expert, counts);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "route_tail_skip: %s", cudaGetErrorString(e));

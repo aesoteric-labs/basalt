@@ -21,6 +21,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_fm.cuh"
 #include "basalt/models/deepseek41/attn.hpp"
 
@@ -35,6 +36,8 @@ namespace {
 // holds whole blocks).
 __global__ void __launch_bounds__(256) rms_norm_rows_kernel(float* x, const float* w, int n, float eps,
                                                             kernels::Q81Fm* xq) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     float* row = x + (size_t) blockIdx.x * n;
     float ss = 0.f;
     for (int i = threadIdx.x; i < n; i += 256) ss = fmaf(row[i], row[i], ss);
@@ -61,8 +64,8 @@ size_t q_path_scratch_bytes(int n_tokens) { return kernels::native_q8_1_bytes(kA
 void q_latent(const void* x_q8_1, const QPathWeights& w, int n_tokens, float* qr, void* qr_q8_1, void* stream) {
     if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("q_latent: n_tokens");
     kernels::native_mmvq(w.wq_a_type, w.wq_a, x_q8_1, qr, kAttnEmbd, kAttnQRank, n_tokens, stream);
-    rms_norm_rows_kernel<<<n_tokens, 256, 0, (cudaStream_t) stream>>>(qr, w.q_norm, kAttnQRank, w.rms_eps,
-                                                                       static_cast<kernels::Q81Fm*>(qr_q8_1));
+    kernels::launch_pdl(rms_norm_rows_kernel, dim3(n_tokens), dim3(256), 0, (cudaStream_t) stream, qr, w.q_norm,
+                        kAttnQRank, w.rms_eps, static_cast<kernels::Q81Fm*>(qr_q8_1));
 }
 
 void q_heads(const QPathWeights& w, int n_tokens, const int32_t* pos, const RopeTable& rope, const void* qr_q8_1,

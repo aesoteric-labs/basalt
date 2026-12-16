@@ -24,6 +24,7 @@
 // Each output row runs the arithmetic of native_q5_k_mmvq / native_q6_k_mmvq / native_q8_0_mmvq with one column
 // (same q8_1 activation, same per-block order, same cross-warp and shuffle reduction), so the results are bitwise equal.
 #include "basalt/kernels/dp4a.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/models/deepseek41/attn.hpp"
 #include "attn_out_grouped.hpp"
 
@@ -104,7 +105,7 @@ __device__ __forceinline__ float q5_q8_dot_impl(
 }
 
 __device__ __forceinline__ float q5_q8_dot(const Q5KBlock* __restrict__ bq5,
-                                          const Q81Block* __restrict__ bq8, int iqs) {
+                                          const Q81Block* bq8, int iqs) {
     int vl[2];
     int vh[2];
     int u[4];
@@ -160,7 +161,7 @@ __device__ __forceinline__ float q6_q8_dot_impl(int vl, int vh, const int* __res
 }
 
 __device__ __forceinline__ float q6_q8_dot(const Q6KBlock* __restrict__ w,
-                                          const Q81Block* __restrict__ x, int iqs) {
+                                          const Q81Block* x, int iqs) {
     const int bq8_offset = 4 * (iqs / 16) + (iqs % 16) / 8;
     const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
     const int vh_shift = 2 * ((iqs % 16) / 8);
@@ -178,7 +179,7 @@ __device__ __forceinline__ float q6_q8_dot(const Q6KBlock* __restrict__ w,
 
 
 // Exact pinned native_small_q80_kernel arithmetic: two DP4A in word order, then d0 * d1 * sumi.
-__device__ __forceinline__ float q8_q8_dot(const Q80Block* __restrict__ w, const Q81Block* __restrict__ x, int iqs) {
+__device__ __forceinline__ float q8_q8_dot(const Q80Block* __restrict__ w, const Q81Block* x, int iqs) {
     int sumi = 0;
 #pragma unroll
     for (int i = 0; i < 2; ++i) sumi = DP4A(load_int_b2(w->qs, iqs + i), reinterpret_cast<const int*>(x->qs)[iqs + i], sumi);
@@ -216,7 +217,9 @@ struct Q8Fmt {
 // grid (rows per group, tokens * groups); block (32, 4): one output row per block.
 template <typename F>
 __global__ void __launch_bounds__(WARPS * WARP, 1)
-wo_a_grouped_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x, float* __restrict__ y) {
+wo_a_grouped_kernel(const typename F::Block* __restrict__ w, const Q81Block* x, float* __restrict__ y) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     constexpr int kGroupIn = kAttnGroupIn;
     constexpr int blocks_per_row = kGroupIn / F::kElems;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
@@ -242,7 +245,9 @@ wo_a_grouped_kernel(const typename F::Block* __restrict__ w, const Q81Block* __r
 // once. A token's sums run in the one-token kernel's order, so its row is bitwise that kernel's.
 template <typename F, int NT>
 __global__ void __launch_bounds__(WARPS * WARP, 1)
-wo_a_grouped_tokens_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x, float* __restrict__ y) {
+wo_a_grouped_tokens_kernel(const typename F::Block* __restrict__ w, const Q81Block* x, float* __restrict__ y) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     constexpr int kGroupIn = kAttnGroupIn;
     constexpr int blocks_per_row = kGroupIn / F::kElems;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
@@ -280,14 +285,14 @@ void launch(const void* wo_a, const void* xq, float* oa, int n_tokens, cudaStrea
     const auto* w = static_cast<const typename F::Block*>(wo_a);
     const auto* x = static_cast<const Q81Block*>(xq);
     switch (n_tokens) {
-        case 1: wo_a_grouped_kernel<F><<<grid, block, 0, s>>>(w, x, oa); break;
-        case 2: wo_a_grouped_tokens_kernel<F, 2><<<grid, block, 0, s>>>(w, x, oa); break;
-        case 3: wo_a_grouped_tokens_kernel<F, 3><<<grid, block, 0, s>>>(w, x, oa); break;
-        case 4: wo_a_grouped_tokens_kernel<F, 4><<<grid, block, 0, s>>>(w, x, oa); break;
-        case 5: wo_a_grouped_tokens_kernel<F, 5><<<grid, block, 0, s>>>(w, x, oa); break;
-        case 6: wo_a_grouped_tokens_kernel<F, 6><<<grid, block, 0, s>>>(w, x, oa); break;
-        case 7: wo_a_grouped_tokens_kernel<F, 7><<<grid, block, 0, s>>>(w, x, oa); break;
-        default: wo_a_grouped_tokens_kernel<F, 8><<<grid, block, 0, s>>>(w, x, oa); break;
+        case 1: kernels::launch_pdl(wo_a_grouped_kernel<F>, grid, block, 0, s, w, x, oa); break;
+        case 2: kernels::launch_pdl(wo_a_grouped_tokens_kernel<F, 2>, grid, block, 0, s, w, x, oa); break;
+        case 3: kernels::launch_pdl(wo_a_grouped_tokens_kernel<F, 3>, grid, block, 0, s, w, x, oa); break;
+        case 4: kernels::launch_pdl(wo_a_grouped_tokens_kernel<F, 4>, grid, block, 0, s, w, x, oa); break;
+        case 5: kernels::launch_pdl(wo_a_grouped_tokens_kernel<F, 5>, grid, block, 0, s, w, x, oa); break;
+        case 6: kernels::launch_pdl(wo_a_grouped_tokens_kernel<F, 6>, grid, block, 0, s, w, x, oa); break;
+        case 7: kernels::launch_pdl(wo_a_grouped_tokens_kernel<F, 7>, grid, block, 0, s, w, x, oa); break;
+        default: kernels::launch_pdl(wo_a_grouped_tokens_kernel<F, 8>, grid, block, 0, s, w, x, oa); break;
     }
 }
 

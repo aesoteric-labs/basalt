@@ -80,16 +80,16 @@ namespace basalt::models::deepseek41 {
 
 void gemv_bf16(const uint16_t* w, const float* x, int n_tokens, int in, int out, float* y, void* stream) {
     if (n_tokens < 1 || n_tokens > kMaxT || in % 8) throw std::invalid_argument("gemv_bf16: bad shape");
-    gemv_bf16_kernel<<<(out * n_tokens + kGemvWarps - 1) / kGemvWarps, 32 * kGemvWarps, 0, as_stream(stream)>>>(
-        w, x, n_tokens, in, out, y);
+    kernels::launch_pdl(gemv_bf16_kernel, dim3((out * n_tokens + kGemvWarps - 1) / kGemvWarps), dim3(32 * kGemvWarps),
+                        0, as_stream(stream), w, x, n_tokens, in, out, y);
     check_launch("gemv_bf16");
 }
 
 void kv_window(const float* kv_raw, const float* norm_w, const int32_t* pos, int n_tokens, float rms_eps,
                const float* rope_freq, float* kv_out, uint8_t* ring, CacheFormat fmt, void* stream) {
     if (n_tokens < 1 || n_tokens > kMaxT) throw std::invalid_argument("kv_window: bad token count");
-    kv_window_kernel<<<n_tokens, kLatent, 0, as_stream(stream)>>>(kv_raw, norm_w, pos, rms_eps, rope_freq, kv_out, ring,
-                                                                  fmt == CacheFormat::Fp8);
+    kernels::launch_pdl(kv_window_kernel, dim3(n_tokens), dim3(kLatent), 0, as_stream(stream), kv_raw, norm_w, pos,
+                        rms_eps, rope_freq, kv_out, ring, fmt == CacheFormat::Fp8);
     check_launch("kv_window");
 }
 
@@ -100,8 +100,8 @@ void kv_window_batch(const float* kv_raw, const float* norm_w, const int32_t* po
         if (batch.row_seg[r] >= kMaxRows || batch.ring[batch.row_seg[r]] == nullptr)
             throw std::invalid_argument("kv_window_batch: bad segment ring");
     }
-    kv_window_batch_kernel<<<n_rows, kLatent, 0, as_stream(stream)>>>(kv_raw, norm_w, pos, rms_eps, rope_freq, batch,
-                                                                      fmt == CacheFormat::Fp8);
+    kernels::launch_pdl(kv_window_batch_kernel, dim3(n_rows), dim3(kLatent), 0, as_stream(stream), kv_raw, norm_w, pos,
+                        rms_eps, rope_freq, batch, fmt == CacheFormat::Fp8);
     check_launch("kv_window_batch");
 }
 
@@ -114,9 +114,9 @@ void index_keys(const CompressArgs& a, const float* pre, const int32_t* row_of, 
 #else
     const unsigned key_blocks = 1;
 #endif
-    index_key_kernel<<<dim3(key_blocks, n_tokens), 32 * kKeyRows, 0, s>>>(pre, row_of, pos, a.ratio, a.rms_eps, a.w_idx_k,
-                                                                          a.idx_k_norm_w, a.rope_freq, a.comp_ik,
-                                                                          a.format == CacheFormat::Fp8);
+    kernels::launch_pdl(index_key_kernel, dim3(key_blocks, n_tokens), dim3(32 * kKeyRows), 0, s, pre, row_of, pos,
+                        a.ratio, a.rms_eps, a.w_idx_k, a.idx_k_norm_w, a.rope_freq, a.comp_ik,
+                        a.format == CacheFormat::Fp8);
     check_launch("index_key");
 }
 }  // namespace
@@ -132,9 +132,9 @@ void compress(const CompressArgs& a, const float* x, const int32_t* pos, int n_t
     int32_t* row_of = reinterpret_cast<int32_t*>(pre + kMaxT * kLatent);
     gemv_bf16(a.w_kv, x, n_tokens, a.n_embd, kLatent, ckv, stream);
     if (a.ratio > 1) gemv_bf16(a.w_gate, x, n_tokens, a.n_embd, kLatent, csc, stream);
-    compress_kernel<<<1, kLatent, 0, s>>>(ckv, a.ratio > 1 ? csc : nullptr, pos, n_tokens, a.ratio, a.rms_eps, a.norm_w,
-                                          a.rope_freq, a.state_kv, a.state_score,
-                                          a.comp_kv, pre, row_of, a.format == CacheFormat::Fp8);
+    kernels::launch_pdl(compress_kernel, dim3(1), dim3(kLatent), 0, s, ckv, a.ratio > 1 ? csc : nullptr, pos, n_tokens,
+                        a.ratio, a.rms_eps, a.norm_w, a.rope_freq, a.state_kv, a.state_score, a.comp_kv, pre, row_of,
+                        a.format == CacheFormat::Fp8);
     check_launch("compress");
     if (a.w_idx_k && a.comp_ik) {
         index_keys(a, pre, row_of, pos, n_tokens, s);
@@ -151,9 +151,9 @@ void compress_window(const CompressArgs& a, const float* x, const int32_t* pos, 
     int32_t* row_of = reinterpret_cast<int32_t*>(pre + kMaxT * kLatent);
     gemv_bf16(a.w_kv, x, n_tokens, a.n_embd, kLatent, ckv, stream);
     if (a.ratio > 1) gemv_bf16(a.w_gate, x, n_tokens, a.n_embd, kLatent, csc, stream);
-    compress_batch_kernel<<<n_tokens, kLatent, 0, s>>>(ckv, a.ratio > 1 ? csc : nullptr, pos, a.ratio, a.rms_eps, a.norm_w,
-                                                       a.rope_freq, a.state_kv, a.state_score,
-                                                       a.comp_kv, pre, row_of, a.format == CacheFormat::Fp8);
+    kernels::launch_pdl(compress_batch_kernel, dim3(n_tokens), dim3(kLatent), 0, s, ckv, a.ratio > 1 ? csc : nullptr,
+                        pos, a.ratio, a.rms_eps, a.norm_w, a.rope_freq, a.state_kv, a.state_score, a.comp_kv, pre,
+                        row_of, a.format == CacheFormat::Fp8);
     check_launch("compress_window");
     if (a.w_idx_k && a.comp_ik) {
         index_keys(a, pre, row_of, pos, n_tokens, s);
@@ -164,8 +164,8 @@ void compress_window_commit(const CompressArgs& a, const int32_t* pos, int n_acc
     if (n_accepted < 1) return;
     float* ckv = static_cast<float*>(workspace);
     float* csc = ckv + kMaxT * kLatent;
-    compress_state_kernel<<<1, kLatent, 0, as_stream(stream)>>>(ckv, a.ratio > 1 ? csc : nullptr, pos, n_accepted, a.ratio,
-                                                                a.state_kv, a.state_score);
+    kernels::launch_pdl(compress_state_kernel, dim3(1), dim3(kLatent), 0, as_stream(stream), ckv,
+                        a.ratio > 1 ? csc : nullptr, pos, n_accepted, a.ratio, a.state_kv, a.state_score);
     check_launch("compress_window_commit");
 }
 
@@ -204,12 +204,15 @@ void select_top(const float* scores, int n, int K, int32_t* out, int out_ld, int
                 int block_size, SelState* st, int n_tok, cudaStream_t s) {
     const size_t stride = sel_stride(n);
     const int grid = std::min((n + kSelThreads - 1) / kSelThreads, kSelBlocks);
-    select_begin_kernel<<<dim3(1, n_tok), kTopkThreads, 0, s>>>(scores, n, K, out, out_ld, out_n, pos, ratio, block_size,
-                                                                 st, stride);
+    kernels::launch_pdl(select_begin_kernel, dim3(1, n_tok), dim3(kTopkThreads), 0, s, scores, n, K, out, out_ld, out_n,
+                        pos, ratio, block_size, st, stride);
     for (int pass = 0; pass < 4; ++pass)
-        select_pass_kernel<<<dim3(grid, n_tok), kSelThreads, 0, s>>>(scores, n, K, pos, ratio, block_size, pass, st, stride);
-    select_mask_kernel<<<dim3(grid, n_tok), kSelThreads, 0, s>>>(scores, n, K, pos, ratio, block_size, st, stride);
-    select_final_kernel<<<dim3(1, n_tok), kTopkThreads, 0, s>>>(n, out, out_ld, out_n, pos, ratio, block_size, st, stride);
+        kernels::launch_pdl(select_pass_kernel, dim3(grid, n_tok), dim3(kSelThreads), 0, s, scores, n, K, pos, ratio,
+                            block_size, pass, st, stride);
+    kernels::launch_pdl(select_mask_kernel, dim3(grid, n_tok), dim3(kSelThreads), 0, s, scores, n, K, pos, ratio,
+                        block_size, st, stride);
+    kernels::launch_pdl(select_final_kernel, dim3(1, n_tok), dim3(kTopkThreads), 0, s, n, out, out_ld, out_n, pos,
+                        ratio, block_size, st, stride);
 }
 }  // namespace
 
@@ -222,7 +225,8 @@ void top_rows(const float* scores, int n, int K, int32_t* out, int out_ld, int32
               int block_size, void* workspace, void* stream) {
     cudaStream_t s = as_stream(stream);
     if (workspace) select_top(scores, n, K, out, out_ld, out_n, pos, ratio, block_size, static_cast<SelState*>(workspace), 1, s);
-    else topk_kernel<<<1, kTopkThreads, 0, s>>>(scores, n, K, out, out_ld, out_n, pos, ratio, block_size);
+    else kernels::launch_pdl(topk_kernel, dim3(1), dim3(kTopkThreads), 0, s, scores, n, K, out, out_ld, out_n, pos,
+                             ratio, block_size);
 }
 
 size_t top_rows_workspace_bytes(int max_rows) { return sel_bytes(max_rows); }
@@ -243,7 +247,8 @@ void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int
     cudaStream_t s = as_stream(stream);
     const IdxWs w = carve(workspace, a.n_comp);
     gemv_bf16(a.w_q, qr, n_tokens, 1280, kIdxHeads * kIdxDim, w.iq, stream);
-    idx_rope_round_kernel<<<dim3(n_tokens, kIdxHeads), kIdxDim, 0, s>>>(w.iq, pos, a.rope_freq, a.format == CacheFormat::Fp8);
+    kernels::launch_pdl(idx_rope_round_kernel, dim3(n_tokens, kIdxHeads), dim3(kIdxDim), 0, s, w.iq, pos, a.rope_freq,
+                        a.format == CacheFormat::Fp8);
     const int n_blk = (a.n_comp + a.block_size - 1) / a.block_size;
     const float w_scale = 1.0f / sqrtf((float) (kIdxHeads * kIdxDim));
     if (a.format == CacheFormat::Fp8 && a.mode == IndexMode::Level2) {
@@ -255,8 +260,9 @@ void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int
         const int sms = device_sms();
         if (n_tokens == 1) {
             const dim3 g(std::max(1, std::min(n_tiles, 6 * sms)), 1);
-            idx_score_l2_tc_kernel<<<g, kL2Threads, kL2Smem, s>>>(
-                w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio, a.block_size, nullptr, nullptr, w_scale, w.scores);
+            kernels::launch_pdl(idx_score_l2_tc_kernel, g, dim3(kL2Threads), kL2Smem, s, w.iq, w.iw, pos, a.comp_ik,
+                                a.n_comp, a.ratio, a.block_size, (const int32_t*) nullptr, (const int32_t*) nullptr,
+                                w_scale, w.scores);
         } else if (n_tokens == 2) {
             const dim3 g(std::max(1, std::min(n_tiles, 6 * sms)), 1);
             launch_idx_score_tc<2>(g, s, w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);
@@ -269,17 +275,18 @@ void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int
         }
     } else {
         if (a.mode == IndexMode::Level2)
-            mark_blocks_kernel<<<n_tokens, 256, 0, s>>>(a.cand_ids, a.cand_n, n_blk, pos, a.n_comp, a.ratio,
-                                                        a.block_size, w.blk_ok);
+            kernels::launch_pdl(mark_blocks_kernel, dim3(n_tokens), dim3(256), 0, s, a.cand_ids, a.cand_n, n_blk, pos,
+                                a.n_comp, a.ratio, a.block_size, w.blk_ok);
         dim3 grid(std::min((a.n_comp + 127) / 128, kScoreBlocks), n_tokens);
-        idx_score_kernel<<<grid, 128, 0, s>>>(w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio, a.block_size,
-                                              a.mode == IndexMode::Level2 ? w.blk_ok : nullptr, n_blk, w_scale,
-                                              w.scores);
+        kernels::launch_pdl(idx_score_kernel, grid, dim3(128), 0, s, w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio,
+                            a.block_size, a.mode == IndexMode::Level2 ? w.blk_ok : (const uint8_t*) nullptr, n_blk,
+                            w_scale, w.scores);
     }
     check_launch("idx_score");
     if (a.mode == IndexMode::Level1) {
         dim3 g((n_blk + 127) / 128, n_tokens);
-        block_max_kernel<<<g, 128, 0, s>>>(w.scores, pos, a.n_comp, a.ratio, a.block_size, w.bscore);
+        kernels::launch_pdl(block_max_kernel, g, dim3(128), 0, s, w.scores, pos, a.n_comp, a.ratio, a.block_size,
+                            w.bscore);
         select_top(w.bscore, n_blk, std::min(a.cand_blocks, kMaxCandBlocks), a.cand_ids, kMaxCandBlocks, a.cand_n, pos, a.ratio,
                    a.block_size, w.sel, n_tokens, s);
         check_launch("cand_blocks");

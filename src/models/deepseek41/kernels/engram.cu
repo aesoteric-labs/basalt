@@ -21,6 +21,8 @@
 // SOFTWARE.
 #include "basalt/models/deepseek41/kernels.hpp"
 
+#include "basalt/kernels/pdl.hpp"
+
 #include <cuda_runtime.h>
 
 #include <stdexcept>
@@ -48,9 +50,9 @@ __device__ __forceinline__ float block_sum(float v, float* red) {
 }
 
 // Stage: one (token, copy). Reads its stream, key copy and gate row; adds gate * value to its stream.
-__device__ void engram_copy(const float* __restrict__ key, const float* __restrict__ value,
+__device__ void engram_copy(const float* key, const float* value,
                             const float* __restrict__ gate_w, float keep, int n_embd, float rms_eps,
-                            float* __restrict__ x, float* red) {
+                            float* x, float* red) {
     const int n4 = n_embd >> 2;
     float xx = 0.f, kk = 0.f, xkg = 0.f;
     for (int i = threadIdx.x; i < n4; i += kThreads) {
@@ -77,8 +79,10 @@ __device__ void engram_copy(const float* __restrict__ key, const float* __restri
     }
 }
 
-__global__ void engram_kernel(const float* __restrict__ kv, const float* __restrict__ gate_w,
-                              const float* __restrict__ keep, int n_embd, float rms_eps, float* __restrict__ x) {
+__global__ void engram_kernel(const float* kv, const float* __restrict__ gate_w,
+                              const float* keep, int n_embd, float rms_eps, float* x) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     __shared__ float red[kThreads / 32];
     const int t = blockIdx.x / kHcMult, c = blockIdx.x % kHcMult;
     const float* kvt = kv + (size_t) t * (kHcMult + 1) * n_embd;
@@ -91,8 +95,8 @@ __global__ void engram_kernel(const float* __restrict__ kv, const float* __restr
 void engram_apply(const float* kv, const float* gate_w, const float* keep, int n_tokens, const EngramArgs& a,
                   float* x, void* stream) {
     if (a.n_embd % 4) throw std::invalid_argument("deepseek41 engram_apply: n_embd");
-    engram_kernel<<<n_tokens * kHcMult, kThreads, 0, (cudaStream_t) stream>>>(kv, gate_w, keep, a.n_embd,
-                                                                               a.rms_eps, x);
+    kernels::launch_pdl(engram_kernel, dim3(n_tokens * kHcMult), dim3(kThreads), 0, (cudaStream_t) stream, kv, gate_w,
+                        keep, a.n_embd, a.rms_eps, x);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
