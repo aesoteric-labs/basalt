@@ -2,6 +2,7 @@
 // stream with an admission threshold exactly as a host model of the rule does, and every resident slot holds the pack's bytes.
 #include "basalt/core/expert_tier.hpp"
 
+#include "basalt/core/dma_batch.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/vmm.hpp"
@@ -11,11 +12,14 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace basalt;
@@ -153,6 +157,7 @@ int main() {
                 tier.pump(-1, core::ExpertTier::kAllPieces);
                 model.look(l, id);
             }
+            tier.settle();
             if (tier.hits() != model.hits) {
                 std::fprintf(stderr, "k=%d: token %d: tier %lld hits, rule %lld\n", k, t, (long long) tier.hits(), (long long) model.hits);
                 CHECK(false);
@@ -276,8 +281,8 @@ int main() {
                     tier.promote(l, lk);
                     tier.pump(-1, core::ExpertTier::kAllPieces);
                 }
+                tier.settle();
             }
-            tier.settle();
         };
         if (ok) {
             run(400);
@@ -990,6 +995,157 @@ int main() {
             cudaFreeHost(h_rows);
             platform::close_fd(v8_fd);
         }
+    }
+    // Batched H2D DMA helper (`copy_blobs_h2d`) + non-blocking H2D promotion landing, inflight dedup, and settle convergence.
+    {
+        // 1. copy_blobs_h2d: 0, 1, and 8 variable-sized blobs on a non-blocking stream, plus null-stream fallback.
+        constexpr size_t kNBlobs = 8;
+        const size_t lens[kNBlobs] = {256, 4096, 17, 65536, 0, 12345, 1024, 32768};
+        size_t total_b = 0;
+        for (size_t i = 0; i < kNBlobs; ++i) total_b += (lens[i] + 255) & ~size_t(255);
+        uint8_t* h_src = nullptr;
+        uint8_t* d_dst = nullptr;
+        cudaStream_t st = nullptr;
+        CHECK(cudaHostAlloc((void**) &h_src, total_b, cudaHostAllocDefault) == cudaSuccess);
+        CHECK(cudaMalloc((void**) &d_dst, total_b) == cudaSuccess);
+        CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess);
+        if (h_src && d_dst && st) {
+            Lcg r{2026};
+            for (size_t i = 0; i < total_b; ++i) h_src[i] = (uint8_t) r.next();
+            void* dsts[kNBlobs];
+            const void* srcs[kNBlobs];
+            size_t off = 0;
+            for (size_t i = 0; i < kNBlobs; ++i) {
+                dsts[i] = d_dst + off;
+                srcs[i] = h_src + off;
+                off += (lens[i] + 255) & ~size_t(255);
+            }
+            CHECK(core::copy_blobs_h2d(dsts, srcs, lens, 0, st) == cudaSuccess);
+            CHECK(cudaMemsetAsync(d_dst, 0, total_b, st) == cudaSuccess);
+            CHECK(core::copy_blobs_h2d(dsts, srcs, lens, 1, st) == cudaSuccess);
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+            std::vector<uint8_t> back(total_b, 0);
+            CHECK(cudaMemcpy(back.data(), d_dst, total_b, cudaMemcpyDeviceToHost) == cudaSuccess);
+            CHECK(std::memcmp(back.data(), h_src, lens[0]) == 0);
+
+            // Multi-blob batch on non-blocking stream (exercises cudaMemcpyBatchAsync on CUDA 12.8+)
+            CHECK(cudaMemsetAsync(d_dst, 0, total_b, st) == cudaSuccess);
+            CHECK(core::copy_blobs_h2d(dsts, srcs, lens, kNBlobs, st, /*background=*/true) == cudaSuccess);
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+            CHECK(cudaMemcpy(back.data(), d_dst, total_b, cudaMemcpyDeviceToHost) == cudaSuccess);
+            off = 0;
+            for (size_t i = 0; i < kNBlobs; ++i) {
+                if (lens[i] > 0) CHECK(std::memcmp(back.data() + off, h_src + off, lens[i]) == 0);
+                off += (lens[i] + 255) & ~size_t(255);
+            }
+
+            // Legacy null stream fallback must also succeed without breaking batch mode
+            CHECK(cudaMemsetAsync(d_dst, 0, total_b, nullptr) == cudaSuccess);
+            CHECK(core::copy_blobs_h2d(dsts, srcs, lens, kNBlobs, nullptr, /*background=*/false) == cudaSuccess);
+            CHECK(cudaStreamSynchronize(nullptr) == cudaSuccess);
+            CHECK(cudaMemcpy(back.data(), d_dst, total_b, cudaMemcpyDeviceToHost) == cudaSuccess);
+            off = 0;
+            for (size_t i = 0; i < kNBlobs; ++i) {
+                if (lens[i] > 0) CHECK(std::memcmp(back.data() + off, h_src + off, lens[i]) == 0);
+                off += (lens[i] + 255) & ~size_t(255);
+            }
+        }
+        if (st) cudaStreamDestroy(st);
+        if (d_dst) cudaFree(d_dst);
+        if (h_src) cudaFreeHost(h_src);
+
+        // 2. Non-blocking H2D land() + inflight_ dedup + settle() convergence
+        core::ExpertTierSpec spec;
+        spec.area = "basalt test";
+        spec.name = "test-nonblocking-land";
+        spec.n_layers = kLayers;
+        spec.n_expert = kExperts;
+        spec.top_k = 1;
+        spec.n_embd = kDim;
+        spec.n_ff = kDim;
+        for (int l = 0; l < kLayers; ++l) spec.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
+        spec.path = path;
+        spec.fd = fd;
+        spec.range = core::FileRange(path, 0, data.size());
+        spec.diag_tier_ram = kExperts;
+        spec.diag_tier_vram = kSlots;
+        spec.admit_uses = 1;
+        core::ExpertTier tier(spec);
+        float* h_rows = nullptr;
+        CHECK(cudaHostAlloc((void**) &h_rows, 32 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
+        core::LoadPlan plan;
+        std::string err;
+        core::ExpertTier::Reserve reserve;
+        bool ok = tier.open(reserve, h_rows, plan, err);
+        if (ok) {
+            core::Loader loader;
+            ok = loader.run(plan, err) && tier.attach(err);
+        }
+        CHECK(ok);
+        if (ok) {
+            auto resident_count = [&](int l) {
+                int c = 0;
+                for (int e = 0; e < kExperts; ++e) c += tier.locate(l, e).dev != nullptr;
+                return c;
+            };
+            CHECK(resident_count(0) == kSlots);
+
+            // Hold copy_stream_ behind a host-gated event on a separate stream so the H2D promotion stays pending.
+            cudaStream_t gate_st = nullptr;
+            CHECK(cudaStreamCreateWithFlags(&gate_st, cudaStreamNonBlocking) == cudaSuccess);
+            struct Gate {
+                std::atomic<bool> release{false};
+            } gate;
+            auto wait_cb = [](void* ud) {
+                auto* g = static_cast<Gate*>(ud);
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (!g->release.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            };
+
+            const int32_t target_e = kSlots;   // first non-resident RAM expert
+            tier.begin_token(1);
+            core::ExpertTier::Lookup lk;
+            CHECK(tier.lookup(0, &target_e, 1, lk, err));
+            CHECK(lk.dev[0] == nullptr);
+            tier.promote(0, lk);
+            // Queued but not issued yet: pump(0, 0) must not synchronously drain H2D-only promotion.
+            tier.pump(0, 0);
+            CHECK(tier.locate(0, target_e).dev == nullptr);
+            CHECK(resident_count(0) == kSlots - 1);
+
+            // Now issue behind gate_st so the H2D copy enters pending_ and stays NotReady.
+            CHECK(cudaLaunchHostFunc(gate_st, wait_cb, &gate) == cudaSuccess);
+            tier.mark_gap(gate_st);
+            tier.pump(-1, core::ExpertTier::kAllPieces);
+
+            // Repeated lookup + pump(0, 0) + promote while H2D copy is NotReady must NOT block and must NOT double-claim!
+            tier.begin_token(1);
+            tier.pump(0, 0);
+            core::ExpertTier::Lookup lk2;
+            CHECK(tier.lookup(0, &target_e, 1, lk2, err));
+            CHECK(lk2.dev[0] == nullptr);
+            tier.promote(0, lk2);
+            // Still exactly kSlots - 1 other experts resident (a duplicate claim would have evicted a second slot -> kSlots - 2).
+            CHECK(resident_count(0) == kSlots - 1);
+
+            // Release gate and verify settle() converges cleanly with bit-exact bytes.
+            gate.release.store(true, std::memory_order_release);
+            tier.settle();
+            CHECK(cudaStreamSynchronize(gate_st) == cudaSuccess);
+            cudaStreamDestroy(gate_st);
+
+            CHECK(resident_count(0) == kSlots);
+            const core::ExpertTier::Source landed = tier.locate(0, target_e);
+            CHECK(landed.dev != nullptr);
+            if (landed.dev) {
+                std::vector<uint8_t> back(blob);
+                CHECK(cudaMemcpy(back.data(), landed.dev, blob, cudaMemcpyDeviceToHost) == cudaSuccess);
+                CHECK(std::memcmp(back.data(), data.data() + (size_t) target_e * blob, blob) == 0);
+            }
+            std::printf("expert_tier_test: dma_batch + non-blocking land + inflight dedup ok\n");
+        }
+        cudaFreeHost(h_rows);
     }
     platform::close_fd(fd);
     std::printf("expert_tier_test: %s\n", g_fail ? "FAILED" : "ok");

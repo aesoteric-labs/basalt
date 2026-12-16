@@ -442,6 +442,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     if (!open_base(per_layer_, err)) return false;
     if (!peers_.empty()) peer_set_homes(homes_.peer);
     res_.assign((size_t) n_layers_ * n_expert_, -1);
+    inflight_.assign((size_t) n_layers_ * n_expert_, 0);
     stamp_.assign((size_t) n_layers_ * n_expert_, 0);
     if (s_.victim_half_life > 0) looks_.assign((size_t) n_layers_ * n_expert_, 0);
     owner_.assign((size_t) base_slots(), -1);

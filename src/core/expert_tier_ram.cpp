@@ -3,6 +3,7 @@
 #include "basalt/core/expert_tier.hpp"
 
 #include "basalt/core/device.hpp"
+#include "basalt/core/dma_batch.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
@@ -589,40 +590,51 @@ void ExpertTier::set_base(int64_t per_layer) {
 
 // Copies the most routed RAM tier experts the main card does not hold yet into `n` slots of each layer.
 void ExpertTier::seed_copies(int64_t n_each, bool base_shares) {
-    const int64_t nb = base_slots();
-    const bool sized = !base_cap_.empty() || !ext_cap_.empty();
+    constexpr size_t kBatchCap = 256;
+    std::vector<void*> dsts;
+    std::vector<const void*> srcs;
+    std::vector<size_t> sizes;
+    dsts.reserve(kBatchCap);
+    srcs.reserve(kBatchCap);
+    sizes.reserve(kBatchCap);
+    bool any_copied = false;
+    auto flush = [&] {
+        if (dsts.empty()) return;
+        if (const cudaError_t ce = core::copy_blobs_h2d(dsts.data(), srcs.data(), sizes.data(), dsts.size(), copy_stream_,
+                                                        /*background=*/false);
+            ce != cudaSuccess) {
+            basalt::log::error(s_.area.c_str(), "tier seed copy: %s", cudaGetErrorString(ce));
+        }
+        dsts.clear();
+        srcs.clear();
+        sizes.clear();
+        any_copied = true;
+    };
     for (int l = 0; l < n_layers_; ++l) {
         const int64_t n = base_shares ? base_n(l) : n_each;
-        const int64_t lo = base_lo_[(size_t) l], xlo = nb + (int64_t) l * ext_per_layer_;
-        auto has_empty_for = [&](int e) {
-            const uint64_t need = blob_bytes_at(l, e);
-            for (int64_t s = lo; s < lo + live_n(l); ++s)
-                if (owner_[(size_t) s] < 0 && slot_cap(l, (int32_t) s) >= need) return true;
-            for (int64_t s = xlo; ext_per_layer_ && s < xlo + ext_per_layer_; ++s)
-                if (owner_[(size_t) s] < 0 && slot_cap(l, (int32_t) s) >= need) return true;
-            return false;
-        };
         for (int64_t r = 0, placed = 0; r < n_expert_ && placed < n; ++r) {
             const int e = ranked(l, (int) r);
-            if (!pinned(l, e) || res_[(size_t) l * n_expert_ + e] >= 0) continue;
-            if (sized && !has_empty_for(e)) continue;
+            const size_t idx = (size_t) l * (size_t) n_expert_ + (size_t) e;
+            if (!pinned(l, e) || res_[idx] >= 0 || inflight_[idx] != 0) continue;
+            const uint64_t need = blob_bytes_at(l, e);
+            const int32_t s = empty_slot_for(l, need);
+            if (s < 0) continue;
             ++tick_;
-            if (claim(l, e, blob_of(l, e), copy_stream_) < 0) {
-                if (const cudaError_t ce = cudaStreamSynchronize(copy_stream_); ce != cudaSuccess)
-                    basalt::log::error(s_.area.c_str(), "tier seed copy sync: %s", cudaGetErrorString(ce));
-                land_all();
-                ++tick_;
-                if (claim(l, e, blob_of(l, e), copy_stream_) < 0) {
-                    if (sized) continue;
-                    return;
-                }
-            }
+            owner_[(size_t) s] = e;
+            res_[idx] = s;
+            stamp_[idx] = tick_;
+            dsts.push_back(const_cast<uint8_t*>(slot_ptr(s)));
+            srcs.push_back(blob_of(l, e));
+            sizes.push_back((size_t) need);
+            if (dsts.size() >= kBatchCap) flush();
             ++placed;
         }
     }
-    if (const cudaError_t ce = cudaStreamSynchronize(copy_stream_); ce != cudaSuccess)
-        basalt::log::error(s_.area.c_str(), "tier seed sync: %s", cudaGetErrorString(ce));
-    land_all();
+    flush();
+    if (any_copied) {
+        if (const cudaError_t ce = cudaStreamSynchronize(copy_stream_); ce != cudaSuccess)
+            basalt::log::error(s_.area.c_str(), "tier seed sync: %s", cudaGetErrorString(ce));
+    }
 }
 
 }  // namespace basalt::core
