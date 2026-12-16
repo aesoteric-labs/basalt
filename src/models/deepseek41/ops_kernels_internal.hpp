@@ -11,6 +11,7 @@
 #include "basalt/log.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/models/deepseek41/attn.hpp"

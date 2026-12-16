@@ -91,6 +91,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     // window latents, beside the query path: one product over every row, each segment's rows into its ring
     kernels::native_quantize_q8_1(x, xq_, kAttnEmbd, R, stream);
     if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
+    kernels::pdl_state().plain = 1;
     kernels::native_mmvq(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
     if (n_segs == 1) {
         kv_window(kvraw_, (const float*) kvn->ptr, dpos(0), nr[0], g_.rms_eps, freq_[kind], nullptr,
@@ -109,6 +110,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     const bool compressing = ratio && ks == il, indexing = ratio && index_source(il) == il;
     if (compressing || indexing) {
         if (!after(ms, br_[1], br_ev_[1])) return failed("attention branch");
+        kernels::pdl_state().plain = 1;
     }
     if (compressing) {
         if (!W("attn_compressor_kv.weight") || !W("attn_compressor_norm.weight") ||
@@ -156,6 +158,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         // the selection waits for the latent, the head weights and the layer's index keys; each later segment's
         // head weights follow the last selection on the same branch (one workspace)
         if (!after(ms, br_[1], br_ev_[2])) return failed("attention branch");
+        kernels::pdl_state().plain = 1;
         for (int i = 0; i < n_segs; ++i) {
             if (i > 0) index_seg(i);
             indexer_rank(ia, qr_ + (size_t) row0[i] * kAttnQRank, dpos(i), nr[i], iws_, br_[1]);
@@ -164,6 +167,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
                     if (seg[i]->dfly_idx_layers_[s] == il) {
                         cudaMemcpyAsync(seg[i]->dfly_sel_ + s * (size_t) kMaxT * kTopK, ia.out_ids,
                                         (size_t) nr[i] * kTopK * sizeof(int32_t), cudaMemcpyDeviceToDevice, br_[1]);
+                        if (i + 1 < n_segs) kernels::pdl_state().plain = 1;
                     }
                 }
             }
@@ -172,6 +176,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     q_heads(qw, R, qpos, rope_[kind], xq2_, q_, stream);
     if (!after(br_[0], ms, br_ev_[4]) || ((compressing || indexing) && !after(br_[1], ms, br_ev_[5])))
         return failed("attention branch");
+    kernels::pdl_state().plain = 1;
     const int sel = ratio ? kTopK : 0;
     if (n_segs == 1) {
         const int32_t* dp = dpos(0);

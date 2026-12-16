@@ -209,7 +209,10 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
             }
             pl.start[ng] = ne;
             pl.ng[0] = ng;
-            if (bucket > 0 && bucket % kMaxPlanBuckets == 0) cudaStreamSynchronize(st);
+            if (bucket > 0 && bucket % kMaxPlanBuckets == 0) {
+                cudaStreamSynchronize(st);
+                kernels::pdl_state().plain = 1;
+            }
             void* slot_dev = (uint8_t*) dev_plan_base + (size_t) (bucket % kMaxPlanBuckets) * kPlanSlotBytes;
             const kernels::NativeExpertLayout lb = kernels::native_expert_layout(gu_t, d_t, n, g_.n_ff_exp);
             gpu_share_L(lb, pl, slot_dev, ng, ne);
@@ -224,6 +227,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         }
         if (n_fetched) {
             tier_->await_fetch(st);
+            kernels::pdl_state().plain = 1;
             const bool ok = dispatch_v8(true, ex_plan2_);
             tier_->release_fetch(st);
             if (!ok) return false;
@@ -254,6 +258,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         if (n_fetched) {
             const int ng = make_plan(plan, true, entries);
             tier_->await_fetch(st);
+            kernels::pdl_state().plain = 1;
             gpu_share_L(L, plan, ex_plan2_, ng, entries);
             tier_->release_fetch(st);
         }
@@ -270,6 +275,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         jw.value = ++sc_->join_seq;
         jw.armed = true;
         kernels::wait_word(d_join_, jw.value, stream);
+        kernels::pdl_state().plain = 1;
     }
     weighted_sum_window(rp, w, T, K, n, out, stream, shared_out);
     // the CPU's share ran while the GPU works; its rows land in their rows
@@ -484,6 +490,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         dispatch_v8(false, ex_plan_);
         if (n_fetched) {
             tier_->await_fetch(st);
+            kernels::pdl_state().plain = 1;
             dispatch_v8(true, ex_plan2_);
             tier_->release_fetch(st);
         }
@@ -537,6 +544,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
             ExpertPlan plan2;
             make_plan(plan2, true);
             tier_->await_fetch(st);
+            kernels::pdl_state().plain = 1;
             put_words(&plan2, ex_plan2_, (int) (sizeof(ExpertPlan) / 4), stream);
             ExpertPlan* dp = (ExpertPlan*) ex_plan2_;
             kernels::native_expert_grouped_clamped(L, g_.clamp_exp[(size_t) il], dp->ptr, dp->start, dp->ng, dp->dst,
@@ -556,6 +564,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         jw.value = ++sc_->join_seq;
         jw.armed = true;
         kernels::wait_word(d_join_, jw.value, stream);
+        kernels::pdl_state().plain = 1;
     }
     weighted_sum_row_ptrs(rp, w, K, g_.n_embd, out, stream, shared_out);
     // the CPU's share ran while the GPU works; its rows land in the router index's row

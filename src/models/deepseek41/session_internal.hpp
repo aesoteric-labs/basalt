@@ -18,6 +18,7 @@
 
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
@@ -305,18 +306,50 @@ private:
     template <class F>
     bool run_graph(cudaGraphExec_t& exec, F&& body) {
         if (!exec) {
-            if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed) != cudaSuccess)
-                return fail("cannot begin a graph capture");
-            const bool ok = body();
-            cudaGraph_t g = nullptr;
-            const cudaError_t ce = cudaStreamEndCapture(stream_, &g);
-            if (!ok || ce != cudaSuccess) {
-                if (g) cudaGraphDestroy(g);
-                return ok ? fail(std::string("graph capture: ") + cudaGetErrorString(ce)) : false;
+            for (;;) {
+                const bool pdl_try = !pdl_force_off_ && kernels::pdl_requested();
+                if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed) != cudaSuccess)
+                    return fail("cannot begin a graph capture");
+                bool ok = false;
+                {
+                    kernels::PdlScope pdl(pdl_try, /*first_plain=*/true);
+                    ok = body();
+                }
+                cudaGraph_t g = nullptr;
+                const cudaError_t ce = cudaStreamEndCapture(stream_, &g);
+                if (!ok || ce != cudaSuccess) {
+                    if (g) cudaGraphDestroy(g);
+                    if (pdl_try) {
+                        const char* why = ok ? cudaGetErrorString(ce) : err_.c_str();
+                        basalt::log::warn("basalt deepseek41",
+                                          "graph capture failed with programmatic dependent launch (%s): recapturing without",
+                                          why);
+                        (void) cudaGetLastError();
+                        err_.clear();
+                        pdl_force_off_ = true;
+                        continue;
+                    }
+                    return ok ? fail(std::string("graph capture: ") + cudaGetErrorString(ce)) : false;
+                }
+                const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority);
+                cudaGraphDestroy(g);
+                if (ci != cudaSuccess) {
+                    if (exec) {
+                        cudaGraphExecDestroy(exec);
+                        exec = nullptr;
+                    }
+                    if (pdl_try) {
+                        basalt::log::warn("basalt deepseek41",
+                                          "graph instantiate failed with programmatic dependent launch (%s): recapturing without",
+                                          cudaGetErrorString(ci));
+                        (void) cudaGetLastError();
+                        pdl_force_off_ = true;
+                        continue;
+                    }
+                    return fail(std::string("graph instantiate: ") + cudaGetErrorString(ci));
+                }
+                break;
             }
-            const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority);
-            cudaGraphDestroy(g);
-            if (ci != cudaSuccess) return fail(std::string("graph instantiate: ") + cudaGetErrorString(ci));
         }
         DS_CUDA(core::window_sync::timed_graph_launch(exec, stream_));
         return true;
@@ -465,6 +498,7 @@ private:
     void* am_ws_ = nullptr;
     float* h_emb4_ = nullptr;   // a window's embeddings in the four streams, pinned
     bool fused_ = false;
+    bool pdl_force_off_ = false;
     void* q8_ = nullptr;
     void invalidate_dfly_tap() {
         dfly_tap_pos0_ = -1;

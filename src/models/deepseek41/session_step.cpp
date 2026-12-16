@@ -136,6 +136,7 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
         rms_norm(cur_, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, normed_, st);
     }
     DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[0], 0));
+    kernels::pdl_state().plain = 1;
     hc_mixes(x_, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"), wf(il, "hc_attn_base.weight"), T, hca,
              hc_ws_, coef_a_, mix_st_);
     DS_CUDA(cudaEventRecord(mix_ev_[1], mix_st_));
@@ -145,6 +146,7 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
         return false;
     dump("attn_out", il, pos, attn_out_, n * sizeof(float));
     DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[1], 0));
+    kernels::pdl_state().plain = 1;
     hc_post(attn_out_, x_, coef_a_, kHcCoef, T, (int) n, x2_, st);
     dump("hc_attn_post", il, pos, x2_, 4 * n * sizeof(float));
 
@@ -152,6 +154,7 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     // next layer, so they join at the end of the head
     DS_CUDA(cudaEventRecord(mix_ev_[2], stream_));
     DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[2], 0));
+    kernels::pdl_state().plain = 1;
     hc_mixes(x2_, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"), wf(il, "hc_ffn_base.weight"), T, hca,
              hc_ws_, coef_f, mix_st_);
     DS_CUDA(cudaEventRecord(mix_ev_[3], mix_st_));
@@ -160,6 +163,7 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     // the routed experts' rows go out beside the router; the ids follow both
     DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
     DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
+    kernels::pdl_state().plain = 1;
     ops_->stage_rows(T, normed_, row_st_);
     DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
     router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), T, ra, rlogits_, ids_, rw_, st);
@@ -170,8 +174,10 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     dump("ffn_moe_topk", il, pos, ids_, (size_t) g_.n_used * sizeof(int32_t));
     dump("ffn_moe_weights_scaled", il, pos, rw_, (size_t) g_.n_used * sizeof(float));
     DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
+    kernels::pdl_state().plain = 1;
     ops_->stage_ids(T, ids_, st);
     DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
+    kernels::pdl_state().plain = 1;
     // it needs no routing: it runs while the host finds the routed experts' places
     if (!fused_) return true;
     return T == 1 ? ops_->shared_expert(il, normed_, sh_out_, st, err_) : ops_->shared_expert_window(il, T, normed_, sh_out_, st, err_);
@@ -407,39 +413,46 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     }
 
     // head: collapse with the last FFN's pre-mix, norm, Q6_K output matrix
-    hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, T, (int) n, cur_, st);
-    dump("hc_out", -1, pos, cur_, n * sizeof(float));
-    rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, T, (int) n, g_.rms_eps, normed_, st);
-    dump("result_norm", -1, pos, normed_, n * sizeof(float));
-    if (dfly_ && dfly_hid_) {
-        DS_CUDA(cudaMemcpyAsync(dfly_hid_, normed_, (size_t) T * n * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
-        dfly_tap_pos0_ = pos;
-        dfly_tap_n_ = T;
-    }
-    const DevTensor* head = m_.tensor("output.weight");
-    dense_f32(*head, normed_, q8_, logits_, (int) n, g_.n_vocab, T, st);
-    for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
-    if (T > 1) {
-        if (draw_kernel_) {
-            if (sampling_.n_drawn > 0)
-                DS_CUDA(cudaMemcpyAsync(d_drawn_, h_drawn_, sizeof(DrawnPack), cudaMemcpyHostToDevice, stream_));
-            kernels::sample_tokens(logits_, T, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_, st);
-        } else {
-            argmax_rows(logits_, T, g_.n_vocab, am_dev_, am_ws_, st);
+    {
+        kernels::PdlScope pdl(!pdl_force_off_, /*first_plain=*/true);
+        hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, T, (int) n, cur_, st);
+        dump("hc_out", -1, pos, cur_, n * sizeof(float));
+        rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, T, (int) n, g_.rms_eps, normed_, st);
+        dump("result_norm", -1, pos, normed_, n * sizeof(float));
+        if (dfly_ && dfly_hid_) {
+            DS_CUDA(cudaMemcpyAsync(dfly_hid_, normed_, (size_t) T * n * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+            dfly_tap_pos0_ = pos;
+            dfly_tap_n_ = T;
+            kernels::pdl_state().plain = 1;
         }
+        const DevTensor* head = m_.tensor("output.weight");
+        dense_f32(*head, normed_, q8_, logits_, (int) n, g_.n_vocab, T, st);
+        for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
+        if (T > 1) {
+            if (draw_kernel_) {
+                if (sampling_.n_drawn > 0) {
+                    DS_CUDA(cudaMemcpyAsync(d_drawn_, h_drawn_, sizeof(DrawnPack), cudaMemcpyHostToDevice, stream_));
+                    kernels::pdl_state().plain = 1;
+                }
+                kernels::sample_tokens(logits_, T, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_, st);
+            } else {
+                argmax_rows(logits_, T, g_.n_vocab, am_dev_, am_ws_, st);
+            }
+        } else if (next) {
+            if (draw_kernel_)
+                kernels::sample_tokens(logits_, 1, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_, st);
+            else
+                argmax_index(logits_, g_.n_vocab, am_dev_, am_ws_, st);
+        }
+    }
+    if (T > 1) {
         DS_CUDA(cudaMemcpyAsync(h_next_, am_dev_, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
         if (logits_out) DS_CUDA(cudaMemcpyAsync(logits_out, logits_, (size_t) T * g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, stream_));
         DS_CUDA(core::window_sync::host_sync(stream_));
         std::copy(h_next_, h_next_ + T, next);
         return true;
     }
-    if (next) {
-        if (draw_kernel_)
-            kernels::sample_tokens(logits_, 1, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_, st);
-        else
-            argmax_index(logits_, g_.n_vocab, am_dev_, am_ws_, st);
-        DS_CUDA(cudaMemcpyAsync(h_next_, am_dev_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
-    }
+    if (next) DS_CUDA(cudaMemcpyAsync(h_next_, am_dev_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
     if (logits_out)
         DS_CUDA(cudaMemcpyAsync(logits_out, logits_, (size_t) g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, stream_));
     DS_CUDA(core::window_sync::host_sync(stream_));

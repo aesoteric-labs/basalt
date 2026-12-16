@@ -136,6 +136,7 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
             }
             kernels::sample_tokens(logits_, h, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_, st);
         } else {
+            kernels::PdlScope pdl(!pdl_force_off_, /*first_plain=*/true);
             argmax_rows(logits_, h, g_.n_vocab, am_dev_, am_ws_, st);
         }
     } else if (draw_kernel_) {
@@ -230,6 +231,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
     std::string err;
     if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router on this card's stream
     const int32_t* wpos[2] = {nullptr, nullptr};
+    kernels::PdlScope pdl(!pdl_force_off_, /*first_plain=*/true);
     for (int il = il_lo; il < il_hi; ++il) {
         const bool expand = il > 0 && !(split_ && il == xcut_);   // the previous layer's expansion into x_, on its own card
         if (allow_cross_stage && split_ && il == xcut_) {   // card 0's part ends here: its last expansion lands on card 0, then the rows cross
@@ -242,6 +244,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
             if (drafter_ && drafter_card_ == head_)
                 for (int i = 0; i < v.n; ++i)
                     if (!carry_feature_slots(*seg(i), rows(i), 0, head_)) return false;
+            kernels::pdl_state().plain = 1;
         }
         const size_t card = m_.card_of(il);   // the follower sessions' rows on the card that runs this layer
         if (expand) hc_post(ffn_sum_, x2_, coef_f_[(il - 1) & 1], kHcCoef, R, (int) n, x_, st);
@@ -264,8 +267,13 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
             // the batch's first taps on this card's rows wait for the last staging to have read them, and for the
             // last window's taps to have crossed the cut
             if (il == feat_first_on_[(size_t) card]) {
-                if (card == (size_t) drafter_card_) drafter_->after_staging(stream_);
-                else if (split_ && allow_cross_stage) DS_CUDA(cudaStreamWaitEvent(stream_, feat_xfer_ev_on(drafter_card_), 0));
+                if (card == (size_t) drafter_card_) {
+                    drafter_->after_staging(stream_);
+                    kernels::pdl_state().plain = 1;
+                } else if (split_ && allow_cross_stage) {
+                    DS_CUDA(cudaStreamWaitEvent(stream_, feat_xfer_ev_on(drafter_card_), 0));
+                    kernels::pdl_state().plain = 1;
+                }
             }
             if (const int slot = drafter_->feature_slot(il); slot >= 0)
                 for (int i = 0; i < v.n; ++i)
@@ -281,6 +289,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
             rms_norm(cur_, wf(il, "attn_norm.weight"), R, (int) n, g_.rms_eps, normed_, st);
         }
         DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[0], 0));
+        kernels::pdl_state().plain = 1;
         hc_mixes(x_, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"), wf(il, "hc_attn_base.weight"), R, hca, hc_ws_,
                  coef_a_, mix_st_);
         DS_CUDA(cudaEventRecord(mix_ev_[1], mix_st_));
@@ -301,15 +310,18 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
             if (!op_[card]->attention_rows(il, v.n, segs, r0, nr, R, wpos[card], normed_, attn_out_, st, err_)) return false;
         }
         DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[1], 0));
+        kernels::pdl_state().plain = 1;
         hc_post(attn_out_, x_, coef_a_, kHcCoef, R, (int) n, x2_, st);
         DS_CUDA(cudaEventRecord(mix_ev_[2], stream_));
         DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[2], 0));
+        kernels::pdl_state().plain = 1;
         hc_mixes(x2_, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"), wf(il, "hc_ffn_base.weight"), R, hca, hc_ws_, coef_f,
                  mix_st_);
         DS_CUDA(cudaEventRecord(mix_ev_[3], mix_st_));
         hc_pre_rms_norm(x2_, coef_a_, kHcCoef, wf(il, "ffn_norm.weight"), R, (int) n, g_.rms_eps, cur_, normed_, st);
         DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
         DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
+        kernels::pdl_state().plain = 1;
         ops_->stage_rows(R, normed_, row_st_);
         DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
         if (lossy_) {   // the lossy routing flags: the experts the GPUs hold, as a solo window routes
@@ -321,8 +333,10 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
             kernels::route_tail_skip(ids_, rw_, ra.held, R * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
                                      lossy_->route_counts(), st);
         DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
+        kernels::pdl_state().plain = 1;
         ops_->stage_ids(R, ids_, st);
         DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
+        kernels::pdl_state().plain = 1;
         if (!ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_)) return false;
         if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(v.reqs[0].pos, R);
         if (drafter_ && il == feat_last_) {
@@ -339,6 +353,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
             }
             if (card == (size_t) drafter_card_ || crossed) {
                 ToCard dc(*this, drafter_card_);   // stage() runs with the drafter's card current
+                kernels::PdlScope pdl_stage(false);
                 std::string se;
                 DS_CUDA(cudaEventRecord(s->feat_ev_on(drafter_card_), stream_));
                 s->staged_ = drafter_->stage(s->dwin_, v.reqs[v.n - 1].pos, rows(v.n - 1), s->dfeat_on(drafter_card_), s->feat_ev_on(drafter_card_), se);
@@ -359,21 +374,25 @@ bool Session::batch_layers(const model::BatchView& v) {
     set_card(0);
     if (!batch_layers_range(v, 0, g_.n_layers, /*allow_cross_stage=*/true)) return false;
     void* st = stream_;
-    hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
-    hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
-    rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
-    for (int i = 0; i < v.n; ++i) {
-        Session* s = static_cast<Session*>(v.ss[i]);
-        if (s->dfly_ && s->dfly_hid_) {
-            const int nr = v.w.segs[(size_t) i].rows;
-            const size_t r0 = (size_t) v.w.segs[(size_t) i].row0;
-            DS_CUDA(cudaMemcpyAsync(s->dfly_hid_, normed_ + r0 * n, (size_t) nr * n * sizeof(float),
-                                    cudaMemcpyDeviceToDevice, stream_));
-            s->dfly_tap_pos0_ = v.reqs[i].pos;
-            s->dfly_tap_n_ = nr;
+    {
+        kernels::PdlScope pdl(!pdl_force_off_, /*first_plain=*/true);
+        hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
+        hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
+        rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
+        for (int i = 0; i < v.n; ++i) {
+            Session* s = static_cast<Session*>(v.ss[i]);
+            if (s->dfly_ && s->dfly_hid_) {
+                const int nr = v.w.segs[(size_t) i].rows;
+                const size_t r0 = (size_t) v.w.segs[(size_t) i].row0;
+                DS_CUDA(cudaMemcpyAsync(s->dfly_hid_, normed_ + r0 * n, (size_t) nr * n * sizeof(float),
+                                        cudaMemcpyDeviceToDevice, stream_));
+                s->dfly_tap_pos0_ = v.reqs[i].pos;
+                s->dfly_tap_n_ = nr;
+                kernels::pdl_state().plain = 1;
+            }
         }
+        dense_f32(*m_.tensor("output.weight"), normed_, q8_, blogits_, (int) n, g_.n_vocab, R, st);
     }
-    dense_f32(*m_.tensor("output.weight"), normed_, q8_, blogits_, (int) n, g_.n_vocab, R, st);
     for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
     return true;   // the leader stays on the head card, where its take and draw are served from
 }
@@ -398,21 +417,25 @@ bool Session::batch_layers_stage1(const model::BatchView& v) {
     if (!hand_off_in(R)) return false;
     if (!batch_layers_range(v, xcut_, g_.n_layers, /*allow_cross_stage=*/false)) return false;
     void* st = stream_;
-    hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
-    hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
-    rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
-    for (int i = 0; i < v.n; ++i) {
-        Session* s = static_cast<Session*>(v.ss[i]);
-        if (s->dfly_ && s->dfly_hid_) {
-            const int nr = v.w.segs[(size_t) i].rows;
-            const size_t r0 = (size_t) v.w.segs[(size_t) i].row0;
-            DS_CUDA(cudaMemcpyAsync(s->dfly_hid_, normed_ + r0 * n, (size_t) nr * n * sizeof(float),
-                                    cudaMemcpyDeviceToDevice, stream_));
-            s->dfly_tap_pos0_ = v.reqs[i].pos;
-            s->dfly_tap_n_ = nr;
+    {
+        kernels::PdlScope pdl(!pdl_force_off_, /*first_plain=*/true);
+        hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
+        hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
+        rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
+        for (int i = 0; i < v.n; ++i) {
+            Session* s = static_cast<Session*>(v.ss[i]);
+            if (s->dfly_ && s->dfly_hid_) {
+                const int nr = v.w.segs[(size_t) i].rows;
+                const size_t r0 = (size_t) v.w.segs[(size_t) i].row0;
+                DS_CUDA(cudaMemcpyAsync(s->dfly_hid_, normed_ + r0 * n, (size_t) nr * n * sizeof(float),
+                                        cudaMemcpyDeviceToDevice, stream_));
+                s->dfly_tap_pos0_ = v.reqs[i].pos;
+                s->dfly_tap_n_ = nr;
+                kernels::pdl_state().plain = 1;
+            }
         }
+        dense_f32(*m_.tensor("output.weight"), normed_, q8_, blogits_, (int) n, g_.n_vocab, R, st);
     }
-    dense_f32(*m_.tensor("output.weight"), normed_, q8_, blogits_, (int) n, g_.n_vocab, R, st);
     op_[(size_t) head_]->end_window();
     return true;   // the leader stays on the head card, where its take and draw are served from
 }
