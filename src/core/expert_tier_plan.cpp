@@ -35,9 +35,10 @@ bool ExpertTier::recalled() const {
     return false;
 }
 
-void ExpertTier::restore(bool ranked_too) {
+void ExpertTier::restore(bool ranked_too, const float* hist) {
     if (recall_.empty()) recall_.resize((size_t) n_layers_);
     cudaDeviceSynchronize();   // a slot arena opened or mapped again is zeroed off the copy stream: the copies go after it
+    const float* use_hist = s_.diag_tier_frozen ? nullptr : hist;
     constexpr size_t kBatchCap = 256;
     std::vector<void*> dsts;
     std::vector<const void*> srcs;
@@ -59,6 +60,7 @@ void ExpertTier::restore(bool ranked_too) {
         any_copied = true;
     };
     const int64_t nb = base_slots();
+    std::vector<int32_t> hist_order;
     for (int l = 0; l < n_layers_; ++l) {
         const int64_t lo = base_lo_[(size_t) l], xlo = nb + (int64_t) l * ext_per_layer_;
         int64_t empty = 0;
@@ -84,6 +86,22 @@ void ExpertTier::restore(bool ranked_too) {
             --empty;
             return true;
         };
+        if (use_hist) {
+            const float* const hrow = use_hist + (size_t) l * (size_t) n_expert_;
+            hist_order.clear();
+            for (int e = 0; e < n_expert_; ++e) {
+                const size_t idx = (size_t) l * (size_t) n_expert_ + (size_t) e;
+                if (hrow[(size_t) e] > 0.0f && pinned(l, e) && !held(l, e) && inflight_[idx] == 0)
+                    hist_order.push_back(e);
+            }
+            std::stable_sort(hist_order.begin(), hist_order.end(), [&](int32_t a, int32_t b) {
+                return hrow[(size_t) a] > hrow[(size_t) b];
+            });
+            for (int32_t e : hist_order) {
+                if (empty <= 0) break;
+                (void) place(e);
+            }
+        }
         std::vector<int32_t>& r = recall_[(size_t) l];
         std::vector<int32_t> keep_rem;
         for (int32_t e : r) {
@@ -98,6 +116,157 @@ void ExpertTier::restore(bool ranked_too) {
     if (any_copied) {
         if (const cudaError_t ce = cudaStreamSynchronize(copy_stream_); ce != cudaSuccess)
             basalt::log::error(s_.area.c_str(), "tier restore sync: %s", cudaGetErrorString(ce));
+    }
+}
+
+void ExpertTier::warm_from_hist(const float* hist, int64_t len, bool async_swaps) {
+    if (s_.diag_tier_frozen || !hist || n_layers_ <= 0 || n_expert_ <= 0 || slots() <= 0) return;
+    if (len < (int64_t) n_layers_ * (int64_t) n_expert_) return;
+
+    const int64_t nb = base_slots();
+    // Step 1: fill any empty dynamic slots synchronously via batched H2D DMA (top-hist -> recall -> rank).
+    bool any_empty = false;
+    for (int l = 0; l < n_layers_ && !any_empty; ++l) {
+        if (homes_.main == 0) {
+            const int64_t lo = base_lo_[(size_t) l];
+            for (int64_t s = lo; s < lo + live_n(l); ++s)
+                if (owner_[(size_t) s] < 0 && !busy_[(size_t) s]) { any_empty = true; break; }
+        }
+        if (!any_empty && ext_per_layer_ > 0) {
+            const int64_t xlo = nb + (int64_t) l * ext_per_layer_;
+            for (int64_t s = xlo; s < xlo + ext_per_layer_; ++s)
+                if (owner_[(size_t) s] < 0 && !busy_[(size_t) s]) { any_empty = true; break; }
+        }
+    }
+    if (any_empty) restore(true, hist);
+
+    // Step 2: replace cold (`looks_ == 0`) occupied dynamic slots when a prompt-hot pinned RAM expert has strictly
+    // higher histogram mass than the resident expert and fits the slot capacity. Never touches `base_` home slots
+    // when `homes_.main > 0` (especially compact permanent homes where `spare_[l] < 0`).
+    const bool has_dynamic = homes_.main == 0 || ext_per_layer_ > 0;
+    if (has_dynamic) {
+        constexpr size_t kBatchCap = 256;
+        std::vector<void*> dsts;
+        std::vector<const void*> srcs;
+        std::vector<size_t> sizes;
+        bool any_copied = false;
+        auto flush = [&] {
+            if (dsts.empty()) return;
+            if (const cudaError_t ce = core::copy_blobs_h2d(dsts.data(), srcs.data(), sizes.data(), dsts.size(),
+                                                            copy_stream_, /*background=*/false);
+                ce != cudaSuccess) {
+                basalt::log::error(s_.area.c_str(), "tier warm copy: %s", cudaGetErrorString(ce));
+            }
+            dsts.clear();
+            srcs.clear();
+            sizes.clear();
+            any_copied = true;
+        };
+        const size_t max_async_total = async_swaps ? std::min<size_t>(free_events_.size() / 2, (size_t) n_layers_ * 4) : 0;
+        const size_t max_async_layer =
+            async_swaps && max_async_total > 0 ? std::max<size_t>(1, max_async_total / (size_t) n_layers_) : 0;
+        size_t total_async = 0;
+        std::vector<int32_t> cands;
+        for (int l = 0; l < n_layers_; ++l) {
+            if (async_swaps && (total_async >= max_async_total || free_events_.empty())) break;
+            const size_t base = (size_t) l * (size_t) n_expert_;
+            const float* const hrow = hist + base;
+            cands.clear();
+            for (int e = 0; e < n_expert_; ++e) {
+                if (hrow[(size_t) e] > 0.0f && pinned(l, e) && !held(l, e) && inflight_[base + (size_t) e] == 0)
+                    cands.push_back(e);
+            }
+            if (cands.empty()) continue;
+            std::stable_sort(cands.begin(), cands.end(), [&](int32_t a, int32_t b) {
+                return hrow[(size_t) a] > hrow[(size_t) b];
+            });
+            const int64_t lo = base_lo_[(size_t) l], xlo = nb + (int64_t) l * ext_per_layer_;
+            size_t layer_async = 0;
+            for (int32_t e : cands) {
+                if (async_swaps && (layer_async >= max_async_layer || total_async >= max_async_total || free_events_.empty()))
+                    break;
+                const float he = hrow[(size_t) e];
+                const uint64_t need = blob_bytes_at(l, e);
+                int32_t best_s = -1;
+                float best_h = he;
+                uint64_t best_cap = ~0ull;
+                uint64_t best_st = ~0ull;
+                auto scan = [&](int64_t s0, int64_t n) {
+                    for (int64_t s = s0; s < s0 + n; ++s) {
+                        if (busy_[(size_t) s]) continue;
+                        const int32_t o = owner_[(size_t) s];
+                        if (o < 0) continue;
+                        if (!looks_.empty() && looks_[base + (size_t) o] != 0) continue;
+                        const uint64_t cap = slot_cap(l, (int32_t) s);
+                        if (cap < need) continue;
+                        const float ho = hrow[(size_t) o];
+                        if (!(ho < he)) continue;
+                        const uint64_t st = stamp_[base + (size_t) o];
+                        bool take = false;
+                        if (best_s < 0) take = true;
+                        else if (ho != best_h) take = ho < best_h;
+                        else if (cap != best_cap) take = cap < best_cap;
+                        else take = st < best_st;
+                        if (take) {
+                            best_s = (int32_t) s;
+                            best_h = ho;
+                            best_cap = cap;
+                            best_st = st;
+                        }
+                    }
+                };
+                if (homes_.main == 0) scan(lo, live_n(l));
+                if (ext_per_layer_ > 0) scan(xlo, ext_per_layer_);
+                if (best_s < 0) continue;
+                const int32_t o = owner_[(size_t) best_s];
+                res_[base + (size_t) o] = -1;
+                owner_[(size_t) best_s] = e;
+                ++tick_;
+                stamp_[base + (size_t) e] = tick_;
+                uint8_t* dst = const_cast<uint8_t*>(slot_ptr(best_s));
+                if (async_swaps) {
+                    busy_[(size_t) best_s] = 1;
+                    inflight_[base + (size_t) e] = 1;
+                    const int ev = free_events_.back();
+                    free_events_.pop_back();
+                    Queued q{{l, e, best_s, ev, -1, -1}, dst, blob_of(l, e), nullptr, need, 0};
+                    queue_.push_back(q);
+                    ++layer_async;
+                    ++total_async;
+                } else {
+                    res_[base + (size_t) e] = best_s;
+                    dsts.push_back(dst);
+                    srcs.push_back(blob_of(l, e));
+                    sizes.push_back((size_t) need);
+                    if (dsts.size() >= kBatchCap) flush();
+                }
+            }
+        }
+        flush();
+        if (any_copied) {
+            if (const cudaError_t ce = cudaStreamSynchronize(copy_stream_); ce != cudaSuccess)
+                basalt::log::error(s_.area.c_str(), "tier warm sync: %s", cudaGetErrorString(ce));
+        }
+    }
+
+    // Seed lookup counts up to [1, kLookCap / 2] for prompt-hot experts so decode admission protects them from
+    // immediate one-hit eviction while letting decode-hot experts climb to kLookCap.
+    if (!looks_.empty()) {
+        const uint16_t cap = std::max<uint16_t>(1, core::policy::kLookCap / 2);
+        for (int l = 0; l < n_layers_; ++l) {
+            const size_t base = (size_t) l * (size_t) n_expert_;
+            const float* const hrow = hist + base;
+            float max_h = 0.0f;
+            for (int e = 0; e < n_expert_; ++e) max_h = std::max(max_h, hrow[(size_t) e]);
+            if (max_h <= 0.0f) continue;
+            for (int e = 0; e < n_expert_; ++e) {
+                const float h = hrow[(size_t) e];
+                if (h <= 0.0f) continue;
+                const uint16_t seeded =
+                    (uint16_t) std::clamp<int>((int) ((h / max_h) * (float) cap + 0.5f), 1, (int) cap);
+                if (looks_[base + (size_t) e] < seeded) looks_[base + (size_t) e] = seeded;
+            }
+        }
     }
 }
 
@@ -453,11 +622,12 @@ bool ExpertTier::lend(uint64_t bytes) {
 // The slots a prompt borrowed come back at the size planned at the start, or as many as the card holds above the tier's
 // room and the reserve when what the prompt left (caches that grew) takes some of theirs; a later reclaim opens the
 // planned size again once it fits.
-bool ExpertTier::reclaim(std::string& err, bool restore_lent) {
+bool ExpertTier::reclaim(std::string& err, bool restore_lent, const float* hist) {
     // A copies-only tier (homes_.main == 0) has no fixed homes that prompts must fit beside: prompts borrow/lend from
     // this arena directly, so reclaiming down to modules_ + free_floor_ keeps expert slots alive without starving CUDA
     // graph capture or kernel module loading when vram-reserve-mib is 0. On v8 tiered caches, once decode has started
     // (token_ > 0), modules and graphs are already resident, so 128 MiB of scratch headroom above free_floor_ suffices.
+    const float* const h = s_.diag_tier_frozen ? nullptr : hist;
     const bool v8_tier = any_per_expert();
     const uint64_t mod_room = (v8_tier && token_ > 0) ? std::min<uint64_t>(modules_, 128ull << 20) : modules_;
     const uint64_t reclaim_room = homes_.main > 0 ? reserve_ : (mod_room > 0 ? std::min(reserve_, mod_room) : reserve_);
@@ -479,7 +649,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent) {
             basalt::log::warn(s_.area.c_str(), "VRAM expert tier takes back %.2f of its %.2f GiB lent (%lld MiB free)%s%s",
                               (double) (cache_.mapped_bytes() - mapped) / 1073741824.0, (double) lent / 1073741824.0, (long long) (free_b >> 20),
                               ok ? "" : ": ", e.c_str());
-        if (restore_lent) restore(false);
+        if (restore_lent) restore(h != nullptr, h);
         return true;
     }
     const bool tiered_copies = homes_.main == 0 && any_per_expert();
@@ -516,7 +686,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent) {
     }
     if (!reopen_base(n, err)) return false;
     open_fetch_scratch(/*after_reclaim=*/true);
-    if (restore_lent) restore(false);
+    if (restore_lent) restore(h != nullptr, h);
     if (n < want)
         basalt::log::warn(s_.area.c_str(), "VRAM expert tier takes back %lld of its %lld slots per layer (%lld MiB free)", (long long) n,
                           (long long) want, (long long) (free_b >> 20));
@@ -589,7 +759,7 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
     return true;
 }
 
-void ExpertTier::grow() {
+void ExpertTier::grow(const float* hist) {
     if (ext_per_layer_ > 0 || ext_n_ < 1 || per_layer_ >= n_expert_ || !cache_.valid()) return;
     const int64_t n = ext_n_;
     std::vector<int64_t> slot_bytes;
@@ -624,6 +794,11 @@ void ExpertTier::grow() {
     basalt::log::info(s_.area.c_str(), "VRAM expert tier %lld of %d experts per layer (%lld beside the prompt workspaces)",
                  (long long) (per_layer_ + n), n_expert_, (long long) per_layer_);
     cudaDeviceSynchronize();   // the arena's zeroing is not ordered against the copy stream
+    const float* const h = s_.diag_tier_frozen ? nullptr : hist;
+    if (h) {
+        restore(true, h);
+        return;
+    }
     if (recalled()) {   // what a shrink or lend took off the card goes back first
         restore(true);
         return;

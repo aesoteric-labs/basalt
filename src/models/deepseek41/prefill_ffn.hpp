@@ -74,6 +74,13 @@ public:
     /// instead of a matrix-vector product per 8 tokens. False, with nothing done, when MMQ does not cover W's format.
     virtual bool dense_rows(const void* w, int type, int rows, int cols, const float* x, int n_tokens, float* out,
                             void* stream) = 0;
+    /// Recency-decayed per-layer expert routing histogram ([tier_layers * n_expert], layer-major over this card's
+    /// tier layers), accumulated without extra D2H from the router ids already staged on the host.
+    virtual const std::vector<float>& route_hist() const {
+        static const std::vector<float> empty;
+        return empty;
+    }
+    virtual void clear_route_hist() {}
 };
 
 /// FFN built over `ops`' expert tier (layer_ops.hpp). With gpu-mode split, `card` says which card's layers it runs: its

@@ -93,7 +93,8 @@ using namespace prefill_ffn_detail;
 class PrefillFfnImpl final : public PrefillFfn {
 public:
     PrefillFfnImpl(const DsModel& m, LayerOps& ops, int cap, int card)
-        : m_(m), g_(m.geo()), ops_(ops), cap_(cap), device_(m.card_device(card)), tier_lo_(m.tier_lo(card)) {}
+        : m_(m), g_(m.geo()), ops_(ops), cap_(cap), device_(m.card_device(card)), tier_lo_(m.tier_lo(card)),
+          tier_n_(m.tier_layers(card)) {}
     // prefill_ffn.cpp
     ~PrefillFfnImpl() override;
     bool init(std::string& err);
@@ -104,7 +105,21 @@ public:
     bool shared(int il, int T, const float* x, float* out, void* stream, std::string& err) override;
     void set_split_share(prefill::PeerShare* share, const prefill::ShareRates& rates) override;
     bool dense_rows(const void* w, int type, int rows, int cols, const float* x, int T, float* out, void* stream) override;
+    const std::vector<float>& route_hist() const override { return route_hist_; }
+    void clear_route_hist() override { route_hist_.clear(); }
 private:
+    void record_route_hist(int il, const std::vector<std::vector<int32_t>>& by) {
+        const int tl = il - tier_lo_;
+        const int NE = g_.n_expert;
+        if (tl < 0 || tl >= tier_n_ || NE <= 0) return;
+        const size_t total = (size_t) tier_n_ * (size_t) NE;
+        if (route_hist_.size() != total) route_hist_.assign(total, 0.0f);
+        if (il == tier_lo_) {
+            for (float& v : route_hist_) v *= 0.7f;
+        }
+        float* const row = route_hist_.data() + (size_t) tl * (size_t) NE;
+        for (int e = 0; e < NE; ++e) row[(size_t) e] += (float) by[(size_t) e].size();
+    }
     // prefill_ffn_stq.cpp
     bool routed_stq(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, cudaStream_t st,
                     std::string& err);
@@ -234,6 +249,8 @@ private:
     int cap_;
     const int device_;    // the card this runs on (the main device with one card)
     const int tier_lo_;   // the global layer its tier's layer 0 covers: a tier call's index is il - tier_lo_
+    const int tier_n_;    // number of layers in this card's tier
+    std::vector<float> route_hist_;   // [tier_n_ * n_expert] recency-decayed routing counts from prefill chunks
     int64_t max_rows_ = 0;               // (token, slot) rows one launch handles
     size_t slot_ = 0;
     std::vector<void*> dev_, pinned_;

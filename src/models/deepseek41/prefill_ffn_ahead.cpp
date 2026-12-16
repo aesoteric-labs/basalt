@@ -454,6 +454,7 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const int32_t* 
         }
         by[(size_t) h_ids_[e]].push_back(e);
     }
+    record_route_hist(il, by);
     // the main card's rows first, expert by expert (the second card's experts take none here); the second card's block
     // after them
     const std::vector<uint8_t>& away = on_peer_[(size_t) (il - tier_lo_)];

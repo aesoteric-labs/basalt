@@ -1147,6 +1147,300 @@ int main() {
         }
         cudaFreeHost(h_rows);
     }
+    // Prefill routing histogram warming: reclaim(err, true, hist), warm_from_hist(async & sync), diag_tier_frozen,
+    // compact permanent homes protection, and multi-class v8 slot capacity safety.
+    {
+        float* h_rows = nullptr;
+        CHECK(cudaHostAlloc((void**) &h_rows, 32 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
+
+        // 1. reclaim(err, true, hist) fills empty lent slots with top-hist experts; warm_from_hist(async) warms cold slots.
+        {
+            core::ExpertTierSpec spec;
+            spec.area = "basalt test";
+            spec.name = "test-hist-reclaim";
+            spec.n_layers = kLayers;
+            spec.n_expert = kExperts;
+            spec.top_k = 1;
+            spec.n_embd = kDim;
+            spec.n_ff = kDim;
+            for (int l = 0; l < kLayers; ++l) spec.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
+            spec.path = path;
+            spec.fd = fd;
+            spec.range = core::FileRange(path, 0, data.size());
+            spec.diag_tier_ram = kExperts;
+            spec.diag_tier_vram = kSlots;
+            spec.victim_half_life = 64;
+            core::ExpertTier tier(spec);
+            core::LoadPlan plan;
+            std::string err;
+            core::ExpertTier::Reserve reserve;
+            bool ok = tier.open(reserve, h_rows, plan, err);
+            if (ok) {
+                core::Loader loader;
+                ok = loader.run(plan, err) && tier.attach(err);
+            }
+            CHECK(ok);
+            if (ok) {
+                // Initially seeded with experts 0..kSlots-1
+                for (int l = 0; l < kLayers; ++l)
+                    for (int e = 0; e < kSlots; ++e) CHECK(tier.locate(l, e).dev != nullptr);
+
+                // Histogram strongly favors the top kSlots high-id experts (kExperts - kSlots .. kExperts - 1)
+                std::vector<float> hist((size_t) kLayers * (size_t) kExperts, 0.0f);
+                for (int l = 0; l < kLayers; ++l)
+                    for (int i = 0; i < kSlots; ++i)
+                        hist[(size_t) l * (size_t) kExperts + (size_t) (kExperts - 1 - i)] = (float) (100 - i);
+
+                tier.lend_all();
+                CHECK(tier.slots() == 0);
+                CHECK(tier.reclaim(err, /*restore=*/true, hist.data()));
+                CHECK(tier.slots() == (int64_t) kLayers * kSlots);
+
+                std::vector<uint8_t> back(blob);
+                for (int l = 0; l < kLayers; ++l) {
+                    for (int i = 0; i < kSlots; ++i) {
+                        const int e = kExperts - 1 - i;
+                        const core::ExpertTier::Source src = tier.locate(l, e);
+                        CHECK(src.dev != nullptr);
+                        if (src.dev) {
+                            CHECK(cudaMemcpy(back.data(), src.dev, blob, cudaMemcpyDeviceToHost) == cudaSuccess);
+                            CHECK(std::memcmp(back.data(), data.data() + ((size_t) l * kExperts + (size_t) e) * blob, blob) == 0);
+                        }
+                    }
+                }
+
+                // Now forget_use() (cold slots) and warm_from_hist(..., async_swaps=true) toward mid-range experts 20..20+kSlots-1
+                tier.forget_use();
+                std::vector<float> hist2((size_t) kLayers * (size_t) kExperts, 0.0f);
+                for (int l = 0; l < kLayers; ++l)
+                    for (int i = 0; i < 3; ++i)
+                        hist2[(size_t) l * (size_t) kExperts + (size_t) (20 + i)] = (float) (50 - i);
+                tier.warm_from_hist(hist2.data(), (int64_t) hist2.size(), /*async_swaps=*/true);
+                tier.pump(-1, core::ExpertTier::kAllPieces);
+                tier.settle();
+                for (int l = 0; l < kLayers; ++l) {
+                    int n_res = 0;
+                    for (int e = 0; e < kExperts; ++e) n_res += tier.locate(l, e).dev != nullptr;
+                    CHECK(n_res == kSlots);
+                    for (int i = 0; i < 3; ++i) {
+                        const int e = 20 + i;
+                        const core::ExpertTier::Source src = tier.locate(l, e);
+                        CHECK(src.dev != nullptr);
+                        if (src.dev) {
+                            CHECK(cudaMemcpy(back.data(), src.dev, blob, cudaMemcpyDeviceToHost) == cudaSuccess);
+                            CHECK(std::memcmp(back.data(), data.data() + ((size_t) l * kExperts + (size_t) e) * blob, blob) == 0);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. diag_tier_frozen: warm_from_hist is a strict no-op
+        {
+            core::ExpertTierSpec spec;
+            spec.area = "basalt test";
+            spec.name = "test-hist-frozen";
+            spec.n_layers = kLayers;
+            spec.n_expert = kExperts;
+            spec.top_k = 1;
+            spec.n_embd = kDim;
+            spec.n_ff = kDim;
+            for (int l = 0; l < kLayers; ++l) spec.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
+            spec.path = path;
+            spec.fd = fd;
+            spec.range = core::FileRange(path, 0, data.size());
+            spec.diag_tier_ram = kExperts;
+            spec.diag_tier_vram = kSlots;
+            spec.diag_tier_frozen = true;
+            spec.victim_half_life = 64;
+            core::ExpertTier tier(spec);
+            core::LoadPlan plan;
+            std::string err;
+            core::ExpertTier::Reserve reserve;
+            bool ok = tier.open(reserve, h_rows, plan, err);
+            if (ok) {
+                core::Loader loader;
+                ok = loader.run(plan, err) && tier.attach(err);
+            }
+            CHECK(ok);
+            if (ok) {
+                std::vector<float> hist((size_t) kLayers * (size_t) kExperts, 0.0f);
+                for (int l = 0; l < kLayers; ++l)
+                    for (int i = 0; i < kSlots; ++i)
+                        hist[(size_t) l * (size_t) kExperts + (size_t) (kExperts - 1 - i)] = 999.0f;
+                tier.warm_from_hist(hist.data(), (int64_t) hist.size(), /*async_swaps=*/false);
+                tier.warm_from_hist(hist.data(), (int64_t) hist.size(), /*async_swaps=*/true);
+                tier.settle();
+                for (int l = 0; l < kLayers; ++l) {
+                    for (int e = 0; e < kSlots; ++e) CHECK(tier.locate(l, e).dev != nullptr);
+                    for (int e = kSlots; e < kExperts; ++e) CHECK(tier.locate(l, e).dev == nullptr);
+                }
+            }
+        }
+
+        // 3. Compact permanent homes (homes_.main > 0, spare_ < 0) + multi-class v8 slot capacity safety
+        {
+            constexpr int kQ6K = 14, kV8L = 4, kHomes = 12;
+            const kernels::NativeExpertLayout L_hi = kernels::native_expert_layout(kQ6K, kQ6K, kDim, kDim);
+            const kernels::NativeExpertLayout L_lo = kernels::native_expert_layout(kQ4K, kQ4K, kDim, kDim);
+            const std::string hv_path = std::string(BASALT_TEST_TMPDIR) + "/expert_tier_hist_v8.bin";
+            std::vector<uint8_t> hv_data;
+            std::vector<core::ExpertTierSpec::Layer> hv_layers(kV8L);
+            Lcg rng{7777};
+            for (int l = 0; l < kV8L; ++l) {
+                auto& ly = hv_layers[(size_t) l];
+                ly.gu_type = kQ6K;
+                ly.d_type = kQ6K;
+                ly.offset = hv_data.size();
+                ly.blob_bytes = L_hi.bytes;
+                ly.expert_gu_type.resize(kExperts);
+                ly.expert_up_type.resize(kExperts);
+                ly.expert_d_type.resize(kExperts);
+                ly.expert_offset.resize(kExperts);
+                ly.expert_bytes.resize(kExperts);
+                uint64_t rel = 0;
+                for (int e = 0; e < kExperts; ++e) {
+                    // 16 big (Q6_K: 0..15) + 32 small (Q4_K: 16..47)
+                    const bool big = e < 16;
+                    const int ty = big ? kQ6K : kQ4K;
+                    const uint64_t sz = big ? L_hi.bytes : L_lo.bytes;
+                    ly.expert_gu_type[(size_t) e] = ty;
+                    ly.expert_up_type[(size_t) e] = ty;
+                    ly.expert_d_type[(size_t) e] = ty;
+                    ly.expert_offset[(size_t) e] = rel;
+                    ly.expert_bytes[(size_t) e] = sz;
+                    const size_t base = hv_data.size();
+                    hv_data.resize(base + (size_t) sz);
+                    for (size_t i = 0; i < (size_t) sz; ++i) hv_data[base + i] = (uint8_t) rng.next();
+                    rel += sz;
+                }
+            }
+            {
+                std::ofstream f(hv_path, std::ios::binary | std::ios::trunc);
+                f.write((const char*) hv_data.data(), (std::streamsize) hv_data.size());
+            }
+            const int hv_fd = platform::open_fd_utf8(hv_path);
+            CHECK(hv_fd >= 0);
+            if (hv_fd >= 0) {
+                // 3a. Compact permanent homes: base_ home slots 0..kHomes-1 must NEVER be touched by warm_from_hist
+                {
+                    core::ExpertTierSpec sh;
+                    sh.area = "basalt test";
+                    sh.name = "test-hist-compact-homes";
+                    sh.n_layers = kV8L;
+                    sh.n_expert = kExperts;
+                    sh.top_k = 4;
+                    sh.n_embd = kDim;
+                    sh.n_ff = kDim;
+                    sh.layers = hv_layers;
+                    sh.path = hv_path;
+                    sh.fd = hv_fd;
+                    sh.range = core::FileRange(hv_path, 0, hv_data.size());
+                    sh.keep_homes = true;
+                    sh.diag_tier_vram = kHomes;
+                    sh.diag_tier_ram = kExperts - kHomes;
+                    sh.victim_half_life = 64;
+                    core::ExpertTier th(sh);
+                    core::LoadPlan pl;
+                    std::string err;
+                    core::ExpertTier::Reserve res;
+                    bool okh = th.open(res, h_rows, pl, err);
+                    if (okh) {
+                        core::Loader ld;
+                        okh = ld.run(pl, err) && th.attach(err);
+                    }
+                    CHECK(okh);
+                    if (okh) {
+                        std::vector<float> hist((size_t) kV8L * (size_t) kExperts, 0.0f);
+                        for (int l = 0; l < kV8L; ++l)
+                            for (int e = kHomes; e < kExperts; ++e)
+                                hist[(size_t) l * (size_t) kExperts + (size_t) e] = (float) (e + 1);
+                        th.forget_use();
+                        th.warm_from_hist(hist.data(), (int64_t) hist.size(), /*async_swaps=*/false);
+                        th.warm_from_hist(hist.data(), (int64_t) hist.size(), /*async_swaps=*/true);
+                        th.settle();
+                        std::vector<uint8_t> buf(L_hi.bytes);
+                        for (int l = 0; l < kV8L; ++l) {
+                            const auto& ly = hv_layers[(size_t) l];
+                            for (int e = 0; e < kHomes; ++e) {
+                                const core::ExpertTier::Source src = th.locate(l, e);
+                                CHECK(src.dev != nullptr);
+                                if (src.dev) {
+                                    const uint64_t sz = ly.expert_bytes[(size_t) e];
+                                    const uint8_t* want = hv_data.data() + ly.offset + ly.expert_offset[(size_t) e];
+                                    CHECK(cudaMemcpy(buf.data(), src.dev, sz, cudaMemcpyDeviceToHost) == cudaSuccess);
+                                    CHECK(std::memcmp(buf.data(), want, sz) == 0);
+                                }
+                            }
+                            for (int e = kHomes; e < kExperts; ++e) CHECK(th.locate(l, e).dev == nullptr);
+                        }
+                    }
+                }
+                // 3b. Multi-class v8 copies-only cache: warm_from_hist & reclaim(..., hist) respect slot capacities
+                {
+                    core::ExpertTierSpec sm;
+                    sm.area = "basalt test";
+                    sm.name = "test-hist-v8-multiclass";
+                    sm.n_layers = kV8L;
+                    sm.n_expert = kExperts;
+                    sm.top_k = 4;
+                    sm.n_embd = kDim;
+                    sm.n_ff = kDim;
+                    sm.layers = hv_layers;
+                    sm.path = hv_path;
+                    sm.fd = hv_fd;
+                    sm.range = core::FileRange(hv_path, 0, hv_data.size());
+                    sm.diag_tier_ram = kExperts;
+                    sm.diag_tier_vram = 24;   // 2-class: big slots + small slots
+                    sm.victim_half_life = 64;
+                    core::ExpertTier tm(sm);
+                    core::LoadPlan pl;
+                    std::string err;
+                    core::ExpertTier::Reserve res;
+                    bool okm = tm.open(res, h_rows, pl, err);
+                    if (okm) {
+                        core::Loader ld;
+                        okm = ld.run(pl, err) && tm.attach(err);
+                    }
+                    CHECK(okm);
+                    if (okm) {
+                        // Put high hist on small experts 40..47 (must land in small/fitting slots) and big experts 8..15
+                        std::vector<float> hist((size_t) kV8L * (size_t) kExperts, 0.0f);
+                        for (int l = 0; l < kV8L; ++l) {
+                            for (int e = 8; e < 16; ++e) hist[(size_t) l * (size_t) kExperts + (size_t) e] = 200.0f - (float) e;
+                            for (int e = 40; e < 48; ++e) hist[(size_t) l * (size_t) kExperts + (size_t) e] = 100.0f - (float) (e - 40);
+                        }
+                        tm.lend_all();
+                        CHECK(tm.reclaim(err, /*restore=*/true, hist.data()));
+                        tm.warm_from_hist(hist.data(), (int64_t) hist.size(), /*async_swaps=*/false);
+                        tm.settle();
+                        std::vector<uint8_t> buf(L_hi.bytes);
+                        for (int l = 0; l < kV8L; ++l) {
+                            const auto& ly = hv_layers[(size_t) l];
+                            int n_res = 0;
+                            for (int e = 0; e < kExperts; ++e) {
+                                const core::ExpertTier::Source src = tm.locate(l, e);
+                                if (!src.dev) continue;
+                                ++n_res;
+                                const uint64_t sz = ly.expert_bytes[(size_t) e];
+                                const uint8_t* want = hv_data.data() + ly.offset + ly.expert_offset[(size_t) e];
+                                CHECK(cudaMemcpy(buf.data(), src.dev, sz, cudaMemcpyDeviceToHost) == cudaSuccess);
+                                CHECK(std::memcmp(buf.data(), want, sz) == 0);
+                            }
+                            CHECK(n_res == 24);
+                            // Hot small experts 40..47 must all be resident
+                            for (int e = 40; e < 48; ++e) CHECK(tm.locate(l, e).dev != nullptr);
+                            // Hot big experts 8..15 must all be resident
+                            for (int e = 8; e < 16; ++e) CHECK(tm.locate(l, e).dev != nullptr);
+                        }
+                    }
+                }
+                platform::close_fd(hv_fd);
+            }
+        }
+        cudaFreeHost(h_rows);
+        std::printf("expert_tier_test: prefill hist warming + frozen + compact homes + v8 multiclass ok\n");
+    }
     platform::close_fd(fd);
     std::printf("expert_tier_test: %s\n", g_fail ? "FAILED" : "ok");
     return g_fail ? 1 : 0;

@@ -274,6 +274,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         }
         by[(size_t) h_ids_[e]].push_back(e);
     }
+    record_route_hist(il, by);
     std::vector<int> used;
     for (int e = 0; e < g_.n_expert; ++e)
         if (!by[(size_t) e].empty()) used.push_back(e);

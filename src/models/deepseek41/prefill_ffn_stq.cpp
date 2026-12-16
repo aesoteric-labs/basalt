@@ -32,6 +32,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         }
         by[(size_t) h_ids_[p]].push_back(p);
     }
+    record_route_hist(il, by);
     struct ActiveExp {
         int e = 0;
         int64_t pos = 0;

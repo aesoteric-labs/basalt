@@ -315,6 +315,17 @@ public:
         split_share_[1].reset();
     }
 
+    const std::vector<float>& route_hist(int card = 0) const override {
+        static const std::vector<float> empty;
+        if (card < 0 || card >= nc_ || !cd_[card].ffn) return empty;
+        return cd_[card].ffn->route_hist();
+    }
+
+    void clear_route_hist() override {
+        for (int c = 0; c < nc_; ++c)
+            if (cd_[c].ffn) cd_[c].ffn->clear_route_hist();
+    }
+
     bool left_rows() const override { return left_rows_; }
 
     // The first ratio-1 layer when it is the last to own compressed rows and no Engram sits past it, else -1.
@@ -335,6 +346,7 @@ public:
                   std::string& err, const int32_t* next_tokens = nullptr, int next_n = 0) {
         if (pos0 == 0) {
             cancel_ahead();
+            clear_route_hist();
             hist.clear();
             for (int c = 0; c < nc_; ++c) op_[c]->reset();
         }

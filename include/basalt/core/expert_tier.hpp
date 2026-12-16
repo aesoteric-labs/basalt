@@ -227,13 +227,18 @@ public:
     /// allocated); `grow` opens the planned slots beside the base arena again once they are free, with the experts a
     /// shrink or lend took off the card (most recently used first) and then the profile's ranked ones.
     void shrink();
-    void grow();
+    void grow(const float* hist = nullptr);
     /// A long prompt streams every expert to the main card and needs the card for its chunks: the slots that are
     /// copies go back whole, and reclaim() opens the same number again (an error if the card cannot hold them any
-    /// more): empty, or with `restore` holding the experts the lend took off the card, the most recently used first,
-    /// copied before it returns. Homes stay.
+    /// more): empty, or with `restore` holding the experts the lend took off the card (or top-`hist` when a prefill
+    /// routing histogram is provided), copied before it returns. Homes stay.
     void lend_all();
-    bool reclaim(std::string& err, bool restore = false);
+    bool reclaim(std::string& err, bool restore = false, const float* hist = nullptr);
+    /// Warms dynamic VRAM slots from a prefill routing histogram `hist` ([n_layers * n_expert], layer-major): fills
+    /// any empty dynamic slots synchronously via batched H2D DMA, optionally replaces cold (`looks_ == 0`) occupied
+    /// dynamic slots with strictly hotter pinned RAM experts (queued asynchronously on `copy_stream_` when
+    /// `async_swaps` is true), and seeds `looks_` up to `kLookCap / 2` for prompt-hot experts. No-op when frozen.
+    void warm_from_hist(const float* hist, int64_t len, bool async_swaps = false);
     /// Whether lend() can give up part of the base arena (ExpertTierSpec::lend_segment, copies, a segmented arena).
     bool partial_lend() const { return !live_.empty(); }
     /// Leaves `bytes` device bytes free above the floor by giving up the fewest slots: the ones beside the base arena,
@@ -460,9 +465,9 @@ private:
     std::vector<std::vector<int32_t>> recall_;
     void recall(int layer, int64_t lo, int64_t n);
     bool recalled() const;
-    /// Fills each layer's empty slots with its recall_ experts, then with `ranked_too` the profile's order, and waits for
-    /// the copies (a placement the next lookup sees whatever the timing).
-    void restore(bool ranked_too);
+    /// Fills each layer's empty slots with top-`hist` (when non-null), then `recall_`, then with `ranked_too` the
+    /// profile's order, and waits for the copies (a placement the next lookup sees whatever the timing).
+    void restore(bool ranked_too, const float* hist = nullptr);
     bool pinned(int layer, int e) const { return ram_idx_[(size_t) layer * n_expert_ + e] >= 0; }
     /// Whether `layer` carries per-expert formats/sizes (from ExpertTierSpec::Layer or global expert_layout).
     bool has_per_expert(int layer) const;

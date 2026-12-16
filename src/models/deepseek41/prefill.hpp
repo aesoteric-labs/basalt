@@ -44,6 +44,13 @@ public:
     virtual void open_split_shares(int total_tokens) { (void) total_tokens; }
     /// Closes any temporary split-mode PeerShare helpers so decode keeps 100% of VRAM.
     virtual void close_split_shares() {}
+    /// Recency-decayed per-layer expert routing histogram ([tier_layers * n_expert]) accumulated by card `card`.
+    virtual const std::vector<float>& route_hist(int card = 0) const {
+        (void) card;
+        static const std::vector<float> empty;
+        return empty;
+    }
+    virtual void clear_route_hist() {}
 };
 
 /// `ops` and `stream` (a cudaStream_t) outlive the result.

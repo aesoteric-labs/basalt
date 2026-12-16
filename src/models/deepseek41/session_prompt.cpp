@@ -410,8 +410,25 @@ void Session::close_prompt_path(bool reset_prompt) {
     std::string e;
     core::ExpertTier* t = ops_->expert_tier(e);
     if (!t) return;
+    std::array<std::vector<float>, 2> hists;
+    if (prefill_) {
+        for (int c = 0; c < nc_; ++c) {
+            const std::vector<float>& rh = prefill_->route_hist(c);
+            const size_t want = (size_t) m_.tier_layers(c) * (size_t) g_.n_expert;
+            if (want > 0 && rh.size() == want) hists[(size_t) c] = rh;
+        }
+    }
     if (short_prompt_) {
-        if (prefill_) prefill_->close_split_shares();
+        if (prefill_) {
+            prefill_->close_split_shares();
+            prefill_->clear_route_hist();
+        }
+        for (int c = 0; c < nc_; ++c) {
+            if (hists[(size_t) c].empty()) continue;
+            core::OnDevice here(cs_[(size_t) c].dev);
+            if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e))
+                tc->warm_from_hist(hists[(size_t) c].data(), (int64_t) hists[(size_t) c].size(), /*async_swaps=*/true);
+        }
         return;
     }
     for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
@@ -420,8 +437,12 @@ void Session::close_prompt_path(bool reset_prompt) {
         core::OnDevice here(cs_[(size_t) c].dev);
         core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e);
         if (!tc) continue;
-        if (!tc->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
-        tc->grow();
+        const float* hist = hists[(size_t) c].empty() ? nullptr : hists[(size_t) c].data();
+        const int64_t hist_len = (int64_t) hists[(size_t) c].size();
+        if (!tc->reclaim(e, /*restore=*/true, hist))
+            basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
+        tc->grow(hist);
+        if (hist) tc->warm_from_hist(hist, hist_len, /*async_swaps=*/true);
     }
 }
 
