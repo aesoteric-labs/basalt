@@ -275,7 +275,7 @@ private:
     void settle_tier();
     void forget_tier_use();
     void release_short_prompt();
-    void close_prompt_path(bool reset_prompt = true);
+    void close_prompt_path(bool reset_prompt = true, bool warm_for_decode = false);
     void tap_features();
     bool flush_features(int64_t upto, std::string& err);
     // session_decode.cpp

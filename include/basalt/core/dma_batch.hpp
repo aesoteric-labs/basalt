@@ -24,7 +24,7 @@ inline cudaError_t copy_blobs_h2d(void* const* dst, const void* const* src, cons
 
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
     static std::atomic<bool> batch_disabled{false};
-    if (stream != nullptr && !batch_disabled.load(std::memory_order_relaxed)) {
+    if (stream != nullptr && stream != cudaStreamLegacy && !batch_disabled.load(std::memory_order_relaxed)) {
         constexpr size_t kInline = 64;
         void* d_stack[kInline];
         void* s_stack[kInline];
@@ -55,11 +55,7 @@ inline cudaError_t copy_blobs_h2d(void* const* dst, const void* const* src, cons
 
         cudaMemcpyAttributes attr{};
         attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
-#if CUDART_VERSION >= 13040
         if (background) attr.flags = cudaMemcpyFlagPreferOverlapWithCompute;
-#else
-        (void) background;
-#endif
         size_t attr_idx = 0;
 #if CUDART_VERSION >= 13000
         const cudaError_t err = cudaMemcpyBatchAsync(d_arr, s_arr, sz_arr, m, &attr, &attr_idx, 1, stream);

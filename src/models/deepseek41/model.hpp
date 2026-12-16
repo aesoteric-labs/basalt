@@ -186,6 +186,7 @@ private:
 
     /// Opens the pack and allocates every dense tensor, their reads queued in `reads` (or overridden in place).
     bool load(core::LoadPlan& reads, bool ple_ram, const std::string& weight_override, std::string& err);
+    void free_dense_slabs();
     /// Loads and uploads `--proj-edit` bases onto every active compute card.
     bool load_proj_edit_device(const std::string& path, std::string& err);
 

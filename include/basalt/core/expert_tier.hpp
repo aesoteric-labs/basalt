@@ -259,9 +259,10 @@ public:
     /// --diag-tier-frozen: the start's placement holds, so a cache that grows never takes the tier's slots.
     bool frozen() const { return s_.diag_tier_frozen; }
 
-    /// Called before each token or window. The copies queued during the previous one (promotions, second card exchanges)
-    /// land layer by layer: each before its layer's next lookup (`pump`), so what a lookup finds depends only on the
-    /// routing history, as if every copy had landed at the window's start.
+    /// Called before each token or window. Copies queued during earlier windows land layer by layer before each layer's
+    /// lookup (`pump`): H2D-only copy promotions are reaped non-blockingly once their DMA event completes (except under
+    /// file-spill `reads_` where landing stays synchronous to protect RAM eviction), while home swaps and peer moves
+    /// synchronize before lookup. Use `--diag-tier-frozen` when strict placement determinism is required.
     void begin_token(int n_tokens = 1);
     /// A prompt starts, which may change the topic: the use counts that pick the main card's victims start again (with
     /// ExpertTierSpec::victim_half_life; the slots keep their experts).
@@ -290,8 +291,9 @@ public:
     /// core::policy::kPeerGapPieces exchange pieces on the second card's bus), after the next launches went out (the next
     /// layer's head; at the window's end, its output), so they do not take the host memory's bandwidth from the CPU's
     /// share and the bus copies of a layer's misses. A copy queued after them on another stream (a layer's bus fetch)
-    /// waits for one piece at most. With `layer` >= 0 (called before the layer's lookup) that layer's queued copies first
-    /// go out whole and land.
+    /// waits for one piece at most. With `layer` >= 0 and `pieces` == 0 (called before the layer's lookup), completed
+    /// H2D-only promotions are reaped non-blockingly while home swaps, peer moves, and file-spill promotions finish and
+    /// land synchronously; with `pieces` > 0, `layer`'s queued copies issue as well before landing.
     void mark_gap(cudaStream_t main);
     void pump(int layer, int pieces);
     /// `layer`'s queued copies (promotions, second card moves) go out whole once `ev` (an event of any card) is reached:
@@ -467,7 +469,7 @@ private:
     bool recalled() const;
     /// Fills each layer's empty slots with top-`hist` (when non-null), then `recall_`, then with `ranked_too` the
     /// profile's order, and waits for the copies (a placement the next lookup sees whatever the timing).
-    void restore(bool ranked_too, const float* hist = nullptr);
+    void restore(bool ranked_too, const float* hist = nullptr, bool synced = false);
     bool pinned(int layer, int e) const { return ram_idx_[(size_t) layer * n_expert_ + e] >= 0; }
     /// Whether `layer` carries per-expert formats/sizes (from ExpertTierSpec::Layer or global expert_layout).
     bool has_per_expert(int layer) const;

@@ -50,7 +50,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                         short_prompt_ = false;
                         if (!r.more) in_prompt_ = false;
                     } else {
-                        close_prompt_path(/*reset_prompt=*/!r.more);
+                        close_prompt_path(/*reset_prompt=*/!r.more, /*warm_for_decode=*/false);
                     }
                     if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
                         in_prompt_ = false;
@@ -77,16 +77,16 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             kv_valid_ = (int64_t) hist_.size();
             if (prefill_->left_rows()) whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);
             if (!r.more) {
-                close_prompt_path();
+                close_prompt_path(/*reset_prompt=*/true, /*warm_for_decode=*/true);
             } else if (r.between) {   // the windows run on the whole tier between the chunks
                 reopen_plan_ = plan_tokens;
-                close_prompt_path(/*reset_prompt=*/false);
+                close_prompt_path(/*reset_prompt=*/false, /*warm_for_decode=*/false);
             }
         }
         return {};
     }
     // a short tail of a read in chunks takes the decode path on the whole tier, as after a read that closed for the windows
-    if (prefill_ && !short_prompt_) close_prompt_path(/*reset_prompt=*/false);
+    if (prefill_ && !short_prompt_) close_prompt_path(/*reset_prompt=*/false, /*warm_for_decode=*/!r.more);
     {
         std::string err;
         if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
@@ -118,7 +118,7 @@ void Session::end_prompt() {
     has_sampling_ = false;
     if (prefill_) {
         prefill_->cancel_ahead();
-        close_prompt_path();
+        close_prompt_path(/*reset_prompt=*/true, /*warm_for_decode=*/false);
     }
 }
 
@@ -236,7 +236,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     tap_features();
     if (!prefill_->run_embeddings(rows, n_rows, pos, hist_, err)) return prompt_failed(err);
     kv_valid_ = (int64_t) hist_.size();
-    close_prompt_path(/*reset_prompt=*/false);
+    close_prompt_path(/*reset_prompt=*/false, /*warm_for_decode=*/false);
     return {};
 }
 
@@ -405,13 +405,13 @@ void Session::release_short_prompt() {
 }
 
 // A short read's workspaces stay for the next one: the tier planned for them.
-void Session::close_prompt_path(bool reset_prompt) {
+void Session::close_prompt_path(bool reset_prompt, bool warm_for_decode) {
     if (reset_prompt) in_prompt_ = false;
     std::string e;
     core::ExpertTier* t = ops_->expert_tier(e);
     if (!t) return;
     std::array<std::vector<float>, 2> hists;
-    if (prefill_) {
+    if (warm_for_decode && prefill_) {
         for (int c = 0; c < nc_; ++c) {
             const std::vector<float>& rh = prefill_->route_hist(c);
             const size_t want = (size_t) m_.tier_layers(c) * (size_t) g_.n_expert;
@@ -421,13 +421,16 @@ void Session::close_prompt_path(bool reset_prompt) {
     if (short_prompt_) {
         if (prefill_) {
             prefill_->close_split_shares();
-            prefill_->clear_route_hist();
+            if (warm_for_decode) prefill_->clear_route_hist();
         }
-        for (int c = 0; c < nc_; ++c) {
-            if (hists[(size_t) c].empty()) continue;
-            core::OnDevice here(cs_[(size_t) c].dev);
-            if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e))
-                tc->warm_from_hist(hists[(size_t) c].data(), (int64_t) hists[(size_t) c].size(), /*async_swaps=*/true);
+        if (warm_for_decode) {
+            for (int c = 0; c < nc_; ++c) {
+                if (hists[(size_t) c].empty()) continue;
+                core::OnDevice here(cs_[(size_t) c].dev);
+                cudaStreamSynchronize(stream_on(c));   // prefill reads of resident slots finish before background swaps overwrite them
+                if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e))
+                    tc->warm_from_hist(hists[(size_t) c].data(), (int64_t) hists[(size_t) c].size(), /*async_swaps=*/true);
+            }
         }
         return;
     }
@@ -437,9 +440,9 @@ void Session::close_prompt_path(bool reset_prompt) {
         core::OnDevice here(cs_[(size_t) c].dev);
         core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e);
         if (!tc) continue;
-        const float* hist = hists[(size_t) c].empty() ? nullptr : hists[(size_t) c].data();
+        const float* hist = (warm_for_decode && !hists[(size_t) c].empty()) ? hists[(size_t) c].data() : nullptr;
         const int64_t hist_len = (int64_t) hists[(size_t) c].size();
-        if (!tc->reclaim(e, /*restore=*/true, hist))
+        if (!tc->reclaim(e, /*restore=*/warm_for_decode, hist))
             basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
         tc->grow(hist);
         if (hist) tc->warm_from_hist(hist, hist_len, /*async_swaps=*/true);

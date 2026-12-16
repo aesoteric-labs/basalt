@@ -53,10 +53,12 @@ void ExpertTier::apply(const PeerMove& m) {
     ram_idx_[base + m.in] = -1;
 }
 
-// Reaps completed H2D-only copy promotions for `layer` without stalling the CPU (`cudaEventQuery`), while still
-// issuing and synchronizing any home-swap (`p.out >= 0`) or peer move before the layer's lookup reads its places.
+// Reaps completed H2D-only copy promotions for `layer` without stalling the CPU (`cudaEventQuery`), while issuing and
+// synchronizing home-swaps (`p.out >= 0`), peer moves, and file-spill (`reads_.is_open()`) promotions so `read_misses()`
+// never overwrites a pinned RAM slot while an H2D copy is still reading from it.
 void ExpertTier::land(int layer) {
-    issue(layer, 0, /*swaps_only=*/true);
+    const bool sync_h2d = reads_.is_open();
+    issue(layer, 0, /*swaps_only=*/!sync_h2d);
     size_t keep = 0;
     for (size_t i = 0; i < pending_.size(); ++i) {
         const Pending p = pending_[i];
@@ -64,7 +66,7 @@ void ExpertTier::land(int layer) {
             pending_[keep++] = p;
             continue;
         }
-        if (p.out < 0) {
+        if (p.out < 0 && !sync_h2d) {
             const cudaError_t ce = cudaEventQuery(events_[(size_t) p.event]);
             if (ce == cudaSuccess) {
                 apply(p);

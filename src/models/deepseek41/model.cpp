@@ -118,13 +118,7 @@ bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string&
 
 }  // namespace
 
-DsModel::~DsModel() {
-    for (size_t c = 0; c < proj_edit_.d_bases.size(); ++c) {
-        if (!proj_edit_.d_bases[c]) continue;
-        core::OnDevice here(proj_edit_.devices[c]);
-        cudaFree(proj_edit_.d_bases[c]);
-        proj_edit_.d_bases[c] = nullptr;
-    }
+void DsModel::free_dense_slabs() {
     for (size_t c = 0; c < dense_slab_.size(); ++c) {
         if (!dense_slab_[c]) continue;
         core::OnDevice here(dense_slab_dev_[c]);
@@ -132,6 +126,16 @@ DsModel::~DsModel() {
         dense_slab_[c] = nullptr;
         dense_slab_dev_[c] = -1;
     }
+}
+
+DsModel::~DsModel() {
+    for (size_t c = 0; c < proj_edit_.d_bases.size(); ++c) {
+        if (!proj_edit_.d_bases[c]) continue;
+        core::OnDevice here(proj_edit_.devices[c]);
+        cudaFree(proj_edit_.d_bases[c]);
+        proj_edit_.d_bases[c] = nullptr;
+    }
+    free_dense_slabs();
     if (embd_fd_ >= 0) platform::close_fd(embd_fd_);
     if (experts_fd_ >= 0) platform::close_fd(experts_fd_);
 }
@@ -143,49 +147,30 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, const std::string& weight
         if (!open_weight_overrides(weight_override, overrides, err)) return false;
         std::map<std::string, OverrideTarget> targets;
         for (const auto& [name, t] : pack_.tensors) {
-            OverrideTarget ot;
-            ot.type = t.type;
-            ot.shape = t.shape;
-            ot.bytes = t.bytes;
-            const bool widen = t.type == 30 && name.find("ffn_gate_inp.weight") != std::string::npos;
-            if (widen) {
-                ot.type = 0;
-                ot.bytes = t.bytes * 2;
-            }
-            targets.emplace(name, std::move(ot));
+            const uint64_t bytes = tensor_dev_bytes(name, t);
+            const bool widen = bytes > t.bytes;
+            targets.emplace(name, OverrideTarget{widen ? 0 : t.type, t.shape, bytes ? bytes : t.bytes});
         }
         if (!validate_weight_overrides(overrides, targets, err)) return false;
     }
 
     // dense tensors to the device; the token embedding and the Engram table stay in the file.
-    // Pack all dense weights on each active card into one 256B-aligned contiguous slab (with a 256B tail guard
-    // for safe vectorized reads) to eliminate per-tensor cudaMalloc fragmentation and TLB pressure.
+    // Pack all dense weights per active card into one 256B-aligned slab (+256B tail guard for vectorized reads).
     const auto align256 = [](uint64_t n) -> uint64_t { return (n + 255ull) & ~uint64_t(255u); };
     std::array<uint64_t, 2> card_bytes{0, 0};
     for (const auto& [name, t] : pack_.tensors) {
-        if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") continue;
-        const bool widen = t.type == 30 && name.find("ffn_gate_inp.weight") != std::string::npos;
-        const uint64_t bytes = widen ? t.bytes * 2 : t.bytes;
+        const uint64_t bytes = tensor_dev_bytes(name, t);
+        if (bytes == 0) continue;
         const int tl = model::pack_json::tensor_layer(name);
-        const int card = tl >= 0 ? card_of(tl) : head_card();
-        card_bytes[(size_t) card] += align256(bytes);
+        card_bytes[(size_t) (tl >= 0 ? card_of(tl) : head_card())] += align256(bytes);
     }
-    auto free_slabs = [&] {
-        for (size_t c = 0; c < dense_slab_.size(); ++c) {
-            if (!dense_slab_[c]) continue;
-            core::OnDevice here(dense_slab_dev_[c]);
-            cudaFree(dense_slab_[c]);
-            dense_slab_[c] = nullptr;
-            dense_slab_dev_[c] = -1;
-        }
-    };
     for (int c = 0; c < 2; ++c) {
         if (card_bytes[(size_t) c] == 0) continue;
         const int dev = card_device(c);
         core::OnDevice here(dev);
         void* slab = nullptr;
         if (cudaMalloc(&slab, card_bytes[(size_t) c] + 256) != cudaSuccess) {
-            free_slabs();
+            free_dense_slabs();
             err = "out of device memory loading dense weights on card " + std::to_string(c);
             return false;
         }
@@ -198,41 +183,33 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, const std::string& weight
     std::array<uint64_t, 2> card_off{0, 0};
     const int dense_file = plan.file_fd(embd_fd_);
     for (const auto& [name, t] : pack_.tensors) {
-        if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") continue;
-        DevTensor d;
-        d.type = t.type;
-        d.bytes = t.bytes;
-        d.shape = t.shape;
-        // the router reads its gate as F32; BF16 widens exactly (the compressor and indexer kernels read BF16)
-        const bool widen = t.type == 30 && name.find("ffn_gate_inp.weight") != std::string::npos;
-        if (widen) {
-            d.type = 0;
-            d.bytes = t.bytes * 2;
-        }
-        // the card of a split runs the tensor's layer (the global tensors and the head ride with the head card)
+        const uint64_t bytes = tensor_dev_bytes(name, t);
+        if (bytes == 0) continue;
+        const bool widen = bytes > t.bytes;
         const int tl = model::pack_json::tensor_layer(name);
         const int card = tl >= 0 ? card_of(tl) : head_card();
+        DevTensor d;
+        d.type = widen ? 0 : t.type;
+        d.bytes = bytes;
+        d.shape = t.shape;
         d.device = card_device(card);
         d.ptr = static_cast<uint8_t*>(dense_slab_[(size_t) card]) + card_off[(size_t) card];
-        card_off[(size_t) card] += align256(d.bytes);
-        auto [it_dev, inserted] = dev_.emplace(name, std::move(d));
-        (void) inserted;
-        const DevTensor& dt = it_dev->second;
+        card_off[(size_t) card] += align256(bytes);
+        const DevTensor& dt = dev_.emplace(name, std::move(d)).first->second;
         total += dt.bytes;
 
         auto ov_it = has_overrides ? overrides.overrides.find(name) : overrides.overrides.end();
         if (has_overrides && ov_it != overrides.overrides.end()) {
             std::vector<uint8_t> host_buf;
-            const OverrideTarget ot{dt.type, dt.shape, dt.bytes};
-            if (!materialize_weight_override(overrides, ov_it->second, ot, host_buf, err)) {
+            if (!materialize_weight_override(overrides, ov_it->second, {dt.type, dt.shape, dt.bytes}, host_buf, err)) {
                 dev_.clear();
-                free_slabs();
+                free_dense_slabs();
                 return false;
             }
             core::OnDevice here(dt.device);
             if (cudaMemcpy(dt.ptr, host_buf.data(), dt.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
                 dev_.clear();
-                free_slabs();
+                free_dense_slabs();
                 err = "device copy failed for overridden tensor " + name;
                 return false;
             }
@@ -250,7 +227,7 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, const std::string& weight
     }
     if (has_overrides && n_overridden != overrides.overrides.size()) {
         dev_.clear();
-        free_slabs();
+        free_dense_slabs();
         err = "weight-override: expected to replace " + std::to_string(overrides.overrides.size()) +
               " dense tensors, replaced " + std::to_string(n_overridden);
         return false;
