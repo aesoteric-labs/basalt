@@ -350,6 +350,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
             if (crossed) {
                 drafter_->after_staging(stream_on(drafter_card_));
                 if (!carry_feature_slots(*s, rows(v.n - 1), 1, 0)) return false;
+                kernels::pdl_state().plain = 1;
             }
             if (card == (size_t) drafter_card_ || crossed) {
                 ToCard dc(*this, drafter_card_);   // stage() runs with the drafter's card current

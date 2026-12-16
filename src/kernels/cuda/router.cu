@@ -58,7 +58,7 @@ __device__ __forceinline__ float4 load_w4(const uint16_t* __restrict__ p, int i)
 // Stage: one gate row against up to kMaxTok token vectors. The row is loaded once into registers, each thread owns
 // fixed columns, and the warp and block sums run in a fixed order for every token.
 template <typename W>
-__device__ void router_logits_row(const W* __restrict__ gate_row, const float* __restrict__ x, int n_embd,
+__device__ void router_logits_row(const W* __restrict__ gate_row, const float* x, int n_embd,
                                   int n_tokens, float* __restrict__ logits, int n_expert, int row, float* red) {
     const int n4 = n_embd >> 2;
     float4 w[kMaxVec];
@@ -101,7 +101,7 @@ __device__ void router_logits_row(const W* __restrict__ gate_row, const float* _
 
 template <typename W>
 __global__ void __launch_bounds__(kLogitThreads)
-router_logits_kernel(const float* __restrict__ x, const W* __restrict__ gate, int n_embd, int n_expert,
+router_logits_kernel(const float* x, const W* __restrict__ gate, int n_embd, int n_expert,
                      int n_tokens, float* __restrict__ logits) {
     __shared__ float red[kMaxTok * (kLogitThreads / 32)];
     const int row = blockIdx.x;
@@ -210,7 +210,7 @@ struct SelectScratch {
 // ranked among themselves.
 // kPrior (--route-prior): the experts `held` holds gain `prior` on the score the rank is taken from; their weights stay s.
 template <bool kPrior>
-__device__ void router_select_token(const float* __restrict__ logits, const float* __restrict__ bias, int n_expert,
+__device__ void router_select_token(const float* logits, const float* __restrict__ bias, int n_expert,
                                     int k, float scale, int gate, int32_t* __restrict__ ids, float* __restrict__ weights,
                                     SelectScratch& sh, const ResidentTabs& held, float prior) {
     const int e = threadIdx.x, lane = e & 31, warp = e >> 5, nw = n_expert >> 5;
@@ -282,7 +282,7 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
 }
 
 template <bool kPrior>
-__global__ void router_select_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int n_expert,
+__global__ void router_select_kernel(const float* logits, const float* __restrict__ bias, int n_expert,
                                      int k, float scale, int gate, int32_t* __restrict__ ids, float* __restrict__ weights,
                                      ResidentTabs held, float prior) {
     pdl_wait();
@@ -298,7 +298,7 @@ __global__ void router_select_kernel(const float* __restrict__ logits, const flo
 // preserving router_logits_row's exact FP32 summation order bit-for-bit, whatever G.
 template <int G>
 __global__ void __launch_bounds__(kLogitThreads)
-router_logits_2304_kernel(const float* __restrict__ x, const float* __restrict__ gate, int n_expert, int n_tokens,
+router_logits_2304_kernel(const float* x, const float* __restrict__ gate, int n_expert, int n_tokens,
                           float* __restrict__ logits) {
     constexpr int n_embd = 2304, n4 = n_embd >> 2;
     __shared__ float red[G][kMaxTok * (kLogitThreads / 32)];
@@ -361,7 +361,7 @@ router_logits_2304_kernel(const float* __restrict__ x, const float* __restrict__
 // router_select_kernel, with or without a bias, the softmax gate included.
 template <int NE>
 __global__ void __launch_bounds__(128)
-router_select_warp_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int n_tokens, int k,
+router_select_warp_kernel(const float* logits, const float* __restrict__ bias, int n_tokens, int k,
                           float scale, int gate, int32_t* __restrict__ ids, float* __restrict__ weights) {
     constexpr int EP = NE / 32;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;

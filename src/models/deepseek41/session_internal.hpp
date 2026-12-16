@@ -313,7 +313,12 @@ private:
                 bool ok = false;
                 {
                     kernels::PdlScope pdl(pdl_try, /*first_plain=*/true);
-                    ok = body();
+                    try {
+                        ok = body();
+                    } catch (const std::exception& e) {
+                        err_ = e.what();
+                        ok = false;
+                    }
                 }
                 cudaGraph_t g = nullptr;
                 const cudaError_t ce = cudaStreamEndCapture(stream_, &g);

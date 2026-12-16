@@ -417,8 +417,10 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         kernels::PdlScope pdl(!pdl_force_off_, /*first_plain=*/true);
         hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, T, (int) n, cur_, st);
         dump("hc_out", -1, pos, cur_, n * sizeof(float));
+        if (!dump_dir_.empty()) kernels::pdl_state().plain = 1;
         rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, T, (int) n, g_.rms_eps, normed_, st);
         dump("result_norm", -1, pos, normed_, n * sizeof(float));
+        if (!dump_dir_.empty()) kernels::pdl_state().plain = 1;
         if (dfly_ && dfly_hid_) {
             DS_CUDA(cudaMemcpyAsync(dfly_hid_, normed_, (size_t) T * n * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
             dfly_tap_pos0_ = pos;
