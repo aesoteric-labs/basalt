@@ -4,6 +4,7 @@
 namespace basalt::models::deepseek41 {
 
 Session::~Session() {
+    m_.solo_graph_owner().relinquish(this);
     for (int c = 0; c < nc_; ++c) {
         set_card(c);
         if (drafter_ && c == drafter_card_ && stream_) drafter_->after_staging(stream_);
@@ -34,6 +35,41 @@ Session::~Session() {
     if (h_drawn_) cudaFreeHost(h_drawn_);
 }
 
+// Releases every instantiated solo head/tail CUDA graph owned by this session across all cards, keeping
+// vector sizes intact so future captures reuse the same slots. Synchronizes every stream that may still have
+// an in-flight graph replay before calling cudaGraphExecDestroy, and restores both `card_` and the caller's
+// current CUDA device.
+void Session::release_solo_graphs() {
+    if (!has_solo_graphs_) return;
+    int prev_dev = -1;
+    (void) cudaGetDevice(&prev_dev);
+    const int prev_card = card_;
+    for (int c = 0; c < nc_; ++c) {
+        set_card(c);
+        core::OnDevice here(cs_[(size_t) c].dev);
+        if (drafter_ && c == drafter_card_ && stream_) drafter_->after_staging(stream_);
+        if (stream_) (void) cudaStreamSynchronize(stream_);
+        if (mix_st_) (void) cudaStreamSynchronize(mix_st_);
+        if (eng_st_) (void) cudaStreamSynchronize(eng_st_);
+        if (row_st_) (void) cudaStreamSynchronize(row_st_);
+        for (cudaGraphExec_t& e : head_g_) {
+            if (e) {
+                (void) cudaGraphExecDestroy(e);
+                e = nullptr;
+            }
+        }
+        for (cudaGraphExec_t& e : tail_g_) {
+            if (e) {
+                (void) cudaGraphExecDestroy(e);
+                e = nullptr;
+            }
+        }
+    }
+    set_card(prev_card);
+    if (prev_dev >= 0) (void) cudaSetDevice(prev_dev);
+    has_solo_graphs_ = false;
+}
+
 // One card's streams, graphs and buffers, freed with that card current: a graph belongs to the context of the
 // card whose layer it replays, and a buffer to the device it was allocated on.
 void Session::free_card(int c) {
@@ -46,6 +82,7 @@ void Session::free_card(int c) {
     for (cudaGraphExec_t e : tail_g_)
         if (e) cudaGraphExecDestroy(e);
     tail_g_.clear();
+    has_solo_graphs_ = false;
     for (cudaEvent_t e : mix_ev_)
         if (e) cudaEventDestroy(e);
     if (mix_st_) cudaStreamDestroy(mix_st_);

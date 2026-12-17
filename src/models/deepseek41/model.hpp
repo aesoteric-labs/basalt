@@ -16,6 +16,7 @@
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
 #include "basalt/vision/mmproj.hpp"
+#include "models/deepseek41/graph_cache_policy.hpp"
 #include "models/deepseek41/pack.hpp"
 #include "models/deepseek41/proj_edit.hpp"
 #include "models/deepseek41/prompt_host.hpp"
@@ -55,6 +56,7 @@ inline void dense_f32(const DevTensor& w, const float* x, void* scratch_q8_1, fl
 
 class DsparkDrafter;
 class DflyDrafter;
+class Session;
 
 /// The most second cards whose expert tiers a start uses (gpu-mode peer takes no more cards than the main card and these).
 constexpr int kMaxSecondCards = 4;
@@ -138,6 +140,9 @@ public:
     /// The session whose short read's workspaces stay between its reads (the tier plans room for one such set): a session
     /// about to make prompt workspaces has the holder give its set back first.
     void*& short_prompt_holder() const { return short_holder_; }
+    /// The single session currently holding instantiated solo head/tail CUDA graphs (at most one session runs solo at
+    /// a time, so handing ownership to another session releases the previous owner's solo graphs first).
+    SoloGraphOwner<Session>& solo_graph_owner() const { return solo_graph_owner_; }
     /// Card `card`'s KV pool: the compressed caches of every session whose layers stand on it, sized at the start from what
     /// the weights and the sessions leave (the expert tier gives its copies way to the caches as before).
     core::SharedKvPool& kv_pool(int card) const { return kv_pool_[(size_t) card]; }
@@ -254,6 +259,7 @@ private:
     mutable std::array<std::shared_ptr<void>, 2> decode_iws_;
     mutable std::array<std::shared_ptr<void>, 2> ops_scratch_, window_rows_;
     mutable void* short_holder_ = nullptr;
+    mutable SoloGraphOwner<Session> solo_graph_owner_;
     mutable std::shared_ptr<kernels::cpu::ExpertPool> split_pool_;   // gpu-mode split: one CPU pool both cards' tiers join
     mutable std::weak_ptr<DsparkDrafter> shared_drafter_;
     mutable std::weak_ptr<DflyDrafter> shared_dfly_;

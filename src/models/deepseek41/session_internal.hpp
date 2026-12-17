@@ -115,6 +115,7 @@ public:
     // session.cpp
     ~Session() override;
     void free_card(int c);
+    void release_solo_graphs();
     bool init(std::string& err);
     void attach_vhead();
     bool init_card(int card, std::string& err);
@@ -304,9 +305,13 @@ private:
     bool enqueue_tail(int il, int64_t pos, void* st, int T = 1);
 
     // Captures `body` once into a graph and launches it; later calls launch the instance.
+    // Solo graphs are owned by at most one session per DsModel (DsModel::solo_graph_owner), and
+    // cudaErrorMemoryAllocation during instantiation evicts cached solo graphs for a single retry
+    // before falling back to eager execution on `stream_` instead of failing the engine.
     template <class F>
     bool run_graph(cudaGraphExec_t& exec, F&& body) {
         if (!exec) {
+            m_.solo_graph_owner().acquire(this, [](Session* prev) { prev->release_solo_graphs(); });
             for (;;) {
                 const bool pdl_try = !pdl_force_off_ && kernels::pdl_requested();
                 if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed) != cudaSuccess)
@@ -337,14 +342,14 @@ private:
                     }
                     return ok ? fail(std::string("graph capture: ") + cudaGetErrorString(ce)) : false;
                 }
-                const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority);
-                cudaGraphDestroy(g);
-                if (ci != cudaSuccess) {
-                    if (exec) {
-                        cudaGraphExecDestroy(exec);
-                        exec = nullptr;
-                    }
-                    if (pdl_try) {
+                if (pdl_try) {
+                    const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority);
+                    cudaGraphDestroy(g);
+                    if (ci != cudaSuccess) {
+                        if (exec) {
+                            (void) cudaGraphExecDestroy(exec);
+                            exec = nullptr;
+                        }
                         basalt::log::warn("basalt deepseek41",
                                           "graph instantiate failed with programmatic dependent launch (%s): recapturing without",
                                           cudaGetErrorString(ci));
@@ -352,9 +357,53 @@ private:
                         pdl_force_off_ = true;
                         continue;
                     }
-                    return fail(std::string("graph instantiate: ") + cudaGetErrorString(ci));
+                    has_solo_graphs_ = true;
+                    oom_graph_warned_ = false;
+                    break;
                 }
-                break;
+                cudaError_t ci = cudaSuccess;
+                const GraphInstantiateResult ir = instantiate_with_oom_fallback(
+                    oom_graph_warned_, ci,
+                    [&]() {
+                        const cudaError_t e =
+                            cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority);
+                        if (e != cudaSuccess) {
+                            if (exec) {
+                                (void) cudaGraphExecDestroy(exec);
+                                exec = nullptr;
+                            }
+                            (void) cudaGetLastError();
+                        }
+                        return e;
+                    },
+                    [](cudaError_t e) { return e == cudaSuccess; },
+                    [](cudaError_t e) { return e == cudaErrorMemoryAllocation; },
+                    [&]() {
+                        if (!has_solo_graphs_) return false;
+                        release_solo_graphs();
+                        return true;
+                    });
+                cudaGraphDestroy(g);
+                if (ir.outcome == GraphInstantiateOutcome::Ready) {
+                    has_solo_graphs_ = true;
+                    break;
+                }
+                if (ir.outcome == GraphInstantiateOutcome::FallbackEager) {
+                    if (ir.warn_eager) {
+                        basalt::log::warn("basalt deepseek41",
+                                          "graph instantiate out of memory: falling back to eager launch");
+                    }
+                    // `body()` was only captured (not executed on GPU), so running it eagerly executes the layer once.
+                    kernels::PdlScope pdl(false, /*first_plain=*/true);
+                    try {
+                        if (!body()) return false;
+                    } catch (const std::exception& e) {
+                        return fail(e.what());
+                    }
+                    DS_CUDA(cudaGetLastError());
+                    return true;
+                }
+                return fail(std::string("graph instantiate: ") + cudaGetErrorString(ci));
             }
         }
         DS_CUDA(core::window_sync::timed_graph_launch(exec, stream_));
@@ -508,6 +557,8 @@ private:
     float* h_emb_ = nullptr;    // a window's embeddings (one stream; broadcast to four on device), pinned
     bool fused_ = false;
     bool pdl_force_off_ = false;
+    bool has_solo_graphs_ = false;
+    bool oom_graph_warned_ = false;
     void* q8_ = nullptr;
     void invalidate_dfly_tap() {
         dfly_tap_pos0_ = -1;

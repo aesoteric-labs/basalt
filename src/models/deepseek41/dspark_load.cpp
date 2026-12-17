@@ -78,13 +78,14 @@ DsparkDrafter::Impl::~Impl() {
     for (cudaGraphExec_t e : g_head_draw)
         if (e) cudaGraphExecDestroy(e);
     for (int s = 0; s <= kDsparkMaxBatchSlots; ++s) {
-        for (cudaGraphExec_t e : g_body_b[s])
-            if (e) cudaGraphExecDestroy(e);
-        for (cudaGraphExec_t e : g_head_b[s])
-            if (e) cudaGraphExecDestroy(e);
-        for (cudaGraphExec_t e : g_head_draw_b[s])
-            if (e) cudaGraphExecDestroy(e);
+        for (cudaGraphExec_t& e : g_body_b[s])
+            if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+        for (cudaGraphExec_t& e : g_head_b[s])
+            if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+        for (cudaGraphExec_t& e : g_head_draw_b[s])
+            if (e) { cudaGraphExecDestroy(e); e = nullptr; }
     }
+    batch_lru.clear();
     if (br_st) cudaStreamDestroy(br_st);
     if (st) cudaStreamDestroy(st);
 }
@@ -453,6 +454,70 @@ void DsparkDrafter::Impl::inject_staged(int w, int n) {
 void DsparkDrafter::Impl::after(cudaStream_t from, cudaStream_t to, cudaEvent_t ev) {
     cudaEventRecord(ev, from);
     cudaStreamWaitEvent(to, ev, 0);
+}
+
+bool DsparkDrafter::Impl::has_batch_graphs(int s) const {
+    if (s < 2 || s > kDsparkMaxBatchSlots) return false;
+    for (cudaGraphExec_t e : g_body_b[s])
+        if (e) return true;
+    for (cudaGraphExec_t e : g_head_b[s])
+        if (e) return true;
+    for (cudaGraphExec_t e : g_head_draw_b[s])
+        if (e) return true;
+    return false;
+}
+
+void DsparkDrafter::Impl::sync_graph_streams() {
+    core::OnDevice g(device);
+    if (br_st) (void) cudaStreamSynchronize(br_st);
+    if (st) (void) cudaStreamSynchronize(st);
+}
+
+bool DsparkDrafter::Impl::destroy_batch_graphs(int s, bool sync) {
+    if (s < 2 || s > kDsparkMaxBatchSlots || !has_batch_graphs(s)) return false;
+    core::OnDevice g(device);
+    if (sync) sync_graph_streams();
+    for (cudaGraphExec_t& e : g_body_b[s]) {
+        if (e) {
+            (void) cudaGraphExecDestroy(e);
+            e = nullptr;
+        }
+    }
+    for (cudaGraphExec_t& e : g_head_b[s]) {
+        if (e) {
+            (void) cudaGraphExecDestroy(e);
+            e = nullptr;
+        }
+    }
+    for (cudaGraphExec_t& e : g_head_draw_b[s]) {
+        if (e) {
+            (void) cudaGraphExecDestroy(e);
+            e = nullptr;
+        }
+    }
+    return true;
+}
+
+void DsparkDrafter::Impl::touch_batch_size(int s) {
+    if (s < 2 || s > kDsparkMaxBatchSlots) return;
+    const int victim = batch_lru.touch(s);
+    if (victim >= 2) (void) destroy_batch_graphs(victim, /*sync=*/true);
+}
+
+bool DsparkDrafter::Impl::evict_other_batch_graphs(int keep_s) {
+    bool any = false;
+    bool synced = false;
+    for (;;) {
+        const int victim = batch_lru.pop_lru_other(keep_s);
+        if (victim < 0) break;
+        if (!has_batch_graphs(victim)) continue;
+        if (!synced) {
+            sync_graph_streams();
+            synced = true;
+        }
+        if (destroy_batch_graphs(victim, /*sync=*/false)) any = true;
+    }
+    return any;
 }
 
 }  // namespace basalt::models::deepseek41

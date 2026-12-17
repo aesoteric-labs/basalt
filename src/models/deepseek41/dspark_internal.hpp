@@ -23,6 +23,7 @@
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
+#include "models/deepseek41/graph_cache_policy.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
 
@@ -117,10 +118,13 @@ struct DsparkDrafter::Impl {
     cudaGraphExec_t g_body = nullptr;
     cudaGraphExec_t g_head[kT + 1] = {};
     cudaGraphExec_t g_head_draw[kT + 1] = {};
-    // batched graphs (indexed by S in 2..kDsparkMaxBatchSlots): 4 segments around the 3 sparse_mqa_batch calls, plus head
+    // batched graphs (indexed by S in 2..kDsparkMaxBatchSlots): 4 segments around the 3 sparse_mqa_batch calls, plus head.
+    // Bounded to at most kDsparkMaxCachedBatchSizes distinct batch sizes instantiated at a time via `batch_lru`.
     cudaGraphExec_t g_body_b[kDsparkMaxBatchSlots + 1][kStages + 1] = {};
     cudaGraphExec_t g_head_b[kDsparkMaxBatchSlots + 1][kT + 1] = {};
     cudaGraphExec_t g_head_draw_b[kDsparkMaxBatchSlots + 1][kT + 1] = {};
+    BatchGraphLru<kDsparkMaxCachedBatchSizes> batch_lru;
+    bool oom_graph_warned = false;
 
     // pinned host staging
     float* h_feat = nullptr;     // [kInjectRows][feature floats]
@@ -177,6 +181,11 @@ struct DsparkDrafter::Impl {
     void project(const float* f, const int32_t* pos, int n, uint16_t* const* rows, int slots, cudaStream_t s);
     void inject_staged(int w, int n);
     static void after(cudaStream_t from, cudaStream_t to, cudaEvent_t ev);
+    bool has_batch_graphs(int s) const;
+    void sync_graph_streams();
+    bool destroy_batch_graphs(int s, bool sync = true);
+    void touch_batch_size(int s);
+    bool evict_other_batch_graphs(int keep_s);
     // dspark_run.cpp
     void run_body();
     void run_head(int n, bool draw_stochastic);
@@ -187,8 +196,10 @@ struct DsparkDrafter::Impl {
     void run_head_batch(int S, int n, bool draw_stochastic);
 
     // Captures `body` into `exec` once, then launches the instance.
+    // On `cudaErrorMemoryAllocation` during instantiation, evicts other cached batch sizes and retries once,
+    // then falls back to launching `body()` eagerly on `st` instead of failing the draft step.
     template <class F>
-    bool launch(cudaGraphExec_t& exec, F&& body, std::string& err) {
+    bool launch(cudaGraphExec_t& exec, F&& body, std::string& err, int batch_s = -1) {
         if (!exec) {
             if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
                 err = "dspark: cannot begin a graph capture";
@@ -197,10 +208,43 @@ struct DsparkDrafter::Impl {
             body();
             cudaGraph_t g = nullptr;
             const cudaError_t ce = cudaStreamEndCapture(st, &g);
-            const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&exec, g, 0) : ce;
-            if (g) cudaGraphDestroy(g);
-            if (ci != cudaSuccess) {
-                err = std::string("dspark: graph capture: ") + cudaGetErrorString(ci);
+            if (ce != cudaSuccess) {
+                if (g) cudaGraphDestroy(g);
+                err = std::string("dspark: graph capture: ") + cudaGetErrorString(ce);
+                return false;
+            }
+            cudaError_t ci = cudaSuccess;
+            const GraphInstantiateResult ir = instantiate_with_oom_fallback(
+                oom_graph_warned, ci,
+                [&]() {
+                    const cudaError_t e = cudaGraphInstantiateWithFlags(&exec, g, 0);
+                    if (e != cudaSuccess) {
+                        if (exec) {
+                            (void) cudaGraphExecDestroy(exec);
+                            exec = nullptr;
+                        }
+                        (void) cudaGetLastError();
+                    }
+                    return e;
+                },
+                [](cudaError_t e) { return e == cudaSuccess; },
+                [](cudaError_t e) { return e == cudaErrorMemoryAllocation; },
+                [&]() { return evict_other_batch_graphs(batch_s); });
+            cudaGraphDestroy(g);
+            if (ir.outcome == GraphInstantiateOutcome::FallbackEager) {
+                if (ir.warn_eager) {
+                    basalt::log::warn("basalt deepseek41",
+                                      "dspark: graph instantiate out of memory: falling back to eager launch");
+                }
+                body();
+                if (const cudaError_t ee = cudaGetLastError(); ee != cudaSuccess) {
+                    err = std::string("dspark: eager launch: ") + cudaGetErrorString(ee);
+                    return false;
+                }
+                return true;
+            }
+            if (ir.outcome != GraphInstantiateOutcome::Ready) {
+                err = std::string("dspark: graph instantiate: ") + cudaGetErrorString(ci);
                 return false;
             }
         }
