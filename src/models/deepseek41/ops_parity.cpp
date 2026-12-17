@@ -20,7 +20,7 @@ using dstest::Dev;
 
 namespace {
 
-constexpr int kN = 5120, kMaxT = 8, kMaxWords = 64;
+constexpr int kN = 5120, kMaxT = 48, kMaxWords = 64;
 
 template <class T>
 T* mapped(size_t n, T** dev) {
@@ -100,11 +100,66 @@ int main() {
     }
 
     Dev<float> dx((size_t) kMaxT * kN);
-    for (int T : {1, 3}) {
+    // Verify DMA cudaMemcpyAsync D2H + CUDA Graph capture + cross-stream ordering with copy_words
+    {
+        const int T = 48;
+        const std::vector<float> x = dstest::randn((size_t) T * kN, 4242);
+        dx.up(x);
+        std::fill(xh, xh + (size_t) kMaxT * kN, -1.f);
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        check(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "dma begin capture");
+        check(cudaMemcpyAsync(xh, dx.p, (size_t) T * kN * sizeof(float), cudaMemcpyDeviceToHost, st), "dma capture");
+        check(cudaStreamEndCapture(st, &g), "dma end capture");
+        check(cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0), "dma instantiate");
+        check(cudaGraphLaunch(exec, st), "dma launch");
+        check(cudaStreamSynchronize(st), "dma sync");
+        cudaGraphExecDestroy(exec);
+        cudaGraphDestroy(g);
+        const bool same = std::memcmp(xh, x.data(), x.size() * sizeof(float)) == 0;
+        std::printf("cudaMemcpyAsync D2H graph capture T=%d: %s\n", T, same ? "same" : "DIFFER");
+        v.expect(same, "cudaMemcpyAsync D2H graph capture");
+
+        // Cross-stream ordering: row_st D2H -> event -> st copy_words -> host spin on wh sees all xh bytes landed
+        cudaStream_t row_st = nullptr;
+        cudaEvent_t ev = nullptr;
+        check(cudaStreamCreate(&row_st), "row_st");
+        check(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "ev");
+        Dev<int32_t> dids(1);
+        bool order_ok = true;
+        for (int it = 0; it < 32 && order_ok; ++it) {
+            std::vector<float> xi((size_t) T * kN, float(it + 1));
+            dx.up(xi);
+            const int32_t tag = it + 100;
+            dids.up(std::vector<int32_t>{tag});
+            std::fill(xh, xh + (size_t) T * kN, -1.f);
+            wh[0] = -1;
+            check(cudaMemcpyAsync(xh, dx.p, (size_t) T * kN * sizeof(float), cudaMemcpyDeviceToHost, row_st), "d2h");
+            check(cudaEventRecord(ev, row_st), "rec");
+            check(cudaStreamWaitEvent(st, ev, 0), "wait");
+            copy_words(dids.p, dwh, 1, st);
+            (void) cudaStreamQuery(st);
+            const volatile int32_t* wv = wh;
+            while (wv[0] != tag) {}
+            order_ok = xh[0] == float(it + 1) && xh[(size_t) T * kN - 1] == float(it + 1);
+            check(cudaStreamSynchronize(st), "it sync");
+        }
+        std::printf("cudaMemcpyAsync D2H -> event -> copy_words host visibility (32 iters, T=%d): %s\n",
+                    T, order_ok ? "ok" : "FAIL");
+        v.expect(order_ok, "cudaMemcpyAsync D2H cross-stream visibility");
+        cudaEventDestroy(ev);
+        cudaStreamDestroy(row_st);
+    }
+    for (int T : {1, 3, 8, 16, 32, 48}) {
         char name[64];
-        std::snprintf(name, sizeof name, "copy_rows T=%d to host", T);
-        dstest::bench_line(name, dstest::bench_stream_us([&](void* s) { copy_rows(dx.p, dxh, T * kN, s); }),
-                           (double) T * kN * 4);
+        const double us_kern = dstest::bench_stream_us([&](void* s) { copy_rows(dx.p, dxh, T * kN, s); });
+        const double us_dma = dstest::bench_stream_us([&](void* s) {
+            cudaMemcpyAsync(xh, dx.p, (size_t) T * kN * sizeof(float), cudaMemcpyDeviceToHost, (cudaStream_t) s);
+        });
+        std::snprintf(name, sizeof name, "copy_rows T=%2d to host", T);
+        dstest::bench_line(name, us_kern, (double) T * kN * 4);
+        std::snprintf(name, sizeof name, "cudaMemcpyAsync D2H T=%2d (%.2fx)", T, us_kern / us_dma);
+        dstest::bench_line(name, us_dma, (double) T * kN * 4);
     }
     Dev<int32_t> dw(kMaxWords);
     dstest::bench_line("copy_words 18 to host", dstest::bench_stream_us([&](void* s) { copy_words(dw.p, dwh, 18, s); }),

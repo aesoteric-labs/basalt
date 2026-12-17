@@ -122,6 +122,113 @@ int run(int type, int T, bool bench, dstest::Verdict& v) {
     return 0;
 }
 
+void run_q80_fast_wide(dstest::Verdict& v) {
+    constexpr int type = 8;
+    constexpr size_t bsz = 34;
+    constexpr int kBlocks = kAttnGroupIn / 32;
+    std::vector<uint8_t> w((size_t) kRows * kBlocks * bsz);
+    std::mt19937 g(5678);
+    for (auto& b : w) b = (uint8_t) g();
+    for (size_t i = 0; i < (size_t) kRows * kBlocks; ++i)
+        put_half(&w[i * bsz], 0.0002f + 0.0001f * (float) (g() % 7));
+    Dev<uint8_t> dw(w.size());
+    dw.up(w);
+    const size_t tile_q8 = K::native_q8_1_bytes(kAttnHeads * kAttnHeadDim, 1);
+    const bool prev_fw = K::native_mmvq_fast_wide();
+
+    for (int T : {9, 16, 32, 48, 64}) {
+        const std::vector<float> attn = dstest::randn((size_t) T * kAttnHeads * kAttnHeadDim, 300 + T);
+        Dev<float> da(attn);
+        Dev<uint8_t> xq(attn_out_scratch_bytes(T));
+        Dev<float> oa_fast((size_t) T * kRows), oa_ref((size_t) T * kRows);
+        K::native_quantize_q8_1(da.p, xq.p, kAttnHeads * kAttnHeadDim, T, g_stream);
+
+        K::native_mmvq_set_fast_wide(false);
+        for (int t0 = 0; t0 < T; t0 += kAttnMaxTokens) {
+            v.expect(wo_a_grouped(type, dw.p, (const char*) xq.p + (size_t) t0 * tile_q8,
+                                  oa_ref.p + (size_t) t0 * kRows, std::min(kAttnMaxTokens, T - t0), g_stream),
+                     "exact chunked wo_a_grouped");
+        }
+        K::native_mmvq_set_fast_wide(true);
+        v.expect(wo_a_grouped(type, dw.p, xq.p, oa_fast.p, T, g_stream), "fast-wide wo_a_grouped");
+        K::native_mmvq_set_fast_wide(prev_fw);
+        dstest::check(cudaStreamSynchronize(g_stream), "sync fast-wide");
+
+        const auto got = oa_fast.down(), ref = oa_ref.down();
+        double max_abs = 0.0, max_ref = 0.0, se = 0.0, sr = 0.0;
+        long long nonfinite = 0;
+        for (size_t i = 0; i < got.size(); ++i) {
+            if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) { ++nonfinite; continue; }
+            const double ad = std::fabs((double) got[i] - (double) ref[i]);
+            max_abs = std::max(max_abs, ad);
+            max_ref = std::max(max_ref, std::fabs((double) ref[i]));
+            se += ad * ad;
+            sr += (double) ref[i] * (double) ref[i];
+        }
+        const double rms_rel = std::sqrt(se / std::max(sr, 1e-30));
+        const double max_rel = max_abs / std::max(max_ref, 1e-3);
+        std::printf("wo_a_grouped q8_0 fast-wide T=%2d: max_abs=%.3e max_rel=%.3e rms_rel=%.3e nonfinite=%lld\n",
+                    T, max_abs, max_rel, rms_rel, nonfinite);
+        v.expect(nonfinite == 0 && max_abs < 1e-3 && max_rel < 1e-4 && rms_rel < 1e-4, "wo_a_grouped fast-wide accuracy");
+
+        if (T == 16 || T == 32 || T == 48) {
+            K::native_mmvq_set_fast_wide(false);
+            const double us_exact = dstest::bench_stream_us([&](void* s) {
+                for (int t0 = 0; t0 < T; t0 += kAttnMaxTokens)
+                    wo_a_grouped(type, dw.p, (const char*) xq.p + (size_t) t0 * tile_q8,
+                                 oa_ref.p + (size_t) t0 * kRows, std::min(kAttnMaxTokens, T - t0), s);
+            });
+            K::native_mmvq_set_fast_wide(true);
+            const double us_fast = dstest::bench_stream_us([&](void* s) {
+                wo_a_grouped(type, dw.p, xq.p, oa_fast.p, T, s);
+            });
+            K::native_mmvq_set_fast_wide(prev_fw);
+            std::printf("  bench wo_a_grouped q8_0 T=%2d: exact %7.1f us, fast-mma %7.1f us (%.2fx)\n",
+                        T, us_exact, us_fast, us_exact / us_fast);
+        }
+    }
+
+    // CUDA Graph capture test for fast-wide wo_a_grouped at T=48
+    {
+        const int T = 48;
+        const std::vector<float> attn = dstest::randn((size_t) T * kAttnHeads * kAttnHeadDim, 999);
+        Dev<float> da(attn);
+        Dev<uint8_t> xq(attn_out_scratch_bytes(T));
+        Dev<float> oa_g((size_t) T * kRows), oa_ref((size_t) T * kRows);
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        K::native_mmvq_set_fast_wide(true);
+        dstest::check(cudaStreamBeginCapture(g_stream, cudaStreamCaptureModeThreadLocal), "begin capture");
+        K::native_quantize_q8_1(da.p, xq.p, kAttnHeads * kAttnHeadDim, T, g_stream);
+        wo_a_grouped(type, dw.p, xq.p, oa_g.p, T, g_stream);
+        dstest::check(cudaStreamEndCapture(g_stream, &graph), "end capture");
+        dstest::check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate");
+        dstest::check(cudaGraphLaunch(exec, g_stream), "launch graph");
+        K::native_mmvq_set_fast_wide(false);
+        for (int t0 = 0; t0 < T; t0 += kAttnMaxTokens)
+            wo_a_grouped(type, dw.p, (const char*) xq.p + (size_t) t0 * tile_q8,
+                         oa_ref.p + (size_t) t0 * kRows, std::min(kAttnMaxTokens, T - t0), g_stream);
+        K::native_mmvq_set_fast_wide(prev_fw);
+        dstest::check(cudaStreamSynchronize(g_stream), "sync graph");
+        cudaGraphExecDestroy(exec);
+        cudaGraphDestroy(graph);
+        const auto got = oa_g.down(), ref = oa_ref.down();
+        double max_abs = 0.0, max_ref = 0.0, se = 0.0, sr = 0.0;
+        for (size_t i = 0; i < got.size(); ++i) {
+            const double ad = std::fabs((double) got[i] - (double) ref[i]);
+            max_abs = std::max(max_abs, ad);
+            max_ref = std::max(max_ref, std::fabs((double) ref[i]));
+            se += ad * ad;
+            sr += (double) ref[i] * (double) ref[i];
+        }
+        const double rms_rel = std::sqrt(se / std::max(sr, 1e-30));
+        const double max_rel = max_abs / std::max(max_ref, 1e-3);
+        std::printf("wo_a_grouped q8_0 fast-wide graph capture T=%d: max_abs=%.3e max_rel=%.3e rms_rel=%.3e\n",
+                    T, max_abs, max_rel, rms_rel);
+        v.expect(max_abs < 1e-3 && max_rel < 1e-4 && rms_rel < 1e-4, "wo_a_grouped fast-wide graph capture");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -130,6 +237,7 @@ int main() {
     for (int type : {14, 13, 8, 46})
         for (int T : {1, 2, 3, 4, 6, 8}) run(type, T, true, v);
     run(46, 16, true, v);
+    run_q80_fast_wide(v);
     std::printf(v.failures ? "FAILED\n" : "PASS\n");
     return v.failures ? 1 : 0;
 }

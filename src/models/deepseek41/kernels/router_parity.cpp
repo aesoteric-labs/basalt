@@ -114,9 +114,9 @@ int main(int argc, char** argv) {
     v.expect(worst_w < 1e-4, "weights rel error");
     v.expect(id_mismatch == near_ties, "ids differ beyond near-ties");
 
-    // ---- window width and position independence: bitwise, across the width where the prompt xreg path starts (64)
+    // ---- window width and position independence: bitwise, across the width where the xreg path starts (16) and 64
     bool bitwise = true;
-    for (int T : {1, 2, 3, 4, 64, 65}) {
+    for (int T : {1, 2, 3, 4, 9, 12, 16, 17, 24, 32, 48, 64, 65}) {
         for (int start : {0, 3, 7}) {
             if (start + T > Tmax) continue;
             std::vector<float> xs(x_h.begin() + (size_t) start * ND, x_h.begin() + (size_t)(start + T) * ND);
@@ -147,11 +147,11 @@ int main(int argc, char** argv) {
         v.expect(same, "the xreg path differs from the row-at-a-time kernel");
     }
 
-    // ---- all blocks_e regimes (8, 4, 2, 1) with non-multiple-of-4 tails against the single-token kernel
+    // ---- all blocks_e regimes (16, 8, 4, 2, 1) with non-multiple-of-4 tails against the single-token kernel
     {
         const auto xbig = randn((size_t) 1025 * ND, 79);
         bool reg_same = true;
-        for (int T : {65, 257, 513, 1025}) {
+        for (int T : {16, 17, 32, 33, 48, 49, 65, 257, 513, 1025}) {
             std::vector<float> xs(xbig.begin(), xbig.begin() + (size_t) T * ND);
             Out big = run(gate, bias, xs, T, a);
             for (int t : {0, 3, T / 2, T - 2, T - 1}) {
@@ -258,7 +258,7 @@ int main(int argc, char** argv) {
             check(cudaMalloc(&g, (size_t) NE * ND * 4), "cudaMalloc");
             check(basalt::core::device_copy(g, gate.p, (size_t) NE * ND * 4, cudaMemcpyDeviceToDevice), "copy");
         }
-        for (int T : {1, 4, 68, 256, 512, 1024, 4096}) {
+        for (int T : {1, 4, 8, 12, 16, 24, 32, 48, 68, 256, 512, 1024, 4096}) {
             auto xt = T <= Tmax ? std::vector<float>(x_h.begin(), x_h.begin() + (size_t) T * ND) : randn((size_t) T * ND, 77);
             Dev<float> dx(xt), dl((size_t) T * NE), dw((size_t) T * K);
             Dev<int32_t> di((size_t) T * K);

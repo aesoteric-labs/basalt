@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import subprocess
 import sys
@@ -36,7 +37,9 @@ def fixture_ids(fixtures: Path, name: str) -> str:
 
 class Engine:
     def __init__(self, cmd: list[str], log: Path):
-        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(log, "w"), text=True, bufsize=1)
+        env = os.environ.copy()
+        env.setdefault("BASALT_FAST_WIDE", "0")
+        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(log, "w"), text=True, bufsize=1, env=env)
         while True:
             line = self.p.stdout.readline()
             if not line:

@@ -267,9 +267,11 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     if (peer && !peer->run_fetched(err)) return false;
     // the sum goes out now, behind the word the host writes once the CPU's and the second card's rows landed: its
     // launch and the next layer's are off the path from the last rows to the sum
+    const bool peer_p2p = peer && peer->has_p2p_out();
     WindowRowPtrs rp{};
     for (int r = 0; r < T * K; ++r)
-        rp.p[r] = lk.dev[uidx[r]] ? ex_rows_ + (size_t) r * n : lk.dropped[uidx[r]] ? tier_->zero_row() : d_rows_ + (size_t) r * n;
+        rp.p[r] = (lk.dev[uidx[r]] || (peer_p2p && lk.peer[uidx[r]])) ? ex_rows_ + (size_t) r * n
+                  : lk.dropped[uidx[r]] ? tier_->zero_row() : d_rows_ + (size_t) r * n;
     if (cpu || reading || on_peer) {
         jw.word = h_join_;
         jw.value = ++sc_->join_seq;
@@ -595,9 +597,11 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     if (peer && !peer->run_fetched(err)) return false;
     // the sum goes out now, behind the word the host writes once the CPU's and the second card's rows landed: its
     // launch and the next layer's are off the path from the last rows to the sum
+    const bool peer_p2p = peer && peer->has_p2p_out();
     RowPtrs rp{};
     for (int k = 0; k < K; ++k)
-        rp.p[k] = lk.dev[k] ? ex_rows_ + (size_t) k * g_.n_embd : lk.dropped[k] ? tier_->zero_row() : d_rows_ + (size_t) k * g_.n_embd;
+        rp.p[k] = (lk.dev[k] || (peer_p2p && lk.peer[k])) ? ex_rows_ + (size_t) k * g_.n_embd
+                  : lk.dropped[k] ? tier_->zero_row() : d_rows_ + (size_t) k * g_.n_embd;
     if (cpu || reading || on_peer) {
         jw.word = h_join_;
         jw.value = ++sc_->join_seq;

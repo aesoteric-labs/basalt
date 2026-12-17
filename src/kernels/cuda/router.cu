@@ -37,7 +37,7 @@ constexpr int kMaxTok = 8;          // tokens per logits launch
 constexpr int kLogitThreads = 256;  // one block per gate row
 constexpr int kMaxVec = 8;          // float4 per thread: n_embd <= 4 * kMaxVec * kLogitThreads
 constexpr int kMaxExpert = 512;
-constexpr int kRowsMinTok = 64;     // tokens from which a launch takes several gate rows a block
+constexpr int kRowsMinTok = 9;      // tokens from which a launch takes several gate rows a block
 constexpr int kWideTok = 32;        // tokens from which a 2304-wide launch takes 8 gate rows a block (a batch window)
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -115,7 +115,7 @@ router_logits_kernel(const float* x, const W* __restrict__ gate, int n_embd, int
 // x is read once (or a few times for smaller T) instead of once per small expert group. Each (row, token) sum runs in
 // router_logits_row's exact order (thread columns, then the warp tree, then the warps in order), so the bits match.
 template <typename W, int NV, int MT>
-__device__ void router_logits_xreg_stage(const float* __restrict__ x, const W* __restrict__ gate, int n_embd,
+__device__ void router_logits_xreg_stage(const float* x, const W* __restrict__ gate, int n_embd,
                                          int n_expert, int n_tokens, int e_per_block, int bx, int by,
                                          float* __restrict__ logits, float (*red)[kLogitThreads / 32][32]) {
     constexpr int kWarps = kLogitThreads / 32;
@@ -178,8 +178,10 @@ __device__ void router_logits_xreg_stage(const float* __restrict__ x, const W* _
 
 template <typename W, int NV, int MT>
 __global__ void __launch_bounds__(kLogitThreads)
-router_logits_xreg_kernel(const float* __restrict__ x, const W* __restrict__ gate, int n_embd, int n_expert,
+router_logits_xreg_kernel(const float* x, const W* __restrict__ gate, int n_embd, int n_expert,
                           int n_tokens, int e_per_block, float* __restrict__ logits) {
+    pdl_wait();
+    pdl_launch_dependents();
     __shared__ float red[MT][kLogitThreads / 32][32];
     router_logits_xreg_stage<W, NV, MT>(x, gate, n_embd, n_expert, n_tokens, e_per_block, (int) blockIdx.x,
                                         (int) blockIdx.y, logits, red);
@@ -459,18 +461,18 @@ void router_logits_impl(const float* x, const W* gate, int n_tokens, const Route
     for (int t0 = 0; t0 < n_tokens; t0 += kLaunchTok) {
         const int nt = n_tokens - t0 < kLaunchTok ? n_tokens - t0 : kLaunchTok;
         if (nt >= kRowsMinTok && (xreg3 || xreg5)) {
-            const int blocks_e = nt >= 1024 ? 1 : nt >= 512 ? 2 : nt >= 256 ? 4 : 8;
+            const int blocks_e = nt >= 1024 ? 1 : nt >= 512 ? 2 : nt >= 256 ? 4 : nt >= 32 ? 8 : 16;
             const int e_per_block = (a.n_expert + blocks_e - 1) / blocks_e;
             const int gx = (a.n_expert + e_per_block - 1) / e_per_block;
             const dim3 grid(gx, (nt + kXregTok - 1) / kXregTok);
             if (xreg3)
-                router_logits_xreg_kernel<W, 3, kXregTok><<<grid, kLogitThreads, 0, st>>>(
-                    x + (size_t) t0 * a.n_embd, gate, a.n_embd, a.n_expert, nt, e_per_block,
-                    logits + (size_t) t0 * a.n_expert);
+                launch_pdl(router_logits_xreg_kernel<W, 3, kXregTok>, grid, dim3(kLogitThreads), 0, st,
+                           x + (size_t) t0 * a.n_embd, gate, a.n_embd, a.n_expert, nt, e_per_block,
+                           logits + (size_t) t0 * a.n_expert);
             else
-                router_logits_xreg_kernel<W, 5, kXregTok><<<grid, kLogitThreads, 0, st>>>(
-                    x + (size_t) t0 * a.n_embd, gate, a.n_embd, a.n_expert, nt, e_per_block,
-                    logits + (size_t) t0 * a.n_expert);
+                launch_pdl(router_logits_xreg_kernel<W, 5, kXregTok>, grid, dim3(kLogitThreads), 0, st,
+                           x + (size_t) t0 * a.n_embd, gate, a.n_embd, a.n_expert, nt, e_per_block,
+                           logits + (size_t) t0 * a.n_expert);
             continue;
         }
         if constexpr (std::is_same_v<W, float>) {

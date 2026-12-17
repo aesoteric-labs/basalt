@@ -161,6 +161,12 @@ public:
     /// the peer scratch buffer for EXL3/STQ grouped dispatch if needed (before `room()` is queried).
     bool set_stq_layer(int64_t layer, std::vector<int> gu_types, std::vector<int> d_types, std::string& err);
 
+    /// Optional P2P device destination on `dst_device` (e.g. the primary GPU's ex_rows_). When this peer can write
+    /// directly to `dst_device` over P2P (enabling peer access if needed), armed and fetched shares scatter directly
+    /// into `dst_rows` instead of mapped host memory `rows_map_`. Returns true when P2P direct scatter is active.
+    bool set_p2p_out(int dst_device, float* dst_rows);
+    bool has_p2p_out() const { return p2p_rows_ != nullptr; }
+
     /// Starts the peer's share of one layer: the entries i with kind[i] == 2 (x: n_tok rows of n_embd floats).
     /// multi-GPU: with `out` (pinned, portable host rows) the peer writes its rows straight into
     /// out[entry] with a scatter kernel (no D2H copy + host memcpy in finish).
@@ -266,6 +272,8 @@ private:
     int64_t n_embd_ = 0;                              ///< activation width of the launched shares
     int64_t n_ff_ = 0;                                ///< expert intermediate width of the launched shares
     float* rows_map_ = nullptr;                       ///< open_plain's rows as this card addresses them
+    float* p2p_rows_ = nullptr;                       ///< optional P2P destination in the primary GPU's VRAM
+    float* scatter_dst() const { return p2p_rows_ ? p2p_rows_ : rows_map_; }
     void* meta_map_ = nullptr;                        ///< open_plain: the plan staging as this card addresses it
     const float* x_host_ = nullptr;                   ///< open_plain: the last activations armed, and as this card
     const float* x_map_ = nullptr;                    ///< addresses them

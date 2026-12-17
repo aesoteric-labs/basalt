@@ -12,6 +12,7 @@ first in a single-slot engine, then in one of B slots for B in (2, 4, 8) (`--max
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 import tempfile
@@ -41,7 +42,9 @@ def fixture_ids(fixtures: Path, name: str) -> str:
 class Engine:
     def __init__(self, cmd: list[str], log_path: Path):
         self.log = open(log_path, "w")
-        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, text=True, bufsize=1)
+        env = os.environ.copy()
+        env.setdefault("BASALT_FAST_WIDE", "0")
+        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, text=True, bufsize=1, env=env)
         self.info = set()
         while True:
             line = self.p.stdout.readline()

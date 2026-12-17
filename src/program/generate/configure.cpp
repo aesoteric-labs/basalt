@@ -3,12 +3,15 @@
 #include "../cli/gpu.hpp"
 #include "../cli/startup.hpp"
 
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/models/builtin.hpp"
 #include "basalt/program/gpu_select.hpp"
 #include "basalt/program/options.hpp"
 
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -28,6 +31,15 @@ int run(int argc, char** argv) {
     if (const auto code = cli::select_gpus(common, chosen_cards, adapter)) return *code;
     // ---- where every loader reads from: the sections of the .basalt file
     if (const auto code = cli::prepare_model_process(common)) return *code;
+    // Fast unmasked wide Q8_0 MMA in --serve mode (disabled under --reproducible / --diag* or BASALT_FAST_WIDE=0).
+    const bool exact_diag = common.reproducible || common.diag_batch_check || common.diag_gpu_check ||
+                            common.diag_gpu_same || common.diag_teacher || !common.diag_dump.empty() ||
+                            !common.diag_logits.empty();
+    bool fast_wide = common.serve && !exact_diag;
+    if (const char* env = std::getenv("BASALT_FAST_WIDE")) {
+        fast_wide = std::strcmp(env, "0") != 0 && std::strcmp(env, "false") != 0 && std::strcmp(env, "off") != 0;
+    }
+    basalt::kernels::native_mmvq_set_fast_wide(fast_wide);
     if (adapter == nullptr) {
         basalt::log::error("basalt generate", "--model FILE.basalt is required");
         return 2;

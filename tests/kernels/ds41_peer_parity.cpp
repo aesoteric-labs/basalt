@@ -8,6 +8,7 @@
 //                                       just before it, and for experts fetched over the card's link, from the fetch
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -16,6 +17,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -334,7 +336,7 @@ void one_pair(int gu, int d, bool bench, const float* h_x, float* h_rows, cudaSt
         cudaFree(p);
 }
 
-void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s) {
+void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s, bool bench) {
     namespace kc = basalt::kernels::cpu;
     constexpr int kP15 = kc::kStqPairTypeBase + 0;    // n=24 (1.50 bpw)
     constexpr int kP175 = kc::kStqPairTypeBase + 2;   // n=28 (1.75 bpw)
@@ -516,6 +518,162 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s) {
         check(ok, "STQ v8 window / fetched / empty share");
         std::printf("STQ-v8 /mixed   window + resident & fetched + fetched-only + empty: %s\n",
                     ok ? "bitwise same" : (err.empty() ? "WRONG" : err.c_str()));
+
+        // 3. P2P direct scatter to primary GPU 0 VRAM (resident + fetched + fetched-only + fallback)
+        auto* d_p2p = dalloc<float>((size_t) kTok * kK * H);
+        if (peer.set_p2p_out(0, d_p2p)) {
+            bool p2p_ok = peer.has_p2p_out();
+            std::vector<float> sentinel((size_t) kTok * kK * H, -1.0f);
+            std::vector<float> got_p2p((size_t) kTok * kK * H);
+            int rd_idx = 0;
+            for (const Round& rd : rounds) {
+                ck(cudaMemcpy(d_p2p, sentinel.data(), sentinel.size() * sizeof(float), cudaMemcpyHostToDevice), "p2p init");
+                ck(cudaDeviceSynchronize(), "p2p init sync");
+                for (int i = 0; i < kTok * kK * H; ++i) h_rows[i] = -2.0f;
+                p2p_ok = p2p_ok && peer.arm(Lp, h_x, kTok, kK, 2, err);
+                for (int e : rd.fetch)
+                    p2p_ok = p2p_ok && peer.fetch(e, pinned + slot * (size_t) e, lay[(size_t) e].bytes) != nullptr;
+                p2p_ok = p2p_ok && peer.raise(0, rd.ids, rd.kind, err) && peer.run_fetched(err) && peer.finish(nullptr, err);
+                ck(cudaMemcpy(got_p2p.data(), d_p2p, got_p2p.size() * sizeof(float), cudaMemcpyDeviceToHost), "p2p d2h");
+                for (int r = 0; r < kTok * kK; ++r) {
+                    const bool act = std::find(rd.active_rows.begin(), rd.active_rows.end(), r) != rd.active_rows.end();
+                    if (act) {
+                        if (std::memcmp(got_p2p.data() + (size_t) r * H,
+                                        main_rows.data() + (size_t) rd.ids[r] * H, (size_t) H * sizeof(float)) != 0) {
+                            std::printf("  P2P mismatch rd=%d r=%d id=%d: got[0]=%g want[0]=%g\n",
+                                        rd_idx, r, rd.ids[r], got_p2p[(size_t) r * H], main_rows[(size_t) rd.ids[r] * H]);
+                            p2p_ok = false;
+                        }
+                    } else {
+                        for (int i = 0; i < H; ++i) {
+                            if (got_p2p[(size_t) r * H + (size_t) i] != -1.0f) {
+                                std::printf("  P2P clobbered inactive rd=%d r=%d i=%d val=%g\n",
+                                            rd_idx, r, i, got_p2p[(size_t) r * H + (size_t) i]);
+                                p2p_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                for (int i = 0; i < kTok * kK * H; ++i) {
+                    if (h_rows[i] != -2.0f) {
+                        std::printf("  P2P touched h_rows at rd=%d i=%d val=%g\n", rd_idx, i, h_rows[i]);
+                        p2p_ok = false;
+                        break;
+                    }
+                }
+                ++rd_idx;
+            }
+            // Stress-test production wait_word + P2P visibility ordering over 100 iterations on GPU 0's stream
+            {
+                uint32_t* h_join = nullptr;
+                uint32_t* d_join = nullptr;
+                ck(cudaHostAlloc((void**) &h_join, 64, cudaHostAllocPortable | cudaHostAllocMapped), "join alloc");
+                ck(cudaHostGetDevicePointer((void**) &d_join, h_join, 0), "join map");
+                *h_join = 0;
+                auto* d_copy = dalloc<float>((size_t) kTok * kK * H);
+                std::vector<float> h_copy((size_t) kTok * kK * H);
+                bool stress_ok = true;
+                for (int it = 0; it < 100 && stress_ok; ++it) {
+                    const Round& rd = rounds[it % 3];
+                    ck(cudaMemsetAsync(d_p2p, 0, (size_t) kTok * kK * H * sizeof(float), s), "stress zero");
+                    ck(cudaStreamSynchronize(s), "stress zero sync");
+                    stress_ok = stress_ok && peer.arm(Lp, h_x, kTok, kK, 2, err);
+                    for (int e : rd.fetch)
+                        stress_ok = stress_ok && peer.fetch(e, pinned + slot * (size_t) e, lay[(size_t) e].bytes) != nullptr;
+                    stress_ok = stress_ok && peer.raise(0, rd.ids, rd.kind, err) && peer.run_fetched(err);
+                    const uint32_t seq = uint32_t(it + 1);
+                    kg::wait_word(d_join, seq, s);
+                    ck(cudaMemcpyAsync(d_copy, d_p2p, (size_t) kTok * kK * H * sizeof(float), cudaMemcpyDeviceToDevice, s), "stress d2d");
+                    stress_ok = stress_ok && peer.finish(nullptr, err);
+                    std::atomic_thread_fence(std::memory_order_release);
+                    *(volatile uint32_t*) h_join = seq;
+                    ck(cudaStreamSynchronize(s), "stress sync");
+                    ck(cudaMemcpy(h_copy.data(), d_copy, h_copy.size() * sizeof(float), cudaMemcpyDeviceToHost), "stress d2h");
+                    for (int r : rd.active_rows) {
+                        if (std::memcmp(h_copy.data() + (size_t) r * H, main_rows.data() + (size_t) rd.ids[r] * H,
+                                        (size_t) H * sizeof(float)) != 0) {
+                            std::printf("  P2P wait_word stress mismatch it=%d r=%d\n", it, r);
+                            stress_ok = false;
+                            break;
+                        }
+                    }
+                }
+                cudaFree(d_copy);
+                cudaFreeHost(h_join);
+                std::printf("STQ-v8 /mixed   P2P wait_word coherence stress (100 iters): %s\n", stress_ok ? "ok" : "FAIL");
+                p2p_ok = p2p_ok && stress_ok;
+            }
+            // Fallback: clearing P2P restores host mapped scatter
+            const bool fb_set = !peer.set_p2p_out(0, nullptr) && !peer.has_p2p_out();
+            if (!fb_set) std::printf("  P2P fallback clear failed\n");
+            p2p_ok = p2p_ok && fb_set;
+            for (int i = 0; i < kTok * kK * H; ++i) h_rows[i] = -1.0f;
+            p2p_ok = p2p_ok && peer.arm(Lp, h_x, kTok, kK, 2, err);
+            for (int e : rounds[0].fetch)
+                p2p_ok = p2p_ok && peer.fetch(e, pinned + slot * (size_t) e, lay[(size_t) e].bytes) != nullptr;
+            p2p_ok = p2p_ok && peer.raise(0, rounds[0].ids, rounds[0].kind, err) && peer.run_fetched(err) && peer.finish(nullptr, err);
+            for (int r : rounds[0].active_rows) {
+                if (std::memcmp(h_rows + (size_t) r * H, main_rows.data() + (size_t) rounds[0].ids[r] * H,
+                                (size_t) H * sizeof(float)) != 0) {
+                    std::printf("  P2P fallback mismatch r=%d got[0]=%g want[0]=%g\n",
+                                r, h_rows[(size_t) r * H], main_rows[(size_t) rounds[0].ids[r] * H]);
+                    p2p_ok = false;
+                }
+            }
+            check(p2p_ok, "STQ v8 P2P direct scatter + fallback");
+            std::printf("STQ-v8 /mixed   P2P direct scatter -> GPU 0 VRAM + fallback: %s\n",
+                        p2p_ok ? "bitwise same" : (err.empty() ? "WRONG" : err.c_str()));
+
+            // Microbench: peer scatter_rows_f32 to mapped host RAM vs P2P GPU 0 VRAM (typical C=8 peer share: 144 rows)
+            if (bench) {
+                constexpr int kBenchRows = 144;
+                auto* d0_dst = dalloc<float>((size_t) kBenchRows * H);
+                float* h_dst = nullptr;
+                ck(cudaHostAlloc((void**) &h_dst, (size_t) kBenchRows * H * sizeof(float),
+                                 cudaHostAllocPortable | cudaHostAllocMapped), "bench h_dst");
+                ck(cudaSetDevice(1), "set dev 1");
+                float* h_dst_map = nullptr;
+                ck(cudaHostGetDevicePointer((void**) &h_dst_map, h_dst, 0), "map h_dst");
+                auto* d1_src = dalloc<float>((size_t) kBenchRows * H);
+                auto* d1_idx = dalloc<int32_t>(kBenchRows);
+                std::vector<int32_t> h_idx(kBenchRows);
+                for (int r = 0; r < kBenchRows; ++r) h_idx[(size_t) r] = r;
+                ck(cudaMemcpy(d1_idx, h_idx.data(), kBenchRows * sizeof(int32_t), cudaMemcpyHostToDevice), "idx");
+                cudaStream_t ps = nullptr;
+                cudaEvent_t e0 = nullptr, e1 = nullptr;
+                ck(cudaStreamCreate(&ps), "ps");
+                ck(cudaEventCreate(&e0), "e0");
+                ck(cudaEventCreate(&e1), "e1");
+                auto bench_scatter = [&](float* dst) {
+                    for (int w = 0; w < 8; ++w) kg::scatter_rows_f32(d1_src, dst, d1_idx, kBenchRows, H, ps);
+                    cudaEventRecord(e0, ps);
+                    constexpr int kIters = 60;
+                    for (int it = 0; it < kIters; ++it) kg::scatter_rows_f32(d1_src, dst, d1_idx, kBenchRows, H, ps);
+                    cudaEventRecord(e1, ps);
+                    cudaEventSynchronize(e1);
+                    float ms = 0.f;
+                    cudaEventElapsedTime(&ms, e0, e1);
+                    return double(ms) * 1000.0 / kIters;
+                };
+                const double us_host = bench_scatter(h_dst_map);
+                const double us_p2p = bench_scatter(d0_dst);
+                const double mb = double(kBenchRows) * H * sizeof(float) / 1e6;
+                std::printf("bench peer scatter (%d rows, %.2f MB): mapped-host %6.1f us (%.1f GB/s), P2P-VRAM %6.1f us (%.1f GB/s, %.2fx)\n",
+                            kBenchRows, mb, us_host, mb * 1e3 / us_host, us_p2p, mb * 1e3 / us_p2p, us_host / us_p2p);
+                cudaEventDestroy(e0);
+                cudaEventDestroy(e1);
+                cudaStreamDestroy(ps);
+                cudaFree(d1_src);
+                cudaFree(d1_idx);
+                ck(cudaSetDevice(0), "set dev 0");
+                cudaFree(d0_dst);
+                cudaFreeHost(h_dst);
+            }
+        } else {
+            std::printf("STQ-v8 /mixed   P2P direct scatter: peer access unavailable (skipped)\n");
+        }
+        cudaFree(d_p2p);
     }
 
     cudaFreeHost(pinned);
@@ -551,7 +709,7 @@ int main(int argc, char** argv) {
                             {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XXS},  {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XS},
                             {GGML_TYPE_NVFP4, GGML_TYPE_NVFP4}};
     for (const auto& p : pairs) one_pair(p[0], p[1], bench, h_x, h_rows, s);
-    stq_v8_mixed(h_x, h_rows, s);
+    stq_v8_mixed(h_x, h_rows, s, bench);
     cudaStreamDestroy(s);
     cudaFreeHost(h_x);
     cudaFreeHost(h_rows);

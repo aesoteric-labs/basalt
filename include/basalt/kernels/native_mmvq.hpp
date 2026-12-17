@@ -33,6 +33,13 @@ std::size_t native_q8_1_bytes(int n_in, int ncols = 1);
 void native_mmvq_set_multi_exact(bool exact);
 bool native_mmvq_multi_exact();
 
+// Fast wide-column (ncols > 8) Q8_0 Tensor Core MMA mode. false (default): exact k-masked MMA (every column
+// bitwise equal to ncols == 1). true: unmasked single-pass mma.m16n8k32.s8 (one int32 dot per 32-element block,
+// up to 64 columns per weight-read pass; FP32 reduction order differs within float rounding). Set before graph
+// capture; captured graphs keep the kernels they captured.
+void native_mmvq_set_fast_wide(bool on);
+bool native_mmvq_fast_wide();
+
 // MMVQ_MMA=1 (read at startup; the setter overrides it, for tests): ncols > 1 IQ4_XS calls in exact mode
 // run on int8 tensor cores where the device has them (int8 MMA), every column still bitwise equal to a
 // single-column call. Set before graph capture; captured graphs keep the kernels they captured.

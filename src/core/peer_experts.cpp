@@ -95,6 +95,7 @@ void PeerExperts::close() {
     refill_ev_ = evict_ev_ = nullptr;
     fsrc_ = nullptr;
     rows_map_ = nullptr;
+    p2p_rows_ = nullptr;
     meta_map_ = nullptr;
     x_host_ = nullptr;
     x_map_ = nullptr;
@@ -280,6 +281,27 @@ bool PeerExperts::set_stq_layer(int64_t layer, std::vector<int> gu_types, std::v
     stq_d_types_[(size_t) layer] = std::move(d_types);
     stq_layer_[(size_t) layer] = 1;
     has_stq_layers_ = true;
+    return true;
+}
+
+bool PeerExperts::set_p2p_out(int dst_device, float* dst_rows) {
+    p2p_rows_ = nullptr;
+    if (device_ < 0 || dst_device < 0 || dst_device == device_ || dst_rows == nullptr) return false;
+    if (((uintptr_t) dst_rows & 15) != 0 || n_embd_ <= 0 || ((size_t) n_embd_ * sizeof(float)) % 128 != 0)
+        return false;
+    int can = 0;
+    if (cudaDeviceCanAccessPeer(&can, device_, dst_device) != cudaSuccess || !can) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    On on(device_);
+    const cudaError_t e = cudaDeviceEnablePeerAccess(dst_device, 0);
+    if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (e == cudaErrorPeerAccessAlreadyEnabled) (void) cudaGetLastError();
+    p2p_rows_ = dst_rows;
     return true;
 }
 

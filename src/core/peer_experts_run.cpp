@@ -194,8 +194,8 @@ bool PeerExperts::launch_stq_v8(int64_t layer, void* h_meta, const void* meta_ma
             err = std::string("peer experts: scatter: ") + e.what();
             return false;
         }
-    } else if (rows_map_ != nullptr) {
-        basalt::kernels::scatter_rows_f32(d_out_, rows_map_, dm->out_row, rows, n_embd_, s, dm->count + 1);
+    } else if (float* dst = scatter_dst(); dst != nullptr) {
+        basalt::kernels::scatter_rows_f32(d_out_, dst, dm->out_row, rows, n_embd_, s, dm->count + 1);
     }
     return true;
 }
@@ -322,7 +322,8 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
             basalt::kernels::native_expert_grouped(L, dm->ptr, none, none, dm->dst, dm->tok, 1, 1, d_q8_, d_scratch_, d_out_, s, 1);
             basalt::kernels::native_grouped_set_dependents(dep_prev);
         }
-        basalt::kernels::scatter_rows_f32(d_out_, rows_map_, dm->out_row, 1, n_embd_, s, none);
+        if (float* dst = scatter_dst(); dst != nullptr)
+            basalt::kernels::scatter_rows_f32(d_out_, dst, dm->out_row, 1, n_embd_, s, none);
         loaded_.push_back(L);
     }
     // x (pinned, portable, mapped) and the plan are read where they are by the quantize launch, so the share never
@@ -339,7 +340,8 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
                                                d_out_, s, std::min(cap, std::max<int64_t>(1, grid_groups)));
         basalt::kernels::native_grouped_set_dependents(dep_prev);
     }
-    basalt::kernels::scatter_rows_f32(d_out_, rows_map_, dm->out_row, cap, n_embd_, s, dm->count + 1);
+    if (float* dst = scatter_dst(); dst != nullptr)
+        basalt::kernels::scatter_rows_f32(d_out_, dst, dm->out_row, cap, n_embd_, s, dm->count + 1);
     armed_ = queued_ = true;
     armed_tok_ = n_tok;
     armed_k_ = k;
@@ -482,7 +484,8 @@ bool PeerExperts::run_fetched(std::string& err) {
                                                    d_q8_, d_scratch_, d_out_, s, fetched_groups_);
             basalt::kernels::native_grouped_set_dependents(dep_prev);
         }
-        basalt::kernels::scatter_rows_f32(d_out_, rows_map_, dm->out_row, fetched_rows_, n_embd_, s, dm->count + 1);
+        if (float* dst = scatter_dst(); dst != nullptr)
+            basalt::kernels::scatter_rows_f32(d_out_, dst, dm->out_row, fetched_rows_, n_embd_, s, dm->count + 1);
     }
     launched_rows_ += fetched_rows_;
     queued_ = true;

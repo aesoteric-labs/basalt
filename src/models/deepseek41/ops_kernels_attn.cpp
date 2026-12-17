@@ -282,8 +282,7 @@ bool KernelOps::ensure_tier(std::string& err) {
         tier_ = shared.tier;
         h_x_ = shared.h_x;
         h_rows_ = shared.h_rows;
-        if (cudaHostGetDevicePointer((void**) &d_rows_, h_rows_, 0) != cudaSuccess ||
-            cudaHostGetDevicePointer((void**) &d_x_host_, h_x_, 0) != cudaSuccess) {
+        if (cudaHostGetDevicePointer((void**) &d_rows_, h_rows_, 0) != cudaSuccess) {
             err = "deepseek41: cannot map the expert rows";
             return false;
         }
@@ -291,8 +290,7 @@ bool KernelOps::ensure_tier(std::string& err) {
     }
     if (cudaHostAlloc((void**) &h_x_, (size_t) rows * g_.n_embd * 4, kMapped) != cudaSuccess ||
         cudaHostAlloc((void**) &h_rows_, (size_t) routed * g_.n_embd * 4, kMapped) != cudaSuccess ||
-        cudaHostGetDevicePointer((void**) &d_rows_, h_rows_, 0) != cudaSuccess ||
-        cudaHostGetDevicePointer((void**) &d_x_host_, h_x_, 0) != cudaSuccess) {
+        cudaHostGetDevicePointer((void**) &d_rows_, h_rows_, 0) != cudaSuccess) {
         err = "deepseek41: cannot allocate the pinned expert staging";
         return false;
     }
@@ -306,14 +304,23 @@ bool KernelOps::ensure_tier(std::string& err) {
         return false;
     }
     if (!t->open(r, h_rows_, *reads, err)) return false;
+    int p2p_peers = 0;
+    for (const auto& p : t->peers()) {
+        if (p && p->set_p2p_out(dev_, ex_rows_)) ++p2p_peers;
+    }
+    if (p2p_peers > 0)
+        basalt::log::info("basalt deepseek41", "peer P2P direct scatter: enabled on %d of %zu peer(s) -> GPU %d",
+                          p2p_peers, t->peers().size(), dev_);
     tier_ = t;
     shared = {std::move(t), h_x_, h_rows_};
     return true;
 }
 
-// Kernels write the mapped activation and ids: no copy-engine job queues behind the copies of experts.
+// Hardware copy-engine D2H DMA to pinned host activations (graph-capturable and uses D2H independently of H2D expert
+// copies); the host reads h_x_ after stage_ids lands on the main stream behind row_ev_[1].
 void KernelOps::stage_rows(int T, const float* x, void* stream) {
-    copy_rows(x, d_x_host_, T * g_.n_embd, stream);
+    cudaMemcpyAsync(h_x_, x, (size_t) T * (size_t) g_.n_embd * sizeof(float), cudaMemcpyDeviceToHost,
+                    (cudaStream_t) stream);
     if (ex_xq_) kernels::quantize_q8_1_rows(x, T, g_.n_embd, ex_xq_, stream);
     if (ex_xf32_) kernels::exl3_copy_rows(x, (float*) ex_xf32_, (int64_t) T * g_.n_embd, stream);
 }
