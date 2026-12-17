@@ -158,6 +158,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     };
     if (!vis_) {
         release_short_prompt();
+        release_any_solo_graphs();
         cudaStreamSynchronize(stream_on(0));
         vis_borrowed_ = true;
         if (t0) t0->shrink();

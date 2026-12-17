@@ -42,6 +42,7 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
     }
     for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
     release_short_prompt();
+    if (low) release_any_solo_graphs();
     expert_slots = 0;
     if (low) {
         for (int c = 0; c < nc_; ++c) {
@@ -77,6 +78,7 @@ model::Result Session::set_vram_reserve(int64_t mib, int64_t& expert_slots) {
     }
     for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
     release_short_prompt();
+    release_any_solo_graphs();
     expert_slots = 0;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);

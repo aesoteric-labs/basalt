@@ -527,6 +527,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         };
         if (shared_out && nhits) {
             cudaGraphExec_t& exec = sc_->share_g[(size_t) il * (kMaxK + 1) + (size_t) nhits];
+            bool run_eager = false;
             if (!exec) {
                 cudaGraph_t g = nullptr;
                 if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
@@ -535,14 +536,43 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
                 }
                 gpu_share();
                 const cudaError_t ce = cudaStreamEndCapture(st, &g);
-                const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&exec, g, 0) : ce;
-                if (g) cudaGraphDestroy(g);
-                if (ci != cudaSuccess) {
-                    err = std::string("deepseek41: capturing a layer's experts: ") + cudaGetErrorString(ci);
+                if (ce != cudaSuccess) {
+                    if (g) cudaGraphDestroy(g);
+                    err = std::string("deepseek41: capturing a layer's experts: ") + cudaGetErrorString(ce);
                     return false;
                 }
+                const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, 0);
+                cudaGraphDestroy(g);
+                if (ci == cudaErrorMemoryAllocation) {
+                    if (exec) {
+                        (void) cudaGraphExecDestroy(exec);
+                        exec = nullptr;
+                    }
+                    (void) cudaGetLastError();
+                    if (!sc_->share_g_oom_warned) {
+                        sc_->share_g_oom_warned = true;
+                        basalt::log::warn("basalt deepseek41",
+                                          "expert graph instantiate out of memory: falling back to eager launch");
+                    }
+                    run_eager = true;
+                } else if (ci != cudaSuccess) {
+                    if (exec) {
+                        (void) cudaGraphExecDestroy(exec);
+                        exec = nullptr;
+                    }
+                    err = std::string("deepseek41: capturing a layer's experts: ") + cudaGetErrorString(ci);
+                    return false;
+                } else {
+                    sc_->share_g_oom_warned = false;
+                }
             }
-            if (core::window_sync::timed_graph_launch(exec, st) != cudaSuccess) {
+            if (run_eager) {
+                gpu_share();
+                if (const cudaError_t ee = cudaGetLastError(); ee != cudaSuccess) {
+                    err = std::string("deepseek41: launching a layer's experts failed: ") + cudaGetErrorString(ee);
+                    return false;
+                }
+            } else if (core::window_sync::timed_graph_launch(exec, st) != cudaSuccess) {
                 err = "deepseek41: launching a layer's experts failed";
                 return false;
             }

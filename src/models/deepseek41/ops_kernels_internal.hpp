@@ -125,6 +125,7 @@ struct CardScratch {
     uint32_t join_seq = 0;                           // the value it was last armed with
     bool ids_read = false;                           // a layer took the mapped ids and has not cleared them yet
     std::vector<cudaGraphExec_t> share_g;            // [layer * (kMaxK + 1) + experts on the card]
+    bool share_g_oom_warned = false;
     ~CardScratch() {
         core::OnDevice here(dev);
         for (cudaGraphExec_t e : share_g)

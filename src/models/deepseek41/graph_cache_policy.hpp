@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstddef>
+#include <utility>
 
 namespace basalt::models::deepseek41 {
 
@@ -34,6 +35,12 @@ struct SoloGraphOwner {
         }
         current = next;
         return evicted;
+    }
+
+    /// Releases the current owner (if any) and clears ownership. Returns true if an owner was released.
+    template <class ReleaseFn>
+    bool clear(ReleaseFn&& release) {
+        return acquire(nullptr, std::forward<ReleaseFn>(release));
     }
 
     /// Clears ownership when `owner` is destroyed or explicitly relinquishes ownership.

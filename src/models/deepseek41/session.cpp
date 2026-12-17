@@ -47,7 +47,6 @@ void Session::release_solo_graphs() {
     for (int c = 0; c < nc_; ++c) {
         set_card(c);
         core::OnDevice here(cs_[(size_t) c].dev);
-        if (drafter_ && c == drafter_card_ && stream_) drafter_->after_staging(stream_);
         if (stream_) (void) cudaStreamSynchronize(stream_);
         if (mix_st_) (void) cudaStreamSynchronize(mix_st_);
         if (eng_st_) (void) cudaStreamSynchronize(eng_st_);

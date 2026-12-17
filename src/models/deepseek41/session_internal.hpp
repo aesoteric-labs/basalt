@@ -274,6 +274,9 @@ private:
     void settle_tier();
     void forget_tier_use();
     void release_short_prompt();
+    void release_any_solo_graphs() {
+        m_.solo_graph_owner().clear([](Session* prev) { prev->release_solo_graphs(); });
+    }
     void close_prompt_path(bool reset_prompt = true, bool warm_for_decode = false);
     void tap_features();
     bool flush_features(int64_t upto, std::string& err);
@@ -342,25 +345,6 @@ private:
                     }
                     return ok ? fail(std::string("graph capture: ") + cudaGetErrorString(ce)) : false;
                 }
-                if (pdl_try) {
-                    const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority);
-                    cudaGraphDestroy(g);
-                    if (ci != cudaSuccess) {
-                        if (exec) {
-                            (void) cudaGraphExecDestroy(exec);
-                            exec = nullptr;
-                        }
-                        basalt::log::warn("basalt deepseek41",
-                                          "graph instantiate failed with programmatic dependent launch (%s): recapturing without",
-                                          cudaGetErrorString(ci));
-                        (void) cudaGetLastError();
-                        pdl_force_off_ = true;
-                        continue;
-                    }
-                    has_solo_graphs_ = true;
-                    oom_graph_warned_ = false;
-                    break;
-                }
                 cudaError_t ci = cudaSuccess;
                 const GraphInstantiateResult ir = instantiate_with_oom_fallback(
                     oom_graph_warned_, ci,
@@ -394,7 +378,7 @@ private:
                                           "graph instantiate out of memory: falling back to eager launch");
                     }
                     // `body()` was only captured (not executed on GPU), so running it eagerly executes the layer once.
-                    kernels::PdlScope pdl(false, /*first_plain=*/true);
+                    kernels::PdlScope pdl(pdl_try, /*first_plain=*/true);
                     try {
                         if (!body()) return false;
                     } catch (const std::exception& e) {
@@ -402,6 +386,14 @@ private:
                     }
                     DS_CUDA(cudaGetLastError());
                     return true;
+                }
+                if (pdl_try) {
+                    basalt::log::warn("basalt deepseek41",
+                                      "graph instantiate failed with programmatic dependent launch (%s): recapturing without",
+                                      cudaGetErrorString(ci));
+                    (void) cudaGetLastError();
+                    pdl_force_off_ = true;
+                    continue;
                 }
                 return fail(std::string("graph instantiate: ") + cudaGetErrorString(ci));
             }

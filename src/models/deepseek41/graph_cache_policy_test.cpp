@@ -95,6 +95,20 @@ int main() {
         CHECK(!acquire_session(sessions[2], 12, 0));
         CHECK(callback_count == 15);
         CHECK(owner.current == &sessions[2]);
+
+        // clear(...) releases the current owner (e.g., on /sleep, /v1/vram, or dynamic vision load) and is idempotent
+        bool cleared_before_cb = true;
+        CHECK(owner.clear([&](MockSession* prev) {
+            if (owner.current != nullptr) cleared_before_cb = false;
+            ++callback_count;
+            prev->release();
+        }));
+        CHECK(cleared_before_cb);
+        CHECK(owner.current == nullptr);
+        CHECK(callback_count == 16);
+        CHECK(sessions[2].live_total() == 0 && sessions[2].release_calls == 2);
+        CHECK(!owner.clear([&](MockSession*) { ++callback_count; }));
+        CHECK(callback_count == 16);
     }
 
     // 2. BatchGraphLru<kDsparkMaxCachedBatchSizes> (cap=4): LRU eviction order, touch-on-hit, erase, pop_lru_other
@@ -274,6 +288,75 @@ int main() {
             CHECK(r.outcome == GraphInstantiateOutcome::Failed);
             CHECK(r.evicted && r.retried && !r.warn_eager);
             CHECK(!warned && st == MockErr::Invalid && inst_calls == 2);
+        }
+
+        // (f) PDL + OOM ordering (mirrors Session::run_graph):
+        //   - OOM with PDL on evicts/retries or falls back eagerly WITHOUT disabling PDL (`pdl_force_off` stays false).
+        //   - Non-OOM failure with PDL on disables PDL (`pdl_force_off = true`) and recaptures without PDL.
+        {
+            auto run_pdl_loop = [&](auto&& instantiate_for_pdl, bool& pdl_force_off, bool& warned, bool& has_graphs,
+                                    int& eager_runs) {
+                for (;;) {
+                    const bool pdl_try = !pdl_force_off;
+                    MockErr st = MockErr::Ok;
+                    const GraphInstantiateResult r = instantiate_with_oom_fallback(
+                        warned, st,
+                        [&]() { return instantiate_for_pdl(pdl_try); },
+                        is_ok, is_oom,
+                        [&]() {
+                            if (!has_graphs) return false;
+                            has_graphs = false;
+                            return true;
+                        });
+                    if (r.outcome == GraphInstantiateOutcome::Ready) {
+                        has_graphs = true;
+                        return true;
+                    }
+                    if (r.outcome == GraphInstantiateOutcome::FallbackEager) {
+                        ++eager_runs;
+                        return true;
+                    }
+                    if (pdl_try) {
+                        pdl_force_off = true;
+                        continue;
+                    }
+                    return false;
+                }
+            };
+
+            // OOM recovered by eviction keeps PDL enabled
+            {
+                bool pdl_off = false, warned = false, has_graphs = true;
+                int eager = 0, calls = 0;
+                CHECK(run_pdl_loop([&](bool pdl) {
+                    CHECK(pdl);
+                    return ++calls == 1 ? MockErr::Oom : MockErr::Ok;
+                }, pdl_off, warned, has_graphs, eager));
+                CHECK(!pdl_off && has_graphs && eager == 0 && calls == 2);
+            }
+
+            // Persistent OOM falls back eagerly without disabling PDL
+            {
+                bool pdl_off = false, warned = false, has_graphs = true;
+                int eager = 0, calls = 0;
+                CHECK(run_pdl_loop([&](bool pdl) {
+                    CHECK(pdl);
+                    ++calls;
+                    return MockErr::Oom;
+                }, pdl_off, warned, has_graphs, eager));
+                CHECK(!pdl_off && !has_graphs && warned && eager == 1 && calls == 2);
+            }
+
+            // Non-OOM failure with PDL on disables PDL and recaptures cleanly without PDL
+            {
+                bool pdl_off = false, warned = false, has_graphs = true;
+                int eager = 0, calls = 0;
+                CHECK(run_pdl_loop([&](bool pdl) {
+                    ++calls;
+                    return pdl ? MockErr::Invalid : MockErr::Ok;
+                }, pdl_off, warned, has_graphs, eager));
+                CHECK(pdl_off && has_graphs && !warned && eager == 0 && calls == 2);
+            }
         }
     }
 
