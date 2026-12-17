@@ -34,9 +34,10 @@ int run(int argc, char** argv) {
     // Fast unmasked wide Q8_0 MMA in --serve mode (disabled under --reproducible / --diag* or BASALT_FAST_WIDE=0).
     const bool exact_diag = common.reproducible || common.diag_batch_check || common.diag_gpu_check ||
                             common.diag_gpu_same || common.diag_teacher || !common.diag_dump.empty() ||
-                            !common.diag_logits.empty();
+                            !common.diag_logits.empty() || !common.diag_gpu_trace.empty() ||
+                            !common.diag_gpu_ref.empty();
     bool fast_wide = common.serve && !exact_diag;
-    if (const char* env = std::getenv("BASALT_FAST_WIDE")) {
+    if (const char* env = std::getenv("BASALT_FAST_WIDE"); env != nullptr && env[0] != '\0') {
         fast_wide = std::strcmp(env, "0") != 0 && std::strcmp(env, "false") != 0 && std::strcmp(env, "off") != 0;
     }
     basalt::kernels::native_mmvq_set_fast_wide(fast_wide);

@@ -330,7 +330,6 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
         hc_pre_rms_norm(x2_, coef_a_, kHcCoef, wf(il, "ffn_norm.weight"), R, (int) n, g_.rms_eps, cur_, normed_, st);
         DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
         DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
-        kernels::pdl_state().plain = 1;
         ops_->stage_rows(R, normed_, row_st_);
         DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
         if (lossy_) {   // the lossy routing flags: the experts the GPUs hold, as a solo window routes

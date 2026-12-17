@@ -319,8 +319,11 @@ bool KernelOps::ensure_tier(std::string& err) {
 // Hardware copy-engine D2H DMA to pinned host activations (graph-capturable and uses D2H independently of H2D expert
 // copies); the host reads h_x_ after stage_ids lands on the main stream behind row_ev_[1].
 void KernelOps::stage_rows(int T, const float* x, void* stream) {
-    cudaMemcpyAsync(h_x_, x, (size_t) T * (size_t) g_.n_embd * sizeof(float), cudaMemcpyDeviceToHost,
-                    (cudaStream_t) stream);
+    if (const cudaError_t e = cudaMemcpyAsync(h_x_, x, (size_t) T * (size_t) g_.n_embd * sizeof(float),
+                                              cudaMemcpyDeviceToHost, (cudaStream_t) stream);
+        e != cudaSuccess) {
+        basalt::log::error("basalt deepseek41", "stage_rows: cudaMemcpyAsync D2H failed: %s", cudaGetErrorString(e));
+    }
     if (ex_xq_) kernels::quantize_q8_1_rows(x, T, g_.n_embd, ex_xq_, stream);
     if (ex_xf32_) kernels::exl3_copy_rows(x, (float*) ex_xf32_, (int64_t) T * g_.n_embd, stream);
 }

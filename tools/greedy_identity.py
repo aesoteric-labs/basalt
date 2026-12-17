@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -80,8 +81,10 @@ def set_args(args: list[str], extra: list[str]) -> list[str]:
 def run(label: str, engine_bin: str, args: list[str], prompts: list[str], tokens: int, logs: Path) -> list[list[int]] | None:
     """One engine session over the prompts: the generated ids of each, or None when the engine failed."""
     err = open(logs / f"{label}.err", "w")
+    env = os.environ.copy()
+    env.setdefault("BASALT_FAST_WIDE", "0")
     proc = subprocess.Popen([engine_bin, "--serve", *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
-                            text=True, bufsize=1)
+                            text=True, bufsize=1, env=env)
     out: list[list[int]] = []
     try:
         for line in proc.stdout:
@@ -132,8 +135,10 @@ class Engine:
 
     def __init__(self, label: str, engine_bin: str, args: list[str], logs: Path):
         self.err = open(logs / f"{label}.err", "w")
+        env = os.environ.copy()
+        env.setdefault("BASALT_FAST_WIDE", "0")
         self.proc = subprocess.Popen([engine_bin, "--serve", *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=self.err, text=True, bufsize=1)
+                                     stderr=self.err, text=True, bufsize=1, env=env)
 
     def read(self) -> str:
         line = self.proc.stdout.readline()

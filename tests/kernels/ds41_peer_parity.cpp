@@ -521,8 +521,13 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s, bool bench) {
 
         // 3. P2P direct scatter to primary GPU 0 VRAM (resident + fetched + fetched-only + fallback)
         auto* d_p2p = dalloc<float>((size_t) kTok * kK * H);
+        check(!peer.set_p2p_out(0, d_p2p + 4) && !peer.has_p2p_out(), "set_p2p_out rejects non-128B aligned pointer");
         if (peer.set_p2p_out(0, d_p2p)) {
             bool p2p_ok = peer.has_p2p_out();
+            // Refuses mutation while armed without clearing active p2p_rows_
+            p2p_ok = p2p_ok && peer.arm(Lp, h_x, kTok, kK, 2, err) && !peer.set_p2p_out(0, nullptr) && peer.has_p2p_out();
+            const int32_t ids_noop[kTok * kK] = {};
+            p2p_ok = p2p_ok && peer.raise(0, ids_noop, nullptr, err) && peer.finish(nullptr, err);
             std::vector<float> sentinel((size_t) kTok * kK * H, -1.0f);
             std::vector<float> got_p2p((size_t) kTok * kK * H);
             int rd_idx = 0;

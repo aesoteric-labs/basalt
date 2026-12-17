@@ -81,6 +81,22 @@ struct PeerArm {
     }
 };
 
+// Drains a raised second-card share on every way out (declared after JoinWord so peer P2P writes to ex_rows_ finish
+// before JoinWord unblocks main-GPU readers or ex_rows_ can be reused/freed on error paths).
+struct PeerFinish {
+    core::PeerExperts* peer = nullptr;
+    ~PeerFinish() {
+        std::string e;
+        if (peer) (void) peer->finish(nullptr, e);
+    }
+    bool now(std::string& err) {
+        if (!peer) return true;
+        core::PeerExperts* p = peer;
+        peer = nullptr;
+        return p->finish(nullptr, err);
+    }
+};
+
 // A window's plan: the distinct experts of its rows, each with the rows it computes.
 struct WindowPlan {
     unsigned long long ptr[core::ExpertTier::kMaxK];

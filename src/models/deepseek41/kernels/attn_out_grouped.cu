@@ -443,16 +443,20 @@ bool launch_wo_a_q80_mma(const void* wo_a, const void* xq, float* oa, int n_toke
     const auto* x = static_cast<const Q81Block*>(xq);
     const unsigned gx = kAttnOutRank / 16;   // 64
     const unsigned gz = kAttnGroups;         // 8
-    auto go = [&](auto tag) {
+    auto go = [&](auto tag) -> bool {
         constexpr int NT = decltype(tag)::value;
         const unsigned gy = unsigned((n_tokens + 8 * NT - 1) / (8 * NT));
+        if (gy > 65535u) return false;
         kernels::launch_pdl(wo_a_grouped_q80_mma_kernel<NT>, dim3(gx, gy, gz), dim3(256),
                             wo_a_q80_mma_smem_bytes<NT>(), s, w, x, oa, n_tokens);
+        return true;
     };
-    if (n_tokens <= 16) go(std::integral_constant<int, 2>{});
-    else if (n_tokens <= 32) go(std::integral_constant<int, 4>{});
-    else if (n_tokens <= 48) go(std::integral_constant<int, 6>{});
-    else go(std::integral_constant<int, 8>{});
+    bool launched = false;
+    if (n_tokens <= 16) launched = go(std::integral_constant<int, 2>{});
+    else if (n_tokens <= 32) launched = go(std::integral_constant<int, 4>{});
+    else if (n_tokens <= 48) launched = go(std::integral_constant<int, 6>{});
+    else launched = go(std::integral_constant<int, 8>{});
+    if (!launched) return false;
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) throw std::runtime_error(std::string("wo_a_grouped q80 mma: ") + cudaGetErrorString(err));
     return true;
