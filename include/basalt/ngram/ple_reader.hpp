@@ -59,8 +59,9 @@ public:
     /// validated GGUF parse (PleTable::open checks the table exactly fills the file from there).
     /// A worker thread submits and reaps reads, so `issue` costs the caller no ReadFile calls.
     /// `row_bytes`: one row's size in the file (90 IQ4_NL, 160 FP8), at most one page.
+    /// `direct`: when false, reads go through the OS page cache (`--ple-io buffered`) instead of `O_DIRECT`.
     bool open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t max_inflight,
-              uint64_t cache_rows, std::string& err, uint32_t row_bytes = ROW_BYTES);
+              uint64_t cache_rows, std::string& err, uint32_t row_bytes = ROW_BYTES, bool direct = true);
     /// Rows of a table held whole in memory (`--ple-io ram`) instead of per-lookup SSD reads: `rows` is the table,
     /// `n_rows` rows of `row_bytes`, which the opener keeps in memory until close() and fills before the first
     /// issue() (core::RamTable takes the memory and queues the fill in the start's one pass).
@@ -68,6 +69,8 @@ public:
     uint32_t row_bytes() const;
     void close();
     bool is_open() const;
+    /// Whether file reads bypass the OS page cache (`O_DIRECT` / `FILE_FLAG_NO_BUFFERING`); false in RAM or buffered mode.
+    bool bypasses_cache() const;
     /// Bytes of the table `open_ram` reads from memory (0 in direct mode or when closed).
     uint64_t ram_bytes() const;
 

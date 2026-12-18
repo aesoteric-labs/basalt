@@ -175,9 +175,14 @@ void test_row_size(const std::filesystem::path& dir, uint32_t rb) {
     }
 
     // Reopen in Direct mode directly from RAM mode without explicit close().
-    CHECK(rd.open(spath, kHeader, n_rows, 8, 64, err, rb), "rb=%u: direct reopen: %s", rb, err.c_str());
-    CHECK(rd.ram_bytes() == 0, "rb=%u: direct reopen state", rb);
+    CHECK(rd.open(spath, kHeader, n_rows, 8, 64, err, rb, /*direct=*/true), "rb=%u: direct reopen: %s", rb, err.c_str());
+    CHECK(rd.ram_bytes() == 0 && rd.cache_capacity() == 64, "rb=%u: direct reopen state", rb);
     check_batch(rd, probe, n_rows, rb, nullptr, "direct reopen");
+
+    // Reopen in Buffered mode (--ple-io buffered): must not bypass OS page cache and must match direct/RAM bytes.
+    CHECK(rd.open(spath, kHeader, n_rows, 8, 128, err, rb, /*direct=*/false), "rb=%u: buffered reopen: %s", rb, err.c_str());
+    CHECK(rd.ram_bytes() == 0 && !rd.bypasses_cache() && rd.cache_capacity() == 128, "rb=%u: buffered reopen state", rb);
+    check_batch(rd, probe, n_rows, rb, nullptr, "buffered reopen");
 
     rd.close();
     CHECK(!rd.is_open() && rd.ram_bytes() == 0, "rb=%u: closed state", rb);

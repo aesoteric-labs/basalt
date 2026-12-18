@@ -700,6 +700,52 @@ int window_prefetch_check(const std::string& dir) {
     return g_fail != fail0 ? 1 : 0;
 }
 
+int buffered_io_check(const std::string& dir) {
+    const int fail0 = g_fail;
+    constexpr uint32_t kRowBytes = 176;
+    constexpr uint64_t kRows = 2000;
+    constexpr uint64_t kTableOff = 4096 + 137;   // non-page-aligned offset to exercise straddling rows
+    const std::string path = dir + "/ple_buffered_test.bin";
+    std::vector<uint8_t> raw((size_t) kTableOff + (size_t) kRows * kRowBytes);
+    std::mt19937 rng(424242);
+    for (uint8_t& b : raw) b = (uint8_t) (rng() & 0xffu);
+    {
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        f.write((const char*) raw.data(), (std::streamsize) raw.size());
+    }
+    ng::PleReader rd_direct, rd_buf;
+    std::string err;
+    CHECK(rd_direct.open(path, kTableOff, kRows, 32, 256, err, kRowBytes, /*direct=*/true), "direct open: %s", err.c_str());
+    CHECK(rd_buf.open(path, kTableOff, kRows, 32, 512, err, kRowBytes, /*direct=*/false), "buffered open: %s", err.c_str());
+    CHECK(!rd_buf.bypasses_cache(), "buffered mode must not bypass OS page cache");
+    CHECK(rd_direct.cache_capacity() == 256 && rd_buf.cache_capacity() == 512, "row cache capacity mismatch");
+    std::vector<uint32_t> ask(256);
+    for (size_t i = 0; i < ask.size(); ++i)
+        ask[i] = (i % 19 == 0) ? (uint32_t) (kRows + i) : (uint32_t) (rng() % kRows);
+    std::vector<uint8_t> out_d(ask.size() * kRowBytes), out_b(ask.size() * kRowBytes);
+    const auto td = rd_direct.issue(ask.data(), ask.size(), out_d.data());
+    const auto tb = rd_buf.issue(ask.data(), ask.size(), out_b.data());
+    CHECK(rd_direct.collect(td, err), "direct collect: %s", err.c_str());
+    CHECK(rd_buf.collect(tb, err), "buffered collect: %s", err.c_str());
+    CHECK(out_d == out_b, "buffered vs direct byte mismatch");
+    for (size_t i = 0; i < ask.size(); ++i) {
+        const uint8_t* got = out_b.data() + i * kRowBytes;
+        if (ask[i] >= kRows) {
+            bool all_zero = true;
+            for (uint32_t j = 0; j < kRowBytes; ++j) all_zero = all_zero && got[j] == 0;
+            CHECK(all_zero, "out-of-range row %u not zeroed", ask[i]);
+        } else {
+            const uint8_t* want = raw.data() + kTableOff + (size_t) ask[i] * kRowBytes;
+            CHECK(std::memcmp(got, want, kRowBytes) == 0, "row %u mismatch vs file", ask[i]);
+        }
+    }
+    rd_direct.close();
+    rd_buf.close();
+    std::filesystem::remove(path);
+    std::printf("PleReader::buffered_io: %s\n", g_fail != fail0 ? "FAILED" : "OK");
+    return g_fail != fail0 ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -737,8 +783,10 @@ int main(int argc, char** argv) {
         const int bf16 = bf16_decode_check();
         const int warm = warm_rows_check(dir);
         const int window = window_prefetch_check(dir);
+        const int buffered = buffered_io_check(dir);
         return r90 != 0 ? r90 : r110 != 0 ? r110 : r120 != 0 ? r120 : r170 != 0 ? r170 : r320 != 0 ? r320
-               : r176 != 0 ? r176 : q8 != 0 ? q8 : q5_1 != 0 ? q5_1 : bf16 != 0 ? bf16 : warm != 0 ? warm : window;
+               : r176 != 0 ? r176 : q8 != 0 ? q8 : q5_1 != 0 ? q5_1 : bf16 != 0 ? bf16 : warm != 0 ? warm
+               : window != 0 ? window : buffered;
     }
     if (!gguf.empty()) return real(gguf, rows, tokens, inflight, direct_first, direct_only, stress_secs);
     std::fprintf(stderr, "nothing to do\n");

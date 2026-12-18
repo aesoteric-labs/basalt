@@ -154,7 +154,8 @@ DsModel::~DsModel() {
     if (experts_fd_ >= 0) platform::close_fd(experts_fd_);
 }
 
-bool DsModel::load(core::LoadPlan& plan, bool ple_ram, const std::string& weight_override, std::string& err) {
+bool DsModel::load(core::LoadPlan& plan, const std::string& ple_io, uint64_t ple_row_cache,
+                   const std::string& weight_override, std::string& err) {
     WeightOverrideSet overrides;
     const bool has_overrides = !weight_override.empty();
     if (has_overrides) {
@@ -256,14 +257,21 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, const std::string& weight
     if (pack_.engram.present) {
         engram_ = std::make_unique<ngram::PleReader>();
         const EngramInfo& e = pack_.engram;
+        const bool ple_ram = ple_io == "ram";
+        const bool ple_direct = ple_io != "buffered";
         // under --ple-io ram its RAM is taken and held here, before the context and the tier are sized, and its bytes
         // are a part of the start's one pass
         if (ple_ram) {
             if (!engram_ram_.open(e.path, e.file_offset, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart, plan, err) ||
                 !engram_->open_ram(engram_ram_.data(), e.rows, err, e.row_bytes))
                 return false;
-        } else if (!engram_->open(e.path, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes)) {
-            return false;
+        } else {
+            if (!engram_->open(e.path, e.file_offset, e.rows, 256, ple_row_cache, err, e.row_bytes, ple_direct))
+                return false;
+            basalt::log::info("basalt deepseek41", "Engram table: %s I/O, row cache %llu rows (%.1f MiB max)",
+                              engram_->bypasses_cache() ? "direct" : "buffered",
+                              (unsigned long long) engram_->cache_capacity(),
+                              (double) engram_->cache_capacity() * (double) e.row_bytes / 1048576.0);
         }
     }
     return true;
@@ -886,8 +894,10 @@ std::string DsModel::gpu_report(int card) const {
 model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads,
                             std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (req.paths.empty()) return {model::Status::Error, "deepseek41: no model path"};
-    if (!req.ple_io.empty() && req.ple_io != "direct" && req.ple_io != "ram")
-        return {model::Status::Error, "deepseek41: --ple-io " + req.ple_io + ": direct or ram"};
+    if (!req.ple_io.empty() && req.ple_io != "direct" && req.ple_io != "buffered" && req.ple_io != "ram")
+        return {model::Status::Error, "deepseek41: --ple-io " + req.ple_io + ": direct, buffered or ram"};
+    if (req.ple_row_cache < 0 || (uint64_t) req.ple_row_cache > UINT32_MAX)
+        return {model::Status::Error, "deepseek41: --ple-row-cache out of range"};
     std::string err;
     if (!open_pack(req.paths.front(), pack_, err)) return {model::Status::Error, "deepseek41: " + err};
     path_ = req.paths.front();
@@ -968,7 +978,8 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     const bool split_ok = split_open(split_compute_gpus(req.gpus), err);
     req_ = nullptr;   // the request is the caller's: only the hooks above read it, through this pointer
     if (!split_ok) return {model::Status::Error, "deepseek41: " + err};
-    if (!load(reads, req.ple_io == "ram", req.weight_override, err)) return {model::Status::Error, "deepseek41: " + err};
+    if (!load(reads, req.ple_io, (uint64_t) req.ple_row_cache, req.weight_override, err))
+        return {model::Status::Error, "deepseek41: " + err};
     if (!req.proj_edit.empty() && !load_proj_edit_device(req.proj_edit, err))
         return {model::Status::Error, "deepseek41: " + err};
     if (!resolve_context(req.max_context, err)) return {model::Status::Error, err};

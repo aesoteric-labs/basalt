@@ -215,14 +215,13 @@ DirectFile::~DirectFile() {
     delete impl_;
 }
 
-bool DirectFile::open(const std::string& path, std::string& err, int workers, bool mapped_elsewhere) {
+bool DirectFile::open(const std::string& path, std::string& err, int workers, bool mapped_elsewhere, bool direct) {
     close();
     if (!valid_workers(workers, err)) return false;
     // NO_BUFFERING: the cache manager never holds these pages, so the table cannot grow into RAM. It is left out for
-    // a file mapped elsewhere: while a file has a mapped view or cached reads, NTFS completes its unbuffered reads one
-    // at a time, and its cached reads still run side by side.
+    // a file mapped elsewhere or when the caller asks for OS page-cache buffered reads (`direct == false`).
     // RANDOM_ACCESS: no read-ahead. OVERLAPPED: many reads in flight, completed through the port below.
-    const DWORD buffering = mapped_elsewhere ? 0 : FILE_FLAG_NO_BUFFERING;
+    const DWORD buffering = (!direct || mapped_elsewhere) ? 0 : FILE_FLAG_NO_BUFFERING;
     impl_->no_buffering = buffering != 0;
     impl_->file = CreateFileW(to_wide_path(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                               buffering | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
@@ -420,15 +419,20 @@ struct DirectFile::Impl {
 DirectFile::DirectFile() : impl_(new Impl) {}
 DirectFile::~DirectFile() { close(); delete impl_; }
 
-bool DirectFile::open(const std::string& path, std::string& err, int workers, bool mapped_elsewhere) {
+bool DirectFile::open(const std::string& path, std::string& err, int workers, bool mapped_elsewhere, bool direct) {
     close();
     if (!valid_workers(workers, err)) return false;
     (void) mapped_elsewhere;   // a mapping of the file does not hold up O_DIRECT reads of it here
-    impl_->no_buffering = true;
-    impl_->fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
-    if (impl_->fd < 0 && errno == EINVAL) {
-        // File systems without O_DIRECT (such as tmpfs, FUSE, or some ZFS/overlayfs mounts) return EINVAL: fall back
-        // to buffered reads and report bypasses_cache() == false.
+    if (direct) {
+        impl_->no_buffering = true;
+        impl_->fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+        if (impl_->fd < 0 && errno == EINVAL) {
+            // File systems without O_DIRECT (such as tmpfs, FUSE, or some ZFS/overlayfs mounts) return EINVAL: fall back
+            // to buffered reads and report bypasses_cache() == false.
+            impl_->no_buffering = false;
+            impl_->fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        }
+    } else {
         impl_->no_buffering = false;
         impl_->fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     }

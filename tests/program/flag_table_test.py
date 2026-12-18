@@ -47,6 +47,9 @@ CASES = [
     ("-", ["--max-new=5"], 2, "unknown argument: --max-new=5"),
     ("-", ["-h"], 0, "basalt --model FILE.basalt"),
     ("qwen4exp", ["--ple-io", "ram"], None, 'ple_io="ram"'),                          # a flag of some models
+    ("deepseek41", ["--ple-io", "buffered"], None, 'ple_io="buffered"'),
+    ("deepseek41", ["--ple-row-cache", "2097152"], None, "ple_row_cache=2097152"),
+    ("deepseek41", ["--ple-io", "bogus"], 2, "--ple-io bogus: direct (the default), buffered or ram"),
     ("gemma4", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),
     ("-", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),
     ("-", ["--max-running", "2"], None, "max_running=2"),                             # a flag of every model but two
