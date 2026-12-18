@@ -470,6 +470,157 @@ bool test_q80_fast_wide(cudaStream_t s) {
     return all_ok;
 }
 
+bool test_q6k_fast_wide(cudaStream_t s) {
+    namespace K = basalt::kernels;
+    std::printf("\n=== Q6_K fast-wide half-masked MMA accuracy & CUDA Graph capture ===\n");
+    const FormatSpec& fmt = FORMATS[1];
+    const Shape shapes[] = {
+        {256, 1}, {256, 15}, {256, 17}, {512, 33}, {768, 63},
+        {1024, 521}, {1536, 4096}, {5120, 2304}, {8192, 5120},
+    };
+    const int widths[] = {9, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 72};
+    bool all_ok = true;
+    int checked = 0;
+    double worst_abs = 0.0, worst_rel = 0.0, worst_rms = 0.0;
+    const bool prev = K::native_mmvq_fast_wide();
+    for (const Shape& sh : shapes) {
+        const std::size_t wbytes = K::native_mmvq_weight_bytes(fmt.type, sh.n_in, sh.n_out);
+        const int maxT = 72;
+        const std::size_t qall = K::native_q8_1_bytes(sh.n_in, maxT);
+        const std::size_t ybytes = std::size_t(maxT) * std::size_t(sh.n_out) * sizeof(float);
+        std::mt19937 rng(8888u + unsigned(sh.n_in) * 17u + unsigned(sh.n_out));
+        std::vector<uint8_t> hw;
+        fill_weights(hw, fmt, sh.n_in, sh.n_out, rng);
+        std::vector<float> hx(std::size_t(maxT) * std::size_t(sh.n_in));
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        for (float& v : hx) v = nd(rng);
+        CaseBufs b;
+        if (!ck(cudaMalloc(&b.w, wbytes), "q6fw malloc w") ||
+            !ck(cudaMalloc(&b.xq, qall), "q6fw malloc xq") ||
+            !ck(cudaMalloc(&b.x, hx.size() * sizeof(float)), "q6fw malloc x") ||
+            !ck(cudaMalloc(&b.y_wide, ybytes), "q6fw malloc yw") ||
+            !ck(cudaMalloc(&b.y_ref, ybytes), "q6fw malloc yr")) {
+            K::native_mmvq_set_fast_wide(prev);
+            return false;
+        }
+        if (!ck(cudaMemcpy(b.w, hw.data(), wbytes, cudaMemcpyHostToDevice), "q6fw cpy w") ||
+            !ck(cudaMemcpy(b.x, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice), "q6fw cpy x")) {
+            K::native_mmvq_set_fast_wide(prev);
+            return false;
+        }
+        K::native_quantize_q8_1(b.x, b.xq, sh.n_in, maxT, s);
+        for (int T : widths) {
+            if (sh.n_out >= 2304 && T != 16 && T != 32 && T != 48 && T != 64) continue;
+            const std::size_t n = std::size_t(T) * std::size_t(sh.n_out);
+            K::native_mmvq_set_fast_wide(false);
+            K::native_mmvq(fmt.type, b.w, b.xq, b.y_ref, sh.n_in, sh.n_out, T, s);
+            K::native_mmvq_set_fast_wide(true);
+            {
+                K::PdlScope pdl(true);
+                K::native_mmvq(fmt.type, b.w, b.xq, b.y_wide, sh.n_in, sh.n_out, T, s);
+            }
+            K::native_mmvq_set_fast_wide(prev);
+            if (!ck(cudaStreamSynchronize(s), "q6fw sync")) return false;
+            std::vector<float> af(n), ar(n);
+            if (!ck(cudaMemcpy(af.data(), b.y_wide, n * sizeof(float), cudaMemcpyDeviceToHost), "q6fw d2h f") ||
+                !ck(cudaMemcpy(ar.data(), b.y_ref, n * sizeof(float), cudaMemcpyDeviceToHost), "q6fw d2h r")) {
+                return false;
+            }
+            double max_abs = 0.0, max_ref = 0.0, se = 0.0, sr = 0.0;
+            long long nonfinite = 0;
+            for (std::size_t i = 0; i < n; ++i) {
+                if (!std::isfinite(af[i]) || !std::isfinite(ar[i])) { ++nonfinite; continue; }
+                const double ad = std::fabs(double(af[i]) - double(ar[i]));
+                max_abs = std::max(max_abs, ad);
+                max_ref = std::max(max_ref, std::fabs(double(ar[i])));
+                se += ad * ad;
+                sr += double(ar[i]) * double(ar[i]);
+            }
+            const double rms_rel = std::sqrt(se / std::max(sr, 1e-30));
+            const double max_rel = max_abs / std::max(max_ref, 1e-3);
+            worst_abs = std::max(worst_abs, max_abs);
+            worst_rel = std::max(worst_rel, max_rel);
+            worst_rms = std::max(worst_rms, rms_rel);
+            const bool ok = (nonfinite == 0 && max_rel < 1e-5 && rms_rel < 1e-5);
+            ++checked;
+            if (!ok) {
+                std::printf("  FAIL Q6_K fast-wide %dx%d T=%d: max_abs=%.3e max_rel=%.3e rms_rel=%.3e nonfinite=%lld\n",
+                            sh.n_in, sh.n_out, T, max_abs, max_rel, rms_rel, nonfinite);
+                all_ok = false;
+            }
+        }
+    }
+    // Graph capture with fast-wide enabled (ThreadLocal)
+    {
+        const int n_in = 1024, n_out = 3072, T = 48;
+        const std::size_t wbytes = K::native_mmvq_weight_bytes(fmt.type, n_in, n_out);
+        const std::size_t qall = K::native_q8_1_bytes(n_in, T);
+        const std::size_t ybytes = std::size_t(T) * std::size_t(n_out) * sizeof(float);
+        std::mt19937 rng(9456u);
+        std::vector<uint8_t> hw;
+        fill_weights(hw, fmt, n_in, n_out, rng);
+        std::vector<float> hx(std::size_t(T) * n_in);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        for (float& v : hx) v = nd(rng);
+        CaseBufs b;
+        if (!ck(cudaMalloc(&b.w, wbytes), "q6fwg malloc w") ||
+            !ck(cudaMalloc(&b.xq, qall), "q6fwg malloc xq") ||
+            !ck(cudaMalloc(&b.x, hx.size() * sizeof(float)), "q6fwg malloc x") ||
+            !ck(cudaMalloc(&b.y_wide, ybytes), "q6fwg malloc yw") ||
+            !ck(cudaMalloc(&b.y_ref, ybytes), "q6fwg malloc yr")) {
+            K::native_mmvq_set_fast_wide(prev);
+            return false;
+        }
+        cudaMemcpy(b.w, hw.data(), wbytes, cudaMemcpyHostToDevice);
+        cudaMemcpy(b.x, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        K::native_mmvq_set_fast_wide(true);
+        if (!ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "q6fwg begin")) {
+            K::native_mmvq_set_fast_wide(prev);
+            return false;
+        }
+        {
+            K::PdlScope pdl(true);
+            K::native_quantize_q8_1(b.x, b.xq, n_in, T, s);
+            K::native_mmvq(fmt.type, b.w, b.xq, b.y_wide, n_in, n_out, T, s);
+        }
+        const bool cap_ok = ck(cudaStreamEndCapture(s, &graph), "q6fwg end") &&
+                            ck(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "q6fwg inst") &&
+                            ck(cudaGraphLaunch(exec, s), "q6fwg launch");
+        K::native_mmvq_set_fast_wide(false);
+        K::native_mmvq(fmt.type, b.w, b.xq, b.y_ref, n_in, n_out, T, s);
+        K::native_mmvq_set_fast_wide(prev);
+        if (!cap_ok || !ck(cudaStreamSynchronize(s), "q6fwg sync")) {
+            if (exec) cudaGraphExecDestroy(exec);
+            if (graph) cudaGraphDestroy(graph);
+            return false;
+        }
+        cudaGraphExecDestroy(exec);
+        cudaGraphDestroy(graph);
+        std::vector<float> af(std::size_t(T) * n_out), ar(std::size_t(T) * n_out);
+        cudaMemcpy(af.data(), b.y_wide, ybytes, cudaMemcpyDeviceToHost);
+        cudaMemcpy(ar.data(), b.y_ref, ybytes, cudaMemcpyDeviceToHost);
+        double max_abs = 0.0, max_ref = 0.0, se = 0.0, sr = 0.0;
+        long long nonfinite = 0;
+        for (std::size_t i = 0; i < af.size(); ++i) {
+            if (!std::isfinite(af[i]) || !std::isfinite(ar[i])) { ++nonfinite; continue; }
+            const double ad = std::fabs(double(af[i]) - double(ar[i]));
+            max_abs = std::max(max_abs, ad);
+            max_ref = std::max(max_ref, std::fabs(double(ar[i])));
+            se += ad * ad;
+            sr += double(ar[i]) * double(ar[i]);
+        }
+        const double rms_rel = std::sqrt(se / std::max(sr, 1e-30));
+        const double max_rel = max_abs / std::max(max_ref, 1e-3);
+        const bool gok = (nonfinite == 0 && max_abs < 1e-3 && max_rel < 1e-4 && rms_rel < 1e-4);
+        std::printf("  Q6_K fast-wide: %d shapes+widths ok=%d (worst abs=%.2e rel=%.2e rms=%.2e), graph T=%d abs=%.2e rms=%.2e: %s\n",
+                    checked, int(all_ok), worst_abs, worst_rel, worst_rms, T, max_abs, rms_rel, gok ? "ok" : "FAIL");
+        all_ok = all_ok && gok;
+    }
+    return all_ok;
+}
+
 void run_bench(cudaStream_t s) {
     namespace K = basalt::kernels;
     std::printf("\n=== --bench: wide exact MMA vs 8-col tiled baseline (L2-cold & L2-warm) ===\n");
@@ -484,6 +635,7 @@ void run_bench(cudaStream_t s) {
         {"Q8_0 wo_b    8192->5120",  FORMATS[0], 8192, 5120},
         {"Q8_0 shexp   5120->2304",  FORMATS[0], 5120, 2304},
         {"Q8_0 wq_a    5120->1280",  FORMATS[0], 5120, 1280},
+        {"Q6_K lm_head 5120->129280",FORMATS[1], 5120, 129280},
         {"Q6_K wo_b    8192->5120",  FORMATS[1], 8192, 5120},
         {"Q6_K q_b     1536->32768", FORMATS[1], 1536, 32768},
         {"Q5_K shexp   5120->2048",  FORMATS[2], 5120, 2048},
@@ -532,7 +684,10 @@ void run_bench(cudaStream_t s) {
         cudaStreamSynchronize(s);
 
         std::printf("\n%s (%.1f MiB, %d cold copies):\n", bc.label, double(wbytes) / (1024.0 * 1024.0), n_copies);
-        for (int T : {16, 32, 48, 64}) {
+        const std::vector<int> bench_ts = (bc.fmt.type == 14 && bc.n_out == 129280)
+                                              ? std::vector<int>{1, 8, 16, 32, 48, 64}
+                                              : std::vector<int>{16, 32, 48, 64};
+        for (int T : bench_ts) {
             auto time_us = [&](bool wide, bool cold) {
                 const int iters = wbytes > 100ull * 1024 * 1024 ? 12 : 48;
                 auto launch_one = [&](int it) {
@@ -560,7 +715,7 @@ void run_bench(cudaStream_t s) {
             const double cold_wide = time_us(true, true);
             const double warm_base = time_us(false, false);
             const double warm_wide = time_us(true, false);
-            if (bc.fmt.type == 8) {
+            if (bc.fmt.type == 8 || bc.fmt.type == 14) {
                 K::native_mmvq_set_fast_wide(true);
                 const double cold_fast = time_us(true, true);
                 const double warm_fast = time_us(true, false);
@@ -641,6 +796,7 @@ int main(int argc, char** argv) {
     if (!test_graph_capture(s)) ++failures;
     if (!test_width_invariance_and_control(s)) ++failures;
     if (!test_q80_fast_wide(s)) ++failures;
+    if (!test_q6k_fast_wide(s)) ++failures;
     if (!test_invalid_args(s)) ++failures;
 
     if (do_bench && failures == 0) run_bench(s);

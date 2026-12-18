@@ -169,9 +169,11 @@ void DsparkDrafter::Impl::run_stage_post_ffn_batch(int S, int l) {
     after(st, br_st, ev_br[0]);
     const int32_t* live_ptr = l == kStages - 1 ? dlive_b : nullptr;
     const int live_stride = l == kStages - 1 ? kT : 0;
+    dspark_moe_group(ids, rows, kUsed, s.n_exp, live_ptr, live_stride, moe_group_ws, st);
     dspark_moe_gate_up(s.gate_exps.p, s.up_exps.p, kN, kFF, sh_q1, ids, rows, kUsed, 10.f, live_ptr, moe_hq, st,
-                       live_stride);
-    dspark_moe_down(s.down_exps.p, kFF, kN, moe_hq, ids, rows, kUsed, live_ptr, moe_d, st, live_stride);
+                       live_stride, moe_group_ws, s.n_exp);
+    dspark_moe_down(s.down_exps.p, kFF, kN, moe_hq, ids, rows, kUsed, live_ptr, moe_d, st, live_stride,
+                    moe_group_ws, s.n_exp);
     if (s.sh_gate.type == 46 && s.sh_up.type == 46) {
         kernels::native_mxfp8_mmvq_pair(s.sh_gate.p, s.sh_up.p, sh_q1, sh_g, sh_u, kN, kFF, rows, br_st);
     } else {

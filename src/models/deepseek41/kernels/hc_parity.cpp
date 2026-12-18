@@ -3,6 +3,8 @@
 // width and position, the shared RMS norm at this model's epsilon, a microbench, and (with --fixture DIR) real
 // layers chained through the single-pass shift against the per-layer fixtures.
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "test_util.hpp"
 
@@ -268,8 +270,64 @@ int main(int argc, char** argv) {
         v.expect(pbit, "hc_mixes_prompt width/position independence");
     }
 
+    // ---- fast-wide decode-width 2D-tiled hc_mixes (16..63 tokens): parity vs 3mix, width/pos independence, graph capture
+    {
+        const bool prev_fw = basalt::kernels::native_mmvq_fast_wide();
+        basalt::kernels::native_mmvq_set_fast_wide(true);
+        double max_vs_3mix = 0.0, max_vs_ref = 0.0;
+        std::vector<float> ref_tiled63;
+        {
+            std::vector<float> x63(x_h.begin(), x_h.begin() + (size_t) 63 * FLAT);
+            ref_tiled63 = run_coef(dw, x63, 63, a);
+        }
+        bool fw_width_indep = true;
+        for (int Td : {16, 20, 24, 32, 40, 48, 63}) {
+            std::vector<float> xd(x_h.begin(), x_h.begin() + (size_t) Td * FLAT);
+            const auto cd = run_coef(dw, xd, Td, a);
+            for (int t = 0; t < Td; ++t) {
+                auto rc = ref_coef(&xd[(size_t) t * FLAT], w.fn, w.scale, w.base, a);
+                for (int i = 0; i < 24; ++i) {
+                    max_vs_3mix = std::max(max_vs_3mix, std::fabs((double) cd[(size_t) t * 24 + i] - coef[(size_t) t * 24 + i]));
+                    max_vs_ref = std::max(max_vs_ref, std::fabs((double) cd[(size_t) t * 24 + i] - rc[i]));
+                }
+            }
+            fw_width_indep = fw_width_indep && !std::memcmp(cd.data(), ref_tiled63.data(), (size_t) Td * 24 * 4);
+        }
+        // CUDA graph capture + PDL scope at T=48
+        bool fw_graph_ok = false;
+        {
+            constexpr int Tg = 48;
+            std::vector<float> xg(x_h.begin(), x_h.begin() + (size_t) Tg * FLAT);
+            Dev<float> dx(xg), ws(hc_mixes_workspace_floats(Tg)), dc((size_t) Tg * kHcCoef);
+            cudaStream_t st = nullptr;
+            check(cudaStreamCreate(&st), "hc fw stream");
+            cudaGraph_t g = nullptr;
+            cudaGraphExec_t ge = nullptr;
+            check(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "hc fw cap begin");
+            {
+                basalt::kernels::PdlScope pdl(true);
+                hc_mixes(dx.p, dw.fn.p, dw.scale.p, dw.base.p, Tg, a, ws.p, dc.p, st);
+            }
+            check(cudaStreamEndCapture(st, &g), "hc fw cap end");
+            check(cudaGraphInstantiateWithFlags(&ge, g, 0), "hc fw inst");
+            cudaGraphDestroy(g);
+            check(cudaGraphLaunch(ge, st), "hc fw launch");
+            check(cudaStreamSynchronize(st), "hc fw sync");
+            cudaGraphExecDestroy(ge);
+            cudaStreamDestroy(st);
+            const auto cg = dc.down();
+            fw_graph_ok = !std::memcmp(cg.data(), ref_tiled63.data(), (size_t) Tg * 24 * 4);
+        }
+        basalt::kernels::native_mmvq_set_fast_wide(prev_fw);
+        std::printf("hc_mixes fast-wide tiled (T=16..63): max_abs vs 3mix=%.3g, vs fp64=%.3g, width_indep=%s, graph=%s\n",
+                    max_vs_3mix, max_vs_ref, fw_width_indep ? "bitwise" : "DIFFERS", fw_graph_ok ? "ok" : "FAIL");
+        v.expect(max_vs_3mix < 2e-5 && max_vs_ref < 2e-5, "fast-wide tiled hc_mixes error");
+        v.expect(fw_width_indep, "fast-wide tiled hc_mixes width independence");
+        v.expect(fw_graph_ok, "fast-wide tiled hc_mixes graph capture");
+    }
+
     // ---- microbench (68 crosses the width where the token-blocked partials start, 64)
-    for (int T : {1, 4, 6, 20, 40, 48, 68, 71}) {
+    for (int T : {1, 4, 6, 16, 20, 24, 32, 40, 48, 68, 71}) {
         std::vector<float> xs(x_h.begin(), x_h.begin() + (size_t) T * FLAT), fs(f_h.begin(), f_h.begin() + (size_t) T * D);
         Dev<float> dx(xs), df(fs), ws(hc_mixes_workspace_floats(T)), dc((size_t) T * 24), o1((size_t) T * D), o2((size_t) T * FLAT);
         char name[64];
@@ -280,6 +338,66 @@ int main(int argc, char** argv) {
         bench_line(name, bench_stream_us([&](void* st) { hc_pre(dx.p, dc.p, kHcCoef, T, D, o1.p, st); }), (double) T * (FLAT + D) * 4);
         std::snprintf(name, sizeof name, "hc_post T=%d", T);
         bench_line(name, bench_stream_us([&](void* st) { hc_post(df.p, dx.p, dc.p, kHcCoef, T, D, o2.p, st); }), (double) T * (D + 2 * FLAT) * 4);
+    }
+    // ---- L2-cold decode microbench (rotating across 16 copies of x & hc_fn > 90 MiB to mirror per-layer inference)
+    {
+        constexpr int kCopies = 16;
+        const size_t fn_n = (size_t) 24 * FLAT;
+        Dev<float> fn_cold(fn_n * kCopies);
+        for (int c = 0; c < kCopies; ++c)
+            check(cudaMemcpy(fn_cold.p + (size_t) c * fn_n, dw.fn.p, fn_n * 4, cudaMemcpyDeviceToDevice), "fn_cold");
+        for (int T : {16, 24, 32, 48}) {
+            const size_t x_n = (size_t) T * FLAT;
+            Dev<float> x_cold(x_n * kCopies), ws(hc_mixes_workspace_floats(T)), dc((size_t) T * 24);
+            for (int c = 0; c < kCopies; ++c)
+                check(cudaMemcpy(x_cold.p + (size_t) c * x_n, x_h.data(), x_n * 4, cudaMemcpyHostToDevice), "x_cold");
+            cudaStream_t st = nullptr;
+            cudaEvent_t e0 = nullptr, e1 = nullptr;
+            check(cudaStreamCreate(&st), "hc cold stream");
+            check(cudaEventCreate(&e0), "hc e0");
+            check(cudaEventCreate(&e1), "hc e1");
+            for (int i = 0; i < kCopies; ++i)
+                hc_mixes(x_cold.p + (size_t) i * x_n, fn_cold.p + (size_t) i * fn_n, dw.scale.p, dw.base.p, T, a,
+                         ws.p, dc.p, st);
+            constexpr int kReps = 64;
+            check(cudaEventRecord(e0, st), "hc rec0");
+            for (int i = 0; i < kReps; ++i) {
+                const int c = i % kCopies;
+                hc_mixes(x_cold.p + (size_t) c * x_n, fn_cold.p + (size_t) c * fn_n, dw.scale.p, dw.base.p, T, a,
+                         ws.p, dc.p, st);
+            }
+            check(cudaEventRecord(e1, st), "hc rec1");
+            check(cudaEventSynchronize(e1), "hc sync");
+            float ms_3mix = 0.f;
+            cudaEventElapsedTime(&ms_3mix, e0, e1);
+
+            const bool prev_fw = basalt::kernels::native_mmvq_fast_wide();
+            basalt::kernels::native_mmvq_set_fast_wide(true);
+            for (int i = 0; i < kCopies; ++i)
+                hc_mixes(x_cold.p + (size_t) i * x_n, fn_cold.p + (size_t) i * fn_n, dw.scale.p, dw.base.p, T, a,
+                         ws.p, dc.p, st);
+            check(cudaEventRecord(e0, st), "hc fw rec0");
+            for (int i = 0; i < kReps; ++i) {
+                const int c = i % kCopies;
+                hc_mixes(x_cold.p + (size_t) c * x_n, fn_cold.p + (size_t) c * fn_n, dw.scale.p, dw.base.p, T, a,
+                         ws.p, dc.p, st);
+            }
+            check(cudaEventRecord(e1, st), "hc fw rec1");
+            check(cudaEventSynchronize(e1), "hc fw sync");
+            float ms_tiled = 0.f;
+            cudaEventElapsedTime(&ms_tiled, e0, e1);
+            basalt::kernels::native_mmvq_set_fast_wide(prev_fw);
+
+            cudaEventDestroy(e0);
+            cudaEventDestroy(e1);
+            cudaStreamDestroy(st);
+            const double bytes = 24.0 * FLAT * 4 + (double) T * FLAT * 4;
+            const double us_3mix = 1000.0 * ms_3mix / kReps;
+            const double us_tiled = 1000.0 * ms_tiled / kReps;
+            std::printf("bench hc_mixes_cold T=%2d: 3mix %6.2f us (%5.1f GB/s) vs tiled %6.2f us (%5.1f GB/s)  %.2fx\n",
+                        T, us_3mix, bytes / (us_3mix * 1e-6) / 1e9, us_tiled, bytes / (us_tiled * 1e-6) / 1e9,
+                        us_tiled > 0.0 ? us_3mix / us_tiled : 0.0);
+        }
     }
     for (int T : {68, 256, 1024, 4096}) {
         const auto xt = randn((size_t) T * FLAT, 31 + T, 1.5f);

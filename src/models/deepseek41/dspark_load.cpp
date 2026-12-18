@@ -327,6 +327,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
          alloc(&sh_q1, kernels::native_q8_1_bytes(kN, cap_rows)) &&
          alloc(&sh_q2, kernels::native_q8_1_bytes(kFF, cap_rows)) &&
          alloc(&moe_hq, kernels::native_q8_1_bytes(cap_rows * kUsed * kFF, 1)) &&
+         alloc(&moe_group_ws, dspark_moe_group_workspace_bytes(cap_rows, kUsed, kExperts)) &&
          alloc(&am_ws, argmax_workspace_bytes()) &&
          alloc(&sample_ws, (size_t) batch_cap * dspark_sample_workspace_bytes()) &&
          buf(d_draw_meta, (size_t) batch_cap) && buf(d_q_ids, (size_t) cap_rows * kDsparkQMax) &&

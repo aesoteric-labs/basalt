@@ -22,6 +22,7 @@
 // SOFTWARE.
 #include "basalt/kernels/mhc.hpp"
 
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 
 #include <cuda_runtime.h>
@@ -285,13 +286,17 @@ __device__ __forceinline__ void hc_cp16(void* dst, const void* src) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src));
 }
 
-// Prompt-chunk mHC partials: 3-stage cp.async 2D-tiled FP32 GEMM (BT x 24) + fused sum-of-squares per split.
+// 2D-tiled mHC partials: 3-stage cp.async FP32 GEMM (BT x 24) + fused sum-of-squares per split.
+// Used for prompt chunks (SPLITS = kHcSplits = 8, BT in {16, 32}) and fast-wide decode batches (SPLITS = kHcDecodeSplits
+// = 64, BT = 16 for 16..63 tokens, filling 84/188 SMs while reading x 1x and hc_fn ceil(R/16)x).
 // Every (token, split, mix) sums k in exact sequential order and ss reduces across 8 tc lanes in fixed order,
-// so outputs are bitwise identical across BT in {16, 32} and independent of n_tokens and token position.
-template <int BT, int BK, int ST, int THR_T, int THR_N>
+// so outputs are bitwise independent of n_tokens and token position for a given SPLITS.
+template <int BT, int BK, int ST, int THR_T, int THR_N, int SPLITS = kHcSplits>
 __global__ void __launch_bounds__(THR_T * THR_N)
-hc_partial_tiled_kernel(const float* __restrict__ x, const float* __restrict__ fn, int flat, int n_tokens,
+hc_partial_tiled_kernel(const float* x, const float* __restrict__ fn, int flat, int n_tokens,
                         float* __restrict__ ws) {
+    pdl_wait();
+    pdl_launch_dependents();
     constexpr int BN = kHcCoef;
     constexpr int LD = BK + 4;
     constexpr int RT = BT / THR_T, RN = BN / THR_N;
@@ -303,7 +308,7 @@ hc_partial_tiled_kernel(const float* __restrict__ x, const float* __restrict__ f
     const int tid = (int) threadIdx.x;
     const int tr = tid / THR_N, tc = tid % THR_N;
     const int split = (int) blockIdx.x, t0 = (int) blockIdx.y * BT;
-    const int len = flat / kHcSplits, base = split * len;
+    const int len = flat / SPLITS, base = split * len;
     const int n_stages = len / BK;
 
     const auto issue_stage = [&](int s, int stg) {
@@ -380,7 +385,7 @@ hc_partial_tiled_kernel(const float* __restrict__ x, const float* __restrict__ f
     for (int i = 0; i < RT; ++i) {
         const int t = t0 + tr + i * THR_T;
         if (t < n_tokens) {
-            float* part = ws + ((size_t) t * kHcSplits + split) * kSlots;
+            float* part = ws + ((size_t) t * SPLITS + split) * kSlots;
 #pragma unroll
             for (int j = 0; j < RN; ++j) part[tc + j * THR_N] = acc[i][j];
             if (tc == 0) part[kHcCoef] = ss[i];
@@ -392,15 +397,15 @@ __device__ __forceinline__ float sigmoidf(float v) { return 1.f / (1.f + expf(-v
 
 // Stage: one token, one warp. Lanes 0..23 own a mix each; lanes 0..15 (mirrored on 16..31) run the Sinkhorn on comb.
 __device__ void hc_coef_token(const float* ws, const float* __restrict__ scale,
-                              const float* __restrict__ base, int flat, float rms_eps, float hc_eps, int iters,
-                              float* __restrict__ coef, float* mix_s) {
+                              const float* __restrict__ base, int flat, int n_splits, float rms_eps, float hc_eps,
+                              int iters, float* __restrict__ coef, float* mix_s) {
     const int lane = threadIdx.x & 31;
     float ss = 0.f;
-    for (int s = 0; s < kHcSplits; ++s) ss += ws[(size_t) s * kSlots + kHcCoef];
+    for (int s = 0; s < n_splits; ++s) ss += ws[(size_t) s * kSlots + kHcCoef];
     const float rs = rsqrtf(ss / (float) flat + rms_eps);
     float m = 0.f;
     if (lane < kHcCoef) {
-        for (int s = 0; s < kHcSplits; ++s) m += ws[(size_t) s * kSlots + lane];
+        for (int s = 0; s < n_splits; ++s) m += ws[(size_t) s * kSlots + lane];
         m *= rs;
     }
     mix_s[lane] = m;
@@ -432,14 +437,14 @@ __device__ void hc_coef_token(const float* ws, const float* __restrict__ scale,
 
 __global__ void __launch_bounds__(128)
 hc_coef_kernel(const float* ws, const float* __restrict__ scale, const float* __restrict__ base,
-               int flat, int n_tokens, float rms_eps, float hc_eps, int iters, float* __restrict__ coef) {
+               int flat, int n_tokens, int n_splits, float rms_eps, float hc_eps, int iters, float* __restrict__ coef) {
     pdl_wait();
     pdl_launch_dependents();
     __shared__ float mix_s[4][32];
     const int warp = (int) (threadIdx.x >> 5);
     const int t = (int) blockIdx.x * 4 + warp;
     if (t >= n_tokens) return;
-    hc_coef_token(ws + (size_t) t * kHcSplits * kSlots, scale, base, flat, rms_eps, hc_eps, iters,
+    hc_coef_token(ws + (size_t) t * n_splits * kSlots, scale, base, flat, n_splits, rms_eps, hc_eps, iters,
                   coef + (size_t) t * kHcCoef, mix_s[warp]);
 }
 
@@ -514,6 +519,7 @@ void hc_mixes(const float* x, const float* hc_fn, const float* hc_scale, const f
     const int flat = kHcMult * a.n_embd;
     if (flat % (kHcSplits * 4) || a.sinkhorn_iters < 1) throw std::invalid_argument("hc_mixes: geometry");
     cudaStream_t st = (cudaStream_t) stream;
+    int n_splits = kHcSplits;
     if (n_tokens >= kHcTokMin && flat / kHcSplits / 4 <= kHcMaxV * kThreads) {
         const int full = n_tokens / kHcTok, rem = n_tokens - full * kHcTok;   // whole blocks, then the tail
         launch_pdl(hc_partial_tok_kernel, dim3(kHcSplits, full), dim3(kThreads), 0, st, x, hc_fn, flat, workspace);
@@ -521,6 +527,11 @@ void hc_mixes(const float* x, const float* hc_fn, const float* hc_scale, const f
             launch_pdl(hc_partial_decode_1mix_kernel, dim3(kHcSplits, kHcCoef), dim3(kThreads), 0, st,
                        x + (size_t) full * kHcTok * flat, hc_fn, flat, rem,
                        workspace + (size_t) full * kHcTok * kHcSplits * kSlots);
+    } else if (n_tokens >= 16 && n_tokens < kHcTokMin && native_mmvq_fast_wide() &&
+               flat % (kHcDecodeSplits * 32) == 0 && (((uintptr_t) x | (uintptr_t) hc_fn) & 15) == 0) {
+        n_splits = kHcDecodeSplits;
+        launch_pdl(hc_partial_tiled_kernel<16, 32, 3, 8, 8, kHcDecodeSplits>,
+                   dim3(kHcDecodeSplits, (n_tokens + 15) / 16), dim3(64), 0, st, x, hc_fn, flat, n_tokens, workspace);
     } else if (n_tokens >= 2 && flat / kHcSplits / 4 <= kHcMaxV * kThreads) {
         if (n_tokens <= kHcDec1MaxT) {
             launch_pdl(hc_partial_decode_1mix_kernel, dim3(kHcSplits, kHcCoef), dim3(kThreads), 0, st, x, hc_fn, flat,
@@ -535,7 +546,7 @@ void hc_mixes(const float* x, const float* hc_fn, const float* hc_scale, const f
                    workspace);
     }
     launch_pdl(hc_coef_kernel, dim3((n_tokens + 3) / 4), dim3(128), 0, st, workspace, hc_scale, hc_base, flat, n_tokens,
-               a.rms_eps, a.hc_eps, a.sinkhorn_iters, coef);
+               n_splits, a.rms_eps, a.hc_eps, a.sinkhorn_iters, coef);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
@@ -556,8 +567,8 @@ void hc_mixes_prompt(const float* x, const float* hc_fn, const float* hc_scale, 
         hc_partial_tiled_kernel<32, 32, 3, 16, 8>
             <<<dim3(kHcSplits, (n_tokens + 31) / 32), 128, 0, st>>>(x, hc_fn, flat, n_tokens, workspace);
     }
-    hc_coef_kernel<<<(n_tokens + 3) / 4, 128, 0, st>>>(workspace, hc_scale, hc_base, flat, n_tokens, a.rms_eps, a.hc_eps,
-                                                       a.sinkhorn_iters, coef);
+    hc_coef_kernel<<<(n_tokens + 3) / 4, 128, 0, st>>>(workspace, hc_scale, hc_base, flat, n_tokens, kHcSplits,
+                                                       a.rms_eps, a.hc_eps, a.sinkhorn_iters, coef);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 

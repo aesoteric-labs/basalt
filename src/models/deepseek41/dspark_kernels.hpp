@@ -14,6 +14,15 @@ constexpr int kMxfp4Pad = 16;          ///< bytes a matrix allocation carries pa
 /// Bytes of one expert matrix row of `n_in` elements (n_in a multiple of 128).
 inline size_t mxfp4_row_bytes(int n_in) { return (size_t) (n_in / kMxfp4BlockElems) * kMxfp4BlockBytes; }
 
+/// Workspace bytes for GPU-side expert grouping (`dspark_moe_group` + grouped `dspark_moe_gate_up` / `dspark_moe_down`).
+size_t dspark_moe_group_workspace_bytes(int max_tokens, int k, int max_experts = 128);
+
+/// GPU-side 1-CTA counting sort of `n_tokens * k` routed `(token, k)` pairs by expert ID into `group_ws`,
+/// partitioning each active expert (and inactive rows when `live_rows != nullptr`) into fixed-cap work tiles.
+/// CUDA-graph-capturable (zero host sync). `n_experts` in 1..128.
+void dspark_moe_group(const int32_t* ids, int n_tokens, int k, int n_experts, const int32_t* live_rows,
+                      int live_stride, void* group_ws, void* stream);
+
 /// h_q8_1[p] = q8_1(swiglu(gate_e . x[t], up_e . x[t])) for pair p = t * K + k, e = ids[p]; the weights are MXFP4
 /// matrices [n_expert][n_ff][n_in] (expert e at e * n_ff * row bytes, 4-byte aligned, followed by kMxfp4Pad readable
 /// bytes); x is q8_1 [T][n_in] (kernels::native_quantize_q8_1), the dots int8 (dp4a) per 32 values as llama.cpp's
@@ -21,14 +30,19 @@ inline size_t mxfp4_row_bytes(int n_in) { return (size_t) (n_in / kMxfp4BlockEle
 /// multiple of 32. h_q8_1 is [pairs][n_ff] q8_1 (bitwise equal to FP32 outputs followed by native_quantize_q8_1).
 /// With `live_rows` (device, may be null) the pairs of tokens from *live_rows on are skipped (or when `live_stride > 0`,
 /// token `t` belongs to slot `t / live_stride` and is skipped when `t % live_stride >= live_rows[t / live_stride]`).
+/// When `group_ws != nullptr` (filled by `dspark_moe_group`) and `n_experts > 0`, uses grouped multi-token MXFP4
+/// kernels that read each expert's weights once per tile (bitwise identical to the ungrouped path).
 void dspark_moe_gate_up(const void* gate_w, const void* up_w, int n_in, int n_ff, const void* x_q8_1, const int32_t* ids,
                         int n_tokens, int k, float clamp, const int32_t* live_rows, void* h_q8_1, void* stream,
-                        int live_stride = 0);
+                        int live_stride = 0, const void* group_ws = nullptr, int n_experts = 0);
 
 /// d[p][r] = down_e[r] . h[p] with down_e [n_out][n_ff] MXFP4 (expert e at e * n_out * row bytes) and h q8_1
 /// [pairs][n_ff]. With `live_rows` (device, may be null) inactive tokens get zeros (same `live_stride` convention).
+/// When `group_ws != nullptr` (filled by `dspark_moe_group`) and `n_experts > 0`, uses grouped multi-token MXFP4
+/// kernels (bitwise identical to the ungrouped path).
 void dspark_moe_down(const void* down_w, int n_ff, int n_out, const void* h_q8_1, const int32_t* ids, int n_tokens, int k,
-                     const int32_t* live_rows, float* d, void* stream, int live_stride = 0);
+                     const int32_t* live_rows, float* d, void* stream, int live_stride = 0,
+                     const void* group_ws = nullptr, int n_experts = 0);
 
 /// out[t][i] = sum_k w[t*K + k] * d[(t*K + k)][i] + shared[t][i].
 void dspark_moe_combine(const float* d, const float* w, const float* shared, int n_tokens, int k, int n, float* out,

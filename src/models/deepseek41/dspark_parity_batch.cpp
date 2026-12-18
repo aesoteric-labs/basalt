@@ -120,6 +120,142 @@ void dspark_parity_batch(std::mt19937& rng, std::normal_distribution<float>& nd,
         const bool mok = bo == so;
         std::printf("%-22s %s\n", "batch moe live_stride", mok ? "bitwise" : "FAIL");
         if (!mok) ++failures;
+
+        // 3b. Grouped MXFP4 MoE: bitwise parity vs ungrouped (live_stride, skewed >8-pair experts, CUDA graph replay)
+        {
+            Dev<uint8_t> gws(dspark_moe_group_workspace_bytes(48, kK, 32));
+            Dev<uint8_t> gdhq(basalt::kernels::native_q8_1_bytes(kMS * kT * kK * kFF, 1));
+            Dev<float> gdout((size_t) kMS * kT * kK * kOut);
+            // Skew half of the pairs onto expert 0 to force multi-tile splitting (> kMoeGroupTileM = 8)
+            std::vector<int32_t> skew_ids = bids;
+            for (size_t p = 0; p < skew_ids.size(); p += 2) skew_ids[p] = 0;
+            Dev<int32_t> dskew(skew_ids);
+            Dev<float> ref_skew_out((size_t) kMS * kT * kK * kOut);
+            Dev<uint8_t> ref_skew_hq(basalt::kernels::native_q8_1_bytes(kMS * kT * kK * kFF, 1));
+            dspark_moe_gate_up(dg.p, du.p, kIn, kFF, dbxq.p, dskew.p, kMS * kT, kK, 10.f, dlive_s.p, ref_skew_hq.p, qs, kT);
+            dspark_moe_down(dd.p, kFF, kOut, ref_skew_hq.p, dskew.p, kMS * kT, kK, dlive_s.p, ref_skew_out.p, qs, kT);
+
+            // Capture grouped path into a ThreadLocal CUDA graph, run on bids, then mutate device ids -> skew_ids and replay
+            cudaGraph_t gg = nullptr;
+            cudaGraphExec_t gge = nullptr;
+            check(cudaStreamBeginCapture(qs, cudaStreamCaptureModeThreadLocal), "grouped moe capture begin");
+            dspark_moe_group(dbid.p, kMS * kT, kK, kE, dlive_s.p, kT, gws.p, qs);
+            dspark_moe_gate_up(dg.p, du.p, kIn, kFF, dbxq.p, dbid.p, kMS * kT, kK, 10.f, dlive_s.p, gdhq.p, qs, kT,
+                               gws.p, kE);
+            dspark_moe_down(dd.p, kFF, kOut, gdhq.p, dbid.p, kMS * kT, kK, dlive_s.p, gdout.p, qs, kT, gws.p, kE);
+            check(cudaStreamEndCapture(qs, &gg), "grouped moe capture end");
+            check(cudaGraphInstantiateWithFlags(&gge, gg, 0), "grouped moe instantiate");
+            cudaGraphDestroy(gg);
+
+            check(cudaGraphLaunch(gge, qs), "grouped moe launch 1");
+            check(cudaStreamSynchronize(qs), "grouped moe sync 1");
+            const bool gok1 = gdout.down() == so;
+
+            // Replay the SAME captured graph with completely different skewed expert routing
+            check(basalt::core::device_copy(dbid.p, skew_ids.data(), skew_ids.size() * sizeof(int32_t),
+                                            cudaMemcpyHostToDevice),
+                  "grouped moe mutate ids");
+            check(cudaGraphLaunch(gge, qs), "grouped moe launch 2");
+            check(cudaStreamSynchronize(qs), "grouped moe sync 2");
+            cudaGraphExecDestroy(gge);
+            const bool gok2 = gdout.down() == ref_skew_out.down();
+            const bool gok = gok1 && gok2;
+            std::printf("%-22s %s (replay1=%d replay2_skew=%d)\n", "batch moe grouped", gok ? "bitwise" : "FAIL",
+                        (int) gok1, (int) gok2);
+            if (!gok) ++failures;
+        }
+
+        // 3c. Grouped vs ungrouped DSpark MoE microbench at n_exp=32, n_tokens in {8, 24, 40, 48}, k=3
+        {
+            constexpr int kBenchE = 32;
+            constexpr int kMaxBenchT = 48;
+            const size_t gu_e_bytes = (size_t) kFF * mxfp4_row_bytes(kIn);
+            const size_t d_e_bytes = (size_t) kOut * mxfp4_row_bytes(kFF);
+            Dev<uint8_t> bg(kBenchE * gu_e_bytes + kMxfp4Pad), bu(kBenchE * gu_e_bytes + kMxfp4Pad),
+                bd(kBenchE * d_e_bytes + kMxfp4Pad);
+            // Tile existing random experts twice to fill 32 experts quickly on-device
+            for (int c = 0; c < 2; ++c) {
+                check(cudaMemcpy(bg.p + (size_t) c * kE * gu_e_bytes, dg.p, (size_t) kE * gu_e_bytes,
+                                 cudaMemcpyDeviceToDevice), "bg tile");
+                check(cudaMemcpy(bu.p + (size_t) c * kE * gu_e_bytes, du.p, (size_t) kE * gu_e_bytes,
+                                 cudaMemcpyDeviceToDevice), "bu tile");
+                check(cudaMemcpy(bd.p + (size_t) c * kE * d_e_bytes, dd.p, (size_t) kE * d_e_bytes,
+                                 cudaMemcpyDeviceToDevice), "bd tile");
+            }
+            std::vector<float> hx((size_t) kMaxBenchT * kIn);
+            for (float& v : hx) v = nd(rng);
+            std::vector<int32_t> hids((size_t) kMaxBenchT * kK);
+            for (int t = 0; t < kMaxBenchT; ++t) {
+                int e0 = (int) (rng() % kBenchE);
+                int e1 = (e0 + 1 + (int) (rng() % (kBenchE - 1))) % kBenchE;
+                int e2 = (e1 + 1 + (int) (rng() % (kBenchE - 2))) % kBenchE;
+                if (e2 == e0) e2 = (e2 + 1) % kBenchE;
+                hids[(size_t) t * kK + 0] = e0;
+                hids[(size_t) t * kK + 1] = e1;
+                hids[(size_t) t * kK + 2] = e2;
+            }
+            Dev<float> dx_b(hx), do_b((size_t) kMaxBenchT * kK * kOut);
+            Dev<int32_t> did_b(hids);
+            Dev<uint8_t> dxq_b(basalt::kernels::native_q8_1_bytes(kIn, kMaxBenchT)),
+                dhq_b(basalt::kernels::native_q8_1_bytes(kMaxBenchT * kK * kFF, 1)),
+                gws_b(dspark_moe_group_workspace_bytes(kMaxBenchT, kK, kBenchE));
+            basalt::kernels::native_quantize_q8_1(dx_b.p, dxq_b.p, kIn, kMaxBenchT, qs);
+            check(cudaStreamSynchronize(qs), "moe bench prep");
+            for (int nt : {8, 24, 40, 48}) {
+                constexpr int kReps = 20;
+                for (int w = 0; w < 3; ++w) {
+                    dspark_moe_gate_up(bg.p, bu.p, kIn, kFF, dxq_b.p, did_b.p, nt, kK, 10.f, nullptr, dhq_b.p, qs);
+                    dspark_moe_down(bd.p, kFF, kOut, dhq_b.p, did_b.p, nt, kK, nullptr, do_b.p, qs);
+                }
+                cudaEventRecord(e0, qs);
+                for (int r = 0; r < kReps; ++r) {
+                    dspark_moe_gate_up(bg.p, bu.p, kIn, kFF, dxq_b.p, did_b.p, nt, kK, 10.f, nullptr, dhq_b.p, qs);
+                }
+                cudaEventRecord(e1, qs);
+                cudaEventSynchronize(e1);
+                float ms_ung_gu = 0.f;
+                cudaEventElapsedTime(&ms_ung_gu, e0, e1);
+                cudaEventRecord(e0, qs);
+                for (int r = 0; r < kReps; ++r) {
+                    dspark_moe_down(bd.p, kFF, kOut, dhq_b.p, did_b.p, nt, kK, nullptr, do_b.p, qs);
+                }
+                cudaEventRecord(e1, qs);
+                cudaEventSynchronize(e1);
+                float ms_ung_dn = 0.f;
+                cudaEventElapsedTime(&ms_ung_dn, e0, e1);
+                const float ms_ung = ms_ung_gu + ms_ung_dn;
+
+                for (int w = 0; w < 3; ++w) {
+                    dspark_moe_group(did_b.p, nt, kK, kBenchE, nullptr, 0, gws_b.p, qs);
+                    dspark_moe_gate_up(bg.p, bu.p, kIn, kFF, dxq_b.p, did_b.p, nt, kK, 10.f, nullptr, dhq_b.p, qs, 0,
+                                       gws_b.p, kBenchE);
+                    dspark_moe_down(bd.p, kFF, kOut, dhq_b.p, did_b.p, nt, kK, nullptr, do_b.p, qs, 0, gws_b.p, kBenchE);
+                }
+                cudaEventRecord(e0, qs);
+                for (int r = 0; r < kReps; ++r) {
+                    dspark_moe_group(did_b.p, nt, kK, kBenchE, nullptr, 0, gws_b.p, qs);
+                    dspark_moe_gate_up(bg.p, bu.p, kIn, kFF, dxq_b.p, did_b.p, nt, kK, 10.f, nullptr, dhq_b.p, qs, 0,
+                                       gws_b.p, kBenchE);
+                }
+                cudaEventRecord(e1, qs);
+                cudaEventSynchronize(e1);
+                float ms_grp_gu = 0.f;
+                cudaEventElapsedTime(&ms_grp_gu, e0, e1);
+                cudaEventRecord(e0, qs);
+                for (int r = 0; r < kReps; ++r) {
+                    dspark_moe_down(bd.p, kFF, kOut, dhq_b.p, did_b.p, nt, kK, nullptr, do_b.p, qs, 0, gws_b.p, kBenchE);
+                }
+                cudaEventRecord(e1, qs);
+                cudaEventSynchronize(e1);
+                float ms_grp_dn = 0.f;
+                cudaEventElapsedTime(&ms_grp_dn, e0, e1);
+                const float ms_grp = ms_grp_gu + ms_grp_dn;
+                std::printf("bench: dspark_moe E=%d T=%2d k=%d ungrouped %7.1f (%5.1f+%5.1f) vs grouped %7.1f (%5.1f+%5.1f) us (%.2fx)\n",
+                            kBenchE, nt, kK, 1000.0 * ms_ung / kReps, 1000.0 * ms_ung_gu / kReps,
+                            1000.0 * ms_ung_dn / kReps, 1000.0 * ms_grp / kReps, 1000.0 * ms_grp_gu / kReps,
+                            1000.0 * ms_grp_dn / kReps, ms_grp > 0.f ? ms_ung / ms_grp : 0.f);
+            }
+        }
     }
 
     // 4. Batched Markov gather + bias + conf + argmax vs solo, plus CUDA graph capture & microbench

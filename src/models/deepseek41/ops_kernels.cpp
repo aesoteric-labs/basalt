@@ -92,12 +92,16 @@ bool KernelOps::shared_scratch() {
         const int R = m_.batch_rows();
         const size_t xq = std::max<size_t>({kernels::native_q8_1_bytes(kAttnEmbd, R), attn_out_scratch_bytes(R), 1 << 16});
         const int nf = g_.n_ff_exp * std::max(g_.n_shared, 1);
+        // Expand sparse_mqa_batch tile height up to 32 rows when batch_rows > kMaxT (~40.2 MiB vs ~10.0 MiB for
+        // kMaxT=8), reducing serial (partial + merge) launches 3-4x at R=32..48 on both sm_86 and sm_120.
+        // Solo mode (R <= kMaxT) keeps kMaxT with zero extra VRAM; falls back cleanly to kMaxT if allocation is tight.
+        constexpr int kMaxMwsRows = 32;
+        int mws_cap = std::clamp(R, kMaxT, kMaxMwsRows);
         if (!c->alloc(&c->xq, xq) || !c->alloc(&c->xq2, std::max<size_t>(q_path_scratch_bytes(R), 1 << 16)) ||
             !c->alloc((void**) &c->kvraw, (size_t) R * kLatent * 4) || !c->alloc((void**) &c->qr, (size_t) R * kAttnQRank * 4) ||
             !c->alloc((void**) &c->q, (size_t) R * kAttnHeads * kAttnHeadDim * 4) ||
             !c->alloc((void**) &c->attn, (size_t) R * kAttnHeads * kAttnHeadDim * 4) ||
             !c->alloc((void**) &c->oa, attn_out_scratch_floats(R) * 4) ||
-            !c->alloc((void**) &c->mws, (sparse_mqa_workspace_floats(kMaxT, kTopK) + 64) * 4) ||
             !c->alloc(&c->cws, compress_workspace_bytes()) || !c->alloc((void**) &c->ids, (size_t) R * kTopK * 4) ||
             !c->alloc((void**) &c->idn, (size_t) R * 4) || !c->alloc((void**) &c->cand, (size_t) R * kMaxCandBlocks * 4) ||
             !c->alloc((void**) &c->cand_n, (size_t) R * 4) || !c->alloc((void**) &c->wpos, (size_t) R * 4) ||
@@ -105,6 +109,16 @@ bool KernelOps::shared_scratch() {
             !c->alloc((void**) &c->sh_h, (size_t) nf * R * 4) || !c->alloc(&c->sh_q1, kernels::native_q8_1_bytes(kAttnEmbd, R)) ||
             !c->alloc(&c->sh_q2, kernels::native_q8_1_bytes(nf, R)))
             return false;
+        if (!c->alloc((void**) &c->mws, (sparse_mqa_workspace_floats(mws_cap, kTopK) + 64) * 4)) {
+            if (mws_cap > kMaxT) {
+                (void) cudaGetLastError();
+                mws_cap = kMaxT;
+                if (!c->alloc((void**) &c->mws, (sparse_mqa_workspace_floats(mws_cap, kTopK) + 64) * 4)) return false;
+            } else {
+                return false;
+            }
+        }
+        c->mws_cap = mws_cap;
         cudaMemset(c->ids, 0xff, (size_t) R * kTopK * 4);
         w = c;
     }
@@ -118,6 +132,7 @@ bool KernelOps::shared_scratch() {
     attn_ = sc_->attn;
     oa_ = sc_->oa;
     mws_ = sc_->mws;
+    mws_cap_ = sc_->mws_cap;
     ids_ = sc_->ids;
     idn_ = sc_->idn;
     cand_ = sc_->cand;

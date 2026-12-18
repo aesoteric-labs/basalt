@@ -340,6 +340,50 @@ int main() {
             ba.out = out_b32.p;
             sparse_mqa_batch(ba, 32, ws32.p, nullptr);
         }, 100), bytes);
+
+        // R=32 and R=48 ragged 8-seg batch: ws8 vs ws32 bitwise parity and latency
+        for (int Rtest : {32, 48}) {
+            const int per_seg = Rtest / kSegs;   // 4 for R=32, 6 for R=48
+            auto qt = dstest::randn((size_t) Rtest * kAttnHeads * kAttnHeadDim, 300u + (uint32_t) Rtest);
+            std::vector<int32_t> selt((size_t) Rtest * kSel), qpost(Rtest);
+            std::deque<Dev<int32_t>> ddpost;
+            for (int i = 0; i < kSegs; ++i) {
+                std::vector<int32_t> dp(4 * kMaxT, 0);
+                const int base_pos = 150 + i * 73;
+                for (int t = 0; t < per_seg; ++t) {
+                    dp[t] = base_pos + t;
+                    dp[kMaxT + t] = std::max(0, dp[t] - (kAttnWindow - 1));
+                    dp[2 * kMaxT + t] = dp[t] - dp[kMaxT + t] + 1;
+                    dp[3 * kMaxT + t] = std::min(kComp, (dp[t] + 1) / 2);
+                    qpost[i * per_seg + t] = dp[t];
+                    for (int j = 0; j < kSel; ++j)
+                        selt[(size_t) (i * per_seg + t) * kSel + j] = (j % 17 == 0) ? -1 : (int32_t) (rng() % (kComp + 20));
+                }
+                ddpost.emplace_back(dp);
+            }
+            Dev<float> dqt(qt), o8((size_t) Rtest * kAttnHeads * kAttnHeadDim), o32((size_t) Rtest * kAttnHeads * kAttnHeadDim);
+            Dev<int32_t> dselt(selt), dqpost(qpost);
+            MqaBatchArgs bat;
+            bat.n_rows = Rtest; bat.n_segs = kSegs; bat.pos_stride = kMaxT; bat.win_cap = kWindowSlots;
+            bat.win_type = LatentType::Fp8; bat.comp_type = LatentType::Fp4; bat.n_sel = kSel;
+            bat.q = dqt.p; bat.sel = dselt.p; bat.sinks = dsinks.p; bat.qpos = dqpost.p; bat.rope = rope;
+            for (int i = 0; i < kSegs; ++i) {
+                bat.seg[i] = {dwin[i].p, dcomp[i].p, ddpost[i].p};
+                for (int t = 0; t < per_seg; ++t) { bat.row_seg[i * per_seg + t] = (uint8_t) i; bat.row_local[i * per_seg + t] = (uint8_t) t; }
+            }
+            bat.out = o8.p;  sparse_mqa_batch(bat, kMaxT, ws8.p, nullptr);
+            bat.out = o32.p; sparse_mqa_batch(bat, 32, ws32.p, nullptr);
+            cudaDeviceSynchronize();
+            const auto h8 = o8.down(), h32 = o32.down();
+            const bool eq = std::memcmp(h8.data(), h32.data(), h8.size() * sizeof(float)) == 0;
+            v.expect(eq, "ragged sparse_mqa_batch ws8 vs ws32 bitwise parity");
+            const double bbytes = (double) Rtest * (kAttnWindow * kWinRowBytes + kSel * kCompRowBytes + 2 * kAttnHeads * kAttnHeadDim * 4);
+            char lbl8[64], lbl32[64];
+            std::snprintf(lbl8, sizeof lbl8, "mqa 8-seg batch ws8  R=%d fp8/fp4", Rtest);
+            std::snprintf(lbl32, sizeof lbl32, "mqa 8-seg batch ws32 R=%d fp8/fp4", Rtest);
+            dstest::bench_line(lbl8, dstest::bench_us([&] { bat.out = o8.p; sparse_mqa_batch(bat, kMaxT, ws8.p, nullptr); }, 60), bbytes);
+            dstest::bench_line(lbl32, dstest::bench_us([&] { bat.out = o32.p; sparse_mqa_batch(bat, 32, ws32.p, nullptr); }, 60), bbytes);
+        }
     }
     std::printf(v.failures ? "FAILED\n" : "PASSED\n");
     return v.failures ? 1 : 0;

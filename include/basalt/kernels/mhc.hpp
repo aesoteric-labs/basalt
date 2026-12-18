@@ -15,7 +15,8 @@ namespace basalt::kernels {
 
 constexpr int kHcMult = 4;
 constexpr int kHcCoef = 24;           ///< pre(4) + post(4) + comb(16)
-constexpr int kHcSplits = 8;          ///< partial sums per mix row (workspace sizing)
+constexpr int kHcSplits = 8;          ///< partial sums per mix row (exact & prompt paths)
+constexpr int kHcDecodeSplits = 64;   ///< K-splits for decode-width 2D-tiled mHC (16..63 tokens, fast-wide mode)
 
 struct HcArgs {
     int n_embd = 5120;
@@ -25,7 +26,11 @@ struct HcArgs {
 };
 
 /// Floats of workspace hc_mixes needs for n_tokens.
-inline size_t hc_mixes_workspace_floats(int n_tokens) { return (size_t) n_tokens * kHcSplits * (kHcCoef + 1); }
+inline size_t hc_mixes_workspace_floats(int n_tokens) {
+    const size_t exact = (size_t) n_tokens * kHcSplits;
+    const size_t dec = (size_t) (n_tokens < 64 ? n_tokens : 64) * kHcDecodeSplits;
+    return (exact > dec ? exact : dec) * (kHcCoef + 1);
+}
 
 /// coef[T][24] from the streams: mixes = hc_fn[24][4*n_embd] . x_flat * rsqrt(mean(x_flat^2) + rms_eps), then
 /// pre = sigmoid(mix*scale[0] + base) + eps, post = 2*sigmoid(mix*scale[1] + base), comb = softmax over dst per

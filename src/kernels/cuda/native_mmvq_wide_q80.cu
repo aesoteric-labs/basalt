@@ -393,8 +393,12 @@ bool native_mmvq_wide(int ggml_type, const void* weights, const void* x_q8_1, fl
             return true;
         return detail::launch_q80_wide(weights, x_q8_1, y, n_in, n_out, ncols, stream);
     }
-    if ((ggml_type == 14 || ggml_type == 13 || ggml_type == 12) && n_in % detail::kWideQK == 0)
+    if ((ggml_type == 14 || ggml_type == 13 || ggml_type == 12) && n_in % detail::kWideQK == 0) {
+        if (ggml_type == 14 && native_mmvq_fast_wide() &&
+            detail::launch_q6k_fast_wide(weights, x_q8_1, y, n_in, n_out, ncols, stream))
+            return true;
         return detail::launch_kquant_wide(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream);
+    }
     return false;
 }
 
