@@ -106,12 +106,16 @@ void DsModel::free_dense_slabs() {
         dense_slab_dev_[c] = -1;
     }
 }
+bool DsModel::release_batch_graphs(int card) const {
+    if (card < 0 || card >= nc_ || !batch_graphs_[(size_t) card]) return false;
+    auto* bg = static_cast<CardBatchGraphs*>(batch_graphs_[(size_t) card].get());
+    const bool had_live = bg->live_graphs() > 0;
+    bg->clear();
+    return had_live;
+}
+
 void DsModel::release_batch_graphs() const {
-    for (int c = 0; c < nc_; ++c) {
-        if (batch_graphs_[(size_t) c]) {
-            static_cast<CardBatchGraphs*>(batch_graphs_[(size_t) c].get())->clear();
-        }
-    }
+    for (int c = 0; c < nc_; ++c) (void) release_batch_graphs(c);
 }
 
 DsModel::~DsModel() {

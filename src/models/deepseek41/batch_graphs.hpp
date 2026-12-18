@@ -24,6 +24,7 @@ namespace basalt::models::deepseek41 {
 struct CardBatchGraphs {
     struct LayerSlot {
         cudaGraphExec_t part[2] = {nullptr, nullptr};
+        bool oom_skip[2] = {false, false};
         bool with_prev_tail = false;
     };
 
@@ -31,6 +32,7 @@ struct CardBatchGraphs {
         int key = -1;
         std::vector<LayerSlot> layers;
         cudaGraphExec_t head[2] = {nullptr, nullptr};
+        bool head_oom_skip[2] = {false, false};
     };
 
     int dev = 0;
@@ -42,6 +44,7 @@ struct CardBatchGraphs {
     bool oom_warned = false;
     int live_count = 0;
     int capture_count = 0;
+    int capture_attempts = 0;
     int eviction_count = 0;
 
     CardBatchGraphs(int device, int first_layer, int num_layers)
@@ -80,6 +83,7 @@ struct CardBatchGraphs {
                         --live_count;
                     }
                 }
+                ls.oom_skip[0] = ls.oom_skip[1] = false;
                 ls.with_prev_tail = false;
             }
             for (cudaGraphExec_t& e : b.head) {
@@ -89,6 +93,13 @@ struct CardBatchGraphs {
                     --live_count;
                 }
             }
+            b.head_oom_skip[0] = b.head_oom_skip[1] = false;
+        } else {
+            for (LayerSlot& ls : b.layers) {
+                ls.oom_skip[0] = ls.oom_skip[1] = false;
+                ls.with_prev_tail = false;
+            }
+            b.head_oom_skip[0] = b.head_oom_skip[1] = false;
         }
         b.key = -1;
         return any;
@@ -136,7 +147,9 @@ struct CardBatchGraphs {
     }
 
     void reset_layer_part(Bucket& b, int local_il, int part, cudaStream_t sync_stream) {
-        cudaGraphExec_t& e = b.layers[(size_t) local_il].part[(size_t) part];
+        LayerSlot& ls = b.layers[(size_t) local_il];
+        ls.oom_skip[(size_t) part] = false;
+        cudaGraphExec_t& e = ls.part[(size_t) part];
         if (!e) return;
         core::OnDevice here(dev);
         if (sync_stream) (void) cudaStreamSynchronize(sync_stream);
@@ -157,6 +170,7 @@ struct CardBatchGraphs {
                             e = nullptr;
                         }
                     }
+                    ls.oom_skip[0] = ls.oom_skip[1] = false;
                     ls.with_prev_tail = false;
                 }
                 for (cudaGraphExec_t& e : b.head) {
@@ -165,18 +179,26 @@ struct CardBatchGraphs {
                         e = nullptr;
                     }
                 }
+                b.head_oom_skip[0] = b.head_oom_skip[1] = false;
                 b.key = -1;
             }
             live_count = 0;
         } else {
-            for (Bucket& b : slots) b.key = -1;
+            for (Bucket& b : slots) {
+                for (LayerSlot& ls : b.layers) {
+                    ls.oom_skip[0] = ls.oom_skip[1] = false;
+                    ls.with_prev_tail = false;
+                }
+                b.head_oom_skip[0] = b.head_oom_skip[1] = false;
+                b.key = -1;
+            }
         }
         lru.clear();
     }
 
-    template <class BodyFn>
-    bool run_slot(cudaGraphExec_t& exec, int key, cudaStream_t stream, bool allow_capture, std::string& err,
-                  BodyFn&& body) {
+    template <class BodyFn, class InstantiatorFn, class EvictExternalFn>
+    bool run_slot_impl(cudaGraphExec_t& exec, bool& oom_skip, int key, cudaStream_t stream, bool allow_capture,
+                       std::string& err, BodyFn&& body, InstantiatorFn&& instantiate, EvictExternalFn&& evict_external) {
         if (exec) {
             const cudaError_t le = core::window_sync::timed_graph_launch(exec, stream);
             if (le != cudaSuccess) {
@@ -185,7 +207,7 @@ struct CardBatchGraphs {
             }
             return true;
         }
-        if (!allow_capture) {
+        if (!allow_capture || oom_skip) {
             kernels::PdlScope pdl(!pdl_force_off && kernels::pdl_requested(), /*first_plain=*/true);
             try {
                 if (!body()) return false;
@@ -201,8 +223,10 @@ struct CardBatchGraphs {
             return true;
         }
         for (;;) {
+            ++capture_attempts;
             const bool pdl_try = !pdl_force_off && kernels::pdl_requested();
             if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+                (void) cudaGetLastError();
                 err = "cannot begin a batch graph capture";
                 return false;
             }
@@ -230,6 +254,7 @@ struct CardBatchGraphs {
                     pdl_force_off = true;
                     continue;
                 }
+                (void) cudaGetLastError();
                 if (ok) err = std::string("batch graph capture: ") + cudaGetErrorString(ce);
                 return false;
             }
@@ -237,8 +262,7 @@ struct CardBatchGraphs {
             const GraphInstantiateResult ir = instantiate_with_oom_fallback(
                 oom_warned, ci,
                 [&]() {
-                    const cudaError_t e =
-                        cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority);
+                    const cudaError_t e = instantiate(&exec, g);
                     if (e != cudaSuccess) {
                         if (exec) {
                             (void) cudaGraphExecDestroy(exec);
@@ -250,7 +274,11 @@ struct CardBatchGraphs {
                 },
                 [](cudaError_t e) { return e == cudaSuccess; },
                 [](cudaError_t e) { return e == cudaErrorMemoryAllocation; },
-                [&]() { return evict_other_buckets(key, stream); });
+                [&]() {
+                    bool freed = evict_other_buckets(key, stream);
+                    if (evict_external()) freed = true;
+                    return freed;
+                });
             cudaGraphDestroy(g);
             if (ir.outcome == GraphInstantiateOutcome::Ready) {
                 ++live_count;
@@ -258,6 +286,7 @@ struct CardBatchGraphs {
                 break;
             }
             if (ir.outcome == GraphInstantiateOutcome::FallbackEager) {
+                oom_skip = true;
                 if (ir.warn_eager) {
                     basalt::log::warn("basalt deepseek41",
                                       "batch graph instantiate out of memory: falling back to eager launch");
@@ -293,6 +322,24 @@ struct CardBatchGraphs {
             return false;
         }
         return true;
+    }
+
+    template <class BodyFn, class EvictExternalFn>
+    bool run_slot(cudaGraphExec_t& exec, bool& oom_skip, int key, cudaStream_t stream, bool allow_capture,
+                  std::string& err, BodyFn&& body, EvictExternalFn&& evict_external) {
+        return run_slot_impl(
+            exec, oom_skip, key, stream, allow_capture, err, std::forward<BodyFn>(body),
+            [](cudaGraphExec_t* out, cudaGraph_t g) {
+                return cudaGraphInstantiateWithFlags(out, g, cudaGraphInstantiateFlagUseNodePriority);
+            },
+            std::forward<EvictExternalFn>(evict_external));
+    }
+
+    template <class BodyFn>
+    bool run_slot(cudaGraphExec_t& exec, bool& oom_skip, int key, cudaStream_t stream, bool allow_capture,
+                  std::string& err, BodyFn&& body) {
+        return run_slot(exec, oom_skip, key, stream, allow_capture, err, std::forward<BodyFn>(body),
+                        []() { return false; });
     }
 };
 

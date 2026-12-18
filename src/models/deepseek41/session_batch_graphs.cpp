@@ -83,48 +83,81 @@ bool Session::enqueue_batch_layer_post(int il, int R, const HcArgs& hca, const R
 
 bool Session::run_batch_layer_graphed(int il, int R, const model::BatchView& v, LayerOps* const* segs, const int* r0,
                                       const int* nr, bool with_prev_tail, const HcArgs& hca, const RouterArgs& ra,
-                                      CardBatchGraphs& bg, CardBatchGraphs::Bucket& bucket, int key,
-                                      bool allow_capture) {
+                                      CardBatchGraphs& bg, CardBatchGraphs::Bucket* bucket, int key,
+                                      bool allow_capture, bool allow_external_evict) {
     const int li = il - bg.il_lo;
     if (li < 0 || li >= bg.nl_card) {
         return fail("deepseek41: batch graph layer " + std::to_string(il) + " out of card range");
     }
-    CardBatchGraphs::LayerSlot& ls = bucket.layers[(size_t) li];
-    if (ls.part[0] && ls.with_prev_tail != with_prev_tail) bg.reset_layer_part(bucket, li, 0, stream_);
+    const bool capturable = ops_->attn_layer_capturable(il);
+    if (!bucket) {
+        // !allow_capture cache miss: run eagerly without touching or evicting warm LRU buckets.
+        kernels::PdlScope pdl(!bg.pdl_force_off && kernels::pdl_requested(), /*first_plain=*/true);
+        if (capturable) {
+            if (!enqueue_batch_layer_full(il, R, with_prev_tail, hca, ra)) return false;
+            kernels::pdl_state().plain = 1;
+            return true;
+        }
+        if (!enqueue_batch_layer_pre(il, R, with_prev_tail, hca)) return false;
+        kernels::pdl_state().plain = 1;
+        if (!ops_->attention_rows_mid_eager(il, v.n, segs, r0, nr, R, normed_, stream_, err_)) return false;
+        if (!enqueue_batch_layer_post(il, R, hca, ra)) return false;
+        kernels::pdl_state().plain = 1;
+        return true;
+    }
+    const auto evict_external = [&]() -> bool {
+        if (!allow_external_evict) return false;
+        return m_.solo_graph_owner().clear([](Session* prev) { prev->release_solo_graphs(); });
+    };
+    CardBatchGraphs::LayerSlot& ls = bucket->layers[(size_t) li];
+    if (ls.part[0] && ls.with_prev_tail != with_prev_tail) bg.reset_layer_part(*bucket, li, 0, stream_);
     ls.with_prev_tail = with_prev_tail;
 
-    if (ops_->attn_layer_capturable(il)) {
-        const bool ok = bg.run_slot(ls.part[0], key, stream_, allow_capture, err_, [&]() {
-            return enqueue_batch_layer_full(il, R, with_prev_tail, hca, ra);
-        });
+    if (capturable) {
+        const bool ok = bg.run_slot(
+            ls.part[0], ls.oom_skip[0], key, stream_, allow_capture, err_,
+            [&]() { return enqueue_batch_layer_full(il, R, with_prev_tail, hca, ra); }, evict_external);
         kernels::pdl_state().plain = 1;
         return ok;
     }
-    if (!bg.run_slot(ls.part[0], key, stream_, allow_capture, err_, [&]() {
-            return enqueue_batch_layer_pre(il, R, with_prev_tail, hca);
-        }))
+    if (!bg.run_slot(
+            ls.part[0], ls.oom_skip[0], key, stream_, allow_capture, err_,
+            [&]() { return enqueue_batch_layer_pre(il, R, with_prev_tail, hca); }, evict_external))
         return false;
     kernels::pdl_state().plain = 1;
     if (!ops_->attention_rows_mid_eager(il, v.n, segs, r0, nr, R, normed_, stream_, err_)) return false;
-    const bool ok = bg.run_slot(ls.part[1], key, stream_, allow_capture, err_, [&]() {
-        return enqueue_batch_layer_post(il, R, hca, ra);
-    });
+    const bool ok = bg.run_slot(
+        ls.part[1], ls.oom_skip[1], key, stream_, allow_capture, err_,
+        [&]() { return enqueue_batch_layer_post(il, R, hca, ra); }, evict_external);
     kernels::pdl_state().plain = 1;
     return ok;
 }
 
-bool Session::run_batch_final_head_graphed(int R, bool use_vhead) {
+bool Session::run_batch_final_head_graphed(int R, bool use_vhead, bool allow_external_evict) {
     CardBatchGraphs& bg = *bgraphs_[(size_t) head_];
     const int key = batch_graph_key(R, lossy_ != nullptr);
-    CardBatchGraphs::Bucket& bucket = bg.touch_bucket(key, stream_);
     const bool allow_capture = !model::batch_capture_held().load(std::memory_order_relaxed);
+    CardBatchGraphs::Bucket* bucket = allow_capture ? &bg.touch_bucket(key, stream_) : bg.find_bucket(key);
     const size_t n = (size_t) g_.n_embd;
-    const bool ok = bg.run_slot(bucket.head[use_vhead ? 1 : 0], key, stream_, allow_capture, err_, [&]() {
+    const auto head_body = [&]() {
         hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, stream_);
         hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, stream_);
         rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, stream_);
         return run_batch_head_body(R, use_vhead, stream_);
-    });
+    };
+    if (!bucket) {
+        kernels::PdlScope pdl(!bg.pdl_force_off && kernels::pdl_requested(), /*first_plain=*/true);
+        if (!head_body()) return false;
+        kernels::pdl_state().plain = 1;
+        return true;
+    }
+    const auto evict_external = [&]() -> bool {
+        if (!allow_external_evict) return false;
+        return m_.solo_graph_owner().clear([](Session* prev) { prev->release_solo_graphs(); });
+    };
+    const int hi = use_vhead ? 1 : 0;
+    const bool ok = bg.run_slot(bucket->head[hi], bucket->head_oom_skip[hi], key, stream_, allow_capture, err_,
+                                head_body, evict_external);
     kernels::pdl_state().plain = 1;
     return ok;
 }

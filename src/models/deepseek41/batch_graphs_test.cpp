@@ -215,7 +215,8 @@ void test_dev_indirect_parity(int dev, cudaStream_t st) {
                 // Captured graph replay (captured on ci == 0, replayed with new metadata on ci == 1, 2)
                 std::string err;
                 const auto* dm = d_meta.as<MetaTable>();
-                const bool ok = bg.run_slot(bk.layers[0].part[0], key, st, /*allow_capture=*/true, err, [&]() {
+                const bool ok =
+                    bg.run_slot(bk.layers[0].part[0], bk.layers[0].oom_skip[0], key, st, /*allow_capture=*/true, err, [&]() {
                     kv_window_batch_dev(d_kvraw.as<float>(), d_kvn.as<float>(), dm->wpos, R, 1e-20f, d_freq.as<float>(),
                                         dm->ring, dm->row_seg, fmt, st);
                     MqaBatchDevArgs da{};
@@ -333,14 +334,16 @@ void test_lru_multistream_and_bench(int dev, cudaStream_t st) {
         std::string err;
 
         CHECK(cudaMemcpy(d_x.p, hx.data(), d_x.bytes, cudaMemcpyHostToDevice) == cudaSuccess);
-        CHECK(bg.run_slot(bk.layers[0].part[0], key, st, /*allow_capture=*/false, err, [&]() { return layer_body(R); }));
+        CHECK(bg.run_slot(bk.layers[0].part[0], bk.layers[0].oom_skip[0], key, st, /*allow_capture=*/false, err,
+                          [&]() { return layer_body(R); }));
         CHECK(cudaStreamSynchronize(st) == cudaSuccess);
         CHECK(bg.live_graphs() == 0);
         std::vector<uint32_t> eager_x((size_t) R * kHcMult * kN);
         CHECK(cudaMemcpy(eager_x.data(), d_x.p, eager_x.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
 
         CHECK(cudaMemcpy(d_x.p, hx.data(), d_x.bytes, cudaMemcpyHostToDevice) == cudaSuccess);
-        CHECK(bg.run_slot(bk.layers[0].part[0], key, st, /*allow_capture=*/true, err, [&]() { return layer_body(R); }));
+        CHECK(bg.run_slot(bk.layers[0].part[0], bk.layers[0].oom_skip[0], key, st, /*allow_capture=*/true, err,
+                          [&]() { return layer_body(R); }));
         CHECK(cudaStreamSynchronize(st) == cudaSuccess);
         CHECK(bg.live_graphs() == 1);
         std::vector<uint32_t> graph_x((size_t) R * kHcMult * kN);
@@ -349,9 +352,106 @@ void test_lru_multistream_and_bench(int dev, cudaStream_t st) {
 
         bg.clear(st);
         CHECK(bg.live_graphs() == 0 && bg.cached_buckets() == 0);
+
+        // (a2) OOM fallback invokes evict_external, marks oom_skip to stop re-capture thrash, and resets on clear()
+        {
+            CardBatchGraphs bg_oom(dev, 0, 1);
+            CardBatchGraphs::Bucket& bk_oom = bg_oom.touch_bucket(key, st);
+            int ext_evicts = 0;
+            int inst_calls = 0;
+            CHECK(cudaMemcpy(d_x.p, hx.data(), d_x.bytes, cudaMemcpyHostToDevice) == cudaSuccess);
+            const bool ok1 = bg_oom.run_slot_impl(
+                bk_oom.layers[0].part[0], bk_oom.layers[0].oom_skip[0], key, st, /*allow_capture=*/true, err,
+                [&]() { return layer_body(R); },
+                [&](cudaGraphExec_t*, cudaGraph_t) {
+                    ++inst_calls;
+                    return cudaErrorMemoryAllocation;
+                },
+                [&]() {
+                    ++ext_evicts;
+                    return ext_evicts == 1;
+                });
+            CHECK(ok1);
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+            CHECK(ext_evicts == 1);
+            CHECK(inst_calls == 2);
+            CHECK(bk_oom.layers[0].oom_skip[0]);
+            CHECK(bg_oom.live_graphs() == 0);
+            CHECK(bg_oom.capture_attempts == 1);
+            std::vector<uint32_t> oom_x((size_t) R * kHcMult * kN);
+            CHECK(cudaMemcpy(oom_x.data(), d_x.p, oom_x.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+            CHECK(std::memcmp(eager_x.data(), oom_x.data(), eager_x.size() * 4) == 0);
+
+            // Subsequent steps on the same OOM-skipped slot run eagerly with ZERO additional capture attempts.
+            for (int rep = 0; rep < 4; ++rep) {
+                CHECK(cudaMemcpy(d_x.p, hx.data(), d_x.bytes, cudaMemcpyHostToDevice) == cudaSuccess);
+                CHECK(bg_oom.run_slot(bk_oom.layers[0].part[0], bk_oom.layers[0].oom_skip[0], key, st,
+                                      /*allow_capture=*/true, err, [&]() { return layer_body(R); }));
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+            }
+            CHECK(bg_oom.capture_attempts == 1);
+            CHECK(bg_oom.live_graphs() == 0);
+            CHECK(cudaMemcpy(oom_x.data(), d_x.p, oom_x.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+            CHECK(std::memcmp(eager_x.data(), oom_x.data(), eager_x.size() * 4) == 0);
+
+            // clear() resets oom_skip so a future capture succeeds cleanly.
+            bg_oom.clear(st);
+            CardBatchGraphs::Bucket& bk_after = bg_oom.touch_bucket(key, st);
+            CHECK(!bk_after.layers[0].oom_skip[0]);
+            CHECK(cudaMemcpy(d_x.p, hx.data(), d_x.bytes, cudaMemcpyHostToDevice) == cudaSuccess);
+            CHECK(bg_oom.run_slot(bk_after.layers[0].part[0], bk_after.layers[0].oom_skip[0], key, st,
+                                  /*allow_capture=*/true, err, [&]() { return layer_body(R); }));
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+            CHECK(bg_oom.live_graphs() == 1);
+            CHECK(bg_oom.capture_count == 1);
+            CHECK(bg_oom.capture_attempts == 2);
+            bg_oom.clear(st);
+        }
+
+        // (a3) !allow_capture (batch_capture_held) miss via find_bucket does NOT evict warm LRU buckets
+        {
+            CardBatchGraphs bg_held(dev, 0, 1);
+            for (int idx = 0; idx < kBatchMaxCachedBuckets; ++idx) {
+                const int r_i = 2 + idx * 2;
+                const int k_i = batch_graph_key(r_i, false);
+                CardBatchGraphs::Bucket& b_i = bg_held.touch_bucket(k_i, st);
+                CHECK(bg_held.run_slot(b_i.layers[0].part[0], b_i.layers[0].oom_skip[0], k_i, st, true, err,
+                                       [&]() { return layer_body(r_i); }));
+            }
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+            CHECK(bg_held.cached_buckets() == kBatchMaxCachedBuckets);
+            CHECK(bg_held.live_graphs() == kBatchMaxCachedBuckets);
+            CHECK(bg_held.eviction_count == 0);
+            const int captures_before = bg_held.capture_attempts;
+
+            // Cold key while capture is held: find_bucket misses without evicting any warm bucket.
+            const int cold_key = batch_graph_key(20, false);
+            CHECK(bg_held.find_bucket(cold_key) == nullptr);
+            CHECK(bg_held.cached_buckets() == kBatchMaxCachedBuckets);
+            CHECK(bg_held.live_graphs() == kBatchMaxCachedBuckets);
+            CHECK(bg_held.eviction_count == 0);
+            for (int idx = 0; idx < kBatchMaxCachedBuckets; ++idx) {
+                CHECK(bg_held.find_bucket(batch_graph_key(2 + idx * 2, false)) != nullptr);
+            }
+
+            // Warm key while capture is held: replays existing graph with 0 new captures and 0 evictions.
+            const int warm_key = batch_graph_key(2, false);
+            CardBatchGraphs::Bucket* warm_bk = bg_held.find_bucket(warm_key);
+            CHECK(warm_bk != nullptr);
+            CHECK(bg_held.run_slot(warm_bk->layers[0].part[0], warm_bk->layers[0].oom_skip[0], warm_key, st,
+                                   /*allow_capture=*/false, err, [&]() { return layer_body(2); }));
+            // Uncaptured slot inside warm bucket while capture is held: runs eagerly without capturing.
+            CHECK(bg_held.run_slot(warm_bk->layers[0].part[1], warm_bk->layers[0].oom_skip[1], warm_key, st,
+                                   /*allow_capture=*/false, err, [&]() { return layer_body(2); }));
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+            CHECK(bg_held.capture_attempts == captures_before);
+            CHECK(bg_held.live_graphs() == kBatchMaxCachedBuckets);
+            CHECK(bg_held.eviction_count == 0);
+            bg_held.clear(st);
+        }
     }
 
-    // (b) Bounded LRU eviction across 12 distinct R values (> kBatchMaxCachedBuckets = 8) + VRAM measurement
+    // (b) Bounded LRU eviction across 12 distinct R values (> kBatchMaxCachedBuckets = 6) + VRAM measurement
     {
         size_t free_before = 0, total_b = 0;
         CHECK(cudaMemGetInfo(&free_before, &total_b) == cudaSuccess);
@@ -363,7 +463,8 @@ void test_lru_multistream_and_bench(int dev, cudaStream_t st) {
             const int key = batch_graph_key(R, false);
             CardBatchGraphs::Bucket& bk = bg.touch_bucket(key, st);
             for (int il = 0; il < kLayers; ++il) {
-                CHECK(bg.run_slot(bk.layers[(size_t) il].part[0], key, st, true, err, [&]() { return layer_body(R); }));
+                CHECK(bg.run_slot(bk.layers[(size_t) il].part[0], bk.layers[(size_t) il].oom_skip[0], key, st, true,
+                                  err, [&]() { return layer_body(R); }));
             }
             CHECK(cudaStreamSynchronize(st) == cudaSuccess);
             CHECK(bg.cached_buckets() <= kBatchMaxCachedBuckets);
@@ -401,14 +502,16 @@ void test_lru_multistream_and_bench(int dev, cudaStream_t st) {
 
         for (int i = 0; i < kWarm; ++i) {
             for (int il = 0; il < kLayers; ++il)
-                CHECK(bg.run_slot(bk.layers[(size_t) il].part[0], key, st, true, err, [&]() { return layer_body(R); }));
+                CHECK(bg.run_slot(bk.layers[(size_t) il].part[0], bk.layers[(size_t) il].oom_skip[0], key, st, true,
+                                  err, [&]() { return layer_body(R); }));
             CHECK(cudaStreamSynchronize(st) == cudaSuccess);
         }
         double graph_host_us = 0.0, graph_wall_us = 0.0;
         for (int i = 0; i < kIters; ++i) {
             const auto t0 = std::chrono::steady_clock::now();
             for (int il = 0; il < kLayers; ++il)
-                CHECK(bg.run_slot(bk.layers[(size_t) il].part[0], key, st, true, err, [&]() { return layer_body(R); }));
+                CHECK(bg.run_slot(bk.layers[(size_t) il].part[0], bk.layers[(size_t) il].oom_skip[0], key, st, true,
+                                  err, [&]() { return layer_body(R); }));
             const auto t1 = std::chrono::steady_clock::now();
             CHECK(cudaStreamSynchronize(st) == cudaSuccess);
             const auto t2 = std::chrono::steady_clock::now();

@@ -102,8 +102,17 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
 
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     err_.clear();
+    if (use_batch_graphs_ && m_.solo_graph_owner().current != nullptr)
+        m_.solo_graph_owner().clear([](Session* prev) { prev->release_solo_graphs(); });
     LossyWindow lossy(*this);
     if (batch_layers(v)) return true;
+    for (int c = 0; c < nc_; ++c) {
+        ToCard there(*this, c);
+        (void) cudaStreamSynchronize(stream_);
+        (void) cudaStreamSynchronize(mix_st_);
+        (void) cudaStreamSynchronize(eng_st_);
+        (void) cudaStreamSynchronize(row_st_);
+    }
     err = err_.empty() ? "deepseek41: the batch window failed" : err_;
     return false;
 }
@@ -120,6 +129,13 @@ bool Session::batch_forward_stage(int stage, const model::BatchView& v, std::str
     err_.clear();
     LossyWindow lossy(*this, stage, stage + 1);
     if (batch_layers_stage(stage, v)) return true;
+    {
+        ToCard here(*this, stage);
+        (void) cudaStreamSynchronize(stream_);
+        (void) cudaStreamSynchronize(mix_st_);
+        (void) cudaStreamSynchronize(eng_st_);
+        (void) cudaStreamSynchronize(row_st_);
+    }
     err = err_.empty() ? "deepseek41: stage " + std::to_string(stage) + " failed" : err_;
     return false;
 }
@@ -282,7 +298,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
             if (!op_[(size_t) c]->stage_batch_attn(v.n, card_segs, r0, nr, host_pos, R, st, err_)) return false;
             cur_bg = bgraphs_[(size_t) c].get();
             cur_key = batch_graph_key(R, lossy_ != nullptr);
-            cur_bucket = &cur_bg->touch_bucket(cur_key, stream_);
+            cur_bucket = allow_capture ? &cur_bg->touch_bucket(cur_key, stream_) : cur_bg->find_bucket(cur_key);
             kernels::pdl_state().plain = 1;
         }
         staged_card = c;
@@ -344,8 +360,8 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                     dspark_hc_mean(x_ + row0(i) * kHcMult * n, rows(i), (int) n, seg(i)->dfeat_on((int) card) + (size_t) slot * n, drafter_->feature_floats(), st);
         }
         if (graphed) {
-            if (!run_batch_layer_graphed(il, R, v, card_segs, r0, nr, fuse_prev_tail, hca, ra, *cur_bg, *cur_bucket,
-                                         cur_key, allow_capture))
+            if (!run_batch_layer_graphed(il, R, v, card_segs, r0, nr, fuse_prev_tail, hca, ra, *cur_bg, cur_bucket,
+                                         cur_key, allow_capture, /*allow_external_evict=*/allow_cross_stage))
                 return false;
         } else {
             const float* pre_prev = il > 0 ? coef_f_[(il - 1) & 1] : nullptr;
@@ -460,7 +476,7 @@ bool Session::run_batch_head(const model::BatchView& v, int R, void* st) {
     return run_batch_head_body(R, use_vhead, st);
 }
 
-bool Session::run_batch_final_head(const model::BatchView& v, int R) {
+bool Session::run_batch_final_head(const model::BatchView& v, int R, bool allow_external_evict) {
     const size_t n = (size_t) g_.n_embd;
     bool any_dfly = false;
     for (int i = 0; i < v.n; ++i) {
@@ -473,7 +489,7 @@ bool Session::run_batch_final_head(const model::BatchView& v, int R) {
     const bool use_vhead = compute_batch_use_vhead(v, R);
     batch_head_approx_ = use_vhead;
     if (use_batch_graphs_ && !any_dfly && R >= 1 && R <= m_.batch_rows() && R <= kMaxRows)
-        return run_batch_final_head_graphed(R, use_vhead);
+        return run_batch_final_head_graphed(R, use_vhead, allow_external_evict);
     void* st = stream_;
     kernels::PdlScope pdl(!pdl_force_off_, /*first_plain=*/true);
     hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
@@ -503,7 +519,7 @@ bool Session::batch_layers(const model::BatchView& v) {
     const int R = v.w.rows;
     set_card(0);
     if (!batch_layers_range(v, 0, g_.n_layers, /*allow_cross_stage=*/true)) return false;
-    if (!run_batch_final_head(v, R)) return false;
+    if (!run_batch_final_head(v, R, /*allow_external_evict=*/true)) return false;
     for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
     return true;   // the leader stays on the head card, where its take and draw are served from
 }
@@ -525,7 +541,7 @@ bool Session::batch_layers_stage(int stage, const model::BatchView& v) {
         op_[(size_t) stage]->end_window();
         return true;
     }
-    if (!run_batch_final_head(v, R)) return false;
+    if (!run_batch_final_head(v, R, /*allow_external_evict=*/false)) return false;
     op_[(size_t) head_]->end_window();
     return true;   // the leader stays on the head card, where its take and draw are served from
 }

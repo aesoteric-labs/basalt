@@ -398,6 +398,7 @@ bool KernelOps::ensure_positions(int64_t positions, std::string& err) {
         }
     }
     bool released_held = false;
+    bool released_bgraphs = false;
     for (int attempt = 0; attempt < 4; ++attempt) {
         std::string e;
         bool ok = true;
@@ -428,6 +429,15 @@ bool KernelOps::ensure_positions(int64_t positions, std::string& err) {
             cudaSetDevice(dev_);
             --attempt;
             continue;
+        }
+        if (!released_bgraphs && m_.batch_graphs(card_)) {
+            released_bgraphs = true;
+            cudaDeviceSynchronize();
+            if (m_.release_batch_graphs(card_)) {
+                cudaSetDevice(dev_);
+                --attempt;
+                continue;
+            }
         }
         if (attempt == 0 && tier_) {
             cudaDeviceSynchronize();

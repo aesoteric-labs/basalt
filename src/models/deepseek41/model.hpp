@@ -144,6 +144,8 @@ public:
     std::shared_ptr<void>& batch_graphs(int card) const { return batch_graphs_[(size_t) card]; }
     /// Destroys every instantiated batch CUDA graph across all cards (called on memory pressure and teardown).
     void release_batch_graphs() const;
+    /// Destroys every instantiated batch CUDA graph on card `card` only (returns true if any live graphs were freed).
+    bool release_batch_graphs(int card) const;
     /// The session currently holding a standing prompt workspace (`short_prompt_` or `between_hold_`): any session
     /// needing prompt room, KV growth, image encoding, or memory replans releases it first.
     prefillp::HeldPrompt& held_prompt() const { return held_prompt_; }

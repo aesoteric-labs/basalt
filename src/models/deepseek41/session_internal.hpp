@@ -464,7 +464,7 @@ private:
     bool compute_batch_use_vhead(const model::BatchView& v, int R) const;
     bool run_batch_head_body(int R, bool use_vhead, void* st);
     bool run_batch_head(const model::BatchView& v, int R, void* st);
-    bool run_batch_final_head(const model::BatchView& v, int R);
+    bool run_batch_final_head(const model::BatchView& v, int R, bool allow_external_evict);
     bool batch_prologue(const int32_t* tokens, int T, int64_t pos, bool card0_only, bool reset_drafter = true);
     bool batch_layers_range(const model::BatchView& v, int il_lo, int il_hi, bool allow_cross_stage);
     bool batch_layers(const model::BatchView& v);
@@ -477,8 +477,9 @@ private:
     bool enqueue_batch_layer_post(int il, int R, const HcArgs& hca, const RouterArgs& ra);
     bool run_batch_layer_graphed(int il, int R, const model::BatchView& v, LayerOps* const* segs, const int* r0,
                                  const int* nr, bool with_prev_tail, const HcArgs& hca, const RouterArgs& ra,
-                                 CardBatchGraphs& bg, CardBatchGraphs::Bucket& bucket, int key, bool allow_capture);
-    bool run_batch_final_head_graphed(int R, bool use_vhead);
+                                 CardBatchGraphs& bg, CardBatchGraphs::Bucket* bucket, int key, bool allow_capture,
+                                 bool allow_external_evict);
+    bool run_batch_final_head_graphed(int R, bool use_vhead, bool allow_external_evict);
     // session_step.cpp
     bool step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out);
 
