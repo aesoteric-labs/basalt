@@ -184,6 +184,7 @@ public:
         int experts[kMaxK] = {};
         bool again[kMaxK] = {};            ///< a miss that repeats one from the last kPromoteWindow tokens
         bool fetched[kMaxK] = {};          ///< `dev` or `peer` is being copied in by `fetch`
+        bool scratch[kMaxK] = {};          ///< `dev` points into temporary fetch_scratch_ (not a permanent VRAM slot)
         bool reading[kMaxK] = {};          ///<  is a RAM place a file read is filling (await_reads)
         bool dropped[kMaxK] = {};          ///< id -1: --route-tail-skip dropped the entry; nothing computes it
     };
@@ -284,6 +285,9 @@ public:
     /// A prompt starts, which may change the topic: the use counts that pick the main card's victims start again (with
     /// ExpertTierSpec::victim_half_life; the slots keep their experts).
     void forget_use();
+    /// Halves the victim lookup counts gently (for concurrent/batched prompt starts or multi-turn continuations so active
+    /// decode slots keep their hot experts protected).
+    void decay_use();
     /// Looks up `ids[0..k)` of `layer` and stamps them as used; `layer`'s queued copies land first. The file experts
     /// among them start reading into the RAM tier (`reading`). An id of -1 (route_tail_skip dropped it) is `dropped`: no
     /// source, no stamp, and fetch, promote and the CPU's share pass it by.
@@ -510,8 +514,11 @@ private:
     uint64_t blob_bytes_at(int layer, int e) const;
     uint64_t blob_rel_off_at(int layer, int e) const;
     uint64_t blob_off_at(int layer, int e) const;
-    /// Pointer to expert `e`'s pinned RAM bytes in `layer` (compact offset or slot-strided place).
+    /// Pointer to expert `e`'s pinned RAM bytes in `layer` (compact place or slot-strided place).
     uint8_t* ram_ptr(int layer, int e) const;
+    /// Pointer and byte capacity of pinned RAM place `place` in `layer`.
+    uint8_t* ram_place_ptr(int layer, int32_t place) const;
+    uint64_t ram_place_cap(int layer, int32_t place) const;
     /// v8: the CPU share of a per-expert layer, in jobs grouped by their format (the uniform path above stays untouched).
     /// `start` null: one entry per expert, token 0, output row i; else entries [start[i], start[i + 1)).
     void cpu_start_grouped(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
@@ -535,7 +542,8 @@ private:
     /// The free slot of the layer's main card share that gives way first (the least recently used; with victim_half_life the
     /// least looked up, skipping experts this very lookup uses), or -1; `best` gets its last use (the current tick when
     /// every slot is in use by this lookup). When `need_bytes > 0`, only slots with capacity >= `need_bytes` qualify.
-    int32_t oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes = 0) const;
+    /// When `max_out_bytes > 0`, home slots (`homes_.main > 0` in `base_`) whose current owner exceeds `max_out_bytes` are skipped.
+    int32_t oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes = 0, uint64_t max_out_bytes = 0) const;
     /// Byte capacity of a main-card slot (exact multi-class size when base_cap_ is active, else layer max blob_bytes).
     uint64_t slot_cap(int layer, int32_t slot) const;
     /// Computes per-layer base slot counts (weighted by layer_weights when copies-only + weighted, else uniform per_layer).
@@ -662,10 +670,12 @@ private:
 
     std::vector<core::RamAllocation> ram_allocations_;
     std::vector<core::RamPin> ram_pins_;    ///< [layer] what each span's pin got
-    std::vector<uint8_t*> ram_;             ///< [layer] cover_ + 1 pinned expert slots (or exact compact bytes when ram_compact_[layer])
+    std::vector<uint8_t*> ram_;             ///< [layer] cover_ + 1 pinned expert slots (or exact compact bytes + optional swap spare when ram_compact_[layer])
     std::vector<uint8_t> ram_compact_;      ///< [layer] 1 when v8 compact packing is active for this layer (homes_.file == 0)
     std::vector<uint64_t> ram_compact_span_;///< [layer] exact byte span of compact-packed RAM experts in this layer
-    std::vector<uint64_t> ram_compact_off_; ///< [layer * n_expert + e] byte offset in ram_[layer] when ram_compact_[layer]
+    std::vector<std::vector<uint64_t>> ram_place_off_; ///< [layer][place] byte offset in ram_[layer] when ram_compact_[layer]
+    std::vector<std::vector<uint64_t>> ram_place_cap_; ///< [layer][place] byte capacity of each compact RAM place
+    bool ram_compact_spare_ = false;        ///< true when compact v8 RAM layers include one max-blob swap spare for home swaps
     core::policy::Homes homes_;
     std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
     int cover_ = 0;                         ///< experts per layer in the RAM tier

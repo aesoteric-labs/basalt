@@ -273,6 +273,7 @@ private:
     void open_prompt_path(int n_tokens);
     void settle_tier();
     void forget_tier_use();
+    void decay_tier_use();
     void release_short_prompt();
     void release_any_solo_graphs() {
         m_.solo_graph_owner().clear([](Session* prev) { prev->release_solo_graphs(); });

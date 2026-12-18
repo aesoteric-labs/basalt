@@ -112,22 +112,39 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     if (cover_ <= 0 && device_home.empty()) return true;
     ram_compact_.assign((size_t) n_layers_, 0);
     ram_compact_span_.assign((size_t) n_layers_, 0);
-    ram_compact_off_.assign((size_t) n_layers_ * n_expert_, 0);
+    ram_place_off_.assign((size_t) n_layers_, {});
+    ram_place_cap_.assign((size_t) n_layers_, {});
     if (cover_ > 0) {
         for (int l = 0; l < n_layers_; ++l) {
             // When all RAM-homed experts of a v8 layer stay pinned in RAM with zero file spill,
-            // pack them contiguously at their exact sizes (0 spare needed, saving ~35-45% RAM).
-            // With homes_.main > 0, spare_[l] = -1 keeps GPU homes pinned while ext_ copies remain dynamic LRU.
+            // pack them contiguously at their exact sizes; when ram_compact_spare_ is active
+            // (homes_.main > 0 and host RAM has room), append one max-blob swap spare per layer
+            // so base_ VRAM homes can swap dynamically with RAM homes without expanding to uniform stride.
             if (has_per_expert(l) && homes_.file == 0) {
                 ram_compact_[(size_t) l] = 1;
-                spare_[(size_t) l] = -1;
+                const size_t n_places = (size_t) cover_ + (ram_compact_spare_ ? 1u : 0u);
+                auto& offs = ram_place_off_[(size_t) l];
+                auto& caps = ram_place_cap_[(size_t) l];
+                offs.assign(n_places, 0);
+                caps.assign(n_places, 0);
                 uint64_t off = 0;
                 for (int e = 0; e < n_expert_; ++e) {
-                    const size_t idx = (size_t) l * n_expert_ + (size_t) e;
-                    if (ram_idx_[idx] >= 0) {
-                        ram_compact_off_[idx] = off;
-                        off += blob_bytes_at(l, e);
+                    const int32_t r = ram_idx_[(size_t) l * n_expert_ + (size_t) e];
+                    if (r >= 0) {
+                        const uint64_t sz = blob_bytes_at(l, e);
+                        offs[(size_t) r] = off;
+                        caps[(size_t) r] = sz;
+                        off += sz;
                     }
+                }
+                if (ram_compact_spare_) {
+                    const uint64_t spare_cap = s_.layers[(size_t) l].blob_bytes;
+                    offs[(size_t) cover_] = off;
+                    caps[(size_t) cover_] = spare_cap;
+                    off += spare_cap;
+                    spare_[(size_t) l] = cover_;
+                } else {
+                    spare_[(size_t) l] = -1;
                 }
                 ram_compact_span_[(size_t) l] = off;
             } else {

@@ -13,7 +13,11 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         if (!flush_features(r.pos, fe)) return {model::Status::Error, fe};
     }
     if (!in_prompt_ || r.pos == 0) {
-        forget_tier_use();   // the prompt's first chunk: its topic may differ from the last one's
+        if (r.pos == 0 && !r.others && !r.between && !r.beside) {
+            forget_tier_use();   // cold solo prompt: its topic may differ from the last one's
+        } else {
+            decay_tier_use();    // concurrent slots decoding or multi-turn continuation: decay gently instead of wiping
+        }
         reopen_plan_ = 0;
     }
     in_prompt_ = r.more;
@@ -222,7 +226,10 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     settle_tier();
     std::string err;
     if (n_rows > prefillp::kShortPrompt) release_short_prompt();
-    if (!in_prompt_ || pos == 0) forget_tier_use();   // the prompt's first chunk: its topic may differ from the last one's
+    if (!in_prompt_ || pos == 0) {
+        if (pos == 0 && m_.sessions() <= 1) forget_tier_use();
+        else decay_tier_use();
+    }
     reopen_plan_ = 0;
     in_prompt_ = true;   // keep prompt state across text -> image -> text so trailing text chunks do not forget mid-prompt
     open_prompt_path(n_rows);
@@ -402,6 +409,14 @@ void Session::forget_tier_use() {
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         if (core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr) t->forget_use();
+    }
+}
+
+void Session::decay_tier_use() {
+    std::string e;
+    for (int c = 0; c < nc_; ++c) {
+        core::OnDevice here(cs_[(size_t) c].dev);
+        if (core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr) t->decay_use();
     }
 }
 

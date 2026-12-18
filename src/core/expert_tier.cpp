@@ -444,8 +444,19 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         }
     }
     const bool use_compact_est = any_per_expert && homes_.ram > 0 && homes_.file == 0;
+    const uint64_t compact_base_bytes =
+        (homes_.main + homes_.peer) > 0 ? cold_ram_bytes(homes_.main + homes_.peer) : compact_ram_total;
+    // When main-card homes coexist with compact v8 RAM (zero file spill), allocate one max-blob swap spare per
+    // layer if host RAM fits it, enabling dynamic home swaps across all base_ VRAM slots without expanding RAM to uniform stride.
+    ram_compact_spare_ = false;
+    if (use_compact_est && homes_.main > 0) {
+        const uint64_t with_spare = compact_base_bytes + one_each_ram;
+        const uint64_t ram_room = core::ram_tier_room(ram_avail_for(avail, main_homes), tier_reserve, true);
+        if (ram_room >= with_spare && (s_.resident_budget == 0 || s_.resident_budget >= with_spare))
+            ram_compact_spare_ = true;
+    }
     const uint64_t est_ram_bytes =
-        use_compact_est ? ((homes_.main + homes_.peer) > 0 ? cold_ram_bytes(homes_.main + homes_.peer) : compact_ram_total)
+        use_compact_est ? (compact_base_bytes + (ram_compact_spare_ ? one_each_ram : 0))
                         : (uint64_t) (homes_.ram + 1) * one_each_ram;
     const uint64_t ram_floor = tier_reserve + (homes_.ram > 0 ? core::pin_tracking_bytes(est_ram_bytes) : 0);
     // What the tiers' plans add up to against the free RAM the machine showed: a split's tiers plan one after another
@@ -873,11 +884,21 @@ uint64_t ExpertTier::blob_off_at(int layer, int e) const {
     return s_.range.offset + s_.layers[(size_t) layer].offset + blob_rel_off_at(layer, e);
 }
 
-uint8_t* ExpertTier::ram_ptr(int layer, int e) const {
+uint8_t* ExpertTier::ram_place_ptr(int layer, int32_t place) const {
     if (!ram_compact_.empty() && ram_compact_[(size_t) layer])
-        return ram_[(size_t) layer] + (size_t) ram_compact_off_[(size_t) layer * n_expert_ + (size_t) e];
+        return ram_[(size_t) layer] + (size_t) ram_place_off_[(size_t) layer][(size_t) place];
+    return ram_[(size_t) layer] + (size_t) place * (size_t) s_.layers[(size_t) layer].blob_bytes;
+}
+
+uint64_t ExpertTier::ram_place_cap(int layer, int32_t place) const {
+    if (!ram_compact_.empty() && ram_compact_[(size_t) layer])
+        return ram_place_cap_[(size_t) layer][(size_t) place];
+    return s_.layers[(size_t) layer].blob_bytes;
+}
+
+uint8_t* ExpertTier::ram_ptr(int layer, int e) const {
     const int32_t r = ram_idx_[(size_t) layer * n_expert_ + e];
-    return ram_[(size_t) layer] + (size_t) r * (size_t) s_.layers[(size_t) layer].blob_bytes;
+    return ram_place_ptr(layer, r);
 }
 
 }  // namespace basalt::core

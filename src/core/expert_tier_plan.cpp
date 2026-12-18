@@ -487,8 +487,8 @@ bool ExpertTier::open_base(int64_t per_layer, std::string& err) {
     base_cap_.clear();
     bool any_tiered = false;
     if (homes_.main > 0 && homes_.file == 0 && any_per_expert() && nb > 0) {
-        // Permanent VRAM homes with zero file spill never swap (spare_[l] = -1), so each home slot only needs
-        // its pinned expert's exact 256B-aligned blob size rather than a multi-class Hall-condition capacity.
+        // Each VRAM home slot takes its initial resident's 256B-aligned blob size rather than a Hall-condition
+        // multi-class allocation; dynamic home swaps preserve these capacities by matching compatible sizes.
         std::vector<uint64_t> caps((size_t) nb, 0);
         for (int l = 0; l < n_layers_; ++l) {
             const int64_t N = base_n(l);

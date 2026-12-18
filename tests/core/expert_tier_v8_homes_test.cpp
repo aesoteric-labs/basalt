@@ -227,6 +227,170 @@ int main() {
         }
     }
 
+    // 3. v8 compact RAM + main-card homes (homes_.main > 0, homes_.ram > 0, homes_.file == 0):
+    //    exercises XL/MD/SM experts in BOTH VRAM and RAM, verifying compact RAM + 1 max-blob swap spare per layer,
+    //    dynamic base_ VRAM home swapping across all 3 size classes (including misses staged through fetch_scratch_),
+    //    byte-for-byte integrity across all experts, and gentle decay_use().
+    {
+        const std::string mix_path = std::string(BASALT_TEST_TMPDIR) + "/expert_tier_v8_homes_mix.bin";
+        std::vector<uint8_t> mix_data;
+        std::vector<core::ExpertTierSpec::Layer> mix_layers(kLayers);
+        Lcg mrng{98765};
+        for (int l = 0; l < kLayers; ++l) {
+            auto& ly = mix_layers[(size_t) l];
+            ly.gu_type = kQ8_0;
+            ly.d_type = kQ8_0;
+            ly.offset = mix_data.size();
+            ly.blob_bytes = l_xl.bytes;
+            ly.expert_gu_type.resize(kExperts);
+            ly.expert_up_type.resize(kExperts);
+            ly.expert_d_type.resize(kExperts);
+            ly.expert_offset.resize(kExperts);
+            ly.expert_bytes.resize(kExperts);
+            uint64_t rel = 0;
+            for (int e = 0; e < kExperts; ++e) {
+                // Mix XL (e%6==0: 4 in VRAM, 4 in RAM), MD (e%6==1..2: 8 in VRAM, 8 in RAM), SM (rest: 12 in VRAM, 12 in RAM)
+                const int m6 = e % 6;
+                const int ty = m6 == 0 ? kQ8_0 : (m6 <= 2 ? kQ6K : kQ4K);
+                const uint64_t sz = m6 == 0 ? l_xl.bytes : (m6 <= 2 ? l_md.bytes : l_sm.bytes);
+                ly.expert_gu_type[(size_t) e] = ty;
+                ly.expert_up_type[(size_t) e] = ty;
+                ly.expert_d_type[(size_t) e] = ty;
+                ly.expert_offset[(size_t) e] = rel;
+                ly.expert_bytes[(size_t) e] = sz;
+                const size_t base = mix_data.size();
+                mix_data.resize(base + (size_t) sz);
+                for (size_t i = 0; i < (size_t) sz; ++i) mix_data[base + i] = (uint8_t) mrng.next();
+                rel += sz;
+            }
+        }
+        {
+            std::ofstream f(mix_path, std::ios::binary | std::ios::trunc);
+            f.write((const char*) mix_data.data(), (std::streamsize) mix_data.size());
+        }
+        const int mix_fd = platform::open_fd_utf8(mix_path);
+        CHECK(mix_fd >= 0);
+        if (mix_fd >= 0) {
+            core::ExpertTierSpec s6;
+            s6.area = "basalt test";
+            s6.name = "test-v8-compact-ram-homeswap";
+            s6.n_layers = kLayers;
+            s6.n_expert = kExperts;
+            s6.top_k = 4;
+            s6.n_embd = kDim;
+            s6.n_ff = kDim;
+            s6.layers = mix_layers;
+            s6.path = mix_path;
+            s6.fd = mix_fd;
+            s6.range = core::FileRange(mix_path, 0, mix_data.size());
+            s6.diag_tier_vram = 24;
+            s6.diag_tier_ram = 24;
+            s6.keep_homes = true;   // homes_.main = 24 (e=0..23), homes_.ram = 24 (e=24..47), homes_.file = 0
+            s6.victim_half_life = 64;
+            s6.admit_margin = 2;
+            s6.fetch_scratch = 4;
+            core::ExpertTier tier6(s6);
+            core::LoadPlan plan6;
+            core::ExpertTier::Reserve res6;
+            std::string err;
+            bool ok6 = tier6.open(res6, h_rows, plan6, err);
+            if (ok6) {
+                core::Loader loader6;
+                ok6 = loader6.run(plan6, err) && tier6.attach(err);
+            }
+            if (!ok6) std::fprintf(stderr, "v8 compact ram homeswap: %s\n", err.c_str());
+            CHECK(ok6);
+            if (ok6) {
+                CHECK(tier6.main_card_homes() == 24);
+                const uint64_t uniform_ram = (uint64_t) kLayers * 25ull * l_xl.bytes;
+                const uint64_t exact_compact_plus_spare =
+                    (uint64_t) kLayers * (4ull * l_xl.bytes + 8ull * l_md.bytes + 12ull * l_sm.bytes + l_xl.bytes);
+                CHECK(tier6.ram_bytes() == exact_compact_plus_spare);
+                CHECK(tier6.ram_bytes() < uniform_ram);
+
+                auto check_all_bytes = [&]() {
+                    std::vector<uint8_t> buf(l_xl.bytes);
+                    for (int l = 0; l < kLayers; ++l) {
+                        const auto& ly = mix_layers[(size_t) l];
+                        int n_dev = 0, n_ram = 0;
+                        for (int e = 0; e < kExperts; ++e) {
+                            const core::ExpertTier::Source src = tier6.locate(l, e);
+                            const uint64_t sz = ly.expert_bytes[(size_t) e];
+                            const uint8_t* want = mix_data.data() + ly.offset + ly.expert_offset[(size_t) e];
+                            CHECK((src.dev != nullptr) ^ (src.pinned != nullptr));
+                            if (src.dev) {
+                                ++n_dev;
+                                CHECK(cudaMemcpy(buf.data(), src.dev, sz, cudaMemcpyDeviceToHost) == cudaSuccess);
+                                CHECK(std::memcmp(buf.data(), want, sz) == 0);
+                            } else if (src.pinned) {
+                                ++n_ram;
+                                CHECK(std::memcmp(src.pinned, want, sz) == 0);
+                            }
+                        }
+                        CHECK(n_dev == 24);
+                        CHECK(n_ram == 24);
+                    }
+                };
+                check_all_bytes();
+
+                // Repeatedly route to RAM-homed experts across ALL 3 size classes (e=24 XL, e=25 MD, e=26 MD, e=27 SM)
+                // alongside fetch() into scratch + promote() so base_ home swaps must fire for all 3 classes.
+                for (int t = 0; t < 20; ++t) {
+                    tier6.begin_token(1);
+                    for (int l = 0; l < kLayers; ++l) {
+                        const int32_t ids[4] = {24, 25, 26, 27};
+                        core::ExpertTier::Lookup lk;
+                        CHECK(tier6.lookup(l, ids, 4, lk, err));
+                        (void) tier6.fetch(l, lk);
+                        tier6.await_fetch(nullptr);
+                        tier6.release_fetch(nullptr);
+                        tier6.promote(l, lk);
+                        tier6.mark_gap(nullptr);
+                        tier6.pump(l, 8);
+                    }
+                    if (t == 6) tier6.decay_use();
+                }
+                tier6.settle();
+                int swapped_in = 0;
+                for (int l = 0; l < kLayers; ++l)
+                    for (int e = 24; e < 28; ++e)
+                        if (tier6.locate(l, e).dev != nullptr) ++swapped_in;
+                CHECK(swapped_in == kLayers * 4);
+                check_all_bytes();
+
+                // Stress random traffic across all 48 mixed-size experts for 80 tokens.
+                Lcg r6{24680};
+                for (int t = 0; t < 80; ++t) {
+                    tier6.begin_token(1);
+                    for (int l = 0; l < kLayers; ++l) {
+                        int32_t ids[4];
+                        int n = 0;
+                        while (n < 4) {
+                            const int32_t e = (int32_t) (r6.next() % kExperts);
+                            bool dup = false;
+                            for (int j = 0; j < n; ++j) dup = dup || ids[j] == e;
+                            if (!dup) ids[n++] = e;
+                        }
+                        core::ExpertTier::Lookup lk;
+                        CHECK(tier6.lookup(l, ids, 4, lk, err));
+                        (void) tier6.fetch(l, lk);
+                        tier6.await_fetch(nullptr);
+                        tier6.release_fetch(nullptr);
+                        tier6.promote(l, lk);
+                        tier6.mark_gap(nullptr);
+                        tier6.pump(l, 8);
+                    }
+                }
+                tier6.settle();
+                check_all_bytes();
+                std::printf("expert_tier_v8_homes_test: v8 compact RAM home-swap ok (ram=%llu < uniform=%llu, swapped=%d/%d)\n",
+                            (unsigned long long) tier6.ram_bytes(), (unsigned long long) uniform_ram,
+                            swapped_in, kLayers * 4);
+            }
+            platform::close_fd(mix_fd);
+        }
+    }
+
     cudaFreeHost(h_rows);
     platform::close_fd(fd);
     std::printf("expert_tier_v8_homes_test: %s\n", g_fail ? "FAILED" : "ok");
