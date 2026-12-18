@@ -28,6 +28,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
     PeerArm armed;
     if (peer && !peer->prepare_for_copy_pump(err)) return false;
+    (void) cudaStreamQuery(st);   // submit router/stage_ids/shared_expert immediately while host pumps tier
     tier_->pump(tl, 0);   // retire finished promotions before lookup; new copies start behind the layer's sum
     if (peer) {
         kernels::NativeExpertLayout limited = L;
@@ -41,15 +42,36 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     int nu = 0;
     int uidx[kLookupK];   // [t * K + k] -> index in uniq
     int start[core::ExpertTier::kMaxK + 1] = {}, tok[kLookupK], row[kLookupK];
-    for (int t = 0; t < T; ++t)
-        for (int k = 0; k < K; ++k) {
-            const int32_t e = h_ids_[t * K + k];
-            int u = 0;
+    const int n_exp_map = std::min(g_.n_expert, core::ExpertTier::kMaxK);
+    int16_t eid_to_u[core::ExpertTier::kMaxK];
+    std::memset(eid_to_u, -1, (size_t) n_exp_map * sizeof(int16_t));
+    int drop_u = -1;
+    const int n_entries = T * K;
+    for (int r = 0; r < n_entries; ++r) {
+        const int32_t e = h_ids_[r];
+        int u;
+        if ((uint32_t) e < (uint32_t) n_exp_map) {
+            u = eid_to_u[e];
+            if (u < 0) {
+                u = nu++;
+                eid_to_u[e] = (int16_t) u;
+                uniq[u] = e;
+            }
+            ++start[u + 1];
+        } else if (e == -1) {
+            if (drop_u < 0) {
+                drop_u = nu++;
+                uniq[drop_u] = -1;
+            }
+            u = drop_u;   // --route-tail-skip dropped it: no rows (a token may drop several)
+        } else {
+            u = 0;
             while (u < nu && uniq[u] != e) ++u;
             if (u == nu) uniq[nu++] = e;
-            uidx[t * K + k] = u;
-            if (e != -1) ++start[u + 1];   // --route-tail-skip dropped it: no rows (a token may drop several)
+            ++start[u + 1];
         }
+        uidx[r] = u;
+    }
     for (int u = 0; u < nu; ++u) start[u + 1] += start[u];
     {
         int fill[core::ExpertTier::kMaxK];
@@ -106,7 +128,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         int gu_t_of[core::ExpertTier::kMaxK], d_t_of[core::ExpertTier::kMaxK];
         size_t up_off_of[core::ExpertTier::kMaxK];
         const size_t vec_bytes = kernels::cpu::exl3_vec_bytes(n, g_.n_ff_exp);
-        int ng = 0, ne = 0;
+        int ng = 0, ne = 0, max_rows = 0;
         for (int i = 0; i < nu; ++i) {
             if (!lk.dev[i] || lk.fetched[i] != fetched) continue;
             const int gt = el.gu_type_of(uniq[i]), dt = el.d_type_of(uniq[i]);
@@ -118,6 +140,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
             gu_t_of[ng] = gt;
             d_t_of[ng] = dt;
             up_off_of[ng] = lb.up_off;
+            max_rows = std::max(max_rows, start[i + 1] - start[i]);
             for (int j = start[i]; j < start[i + 1]; ++j) {
                 dst[ne] = row[j];
                 tok_i[ne] = tok[j];
@@ -185,7 +208,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
                                         (const int32_t*) (dp + off_dst), (const int32_t*) (dp + off_tok),
                                         dp + off_vec, dp + off_dn, (const int32_t*) (dp + off_gui), gu_b, n_gu,
                                         (const int32_t*) (dp + off_di), d_b, n_d, ne, (const float*) act_buf,
-                                        ex_scr_, ex_rows_, stream, g_.clamp_exp[(size_t) il]);
+                                        ex_scr_, ex_rows_, stream, g_.clamp_exp[(size_t) il], max_rows);
         return true;
     };
     const auto dispatch_v8 = [&](bool fetched, void* dev_plan_base) -> bool {
@@ -323,10 +346,10 @@ void KernelOps::await_ids(cudaStream_t st, int n_ids) {
     const volatile int32_t* ids = h_ids_;
     {   // the spin counts as the window's gpu_wait; the fallback sync below times itself
         core::window_sync::HostSpin spin;
+        int done = 0;
         for (int s = 0; s < kSpins; ++s) {
-            bool all = true;
-            for (int k = 0; k < n_ids; ++k) all = all && ids[k] != kIdPending;
-            if (all) {
+            while (done < n_ids && ids[done] != kIdPending) ++done;
+            if (done == n_ids) {
                 std::atomic_thread_fence(std::memory_order_acquire);
                 return;
             }
@@ -472,7 +495,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
                                                 dp + off_vec, dp + off_dn, (const int32_t*) (dp + off_gui), gu_b,
                                                 n_gu, (const int32_t*) (dp + off_di), d_b, n_d, ng,
                                                 (const float*) act_buf, ex_scr_, ex_rows_, stream,
-                                                g_.clamp_exp[(size_t) il]);
+                                                g_.clamp_exp[(size_t) il], /*max_group_rows=*/1);
                 return;
             }
             bool done[kMaxK] = {};

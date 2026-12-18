@@ -253,6 +253,13 @@ int ExpertPool::claim(uint32_t epoch) {
     }
 }
 
+void ExpertPool::complete_task() {
+    if (done_.fetch_add(1, std::memory_order_acq_rel) + 1u == (uint32_t) njobs_) {
+        last_done_ns_.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+        done_.fetch_add(1, std::memory_order_release);
+    }
+}
+
 uint32_t ExpertPool::begin_batch(int n) {
     if (n < 0 || n > 0xffff) {
         basalt::log::error("basalt", "expert pool batch of %d jobs is out of range", n);
@@ -430,7 +437,7 @@ void ExpertPool::drain_groups(int id, uint32_t epoch) {
         if (id >= 0) wstate_[(size_t) id].store(i, std::memory_order_relaxed);
         else { hstate_.store(i, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
         run_group_task(g, i, epoch);
-        done_.fetch_add(1, std::memory_order_release);
+        complete_task();
     }
 }
 
@@ -469,7 +476,7 @@ void ExpertPool::help_until_ready(int e, uint32_t epoch, const uint8_t* down, si
         for (; g < n_groups_ && i < 0; ++g) i = claim_from(ghead_[g].h, epoch, gu_tasks);
         if (i >= 0) {
             run_group_task(g - 1, i, epoch);
-            done_.fetch_add(1, std::memory_order_release);
+            complete_task();
             continue;
         }
         if (!loaded) {   // nothing left to help with: this part's down rows into the cache meanwhile
@@ -500,6 +507,7 @@ void ExpertPool::drain(int id, uint32_t epoch) {
         else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
         if (mode_ == 7) {
             idle_fn_(idle_ctx_, (int) i, active_.load(std::memory_order_relaxed), idle_halt_);
+            done_.fetch_add(1, std::memory_order_release);
         } else {
             // a native layer in one batch: gate/up parts, then down parts, each down part after its expert's quantize
             const int n = fused_n_, pg = fused_gu_parts_, pd = fused_d_parts_;
@@ -526,8 +534,8 @@ void ExpertPool::drain(int id, uint32_t epoch) {
                 }
                 native_down_range(e, r0, r1);
             }
+            complete_task();
         }
-        done_.fetch_add(1, std::memory_order_release);
     }
 }
 
@@ -792,7 +800,7 @@ void ExpertPool::run_phase(int mode, int n_tasks) {
     njobs_ = n_tasks;
     const uint32_t e = begin_batch(n_tasks);
     drain(-1, e);
-    wait_done(n_tasks);
+    wait_done(mode == 7 || n_tasks <= 0 ? n_tasks : n_tasks + 1);
     hstate_.store(kIdle, std::memory_order_relaxed);
     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
 }
@@ -914,9 +922,14 @@ void ExpertPool::finish_split_multi_native() {
     core::window_clock::Timer t(core::window_clock::Part::cpu_offload);
     if (pend_tasks_ > 0) {
         drain(-1, pend_epoch_);
-        wait_done(pend_tasks_);
+        wait_done(pend_tasks_ + 1);
         hstate_.store(kIdle, std::memory_order_relaxed);
         hstate_ms_.store(now_ms(), std::memory_order_relaxed);
+        const int64_t t1_ticks = last_done_ns_.load(std::memory_order_relaxed);
+        const int64_t t0_ticks = pend_t0_.time_since_epoch().count();
+        last_batch_ms_ = t1_ticks > t0_ticks
+            ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::duration(t1_ticks - t0_ticks)).count()
+            : 0.0;
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pend_t0_).count();
         ms_multi_gu += ms * pend_gu_share_;
         ms_multi_down += ms * (1.0 - pend_gu_share_);
@@ -924,6 +937,8 @@ void ExpertPool::finish_split_multi_native() {
         mode_ = 0;
         pend_tasks_ = 0;
         if (tune_low_ > 0) tune_step(ms, (double) pend_n_ * (double) nfmt_->bytes);
+    } else {
+        last_batch_ms_ = 0.0;
     }
     if (batch_held_.exchange(false, std::memory_order_acq_rel)) batch_gate_.release();
 }

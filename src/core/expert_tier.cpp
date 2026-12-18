@@ -64,6 +64,8 @@ ExpertTier::~ExpertTier() {
         for (cudaEvent_t e : events_) cudaEventDestroy(e);
         for (cudaEvent_t e : out_events_) cudaEventDestroy(e);
         if (fetch_ev_) cudaEventDestroy(fetch_ev_);
+        if (fetch_t0_) cudaEventDestroy(fetch_t0_);
+        if (fetch_t1_) cudaEventDestroy(fetch_t1_);
         close_fetch_scratch();
         if (gap_ev_) cudaEventDestroy(gap_ev_);
         if (copy_stream_) cudaStreamDestroy(copy_stream_);
@@ -508,6 +510,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     int lo_prio = 0, hi_prio = 0;
     cudaDeviceGetStreamPriorityRange(&lo_prio, &hi_prio);
     if (cudaEventCreateWithFlags(&fetch_ev_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&fetch_t0_, cudaEventDefault) != cudaSuccess ||
+        cudaEventCreateWithFlags(&fetch_t1_, cudaEventDefault) != cudaSuccess ||
         cudaEventCreateWithFlags(&gap_ev_, cudaEventDisableTiming) != cudaSuccess ||
         cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking) != cudaSuccess ||
         cudaStreamCreateWithFlags(&out_stream_, cudaStreamNonBlocking) != cudaSuccess ||

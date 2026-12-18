@@ -126,6 +126,9 @@ public:
     /// batch waits for finish.
     bool start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n);
     void finish_split_multi_native();
+    /// True worker execution duration (ms) of the last finished `start_split_multi_native` batch, measured from publish
+    /// until the last worker completed the final task (excludes host GPU-launch / overlap callback time).
+    double last_batch_ms() const { return last_batch_ms_; }
 
     /// Pins worker i to the logical processors of `groups[i % groups.size()]` (one L3 cache each, platform::cpu_l3_groups)
     /// and from then on cuts each native batch's rows into one contiguous range per group (group_rows): a worker takes the
@@ -233,6 +236,9 @@ private:
     /// Before a down part of expert e: gate/up tasks of any group until e's intermediate is ready, then its `down_bytes`
     /// of down rows at `down` into the cache (prefetch_until_ready).
     void help_until_ready(int e, uint32_t epoch, const uint8_t* down, size_t down_bytes);
+    /// Records one completed task of a native batch (modes 8/9), stamping `last_done_ns_` on the final task
+    /// strictly before bumping `done_` to `njobs_ + 1` so `wait_done(njobs_ + 1)` establishes happens-before.
+    void complete_task();
     /// Publish the batch whose description the caller has just written: reset `done`, then `head`, then the epoch.
     uint32_t begin_batch(int n);
     /// The host's waits, bounded by `kStall`.
@@ -278,6 +284,7 @@ private:
     std::atomic<int64_t> hstate_ms_{0};
     alignas(64) std::atomic<uint64_t> head_{0};   // epoch << 32 | njobs << 16 | next index
     alignas(64) std::atomic<uint32_t> done_{0};
+    alignas(64) std::atomic<int64_t> last_done_ns_{0};
     alignas(64) std::atomic<uint32_t> parked_{0};
     alignas(64) std::atomic<uint32_t> epoch_{0};
     alignas(64) std::atomic<bool> stop_{false};
@@ -345,6 +352,7 @@ private:
     int pend_tasks_ = 0, pend_n_ = 0;
     double pend_gu_share_ = 0;
     std::chrono::steady_clock::time_point pend_t0_{};
+    double last_batch_ms_ = 0.0;
     std::vector<SplitBufMulti> split_multi_;
     struct Exl3PoolBuf;
     std::vector<std::unique_ptr<Exl3PoolBuf>> exl3_buf_;   ///< lazy once-per-expert prepped Exl3Act cache (empty for non-EXL3/STQ)

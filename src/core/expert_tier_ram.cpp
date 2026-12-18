@@ -301,6 +301,75 @@ void ExpertTier::close_fetch_scratch() {
     fetch_scratch_used_ = false;
 }
 
+void ExpertTier::harvest_fetch_timing() {
+    if (!fetch_timing_pending_ || !fetch_t0_ || !fetch_t1_) return;
+    const cudaError_t q = cudaEventQuery(fetch_t1_);
+    if (q == cudaErrorNotReady) return;
+    fetch_timing_pending_ = false;
+    if (q != cudaSuccess) return;
+    float ms = 0.0f;
+    if (cudaEventElapsedTime(&ms, fetch_t0_, fetch_t1_) == cudaSuccess && ms > 0.0f && fetch_timing_bytes_ > 0) {
+        const double mib = (double) fetch_timing_bytes_ / (1024.0 * 1024.0);
+        bus_ms_per_mib_ = core::policy::update_ema(bus_ms_per_mib_, (double) ms / mib);
+    }
+}
+
+void ExpertTier::begin_fetch_h2d(int bank) {
+    const bool stream_busy = cudaEventQuery(fetch_ev_) == cudaErrorNotReady;
+    const bool bank_busy = fetch_scratch_used_ && fetch_scratch_released_[bank] &&
+                           cudaEventQuery(fetch_done_ev_[bank]) == cudaErrorNotReady;
+    fetch_had_backlog_ = stream_busy || bank_busy;
+    if (fetch_scratch_used_ && fetch_scratch_released_[bank]) {
+        cudaStreamWaitEvent(fetch_stream_, fetch_done_ev_[bank], 0);
+        fetch_scratch_released_[bank] = false;
+    }
+    harvest_fetch_timing();
+    fetch_t0_ok_ = !fetch_timing_pending_ && fetch_t0_ && fetch_t1_ &&
+                   cudaEventRecord(fetch_t0_, fetch_stream_) == cudaSuccess;
+}
+
+void ExpertTier::end_fetch_h2d(size_t bytes, cudaError_t ce) {
+    const bool t0_ok = fetch_t0_ok_;
+    fetch_t0_ok_ = false;
+    fetch_main_bytes_ = ce == cudaSuccess ? bytes : 0;
+    if (ce == cudaSuccess && t0_ok && !fetch_timing_pending_ && fetch_t0_ && fetch_t1_ && bytes > 0 &&
+        cudaEventRecord(fetch_t1_, fetch_stream_) == cudaSuccess) {
+        fetch_timing_bytes_ = bytes;
+        fetch_timing_pending_ = true;
+    }
+}
+
+void ExpertTier::note_cpu_start(int jobs, bool reading) {
+    cpu_batch_jobs_ = reading ? 0 : jobs;
+}
+
+void ExpertTier::note_cpu_finish(bool had_cpu, double worker_ms) {
+    const int jobs = cpu_batch_jobs_;
+    cpu_batch_jobs_ = 0;
+    const double cpu_ms = (had_cpu && jobs > 0 && worker_ms > 0.0) ? worker_ms : 0.0;
+    const int reg = core::policy::bus_regime(window_tokens_.load(std::memory_order_relaxed));
+    if (cpu_ms > 0.0)
+        cpu_ms_per_exp_[reg] = core::policy::update_ema(cpu_ms_per_exp_[reg], cpu_ms / (double) jobs);
+    harvest_fetch_timing();
+    if (!fetch_active_.exchange(false, std::memory_order_acquire) || !had_cpu) return;
+    const cudaError_t q = fetch_main_ ? cudaEventQuery(fetch_ev_) : cudaSuccess;   // never a sync: the bus may still be copying
+    const bool peer_busy = fetch_peer_ && fetch_peer_->fetch_busy();
+    if (q == cudaSuccess || q == cudaErrorNotReady) {
+        // the CPU share just joined: either PCIe link still busy says the bus share was too big, both idle says it was small.
+        // If fetch_ev_ is only not ready because prior all-bus layers already had work queued on fetch_stream_ or a scratch
+        // bank had not been released yet, compare measured backlog-free H2D time against worker cpu_ms so pipelining never
+        // drags bus_share_ downward on fast-PCIe hosts.
+        bool bus_busy = (q == cudaErrorNotReady) || peer_busy;
+        if (q == cudaErrorNotReady && !peer_busy && fetch_had_backlog_ && bus_ms_per_mib_ > 0.0 && cpu_ms > 0.0) {
+            const double est_bus_ms = ((double) fetch_main_bytes_ / (1024.0 * 1024.0)) * bus_ms_per_mib_;
+            bus_busy = est_bus_ms > cpu_ms;
+        }
+        const float cur = bus_share_[reg].load(std::memory_order_relaxed);
+        const uint32_t obs = bus_obs_[reg].fetch_add(1, std::memory_order_relaxed);
+        bus_share_[reg].store(core::policy::update_bus_share(cur, bus_busy, obs), std::memory_order_relaxed);
+    }
+}
+
 bool ExpertTier::held(int layer, int e) const {
     return res_[(size_t) layer * n_expert_ + e] >= 0 || (!peers_.empty() && peer_for(layer)->slot_ptr(layer, e) != nullptr);
 }

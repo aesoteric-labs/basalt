@@ -133,7 +133,7 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
                             const int32_t* gu_grp_idx, const Exl3RateBucket* gu_buckets, int n_gu_buckets,
                             const int32_t* d_grp_idx, const Exl3RateBucket* d_buckets, int n_d_buckets,
                             int64_t cap_entries, const float* x, void* scratch, float* out, void* stream,
-                            float swiglu_limit) {
+                            float swiglu_limit, int max_group_rows) {
     if (cap_entries <= 0 || n_gu_buckets <= 0 || n_d_buckets <= 0) return;
     if (n_embd <= 0 || n_ff <= 0 || n_embd % kHad != 0 || n_ff % kHad != 0 || cap_entries > 65535) {
         basalt::log::error("basalt", "exl3_expert_grouped_v8: bad geometry %lld x %lld, entries %lld",
@@ -165,7 +165,7 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
                                                                          0, grp_vec_off, ne, nf, (long long) cap_entries);
     PdlScope pdl(true);
     if (!try_launch_pair_v8(grp_ptr, grp_start, gu_grp_idx, nullptr, gu_buckets, n_gu_buckets, xa, gu,
-                            (long long) cap_entries, 2, ne, nf, s)) {
+                            (long long) cap_entries, 2, ne, nf, s, max_group_rows)) {
         for (int bi = 0; bi < n_gu_buckets; ++bi) {
             const Exl3RateBucket& b = gu_buckets[bi];
             if (b.count <= 0) continue;
@@ -179,7 +179,7 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
     launch_pdl(exl3_mid_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
                (const float*) gu, ha, (size_t) 0, grp_vec_off, ne, nf, (long long) cap_entries, swiglu_limit);
     if (!try_launch_pair_v8(grp_ptr, grp_start, d_grp_idx, grp_down_off, d_buckets, n_d_buckets, ha, dn,
-                            (long long) cap_entries, 1, nf, ne, s)) {
+                            (long long) cap_entries, 1, nf, ne, s, max_group_rows)) {
         for (int bi = 0; bi < n_d_buckets; ++bi) {
             const Exl3RateBucket& b = d_buckets[bi];
             if (b.count <= 0) continue;

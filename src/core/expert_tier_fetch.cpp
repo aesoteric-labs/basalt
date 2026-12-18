@@ -22,32 +22,30 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     if (s_.diag_tier_frozen || reads_.is_open()) return 0;
     const bool use_scratch = fetch_scratch_ != nullptr && fetch_scratch_banks_ > 0 && fetch_scratch_bank_bytes_ > 0;
     int np = 0, nf = 0;
-    // Without scratch, only an expert that earned a permanent slot goes over the bus; with non-evicting fetch scratch,
-    // every pinned RAM miss is eligible (hot ones claim a permanent slot, cold ones stage in scratch without thrashing LRU).
+    uint64_t miss_bytes = 0;
     const auto eligible = [&](int i) {
         return !lk.dropped[i] && pinned(layer, lk.experts[i]) && (use_scratch || s_.admit_uses == 0 || lk.again[i]);
     };
     for (int i = 0; i < lk.k; ++i)
-        if (!lk.dev[i] && !lk.peer[i] && !lk.dropped[i]) ++(eligible(i) ? np : nf);
-    // Learn the PCIe-bus vs. CPU split dynamically in both single-link (one/split) and dual-link (peer) modes so the
-    // machine's real PCIe bandwidth(s) and CPU memory throughput stay balanced across narrow and wide windows.
+        if (!lk.dev[i] && !lk.peer[i] && !lk.dropped[i]) {
+            if (eligible(i)) { ++np; miss_bytes += (blob_bytes_at(layer, lk.experts[i]) + 255ull) & ~uint64_t(255u); }
+            else ++nf;
+        }
+    harvest_fetch_timing();
     const int win_tok = window_tokens_.load(std::memory_order_relaxed);
     const int regime = core::policy::bus_regime(win_tok);
-    // On admit_uses == 0 tiers, narrow/medium windows (T <= 3: conv/prose) warm permanent VRAM slots first and use
-    // fetch_scratch only as overflow when claim() returns < 0; wide speculative bursts (T >= 4: struct) gate
-    // permanent admission behind earns_slot() so burst misses stream through scratch without thrashing warm LRU.
     const bool protect_lru = s_.admit_uses > 0 || win_tok >= 4;
-    // Single-miss PCIe fetches in short windows (m == 1, T <= 3) stream through non-evicting fetch_scratch
-    // on cold first misses so they offload the CPU without evicting warm VRAM slots; repeat misses still admit.
     const bool single_miss_scratch = use_scratch && np == 1 && nf == 0 && win_tok < 4;
-    int left = core::policy::adaptive_bus_count(np, nf, bus_share_[regime].load(std::memory_order_relaxed));
-    // A layer that sends every pinned miss over the bus pairs no CPU batch with it, so finish_cpu learns nothing and the
-    // share freezes. Every 32nd such layer keeps its smallest miss on the CPU (near-zero overhead) to re-probe the split.
-    if (nf == 0 && np >= 2 && left >= np && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 31u) == 0) left = np - 1;
-    // A second card fetches a link-weighted share of the bus's misses over its own link into a scratch slot and computes
-    // them there (half on symmetric links; proportionally less/more on asymmetric PCIe topologies). Their main card slots
-    // are claimed all the same (when they earn one), filled behind the window's work as a promotion is.
     core::PeerExperts* pc = peer_for(layer);   // this layer's second card: it computes the experts it fetches
+    const float share = bus_share_[regime].load(std::memory_order_relaxed);
+    const uint32_t obs = bus_obs_[regime].load(std::memory_order_relaxed);
+    int left = core::policy::adaptive_bus_count(np, nf, share);
+    if (left < np && !pc &&
+        core::policy::all_bus_faster(np, nf, use_scratch, miss_bytes, fetch_scratch_bank_bytes_,
+                                     bus_ms_per_mib_, cpu_ms_per_exp_[regime]))
+        left = np;
+    const uint32_t probe_mask = core::policy::bus_probe_mask(obs, share);
+    if (nf == 0 && np >= 2 && left >= np && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & probe_mask) == 0) left = np - 1;
     const double link0 = (size_t) layer < rates_.size() ? rates_[(size_t) layer].link0 : 1.0;
     const double link1 = (size_t) layer < rates_.size() ? rates_[(size_t) layer].link1 : 1.0;
     int far = pc ? std::min(core::policy::adaptive_peer_bus_count(left, link0, link1), pc->scratch_free()) : 0;
@@ -168,11 +166,11 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     }
     fetch_scratch_used_ = scratch_off > 0;
     if (n_h2d > 0) {
-        if (fetch_scratch_used_ && fetch_scratch_released_[bank]) {
-            cudaStreamWaitEvent(fetch_stream_, fetch_done_ev_[bank], 0);
-            fetch_scratch_released_[bank] = false;
-        }
+        size_t total_h2d_bytes = 0;
+        for (size_t k = 0; k < n_h2d; ++k) total_h2d_bytes += h2d_bytes[k];
+        begin_fetch_h2d(bank);
         const cudaError_t ce = core::copy_blobs_h2d(h2d_dst, h2d_src, h2d_bytes, n_h2d, fetch_stream_, /*background=*/false);
+        end_fetch_h2d(total_h2d_bytes, ce);
         if (ce != cudaSuccess) {
             basalt::log::error(s_.area.c_str(), "tier fetch layer %d copy: %s", layer, cudaGetErrorString(ce));
             (void) cudaStreamSynchronize(fetch_stream_);

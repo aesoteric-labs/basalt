@@ -279,9 +279,10 @@ public:
     bool frozen() const { return s_.diag_tier_frozen; }
 
     /// Called before each token or window. Copies queued during earlier windows land layer by layer before each layer's
-    /// lookup (`pump`): H2D-only copy promotions are reaped non-blockingly once their DMA event completes (except under
-    /// file-spill `reads_` where landing stays synchronous to protect RAM eviction), while home swaps and peer moves
-    /// synchronize before lookup. Use `--diag-tier-frozen` when strict placement determinism is required.
+    /// lookup (`pump`/`lookup`): completed promotions (both H2D-only and home swaps) reap non-blockingly via
+    /// `cudaEventQuery`, while in-flight home swaps synchronize only when `lookup`'s `ids` touch their incoming or
+    /// evicted expert (or when file-spill `reads_` is open). Use `--diag-tier-frozen` when strict placement
+    /// determinism is required.
     void begin_token(int n_tokens = 1);
     /// A prompt starts, which may change the topic: the use counts that pick the main card's victims start again (with
     /// ExpertTierSpec::victim_half_life; the slots keep their experts).
@@ -314,8 +315,9 @@ public:
     /// layer's head; at the window's end, its output), so they do not take the host memory's bandwidth from the CPU's
     /// share and the bus copies of a layer's misses. A copy queued after them on another stream (a layer's bus fetch)
     /// waits for one piece at most. With `layer` >= 0 and `pieces` == 0 (called before the layer's lookup), completed
-    /// H2D-only promotions are reaped non-blockingly while home swaps, peer moves, and file-spill promotions finish and
-    /// land synchronously; with `pieces` > 0, `layer`'s queued copies issue as well before landing.
+    /// H2D-only promotions and home swaps reap non-blockingly via `cudaEventQuery` (home swaps synchronize in `lookup`
+    /// only when `ids` touches the swap's incoming or evicted expert, or when file-spill `reads_` is open); peer moves
+    /// and file-spill promotions land synchronously. With `pieces` > 0, `layer`'s queued copies issue as well before landing.
     void mark_gap(cudaStream_t main);
     void pump(int layer, int pieces);
     /// `layer`'s queued copies (promotions, second card moves) go out whole once `ev` (an event of any card) is reached:
@@ -469,8 +471,10 @@ private:
     /// for `layer` are issued; H2D-only copy promotions stay queued for background gap pumps.
     void issue(int layer, int pieces, bool swaps_only = false);
     void issue_peer(int layer, int pieces);
-    /// The copies queued for `layer` (or every layer) land: the experts take their places.
-    void land(int layer);
+    /// The copies queued for `layer` (or every layer) land: completed copies reap non-blockingly via cudaEventQuery,
+    /// while home-swaps are synchronized only when `ids` actually touches the swap's incoming or evicted expert
+    /// (or when file-spill `reads_` is open).
+    void land(int layer, const int32_t* ids = nullptr, int k = 0);
     void land_all();
     void apply(const Pending& p);
     void apply(const PeerMove& m);
@@ -654,6 +658,15 @@ private:
     cudaStream_t out_stream_ = nullptr;     ///< the homes they replace, out to RAM beside them
     cudaStream_t fetch_stream_ = nullptr;   ///< copies a layer waits for (high priority)
     cudaEvent_t fetch_ev_ = nullptr;
+    cudaEvent_t fetch_t0_ = nullptr, fetch_t1_ = nullptr; ///< timing-enabled events around copy_blobs_h2d (never synced)
+    bool fetch_t0_ok_ = false;
+    bool fetch_timing_pending_ = false;
+    size_t fetch_timing_bytes_ = 0;
+    size_t fetch_main_bytes_ = 0;
+    bool fetch_had_backlog_ = false;
+    double bus_ms_per_mib_ = 0.0;
+    double cpu_ms_per_exp_[core::policy::kBusRegimes] = {0.0, 0.0};
+    int cpu_batch_jobs_ = 0;
     cudaEvent_t fetch_done_ev_[2] = {nullptr, nullptr}; ///< recorded on main after each scratch bank is consumed
     uint8_t* fetch_scratch_ = nullptr;      ///< non-evicting flat byte-packed scratch arena (1 or 2 banks, allocated in attach())
     uint64_t fetch_scratch_bank_bytes_ = 0; ///< usable byte capacity per bank (256-byte aligned)
@@ -716,6 +729,11 @@ private:
     bool open_route(std::string& err);
     void open_fetch_scratch(bool after_reclaim = false);
     void close_fetch_scratch();
+    void harvest_fetch_timing();
+    void begin_fetch_h2d(int bank);
+    void end_fetch_h2d(size_t bytes, cudaError_t ce);
+    void note_cpu_start(int jobs, bool reading);
+    void note_cpu_finish(bool had_cpu, double worker_ms);
     int fetch_impl(int layer, Lookup& lk, const Use* use, const int* start);
     bool held(int layer, int e) const;
     int32_t* held_dev_ = nullptr;            ///< [layer * n_expert + e] 0 when a GPU holds it, else -1 (device)

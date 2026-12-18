@@ -71,34 +71,42 @@ void ExpertTier::apply(const PeerMove& m) {
     ram_idx_[base + m.in] = -1;
 }
 
-// Reaps completed H2D-only copy promotions for `layer` without stalling the CPU (`cudaEventQuery`), while issuing and
-// synchronizing home-swaps (`p.out >= 0`), peer moves, and file-spill (`reads_.is_open()`) promotions so `read_misses()`
-// never overwrites a pinned RAM slot while an H2D copy is still reading from it.
-void ExpertTier::land(int layer) {
+// Reaps completed promotions (both H2D-only and home-swaps) for `layer` without stalling the CPU (`cudaEventQuery`).
+// Only issues and synchronizes a home-swap (`p.out >= 0`) when `ids` actually touches its incoming or evicted expert
+// (or when file-spill `reads_.is_open()` requires safe RAM slots for `read_misses()`).
+void ExpertTier::land(int layer, const int32_t* ids, int k) {
     finish_bulk();
     if (tier_failed_) return;
-    const bool sync_h2d = reads_.is_open();
-    issue(layer, 0, /*swaps_only=*/!sync_h2d);
+    const bool sync_all = reads_.is_open();
+    auto id_touches = [&](int e_in, int e_out) -> bool {
+        if (sync_all) return true;
+        for (int j = 0; ids && j < k; ++j)
+            if (ids[j] == e_out || ids[j] == e_in) return true;
+        return false;
+    };
+    bool need_issue = sync_all;
+    for (const Queued& q : queue_)
+        if (!need_issue && q.p.layer == layer && q.p.out >= 0 && id_touches(q.p.expert, q.p.out)) need_issue = true;
+    for (const PeerMove& m : peer_moves_)
+        if (!need_issue && m.layer == layer && m.in_off < m.in_bytes && (!ids || id_touches(m.in, m.out))) need_issue = true;
+    if (need_issue) issue(layer, 0, /*swaps_only=*/!sync_all);
     size_t keep = 0;
     for (size_t i = 0; i < pending_.size(); ++i) {
         const Pending p = pending_[i];
-        if (p.layer != layer) {
-            pending_[keep++] = p;
-            continue;
-        }
-        if (p.out < 0 && !sync_h2d) {
+        if (p.layer != layer) { pending_[keep++] = p; continue; }
+        if (!sync_all && !(p.out >= 0 && id_touches(p.expert, p.out))) {
             const cudaError_t ce = cudaEventQuery(events_[(size_t) p.event]);
-            if (ce == cudaSuccess) {
-                apply(p);
-            } else if (ce == cudaErrorNotReady) {
-                pending_[keep++] = p;
-            } else {
+            if (ce == cudaSuccess) apply(p);
+            else if (ce == cudaErrorNotReady) pending_[keep++] = p;
+            else {
                 basalt::log::error(s_.area.c_str(), "tier land layer %d query: %s", layer, cudaGetErrorString(ce));
-                const size_t in = (size_t) p.layer * (size_t) n_expert_ + (size_t) p.expert;
-                owner_[(size_t) p.slot] = -1;
-                busy_[(size_t) p.slot] = 0;
-                inflight_[in] = 0;
-                free_events_.push_back(p.event);
+                if (p.out >= 0) tier_failed_ = true;
+                else {
+                    owner_[(size_t) p.slot] = -1;
+                    busy_[(size_t) p.slot] = 0;
+                    inflight_[(size_t) p.layer * (size_t) n_expert_ + (size_t) p.expert] = 0;
+                    free_events_.push_back(p.event);
+                }
             }
             continue;
         }
@@ -112,10 +120,7 @@ void ExpertTier::land(int layer) {
     keep = 0;
     for (size_t i = 0; i < peer_moves_.size(); ++i) {
         const PeerMove m = peer_moves_[i];
-        if (m.layer != layer) {
-            peer_moves_[keep++] = m;
-            continue;
-        }
+        if (m.layer != layer || (ids && !id_touches(m.in, m.out))) { peer_moves_[keep++] = m; continue; }
         peer_for(m.layer)->read_until(m.in_mark, err);
         apply(m);
     }
@@ -172,7 +177,7 @@ void ExpertTier::decay_use() {
 }
 
 bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
-    land(layer);
+    land(layer, ids, k);
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
     const uint64_t now = ++tick_;
     lk.k = k;
@@ -313,6 +318,7 @@ void ExpertTier::start_cpu(int layer, const float* x, const Lookup& lk, float* r
         return;
     }
     kernels::cpu::native_quant_act(f, x, act_);
+    note_cpu_start(n, reading);
     cpu_batch_active_ = pool_->start_split_multi_native(f, cpu_jobs_, n);
 }
 
@@ -360,6 +366,7 @@ void ExpertTier::start_cpu_rows(int layer, const float* x, const Lookup& lk, con
             ++jb.nt;
         }
     }
+    note_cpu_start(n, reading);
     cpu_batch_active_ = n > 0 && pool_->start_split_multi_native(f, cpu_jobs_, n);
 }
 
@@ -419,29 +426,22 @@ void ExpertTier::cpu_start_grouped(int layer, const float* x, const Lookup& lk, 
             }
         }
         if (start == nullptr && n > 0) kernels::cpu::native_quant_act(f, x, act_);
-        if (n > 0) cpu_batch_active_ = pool_->start_split_multi_native(f, cpu_jobs_, n);
+        if (n > 0) {
+            note_cpu_start(n, reading);
+            cpu_batch_active_ = pool_->start_split_multi_native(f, cpu_jobs_, n);
+        }
     }
 }
 
 void ExpertTier::finish_cpu() {
     const bool had_cpu = cpu_batch_active_;
+    double worker_ms = 0.0;
     if (cpu_batch_active_) {
         cpu_batch_active_ = false;
         pool_->finish_split_multi_native();
+        worker_ms = pool_->last_batch_ms();
     }
-    if (!fetch_active_.exchange(false, std::memory_order_acquire) || !had_cpu) return;
-    const cudaError_t q = fetch_main_ ? cudaEventQuery(fetch_ev_) : cudaSuccess;   // never a sync: the bus may still be copying
-    const bool peer_busy = fetch_peer_ && fetch_peer_->fetch_busy();
-    if (q == cudaSuccess || q == cudaErrorNotReady) {
-        // the CPU share just joined: either PCIe link still busy says the bus share was too big, both idle says it was small.
-        // Only a layer that ran a CPU batch beside the bus measures anything: with every miss on the bus the query says
-        // busy no matter how the split performs.
-        const bool bus_busy = (q == cudaErrorNotReady) || peer_busy;
-        const int reg = core::policy::bus_regime(window_tokens_.load(std::memory_order_relaxed));
-        const float cur = bus_share_[reg].load(std::memory_order_relaxed);
-        const uint32_t obs = bus_obs_[reg].fetch_add(1, std::memory_order_relaxed);
-        bus_share_[reg].store(core::policy::update_bus_share(cur, bus_busy, obs), std::memory_order_relaxed);
-    }
+    note_cpu_finish(had_cpu, worker_ms);
 }
 
 int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes,

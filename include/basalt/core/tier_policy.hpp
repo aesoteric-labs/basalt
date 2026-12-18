@@ -445,10 +445,11 @@ inline int bus_regime(int n_tokens) { return n_tokens <= kBusSmallMaxTokens ? 0 
 inline int adaptive_bus_count(int pinned, int file, float share) {
     const float s = std::clamp(share, kBusShareMin, kBusShareMax);
     const int m = pinned + file;
-    // A measured share above the even split means PCIe has proven faster than the CPU, so round to the nearest miss
-    // instead of flooring: a single pinned miss (m == 1) then goes over the bus instead of blocking the CPU. At or
-    // below the even split the floor keeps adaptive_bus_count(pinned, file, kBusShareInit) == bus_count(pinned, file).
-    int want_bus = s > 0.55f ? (int) ((float) m * s + 0.5f) : (int) ((float) m * s);
+    // Above the even split (PCIe faster than CPU, ratio r = s / (1 - s)), the exact integer k in [0, m]
+    // minimizing max(k * t_bus, (m - k) * t_cpu) is min(m, floor((m + 1) * s)): whenever m <= r (small miss
+    // counts on fast PCIe), all m misses go over the bus instead of stalling the GPU on CPU wait_word.
+    // At or below the even split the floor keeps adaptive_bus_count(pinned, file, kBusShareInit) == bus_count(pinned, file).
+    int want_bus = s > 0.55f ? std::min(m, (int) ((float) (m + 1) * s)) : (int) ((float) m * s);
     if (want_bus == 0 && pinned > 0 && m >= 2) want_bus = 1;
     const int cpu = std::max(file, m - want_bus);
     const int n = m - cpu;
@@ -462,6 +463,30 @@ inline float update_bus_share(float share, bool bus_busy, uint32_t obs = kBusSha
     const float step = obs < kBusShareFastObs ? kBusShareFastStep : kBusShareStep;
     const float next = share + (bus_busy ? -step : step);
     return next < kBusShareMin ? kBusShareMin : next > kBusShareMax ? kBusShareMax : next;
+}
+
+/// Bitmask controlling how often all-bus layers force a 1-expert CPU re-probe: every 32nd layer during initial
+/// calibration or moderate PCIe ratios, relaxing to 1/256 once calibrated with high PCIe share (>= 0.80) so fast
+/// PCIe GPUs do not stall on CPU wait_word on every decode step.
+inline uint32_t bus_probe_mask(uint32_t obs, float share) {
+    return (obs >= kBusShareFastObs && share >= 0.80f) ? 255u : 31u;
+}
+
+/// Exponential moving average helper for positive timing samples (ignores non-positive samples).
+inline double update_ema(double cur, double sample, double alpha = 0.2) {
+    if (sample <= 0.0) return cur;
+    return cur <= 0.0 ? sample : cur + alpha * (sample - cur);
+}
+
+/// True when H2D-fetching all `pinned` misses into non-evicting fetch scratch is faster than stalling the GPU on
+/// `wait_word` for even a single CPU expert. Requires both measured H2D rate (ms/MiB, backlog-free) and measured
+/// CPU time per expert (ms), zero file misses, and total miss bytes fitting inside one scratch bank.
+inline bool all_bus_faster(int pinned, int file, bool use_scratch, uint64_t total_bytes, uint64_t scratch_cap,
+                           double bus_ms_per_mib, double cpu_ms_per_exp) {
+    if (file > 0 || pinned <= 0 || !use_scratch || total_bytes == 0 || total_bytes > scratch_cap) return false;
+    if (bus_ms_per_mib <= 0.0 || cpu_ms_per_exp <= 0.0) return false;
+    const double bus_ms = ((double) total_bytes / (1024.0 * 1024.0)) * bus_ms_per_mib;
+    return bus_ms <= cpu_ms_per_exp * 1.15;
 }
 
 /// The second card's share is queued before its plan, so its grouped kernels run this many groups side by side and stride

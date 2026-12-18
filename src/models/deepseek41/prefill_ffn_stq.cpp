@@ -283,11 +283,13 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
             std::vector<int32_t> gu_idx((size_t) ng), d_idx((size_t) ng);
             std::vector<uint8_t> gdone((size_t) ng, 0), ddone((size_t) ng, 0);
             int32_t row_cur = 0;
+            int max_rows = 0;
             for (int g = 0; g < ng; ++g) {
                 const ActiveExp& ae = res_small[b0 + (size_t) g];
                 ptr[(size_t) g] = (unsigned long long) ae.src.dev;
                 gstart[(size_t) g] = row_cur;
                 row_cur += (int32_t) ae.ne;
+                max_rows = std::max(max_rows, (int) ae.ne);
                 vec_off[(size_t) g] = (uint32_t) (ae.L.bytes - vec_bytes);
                 dn_off[(size_t) g] = (uint32_t) ae.L.down_off;
             }
@@ -347,7 +349,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                                             ident_ + batch_pos, tok_all_ + batch_pos, dp + off_vec, dp + off_dn,
                                             (const int32_t*) (dp + off_gui), gu_b, n_gu,
                                             (const int32_t*) (dp + off_di), d_b, n_d, batch_rows, x, gu_, rows_, st,
-                                            limit);
+                                            limit, max_rows);
             plan_off = (plan_off + total_words + 1) & ~size_t(1);
             b0 = b1;
         }

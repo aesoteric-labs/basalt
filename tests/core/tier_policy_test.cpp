@@ -926,6 +926,36 @@ int main() {
         }
     }
 
+    // minimax small-miss bus split, probe relaxation, and all-bus fast-PCIe telemetry gate
+    {
+        // Fast PCIe (s = 0.85 -> r = 5.67x): 1..5 misses go 100% bus; 6+ misses split cleanly across bus + CPU
+        CHECK(adaptive_bus_count(3, 0, 0.80f) == 3);
+        CHECK(adaptive_bus_count(4, 0, 0.80f) == 4);
+        CHECK(adaptive_bus_count(5, 0, 0.85f) == 5);
+        CHECK(adaptive_bus_count(6, 0, 0.86f) == 6);
+        CHECK(adaptive_bus_count(16, 0, 0.85f) == 14);
+        // Probe mask relaxes from 1/32 to 1/256 only once calibrated AND PCIe share >= 0.80
+        CHECK(bus_probe_mask(0, 0.95f) == 31u);
+        CHECK(bus_probe_mask(kBusShareFastObs - 1, 0.95f) == 31u);
+        CHECK(bus_probe_mask(kBusShareFastObs, 0.79f) == 31u);
+        CHECK(bus_probe_mask(kBusShareFastObs, 0.80f) == 255u);
+        // EMA helper
+        CHECK(update_ema(0.0, 1.5) == 1.5);
+        CHECK(update_ema(1.5, 0.0) == 1.5);
+        CHECK(std::abs(update_ema(1.0, 2.0, 0.2) - 1.2) < 1e-9);
+        // Fast PCIe Gen5 (~50 GB/s -> 0.020 ms/MiB) vs 12-core CPU (1.3 ms/exp): 1..6 misses (<= 72 MiB) go 100% bus;
+        // large miss bursts (16 misses = 192 MiB) stay split; slow PCIe (12 GB/s -> 0.085 ms/MiB, fast CPU 0.4 ms) stays split.
+        const uint64_t MiB = 1ull << 20;
+        CHECK(all_bus_faster(6, 0, true, 72 * MiB, 80 * MiB, 0.020, 1.3));
+        CHECK(!all_bus_faster(6, 0, false, 72 * MiB, 80 * MiB, 0.020, 1.3));    // no scratch
+        CHECK(!all_bus_faster(6, 1, true, 72 * MiB, 80 * MiB, 0.020, 1.3));     // file miss present
+        CHECK(!all_bus_faster(8, 0, true, 96 * MiB, 80 * MiB, 0.020, 1.3));     // exceeds scratch bank
+        CHECK(!all_bus_faster(16, 0, true, 192 * MiB, 256 * MiB, 0.020, 1.3));  // huge miss burst splits
+        CHECK(!all_bus_faster(1, 0, true, 12 * MiB, 80 * MiB, 0.085, 0.4));     // slow PCIe + fast CPU stays split
+        CHECK(!all_bus_faster(3, 0, true, 36 * MiB, 80 * MiB, 0.0, 1.3));       // unmeasured bus rate
+        CHECK(!all_bus_faster(3, 0, true, 36 * MiB, 80 * MiB, 0.020, 0.0));     // unmeasured CPU rate
+    }
+
     // the SSD share's rule: a file-only expert and one a read is filling now count as file lookups, a RAM-resident one
     // (including a place an earlier lookup's read filled) does not
     CHECK(file_lookup(false, false));

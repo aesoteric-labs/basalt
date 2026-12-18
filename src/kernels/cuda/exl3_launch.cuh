@@ -59,14 +59,19 @@ void launch_pair_rows(int n, dim3 grid, cudaStream_t s, const RowsArgs& a) {
 }
 
 template<int NWARP>
-void launch_pair_v8_w(const dim3& grid, cudaStream_t s, const PairV8Args& a, bool use_band_pair) {
-    if (use_band_pair) launch_pdl(exl3_pair_bands_v8_kernel<NWARP>, grid, dim3(32 * NWARP), 0, s, a);
-    else launch_pdl(exl3_pair_rows_v8_kernel<NWARP>, grid, dim3(32 * NWARP), 0, s, a);
+void launch_pair_v8_w(const dim3& grid, cudaStream_t s, const PairV8Args& a, bool use_band_pair, bool need_wide) {
+    if (use_band_pair) {
+        launch_pdl(exl3_pair_bands_v8_narrow_kernel<NWARP>, grid, dim3(32 * NWARP), 0, s, a, need_wide);
+        if (need_wide) launch_pdl(exl3_pair_bands_v8_wide_kernel<NWARP>, grid, dim3(32 * NWARP), 0, s, a);
+    } else {
+        launch_pdl(exl3_pair_rows_v8_kernel<NWARP>, grid, dim3(32 * NWARP), 0, s, a);
+    }
 }
 
 bool try_launch_pair_v8(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* grp_idx,
                         const uint32_t* grp_mat_off, const Exl3RateBucket* buckets, int n_buckets, const ActRef& x,
-                        float* out, long long cap, int n_mat, int n_in, int n_out, cudaStream_t s) {
+                        float* out, long long cap, int n_mat, int n_in, int n_out, cudaStream_t s,
+                        int max_group_rows = 0) {
     int n_active = 0, total = 0;
     for (int bi = 0; bi < n_buckets; ++bi) {
         if (buckets[bi].count <= 0) continue;
@@ -100,12 +105,13 @@ bool try_launch_pair_v8(const unsigned long long* grp_ptr, const int32_t* grp_st
     // Use the zero-spill band-pair cp.async kernel whenever the band-pair grid stays well-populated (>= 256 blocks).
     const int gy = total > 65535 ? 65535 : total;
     const bool use_band_pair = (n_out % 32 == 0) && ((long long) n_mat * (n_out / 32) * gy >= 256);
+    const bool need_wide = (max_group_rows > 4) || (max_group_rows <= 0 && cap > 4);
     const dim3 grid((unsigned) (n_mat * (n_out / (use_band_pair ? 32 : 16))), (unsigned) gy);
     const int nb = n_in / kHad;
-    if (nb % 4 == 0) launch_pair_v8_w<4>(grid, s, a, use_band_pair);
-    else if (nb % 5 == 0) launch_pair_v8_w<5>(grid, s, a, use_band_pair);
-    else if (nb % 6 == 0) launch_pair_v8_w<6>(grid, s, a, use_band_pair);
-    else launch_pair_v8_w<8>(grid, s, a, use_band_pair);
+    if (nb % 4 == 0) launch_pair_v8_w<4>(grid, s, a, use_band_pair, need_wide);
+    else if (nb % 5 == 0) launch_pair_v8_w<5>(grid, s, a, use_band_pair, need_wide);
+    else if (nb % 6 == 0) launch_pair_v8_w<6>(grid, s, a, use_band_pair, need_wide);
+    else launch_pair_v8_w<8>(grid, s, a, use_band_pair, need_wide);
     return true;
 }
 

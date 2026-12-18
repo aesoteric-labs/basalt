@@ -381,6 +381,32 @@ int main() {
                         tier6.pump(l, 8);
                     }
                 }
+                // Stress decode-like non-blocking land pattern: pump(l, 0) -> lookup -> fetch -> promote -> mark_gap -> pump(-1, 4)
+                // across mixed-size experts so home swaps stay async across layers and only sync when ids touch in/out.
+                for (int t = 0; t < 60; ++t) {
+                    tier6.begin_token(4);
+                    for (int l = 0; l < kLayers; ++l) {
+                        tier6.pump(l, 0);
+                        int32_t ids[6];
+                        int n = 0;
+                        while (n < 6) {
+                            const int32_t e = (int32_t) (r6.next() % kExperts);
+                            bool dup = false;
+                            for (int j = 0; j < n; ++j) dup = dup || ids[j] == e;
+                            if (!dup) ids[n++] = e;
+                        }
+                        core::ExpertTier::Lookup lk;
+                        CHECK(tier6.lookup(l, ids, 6, lk, err));
+                        if (tier6.fetch(l, lk) > 0) {
+                            tier6.await_fetch(nullptr);
+                            tier6.release_fetch(nullptr);
+                        }
+                        tier6.promote(l, lk);
+                        tier6.mark_gap(nullptr);
+                        tier6.pump(-1, 6);
+                    }
+                    tier6.pump(-1, core::ExpertTier::kAllPieces);
+                }
                 tier6.settle();
                 check_all_bytes();
                 std::printf("expert_tier_v8_homes_test: v8 compact RAM home-swap ok (ram=%llu < uniform=%llu, swapped=%d/%d)\n",
