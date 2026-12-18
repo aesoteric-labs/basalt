@@ -5,7 +5,10 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/peer_experts.hpp"
 #include "basalt/core/tier_policy.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/prefill/peer_share.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
@@ -122,6 +125,19 @@ void DsModel::free_dense_slabs() {
     }
 }
 DsModel::~DsModel() {
+    // Drain and close both split tiers (and their PeerExperts streams) BEFORE freeing pinned host rows or
+    // ops_scratch_ (which owns ex_rows_ for P2P scatter).
+    for (int c = (int) shared_tier_.size() - 1; c >= 0; --c) {
+        shared_tier_[(size_t) c].tier.reset();
+        if (shared_tier_[(size_t) c].h_x) {
+            cudaFreeHost(shared_tier_[(size_t) c].h_x);
+            shared_tier_[(size_t) c].h_x = nullptr;
+        }
+        if (shared_tier_[(size_t) c].h_rows) {
+            cudaFreeHost(shared_tier_[(size_t) c].h_rows);
+            shared_tier_[(size_t) c].h_rows = nullptr;
+        }
+    }
     if (vhead_proxy_ || vhead_ws_) {
         core::OnDevice here(card_device(head_card()));
         if (vhead_proxy_) cudaFree(vhead_proxy_);
@@ -284,7 +300,56 @@ int64_t DsModel::keep_positions(int64_t backed, int card) const {
     return prefillp::keep_positions(backed, ratios, cache_format_);
 }
 
-core::ExpertTierSpec DsModel::tier_spec(int card) const {
+model::GpuCards DsModel::split_compute_gpus(const model::GpuCards& gpus) {
+    if (gpus.mode != program::GpuMode::Split || gpus.cards.size() <= 2) return gpus;
+    model::GpuCards out = gpus;
+    out.cards.resize(2);
+    if (out.given.size() >= 2) {
+        out.given.resize(2);
+        const double sum = out.given[0] + out.given[1];
+        if (sum > 0.0) {
+            out.given[0] /= sum;
+            out.given[1] /= sum;
+        }
+    }
+    return out;
+}
+
+uint64_t DsModel::split_peer_overhead_bytes() const {
+    const Geometry& g = pack_.geo;
+    uint64_t oh = core::PeerExperts::device_overhead_bytes(g.n_embd, g.n_ff_exp);
+    bool has_stq = false;
+    uint64_t share_stride = 0;
+    auto is_stq = [](int t) { return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t); };
+    for (const ExpertLayer& e : pack_.experts) {
+        share_stride = std::max<uint64_t>(share_stride, staged_stride(e));
+        if (is_stq(e.gu_type) || is_stq(e.d_type)) has_stq = true;
+        for (int t : e.expert_gu_type)
+            if (is_stq(t)) { has_stq = true; break; }
+        if (!has_stq)
+            for (int t : e.expert_d_type)
+                if (is_stq(t)) { has_stq = true; break; }
+    }
+    const int64_t cap = std::max<int64_t>(core::PeerExperts::capacity(), (int64_t) batch_rows() * std::max(g.n_used, 1));
+    if (has_stq) {
+        const uint64_t stq_scr = (uint64_t) kernels::exl3_expert_scratch_bytes(cap, g.n_embd, g.n_ff_exp);
+        const uint64_t nat_scr = (uint64_t) kernels::native_expert_scratch_bytes(cap, g.n_ff_exp);
+        if (stq_scr > nat_scr) oh += stq_scr - nat_scr;
+    } else if (prefillp::kMaxChunk > 0 && share_stride > 0) {
+        prefill::PeerShare::Dims d;
+        d.n_embd = g.n_embd;
+        d.n_ff = g.n_ff_exp;
+        d.group_bytes = (size_t) share_stride * (size_t) d.launch_experts;
+        d.act_bytes = prefill::mmq::q8_bytes(prefillp::kMaxChunk, g.n_embd);
+        d.max_tokens = prefillp::kMaxChunk;
+        d.max_rows = (int64_t) prefillp::kMaxChunk * g.n_used;
+        d.n_expert = g.n_expert;
+        oh += prefill::PeerShare::peer_bytes(d);
+    }
+    return oh + (64ull << 20);   // CUDA context / allocator rounding slack per split tier on the shared peer
+}
+
+core::ExpertTierSpec DsModel::tier_spec(int card, bool for_plan) const {
     const Geometry& g = pack_.geo;
     const int lo = tier_lo_[(size_t) card], n = tier_n_[(size_t) card];
     core::ExpertTierSpec s;
@@ -316,9 +381,37 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.path = pack_.experts_range.path;
     s.fd = experts_fd();
     s.range = pack_.experts_range;
+    s.peer_reserve_mib = tiers_.peer_reserve_mib;
+    s.peer_reserves_mib = tiers_.peer_reserves_mib;
     if (cards() == 1) {
         s.gpus = gpus_;
-    } else {   // the card of a split runs its own tier alone: no peers, its homes on its own device
+    } else if (gpus_.cards.size() >= 3) {
+        // 2-card split + peer hybrid: this split card is its tier's main device, and cards[2..N-1] are shared peer
+        // expert stores whose free VRAM is partitioned proportionally between tier[0] and tier[1].
+        s.gpus.mode = program::GpuMode::Peer;
+        model::GpuCards::Card main_c = gpus_.cards[(size_t) card];
+        main_c.device = card_device(card);
+        s.gpus.cards.push_back(main_c);
+        for (size_t i = 2; i < gpus_.cards.size(); ++i) s.gpus.cards.push_back(gpus_.cards[i]);
+        if (gpus_.given.size() == gpus_.cards.size()) {
+            s.gpus.given.push_back(gpus_.given[(size_t) card]);
+            for (size_t i = 2; i < gpus_.given.size(); ++i) s.gpus.given.push_back(gpus_.given[i]);
+        }
+        uint64_t tier_weight[2] = {0, 0};
+        for (int c = 0; c < 2; ++c) {
+            for (int l = tier_lo_[(size_t) c]; l < tier_lo_[(size_t) c] + tier_n_[(size_t) c]; ++l)
+                if ((size_t) l < pack_.experts.size()) tier_weight[c] += pack_.experts[(size_t) l].total_bytes(g.n_expert);
+            if (tier_weight[c] == 0) tier_weight[c] = (uint64_t) std::max(tier_n_[(size_t) c], 1);
+        }
+        const size_t np = gpus_.cards.size() - 2;
+        std::vector<uint64_t> peer_res(np, 0);
+        for (size_t p = 0; p < np; ++p) peer_res[p] = (uint64_t) std::max(s.peer_reserve_for(p), 0) << 20;
+        if (split_peer_free_.size() == np) {
+            const ctxp::SplitPeerBudgets budgets =
+                ctxp::split_peer_budgets(split_peer_free_, peer_res, split_peer_overhead_bytes(), tier_weight);
+            s.peer_max_bytes = budgets.cap[(size_t) card];
+        }
+    } else {   // 2-card split without peer cards: runs its own tier alone on its own device
         s.gpus.mode = program::GpuMode::One;
         s.gpus.cards.push_back({});
         s.gpus.cards.back().device = card_device(card);
@@ -331,11 +424,9 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.vram_reserve_mib = tiers_.vram_reserve_mib;
     s.kv_floor_bytes = kv_pool_[(size_t) card].reservoir.floor_bytes();   // held before the tier opens (plan)
     s.kv_floor_one_conv = kv_pool_[(size_t) card].floor_one_conv;
-    s.peer_reserve_mib = tiers_.peer_reserve_mib;
-    s.peer_reserves_mib = tiers_.peer_reserves_mib;
     s.expert_cache = tiers_.expert_cache;
     s.resident_budget = tiers_.resident_budget;
-    if (cards() == 1) {
+    if (cards() == 1 || for_plan) {
         s.pool_workers = tiers_.pool_workers;
     } else {   // one CPU worker budget for the split: the machine's full count in ONE pool both tiers join
         const kernels::cpu::PoolAffinity aff =
@@ -732,7 +823,7 @@ bool DsModel::split_place(const model::SplitCut& cut, const std::vector<int>& de
         drafter_card_ = 1;
     else
         drafter_card_ = ctxp::choose_drafter_card(room, base_no_drafter, expert_slot_bytes, split_dsp_head_, split_dsp_card0_,
-                                                  same_dev);
+                                                  same_dev, (uint64_t) std::max(g.n_used, 1), (uint64_t) g.n_expert);
     split_need_ = {base_no_drafter[0], base_no_drafter[1]};
     if (!forced_other && split_dsp_head_ > 0) {
         if (drafter_card_ == 0) split_need_[0] += split_dsp_card0_;
@@ -744,8 +835,14 @@ bool DsModel::split_place(const model::SplitCut& cut, const std::vector<int>& de
     tier_n_[0] = cut_l;
     tier_lo_[1] = cut_l;
     tier_n_[1] = g.n_layers - cut_l;
-    basalt::log::info("basalt deepseek41", "layer split: layers 0..%d on CUDA%d, %d..%d with the head on CUDA%d", cut_ - 1,
-                      device_, cut_, g.n_layers - 1, second_);
+    std::string peer_desc;
+    if (gpus_.cards.size() > 2) {
+        for (size_t i = 2; i < gpus_.cards.size(); ++i)
+            peer_desc += (peer_desc.empty() ? ", peer expert store on CUDA" : ", CUDA") +
+                         std::to_string(gpus_.cards[i].device);
+    }
+    basalt::log::info("basalt deepseek41", "layer split: layers 0..%d on CUDA%d, %d..%d with the head on CUDA%d%s", cut_ - 1,
+                      device_, cut_, g.n_layers - 1, second_, peer_desc.c_str());
     if (split_dsp_head_ > 0)
         basalt::log::info("basalt deepseek41", "drafter card %d (%.2f GiB beside it)", drafter_card_,
                           (double) (drafter_card_ == 0 ? split_dsp_card0_ : split_dsp_head_) / (1024.0 * 1024.0 * 1024.0));
@@ -762,7 +859,19 @@ std::string DsModel::split_part(size_t card) const {
 std::string DsModel::gpu_report(int card) const {
     if (card < 0) return {};
     if (cut_ > 0) {
-        if (card > 1) return {};
+        if (card > 1) {
+            const size_t pidx = (size_t) (card - 2);
+            int64_t slots = 0;
+            uint64_t bytes = 0;
+            for (int c = 0; c < 2; ++c) {
+                const core::ExpertTier* t = shared_tier_[(size_t) c].tier.get();
+                if (!t || pidx >= t->peers().size() || !t->peers()[pidx]) continue;
+                slots += t->peers()[pidx]->cache().slots();
+                bytes += (uint64_t) t->peers()[pidx]->cache().mapped_bytes();
+            }
+            if (slots == 0) return {};
+            return "peer: " + std::to_string(slots) + " experts (" + model::gib(bytes) + ")";
+        }
         const int lo = card == 0 ? 0 : cut_;
         const int hi = card == 0 ? cut_ - 1 : pack_.geo.n_layers - 1;
         const std::string part = split_part((size_t) card);
@@ -845,18 +954,35 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     split_dsp_head_ = split_dsp_card0_ = 0;
     split_need_.clear();
     split_room_.clear();
+    split_peer_free_.clear();
     split_spec_ = {};
     tier_lo_ = {0, 0};
     tier_n_ = {g.n_layers, g.n_layers};
-    // gpu-mode split: the layer split cut before any tensor is placed, so every allocation below knows its card
+    if (req.gpus.mode == program::GpuMode::Split && req.gpus.diag_same && req.gpus.cards.size() > 2)
+        return {model::Status::Error, "deepseek41: --diag-gpu-same takes two cards"};
+    // gpu-mode split: the layer split cuts across cards[0..1] before any tensor is placed, while any extra cards[2..N-1]
+    // serve as shared peer expert stores for both halves' ExpertTiers.
     req_ = &req;
-    const bool split_ok = split_open(req.gpus, err);
+    const bool split_ok = split_open(split_compute_gpus(req.gpus), err);
     req_ = nullptr;   // the request is the caller's: only the hooks above read it, through this pointer
     if (!split_ok) return {model::Status::Error, "deepseek41: " + err};
     if (!load(reads, req.ple_io == "ram", req.weight_override, err)) return {model::Status::Error, "deepseek41: " + err};
     if (!req.proj_edit.empty() && !load_proj_edit_device(req.proj_edit, err))
         return {model::Status::Error, "deepseek41: " + err};
     if (!resolve_context(req.max_context, err)) return {model::Status::Error, err};
+    // Snapshot each shared peer GPU's free VRAM once before either split tier allocates on it so tier_spec(0) and
+    // tier_spec(1) compute consistent, non-overlapping per-peer byte caps.
+    if (cards() > 1 && gpus_.cards.size() >= 3) {
+        for (size_t i = 2; i < gpus_.cards.size(); ++i) {
+            core::OnDevice here(gpus_.cards[i].device);
+            uint64_t free_b = 0, total_b = 0;
+            std::string why;
+            if (!core::device_memory(-1, free_b, total_b, why))
+                return {model::Status::Error, "deepseek41: cannot query peer GPU " + std::to_string(gpus_.cards[i].device) +
+                                                  " free memory: " + why};
+            split_peer_free_.push_back(free_b);
+        }
+    }
     // the first session (the drafter takes its memory with it), then the KV pool and the expert tier, sized from what it
     // leaves, opened by the first session; what those share queues its reads in the start's plan. The slots beside it are
     // made once the tier is placed: the start's placement is the one-slot placement, and their own buffers come out of

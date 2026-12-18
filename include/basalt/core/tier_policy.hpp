@@ -86,6 +86,31 @@ inline Homes plan_homes(int n_expert, int main_slots, int peer_slots, int ram_sl
     return h;
 }
 
+/// When the main card and peer card(s) together can hold more than `n_expert` experts per layer, caps `peer_slots` to
+/// the overflow that does not fit on the main card so hot experts stay in fast local VRAM instead of being pushed onto
+/// slower PCIe peer card(s) while leaving main-card slots empty. Never introduces file spill or shrinks a non-empty
+/// peer tier below 1 expert per layer.
+inline int cap_peer_to_overflow(int n_expert, int main_homes, int copies, int peer_slots, int ram_slots, int ram_cap) {
+    if (peer_slots <= 0 || n_expert <= 0) return peer_slots;
+    const Homes base = plan_homes(n_expert, main_homes, peer_slots, ram_slots, ram_cap);
+    if (base.file > 0) return peer_slots;
+    const int main_use = base.main > 0 ? main_homes : std::min(copies, ram_slots);
+    if (main_use + peer_slots <= n_expert) return peer_slots;
+    const int want_peer = std::max(1, n_expert - main_use);
+    if (want_peer < peer_slots) {
+        const Homes cand = plan_homes(n_expert, main_homes, want_peer, ram_slots, ram_cap);
+        if (cand.file == 0 && (cand.main > 0 ? cand.main : copies) + cand.peer >= n_expert) return want_peer;
+    }
+    if (main_homes > 0 && main_homes + peer_slots > n_expert) {
+        const int home_peer = std::max(1, n_expert - main_homes);
+        if (home_peer < peer_slots) {
+            const Homes hcand = plan_homes(n_expert, main_homes, home_peer, ram_slots, ram_cap);
+            if (hcand.file == 0) return home_peer;
+        }
+    }
+    return peer_slots;
+}
+
 /// Host RAM room a tier covering `n_layers` of the model's `total_layers` MoE layers counts toward `plan_homes`'s
 /// `ram_cap` (the whole machine's expert RAM room shared proportionally by layer count). When this tier owns every
 /// layer (`total_layers <= n_layers`, including `total_layers == 0`), returns `whole_room` unchanged.

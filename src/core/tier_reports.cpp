@@ -22,7 +22,18 @@ std::vector<model::ModelSession::CardExperts> tier_cards(Tiers tiers) {
     std::vector<model::ModelSession::CardExperts> out;
     for (const ExpertTier* t : tiers) {
         if (!t) continue;
-        for (const ExpertTier::CardSlots& s : t->slots_by_card()) out.push_back({s.device, s.slots, s.bytes});
+        for (const ExpertTier::CardSlots& s : t->slots_by_card()) {
+            bool merged = false;
+            for (auto& existing : out) {
+                if (existing.device == s.device) {
+                    existing.slots += s.slots;
+                    existing.bytes += s.bytes;
+                    merged = true;
+                    break;
+                }
+            }
+            if (!merged) out.push_back({s.device, s.slots, s.bytes});
+        }
     }
     return out;
 }

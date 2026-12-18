@@ -54,15 +54,15 @@ inline std::vector<int> split_cuts(int n_layers) {
 /// Rows a cache holds for `positions` positions at a compression ratio.
 inline uint64_t cache_rows(int64_t positions, int ratio) { return (uint64_t) positions / (uint64_t) ratio + 1; }
 
-/// The card the drafter of a two-card split runs on: 1 (the head card, where it shares its output matrix in place and
-/// stages beside the window), or 0 when that feeds both cards' expert tiers better. `room` is what each card had for
-/// the model at the cut, `base_no_drafter` the mandatory non-expert bytes it would hold without the drafter (the head
-/// card's with its output matrix), `expert_slot_bytes` one expert across each card's routed layers, and the drafter's
-/// own bytes `drafter_on_head` (sharing that matrix) or `drafter_on_card0` (carrying a copy of it). A card that cannot
-/// hold the drafter loses its slots: each feasible candidate scores the expert slots per layer the cards would still
-/// back, and the bottleneck card's count decides. The head card wins ties: no output matrix copy, no cross-card staging.
+/// The card the drafter of a two-card split runs on: 0 (so 2-stage concurrent SplitPipe activates automatically when
+/// card 0 fits the drafter without starving its expert tier), or 1 (the head card, sharing its output matrix in place)
+/// when `same_device` is true, there is no drafter, or card 0 is significantly tighter than card 1. `room` is what each
+/// card had for the model at the cut, `base_no_drafter` the mandatory non-expert bytes it would hold without the drafter
+/// (the head card's with its output matrix), `expert_slot_bytes` one expert across each card's routed layers, and the
+/// drafter's own bytes `drafter_on_head` (sharing that matrix) or `drafter_on_card0` (carrying a copy of it).
 inline int choose_drafter_card(const uint64_t room[2], const uint64_t base_no_drafter[2], const uint64_t expert_slot_bytes[2],
-                               uint64_t drafter_on_head, uint64_t drafter_on_card0, bool same_device) {
+                               uint64_t drafter_on_head, uint64_t drafter_on_card0, bool same_device,
+                               uint64_t expert_floor = 8, uint64_t max_expert_slots = UINT64_MAX) {
     if (same_device || drafter_on_head == 0) return 1;   // one card backs both parts, or there is no drafter to move
     const uint64_t need[2][2] = {
         {base_no_drafter[0] + drafter_on_card0, base_no_drafter[1]},   // card 0: the drafter and its copy of the matrix
@@ -70,14 +70,61 @@ inline int choose_drafter_card(const uint64_t room[2], const uint64_t base_no_dr
     };
     const auto fits = [&](int c) { return need[c][0] <= room[0] && need[c][1] <= room[1]; };
     const auto min_slots = [&](int c) {   // the expert slots per layer the tighter card would still back
-        uint64_t least = UINT64_MAX;
+        uint64_t least = max_expert_slots;
         for (int k = 0; k < 2; ++k)
             if (expert_slot_bytes[k] > 0) least = std::min(least, (room[k] - need[c][k]) / expert_slot_bytes[k]);
         return least;
     };
     if (!fits(0)) return 1;                                    // card 0 cannot take it: the head card keeps it whatever it costs
     if (!fits(1)) return 0;                                    // card 1 would starve under the drafter
-    return min_slots(0) > min_slots(1) ? 0 : 1;
+    const uint64_t s0 = min_slots(0), s1 = min_slots(1);
+    if (s0 >= s1) return 0;   // ties (and wins) go to card 0 so 2-stage SplitPipe activates
+    // Prefer card 0 for SplitPipe when card 0 keeps at least `expert_floor` slots per layer and trails card 1 by at
+    // most the output-matrix copy overhead (and within 10% of card 1's bottleneck slots).
+    const uint64_t copy_bytes = drafter_on_card0 > drafter_on_head ? drafter_on_card0 - drafter_on_head : 0;
+    const uint64_t copy_slots =
+        expert_slot_bytes[0] > 0 ? (copy_bytes + expert_slot_bytes[0] - 1) / expert_slot_bytes[0] : 0;
+    if (s0 >= expert_floor && (s1 - s0) <= copy_slots && (s1 - s0) <= s1 / 10) return 0;
+    return 1;
+}
+
+/// Per-tier peer VRAM budgets when a 2-card layer split shares one or more peer expert-store GPUs (`gpus[2..N-1]`).
+/// Each peer GPU `p` starts with `peer_free[p]` free bytes (before either split tier opens on it), keeps physical
+/// reserve `peer_reserve[p]`, and spends `per_tier_overhead` fixed bytes of PeerExperts / PeerShare buffers for EACH
+/// split tier. The remaining usable bytes are partitioned proportionally to `tier_weight[0]` : `tier_weight[1]`
+/// (defaulting to 50/50 when both weights are zero). Returns each tier's `ExpertTierSpec::peer_max_bytes` cap
+/// (`share + peer_reserve[p]`), since each tier subtracts `peer_reserve[p]` from its capped room when sizing slots,
+/// fetch scratch, and prefill reserve.
+struct SplitPeerBudgets {
+    std::vector<uint64_t> cap[2];   ///< [split_card][peer_idx]
+};
+
+inline SplitPeerBudgets split_peer_budgets(const std::vector<uint64_t>& peer_free,
+                                           const std::vector<uint64_t>& peer_reserve,
+                                           uint64_t per_tier_overhead,
+                                           const uint64_t tier_weight[2]) {
+    SplitPeerBudgets out;
+    const size_t np = peer_free.size();
+    out.cap[0].assign(np, 0);
+    out.cap[1].assign(np, 0);
+    if (np == 0) return out;
+    uint64_t w0 = tier_weight[0], w1 = tier_weight[1];
+    if (w0 == 0 && w1 == 0) {
+        w0 = 1;
+        w1 = 1;
+    }
+    const double frac0 = (double) w0 / (double) (w0 + w1);
+    for (size_t p = 0; p < np; ++p) {
+        const uint64_t res = p < peer_reserve.size() ? peer_reserve[p] : 0;
+        const uint64_t fixed = res + 2 * per_tier_overhead;
+        if (peer_free[p] <= fixed) continue;
+        const uint64_t usable = peer_free[p] - fixed;
+        const uint64_t u0 = std::min<uint64_t>(usable, (uint64_t) ((double) usable * frac0));
+        const uint64_t u1 = usable - u0;
+        out.cap[0][p] = u0 + res;
+        out.cap[1][p] = u1 + res;
+    }
+    return out;
 }
 
 /// Sums each layer's mean routed-expert blob size onto its split card for `choose_drafter_card`.

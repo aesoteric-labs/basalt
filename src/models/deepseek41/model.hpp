@@ -206,7 +206,13 @@ public:
     /// What card `card`'s expert tier leaves free beside its slots (ExpertTier::Reserve).
     core::ExpertTier::Reserve tier_reserve(int card) const;
     /// What card `card`'s expert tier is told of this model's experts and flags (its host buffers are `prompt_host()`).
-    core::ExpertTierSpec tier_spec(int card = 0) const;
+    /// Pass `for_plan = true` in dry-run sizing so no CPU worker pool is spawned.
+    core::ExpertTierSpec tier_spec(int card = 0, bool for_plan = false) const;
+    /// Fixed per-tier peer GPU overhead (PeerExperts + STQ scratch or MMQ PeerShare + slack) used when partitioning
+    /// shared peer GPU VRAM across the two halves of a split+peer run.
+    uint64_t split_peer_overhead_bytes() const;
+    /// Extracts the two compute cards for a 2-stage layer split (leaving any extra cards[2..N-1] as shared peer stores).
+    static model::GpuCards split_compute_gpus(const model::GpuCards& gpus);
     /// The global layer index card `card`'s tier layer 0 covers (0 with one card, where every layer is the tier's).
     int tier_lo(int card = 0) const { return tier_lo_[(size_t) card]; }
     /// The layer count of card `card`'s tier (every layer with one card).
@@ -248,6 +254,7 @@ private:
     mutable uint64_t split_dsp_card0_ = 0;    ///< ... on card 0, its copy of the output matrix included
     std::vector<uint64_t> split_need_;        ///< the split's bytes on each card, as the cut counted them
     mutable std::vector<uint64_t> split_room_;   ///< what each card had for the model at the cut
+    std::vector<uint64_t> split_peer_free_;   ///< split+peer: initial free VRAM of peer cards gpus_[2..N-1] before tier open
     mutable model::SplitSpec split_spec_;     ///< the spec split_spec built, kept so a moved cut can re-count both cards' bytes
     const model::LoadRequest* req_ = nullptr; ///< what split_spec reads while plan runs
     std::array<int, 2> tier_lo_ {0, 0};       ///< the first global layer each card's tier covers

@@ -82,6 +82,9 @@ struct ExpertTierSpec {
     /// 10% of each peer card's free VRAM so small cards never lose their decode tier). 0: none.
     uint64_t peer_prefill_reserve_bytes = 0;
     std::vector<int> peer_reserves_mib;
+    /// Optional per-peer VRAM cap in bytes (indexed by peer card; empty = uncapped). When two split tiers share the
+    /// same physical peer GPU(s), each tier caps the peer room it sees so tier 0 leaves the budgeted share free for tier 1.
+    std::vector<uint64_t> peer_max_bytes;
     int peer_reserve_for(size_t peer) const {
         return peer < peer_reserves_mib.size() ? peer_reserves_mib[peer] : peer_reserve_mib;
     }
@@ -679,6 +682,7 @@ private:
     std::vector<std::unique_ptr<core::PeerExperts>> peers_;   ///< [card] the second cards, each holding blocks_'s layers
     std::vector<std::unique_ptr<prefill::PeerShare>> shares_; ///< [card] the prompt share on the same card
     std::vector<uint64_t> peer_init_room_;                    ///< [card] free peer VRAM before open_slots
+    uint64_t peer_effective_room(size_t card) const;
     bool peer_compact_ = false;                               ///< true when peer slots use exact v8 per-expert sizes
     uint64_t peer_prefill_keep(uint64_t room) const {
         if (s_.peer_prefill_reserve_bytes == 0) return 0;

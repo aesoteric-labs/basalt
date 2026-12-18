@@ -44,7 +44,13 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             if (!peers_[c]->open_slots(sizes, err)) return false;
             // scratch slots for the misses the card fetches over its own link, in what its homes leave above its reserve
             const uint64_t prefill_keep = c < peer_init_room_.size() ? peer_prefill_keep(peer_init_room_[c]) : 0;
-            const uint64_t keep = ((uint64_t) std::max(s_.peer_reserve_for(c), 0) << 20) + prefill_keep, room = peers_[c]->room();
+            const uint64_t keep = ((uint64_t) std::max(s_.peer_reserve_for(c), 0) << 20) + prefill_keep;
+            uint64_t room = peers_[c]->room();
+            if (c < s_.peer_max_bytes.size() && c < peer_init_room_.size()) {
+                const uint64_t used = (uint64_t) peers_[c]->cache().mapped_bytes();
+                const uint64_t budget_left = peer_init_room_[c] > used ? peer_init_room_[c] - used : 0;
+                room = std::min(room, budget_left);
+            }
             const uint64_t slot = (max_blob + 255) / 256 * 256;
             const int n = room > keep ? (int) std::min<uint64_t>(core::policy::kPeerFetchSlots, (room - keep) / slot) : 0;
             std::string se;

@@ -8,6 +8,7 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/exact_slots.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/on_device.hpp"
 
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/route_report.hpp"
@@ -44,36 +45,47 @@ ExpertTier::~ExpertTier() {
     await_reads(read_err);   // the reads write into the RAM tier freed below
     if (file_.data() != nullptr) platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped
     report("final");
-    if (copy_stream_) issue(-1, kAllPieces);
-    if (!peer_moves_.empty()) {   // every card: an idle card's sync is cheap, a skipped one leaves a copy in flight
-        std::string e;
-        for (const auto& p : peers_) p->read_wait(e);
+    // Ensure device streams/events/buffers are drained and freed on this tier's owning CUDA device, and close all
+    // peer tiers BEFORE unpinning host RAM so no in-flight peer fetch/scatter can reference freed host or P2P buffers.
+    const int dev = device_;
+    if (dev >= 0) {
+        core::OnDevice here(dev);
+        if (copy_stream_) issue(-1, kAllPieces);
+        if (!peer_moves_.empty()) {   // every card: an idle card's sync is cheap, a skipped one leaves a copy in flight
+            std::string e;
+            for (const auto& p : peers_) p->read_wait(e);
+        }
+        for (const auto& p : peers_)
+            if (p) p->close();
+        if (copy_stream_) cudaStreamSynchronize(copy_stream_);
+        if (out_stream_) cudaStreamSynchronize(out_stream_);
+        if (fetch_stream_) cudaStreamSynchronize(fetch_stream_);
+        for (cudaEvent_t e : events_) cudaEventDestroy(e);
+        for (cudaEvent_t e : out_events_) cudaEventDestroy(e);
+        if (fetch_ev_) cudaEventDestroy(fetch_ev_);
+        close_fetch_scratch();
+        if (gap_ev_) cudaEventDestroy(gap_ev_);
+        if (copy_stream_) cudaStreamDestroy(copy_stream_);
+        if (out_stream_) cudaStreamDestroy(out_stream_);
+        if (fetch_stream_) cudaStreamDestroy(fetch_stream_);
+        if (held_ev_) {
+            cudaEventSynchronize(held_ev_);
+            cudaEventDestroy(held_ev_);
+        }
+        cudaFree(held_dev_);
+        cudaFreeHost(held_pin_);
+        cudaFree(route_counts_);
+        cudaFree(zero_row_);
+    } else {
+        for (const auto& p : peers_)
+            if (p) p->close();
     }
-    if (copy_stream_) cudaStreamSynchronize(copy_stream_);
-    if (out_stream_) cudaStreamSynchronize(out_stream_);
-    if (fetch_stream_) cudaStreamSynchronize(fetch_stream_);
-    for (cudaEvent_t e : events_) cudaEventDestroy(e);
-    for (cudaEvent_t e : out_events_) cudaEventDestroy(e);
-    if (fetch_ev_) cudaEventDestroy(fetch_ev_);
-    close_fetch_scratch();
-    if (gap_ev_) cudaEventDestroy(gap_ev_);
-    if (copy_stream_) cudaStreamDestroy(copy_stream_);
-    if (out_stream_) cudaStreamDestroy(out_stream_);
-    if (fetch_stream_) cudaStreamDestroy(fetch_stream_);
     for (size_t l = 0; l < ram_.size(); ++l) {
         if (ram_[l] == nullptr) continue;
         if (l < ram_pins_.size()) core::unpin_ram(ram_[l], ram_pins_[l]);
     }
     ram_allocations_.clear();
     platform::free_aligned(act_);
-    if (held_ev_) {
-        cudaEventSynchronize(held_ev_);
-        cudaEventDestroy(held_ev_);
-    }
-    cudaFree(held_dev_);
-    cudaFreeHost(held_pin_);
-    cudaFree(route_counts_);
-    cudaFree(zero_row_);
 }
 
 uint64_t ExpertTier::least_free(const ExpertTierSpec& spec, const Reserve& reserve) {
@@ -172,7 +184,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     peer_compact_ = false;
     peer_init_room_.clear();
     if (!peer_open(s_.gpus, err)) return false;
-    for (const auto& p : peers_) peer_init_room_.push_back(p->room());
+    for (size_t c = 0; c < peers_.size(); ++c) peer_init_room_.push_back(peer_effective_room(c));
     const int uniform_peer_slots = peers_.empty() ? 0 : peer_placement().homes;
     std::vector<std::vector<uint64_t>> ranked_bytes;
     auto peer_compact_count = [&](const std::vector<int>& rank_offset) -> int {
@@ -313,6 +325,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     const int ram_cap = (unified || s_.keep_homes) ? 0
                         : ram_given ? -1
                         : (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, 1u << 20);
+    if (!peers_.empty())
+        peer_slots = core::policy::cap_peer_to_overflow(n_expert_, main_homes, copies, peer_slots, ram_slots, ram_cap);
     homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
     if (homes_.file > 0) {   // experts stay in the file: the ring of its reads takes RAM before the tier is sized
         if (s_.host.set_ring && !s_.host.set_ring(s_.ring_pieces, err)) return false;
@@ -387,7 +401,9 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             std::vector<int> off((size_t) n_layers_, 0);
             for (int l = 0; l < n_layers_; ++l)
                 off[(size_t) l] = homes_.main > 0 ? homes_.main : std::min((int) base_counts[(size_t) l], cur_ram);
-            const int exact_peer = std::min(peer_compact_count(off), n_expert_ - homes_.main);
+            const int raw_peer = peer_compact_count(off);
+            const int capped_peer = core::policy::cap_peer_to_overflow(n_expert_, main_homes, copies, raw_peer, ram_slots, ram_cap);
+            const int exact_peer = std::min(capped_peer, n_expert_ - homes_.main);
             const int next_peer = std::max(0, exact_peer);
             const int next_ram = n_expert_ - homes_.main - next_peer;
             if (next_peer == cur_peer) break;
@@ -661,8 +677,15 @@ bool ExpertTier::peer_card(size_t card, int device, std::string& err) {
     return ok;
 }
 
+uint64_t ExpertTier::peer_effective_room(size_t card) const {
+    const uint64_t live = peers_[card]->room();
+    if (card < s_.peer_max_bytes.size())
+        return std::min(live, s_.peer_max_bytes[card]);
+    return live;
+}
+
 // Every card is open with its share's buffers, so its room is what its slots will get.
-uint64_t ExpertTier::peer_room(size_t card) const { return peers_[card - 1]->room(); }
+uint64_t ExpertTier::peer_room(size_t card) const { return peer_effective_room(card - 1); }
 
 // The blocks of layers, one slot of each layer as one_each counts them (bigger late layers go to more cards).
 model::PeerSpec ExpertTier::peer_spec() const {
@@ -672,8 +695,8 @@ model::PeerSpec ExpertTier::peer_spec() const {
     s.block_most = n_expert_;
     uint64_t prefill_keep = 0;
     if (s_.peer_prefill_reserve_bytes > 0 && !peers_.empty()) {
-        uint64_t min_room = peers_[0]->room();
-        for (size_t c = 1; c < peers_.size(); ++c) min_room = std::min(min_room, peers_[c]->room());
+        uint64_t min_room = peer_effective_room(0);
+        for (size_t c = 1; c < peers_.size(); ++c) min_room = std::min(min_room, peer_effective_room(c));
         prefill_keep = peer_prefill_keep(min_room);
     }
     s.reserve = ((uint64_t) std::max(s_.peer_reserve_mib, 0) << 20) + prefill_keep;

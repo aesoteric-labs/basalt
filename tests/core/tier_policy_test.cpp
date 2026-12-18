@@ -852,6 +852,20 @@ int main() {
               (compact_total - 1) / one_max);
     }
 
+    // cap_peer_to_overflow: keeps hot experts in fast local VRAM when main + peer exceeds 100% of n_expert
+    {
+        // Normal 2-card peer (main + peer <= n_expert): untouched
+        CHECK(cap_peer_to_overflow(384, 60, 80, 100, 384, 800) == 100);
+        // 3x A6000 split+peer with roomy host RAM: 310 local copies + 74 peer overflow = 384 (0 CPU, max local hits)
+        CHECK(cap_peer_to_overflow(384, 285, 310, 215, 384, 800) == 74);
+        // Tight host RAM (fixed homes): 285 local homes + 99 peer overflow = 384 (0 RAM needed)
+        CHECK(cap_peer_to_overflow(384, 285, 310, 215, 250, 250) == 99);
+        // Huge local card (copies >= n_expert): keeps at least 1 peer slot so open_slots stays non-empty
+        CHECK(cap_peer_to_overflow(384, 384, 384, 200, 384, 900) == 1);
+        // File spill active: untouched (uses all peer VRAM)
+        CHECK(cap_peer_to_overflow(384, 60, 80, 100, 50, 50) == 100);
+    }
+
     // compact_peer_slots: exact 256B-aligned per-expert peer sizing across single/multi-peer topologies
     {
         const uint64_t MiB = 1ull << 20, GiB = 1ull << 30;

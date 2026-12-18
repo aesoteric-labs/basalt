@@ -73,7 +73,7 @@ int main() {
     // a cut between the cache layers is not one: layers 21.. would read layer 20's caches on the other card
     CHECK(!cut_reads_own_caches(21, 40) && !cut_reads_own_caches(7, 40) && !cut_reads_own_caches(15, 40));
 
-    // the drafter's card: the two placements' expert slots per layer decide, the head card wins ties
+    // the drafter's card: prefer card 0 so 2-stage concurrent SplitPipe activates when card 0 fits without starving
     constexpr uint64_t M = 1ull << 20;
     const auto drafter_card = [&](uint64_t r0, uint64_t r1, uint64_t b0, uint64_t b1, uint64_t e0, uint64_t e1,
                                   uint64_t dh, uint64_t d0, bool same) {
@@ -82,23 +82,28 @@ int main() {
     };
     // symmetric cards, heavier upper layers and the head: card 1's smaller slots make card 0 the better host
     CHECK(drafter_card(16, 16, 3, 4, 2, 4, 2, 3, false) == 0);
-    // the smaller card runs the lower layers: moving the drafter there costs it more slots than the head gains
+    // the smaller card runs the lower layers: moving the drafter there costs it half its slots -> head keeps it
     CHECK(drafter_card(10, 24, 2, 4, 2, 2, 2, 3, false) == 1);
     // the larger card runs the lower layers: the head card's expert tier gains by the move
     CHECK(drafter_card(24, 10, 2, 4, 2, 2, 2, 3, false) == 0);
     // --diag-gpu-same: one card backs both parts, the part that owns the head keeps the drafter
     CHECK(drafter_card(16, 16, 3, 4, 2, 4, 2, 3, true) == 1);
-    // equal scores: the head card, no output matrix copy and no cross-card staging
-    CHECK(drafter_card(16, 16, 4, 4, 2, 2, 2, 2, false) == 1);
+    // equal scores on distinct cards: card 0 wins ties so 2-stage concurrent SplitPipe activates
+    CHECK(drafter_card(16, 16, 4, 4, 2, 2, 2, 2, false) == 0);
     // the head card cannot hold the drafter and its layers: card 0 takes it although its slots are smaller
     CHECK(drafter_card(16, 8, 4, 7, 2, 2, 2, 3, false) == 0);
     // no drafter to move
     CHECK(drafter_card(16, 16, 3, 4, 2, 4, 0, 3, false) == 1);
     // neither card can hold it: the head card keeps it and the run's own fit refuses
     CHECK(drafter_card(8, 8, 5, 5, 2, 2, 4, 4, false) == 1);
+    // equal-VRAM 2x 48 GiB A6000 @ 1M ctx where card 0 pays ~522 MiB for output.weight copy (2 fewer slots out of 336):
+    // card 0 still stays well above the expert floor and within the copy overhead -> prefers card 0 for SplitPipe
+    CHECK(drafter_card(46000, 46000, 4500, 4850, 112, 112, 3461, 3983, false) == 0);
+    // tight equal-VRAM cards where card 0 would fall below the expert floor (8 slots) -> head keeps drafter
+    CHECK(drafter_card(9200, 9200, 4500, 4850, 112, 112, 3461, 3983, false) == 1);
 
     // mean_expert_slot_bytes with heterogeneous per-layer expert sizes (layout v8):
-    // heavier upper layers shift the drafter to card 0 on symmetric cards; uniform rates keep the head card
+    // equal-VRAM cards prefer card 0 for SplitPipe; asymmetric smaller card 0 still leaves drafter on card 1
     {
         const auto run_avg = [&](uint64_t r0_mib, uint64_t r1_mib, uint64_t b0_mib, uint64_t b1_mib,
                                  const std::vector<uint64_t>& avg_bytes, bool same = false) {
@@ -111,11 +116,47 @@ int main() {
         std::vector<uint64_t> uniform(40, 8ull * M);
         std::vector<uint64_t> heavy_upper(40, 8ull * M);
         for (int l = 24; l < 40; ++l) heavy_upper[(size_t) l] = 12ull * M;
-        CHECK(run_avg(15000, 15000, 3900, 4450, uniform) == 1);
+        CHECK(run_avg(15000, 15000, 3900, 4450, uniform) == 0);
         CHECK(run_avg(15000, 15000, 3900, 4450, heavy_upper) == 0);
         CHECK(run_avg(31000, 15000, 3900, 4450, heavy_upper) == 0);
         CHECK(run_avg(15000, 31000, 3900, 4450, heavy_upper) == 1);
         CHECK(run_avg(15000, 15000, 3900, 4450, heavy_upper, /*same=*/true) == 1);
+    }
+
+    // split_peer_budgets: proportional VRAM partitioning across shared peer card(s) in split+peer hybrid mode
+    {
+        const uint64_t res600 = 600 * M;
+        const uint64_t oh = 128 * M;
+        // N == 2 (no peer cards): empty budgets
+        const uint64_t eq_w[2] = {20, 20};
+        const SplitPeerBudgets b2 = split_peer_budgets({}, {}, oh, eq_w);
+        CHECK(b2.cap[0].empty() && b2.cap[1].empty());
+
+        // N == 3 (one 48 GiB peer, 50/50 split): usable = 48 GiB - 600 MiB - 2*128 MiB, split equally + reserve each
+        const SplitPeerBudgets b3 = split_peer_budgets({48 * GiB}, {res600}, oh, eq_w);
+        CHECK(b3.cap[0].size() == 1 && b3.cap[1].size() == 1);
+        const uint64_t usable3 = 48 * GiB - res600 - 2 * oh;
+        CHECK(b3.cap[0][0] == usable3 / 2 + res600);
+        CHECK(b3.cap[1][0] == (usable3 - usable3 / 2) + res600);
+        // Combined allocations (cap - res) + 2*oh + res == peer_free (never overcommits shared peer VRAM)
+        CHECK((b3.cap[0][0] - res600) + (b3.cap[1][0] - res600) + 2 * oh + res600 == 48 * GiB);
+
+        // N == 3 asymmetric cut (14:26 layer weight): tier 1 receives proportionally larger share
+        const uint64_t asym_w[2] = {14, 26};
+        const SplitPeerBudgets b3_asym = split_peer_budgets({48 * GiB}, {res600}, oh, asym_w);
+        CHECK(b3_asym.cap[0][0] < b3_asym.cap[1][0]);
+        CHECK((b3_asym.cap[0][0] - res600) + (b3_asym.cap[1][0] - res600) == usable3);
+
+        // N == 4 (two peer cards with different VRAM and per-peer reserves)
+        const uint64_t res1000 = 1000 * M;
+        const SplitPeerBudgets b4 = split_peer_budgets({48 * GiB, 24 * GiB}, {res600, res1000}, oh, eq_w);
+        CHECK(b4.cap[0].size() == 2 && b4.cap[1].size() == 2);
+        CHECK((b4.cap[0][0] - res600) + (b4.cap[1][0] - res600) == 48 * GiB - res600 - 2 * oh);
+        CHECK((b4.cap[0][1] - res1000) + (b4.cap[1][1] - res1000) == 24 * GiB - res1000 - 2 * oh);
+
+        // Tight peer card (free <= reserve + 2*oh): both caps are 0
+        const SplitPeerBudgets b_tight = split_peer_budgets({res600 + 2 * oh}, {res600}, oh, eq_w);
+        CHECK(b_tight.cap[0][0] == 0 && b_tight.cap[1][0] == 0);
     }
 
     // the shared default and an explicit value are honoured from kMinContext up to the model's maximum

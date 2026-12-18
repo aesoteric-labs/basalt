@@ -437,7 +437,7 @@ core::KvFloorShape DsModel::kv_floor_shape(int card) const {
         return n;
     };
     // the expert tier, opened after the floor, keeps its least placement beside the staging the session makes first
-    s.after = session_bytes() + core::ExpertTier::least_free(tier_spec(card), tier_reserve(card));
+    s.after = session_bytes() + core::ExpertTier::least_free(tier_spec(card, /*for_plan=*/true), tier_reserve(card));
     return s;
 }
 

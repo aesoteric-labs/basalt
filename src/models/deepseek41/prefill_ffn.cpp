@@ -164,9 +164,8 @@ bool PrefillFfnImpl::init(std::string& err) {
             const core::OnDevice od(p->device());
             for (const auto& [t, rows] : routed) mmq::load(t, rows, pointer_weights(t, rows));
         }
-    // --gpu-mode peer: every second card computes the STQ/EXL3 experts of the layers it holds beside the main
-    // card. In --gpu-mode split the tier has no peer card, so this stays empty and the single-card path is
-    // untouched; a card whose buffers do not fit falls back to the main card staging its experts.
+    // --gpu-mode peer / split+peer: every second card computes the STQ/EXL3 experts of the layers it holds beside the
+    // owning compute card; a card whose buffers do not fit falls back to the compute card staging its experts.
     if (has_stq_ && tier_ && tier_->peer()) {
         uint64_t max_blob = 0;
         for (const ExpertLayer& e : m_.pack().experts) {
@@ -184,6 +183,10 @@ bool PrefillFfnImpl::init(std::string& err) {
             dims.max_rows = (int64_t) cap_ * g_.n_used;
             dims.max_blob_bytes = max_blob;
             dims.peer_reserve_bytes = tier_->peer_reserve_bytes();
+            // In split+peer, card 0 opens its StqPeerPrefill before card 1 on the same shared peer GPU: hold back
+            // card 1's minimum prefill footprint so card 0 does not consume all prefill headroom.
+            if (m_.cards() > 1 && tier_lo_ == 0)
+                dims.peer_reserve_bytes += StqPeerPrefill::min_reserve_bytes(dims);
             dims.enable_reduce = (tier_->peer_homes() == 0);
             dims.allow_fp16_x = (x_f16_ != nullptr);
             auto sp = std::make_unique<StqPeerPrefill>();

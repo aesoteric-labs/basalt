@@ -76,13 +76,13 @@ public:
 
     PreTokenizer pretokenizer() const override { return {"joyai-llm", pretok_joyai}; }
 
-    /// Peer: the second cards hold experts, each a contiguous block of layers. Split: the layers divide between two cards.
+    /// Peer: the second cards hold experts, each a contiguous block of layers. Split: 2 compute cards (+ optional peer cards).
     int max_slots() const override { return kMaxRows; }   // one row each of a batch window
     // the compressed caches always back from each card's pool (--kv-pool full|N holds a floor of it)
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // a prompt reads on the serving thread with the windows between its chunks (Session::prefill_beside_rows)
     bool reads_beside(const program::CommonOptions&) const override { return false; }
-    program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0, true}; }   // peer/split; peer_ada: prefill_ffn.cu builds for sm_89
+    program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2 + kMaxSecondCards, 0, true}; }   // peer/split(+peer); peer_ada: prefill_ffn.cu builds for sm_89
     void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { DsModel::plan_memory(ask, out); }
 
 
