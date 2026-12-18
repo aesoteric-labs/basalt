@@ -55,11 +55,12 @@ bool DsModel::load_proj_edit_device(const std::string& path, std::string& err) {
     const std::string rank_str = host.min_rank == host.max_rank
                                      ? std::to_string(host.min_rank)
                                      : (std::to_string(host.min_rank) + ".." + std::to_string(host.max_rank));
+    const std::string nc_tag = nc > 1 ? (" x" + std::to_string(nc) + " cards") : std::string();
     basalt::log::info("basalt deepseek41",
                       "proj-edit %s: rank %s, %s (%d %s, %.2f MiB%s), %d attn.wo_b + %d ffn.shexp active layers",
                       path.c_str(), rank_str.c_str(), host.shared_basis ? "shared basis" : "per-layer bases",
                       host.n_bases, host.n_bases == 1 ? "basis" : "bases", (double) bytes / (1024.0 * 1024.0),
-                      nc > 1 ? " x2 cards" : "", host.active_wo_b, host.active_shexp);
+                      nc_tag.c_str(), host.active_wo_b, host.active_shexp);
     if (host.max_norm_err > 1e-2 || host.max_orth_err > 1e-2) {
         basalt::log::warn("basalt deepseek41",
                           "proj-edit %s: basis is not orthonormal (max |norm-1|=%.3g, max |dot|=%.3g)",

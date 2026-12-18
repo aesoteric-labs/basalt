@@ -2,6 +2,7 @@
 // maximum and the free memory (host only).
 #include "models/deepseek41/context_policy.hpp"
 
+#include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/program/options.hpp"
 
 #include <cstdio>
@@ -24,7 +25,7 @@ Plan plan_context_f(int64_t requested, int64_t native, uint64_t free_bytes, cons
 }
 
 // ops_kernels_internal.hpp's layer role: the kv source whose compressed rows a layer reads.
-int kv_source(int il) {
+int kv_source_ref(int il) {
     if (il < 2) return -1;
     if (il < 8) return 2;
     if (il < 14) return 8;
@@ -35,7 +36,7 @@ int kv_source(int il) {
 /// True when a cut at `cut` leaves every card only the caches its own layers read.
 bool cut_reads_own_caches(int cut, int n_layers) {
     for (int l = cut; l < n_layers; ++l)
-        if (const int src = kv_source(l); src >= 0 && src < cut) return false;   // the upper card reads a lower cache
+        if (const int src = kv_source_ref(l); src >= 0 && src < cut) return false;   // the upper card reads a lower cache
     return true;   // a lower layer's kv source is below it, so it never leaves its card
 }
 }  // namespace
@@ -182,6 +183,99 @@ int main() {
     CHECK(p.error.empty() && !p.note.empty());
     p = plan_context_f(kNative, kNative, 4 * GiB, ratios);
     CHECK(p.error.empty() && p.note.empty());
+
+    // ---- 3-stage split (14|14|12) + L20 KV replication policy tests
+    {
+        for (int il = 0; il < 40; ++il) CHECK(kv_source(il) == kv_source_ref(il));
+        CHECK(index_cuts(40) == std::vector<int>({2, 8, 14, 20, 24, 28, 32, 36}));
+        CHECK(replicated_kv_source(0, 14) == -1);
+        CHECK(replicated_kv_source(14, 28) == -1);
+        CHECK(replicated_kv_source(28, 40) == 20);
+        CHECK(replicated_kv_source(20, 40) == -1);
+        CHECK(replicated_kv_source(24, 40) == 20);
+
+        // split_compute_count: 3 homogeneous/near-equal GPUs -> 3 compute stages; strongly asymmetric 3rd card -> 2 + peer
+        const SplitCardInfo a6000{48 * GiB, 768.0, 8, 6};
+        const SplitCardInfo rtx5090{32 * GiB, 1792.0, 12, 0};
+        const SplitCardInfo rtx5060ti{16 * GiB, 448.0, 12, 0};
+        const SplitCardInfo ada4090{24 * GiB, 1008.0, 8, 9};
+        CHECK(split_compute_count({a6000}) == 1);
+        CHECK(split_compute_count({a6000, a6000}) == 2);
+        CHECK(split_compute_count({a6000, a6000, a6000}) == 3);
+        CHECK(split_compute_count({a6000, a6000, a6000, a6000}) == 3);   // 4th card becomes shared peer store
+        CHECK(split_compute_count({a6000, a6000, a6000}, /*diag_same=*/true, 0) == 2);
+        CHECK(split_compute_count({a6000, a6000, a6000}, /*diag_same=*/false, 20) == 2);
+        CHECK(split_compute_count({rtx5090, rtx5090, rtx5060ti}) == 2);  // <50% BW -> 2+peer fallback
+        CHECK(split_compute_count({rtx5090, rtx5090, ada4090}) == 2);    // mismatched CC -> 2+peer fallback
+        const SplitCardInfo small_mem{16 * GiB, 768.0, 8, 6};
+        CHECK(split_compute_count({a6000, a6000, small_mem}) == 2);      // <50% VRAM -> 2+peer fallback
+        const SplitCardInfo mid_mem{32 * GiB, 768.0, 8, 6};
+        CHECK(split_compute_count({a6000, a6000, mid_mem}) == 3);        // >=50% VRAM -> 3 compute stages
+
+        // snap_split_cuts: 3-stage 14|14|12 exact and snapped from nearby weighted estimates
+        const auto always_fits = [](const std::vector<int>&) { return true; };
+        std::vector<int> snapped;
+        CHECK(snap_split_cuts(40, 3, {0, 14, 28}, always_fits, snapped) && snapped == std::vector<int>({0, 14, 28}));
+        CHECK(snap_split_cuts(40, 3, {0, 13, 27}, always_fits, snapped) && snapped == std::vector<int>({0, 14, 28}));
+        CHECK(snap_split_cuts(40, 3, {0, 15, 29}, always_fits, snapped) && snapped == std::vector<int>({0, 14, 28}));
+        CHECK(snap_split_cuts(40, 3, {0, 15, 31}, always_fits, snapped) && snapped == std::vector<int>({0, 14, 32}));
+        CHECK(snap_split_cuts(40, 3, {0, 9, 20}, always_fits, snapped) && snapped == std::vector<int>({0, 8, 20}));
+        // When {0, 14, 28} fails fits(), snaps to nearest fitting boundary
+        const auto reject_28 = [](const std::vector<int>& c) { return c[2] != 28; };
+        CHECK(snap_split_cuts(40, 3, {0, 14, 28}, reject_28, snapped) && snapped == std::vector<int>({0, 14, 24}));
+        // 2-stage snapping matches clean kSplitCuts only
+        CHECK(snap_split_cuts(40, 2, {0, 19}, always_fits, snapped) && snapped == std::vector<int>({0, 20}));
+        // 4-stage snapping produces strictly increasing cuts ending on kIndexCuts
+        CHECK(snap_split_cuts(40, 4, {0, 8, 14, 28}, always_fits, snapped) && snapped == std::vector<int>({0, 8, 14, 28}));
+
+        // choose_drafter_card_n on 3-stage 14|14|12: prefers head card (card 2) when head has fewer layers (12 < 14)
+        {
+            const uint64_t room3[3] = {46000 * M, 46000 * M, 46000 * M};
+            const uint64_t base3[3] = {3500 * M, 3800 * M, 3300 * M};
+            std::vector<uint64_t> avg40(40, 10 * M);
+            std::vector<uint64_t> slot3;
+            mean_expert_slot_bytes_n(avg40, {0, 14, 28}, slot3);
+            CHECK(slot3.size() == 3 && slot3[0] == 140 * M && slot3[1] == 140 * M && slot3[2] == 120 * M);
+            const int layers3[3] = {14, 14, 12};
+            CHECK(choose_drafter_card_n(3, room3, base3, slot3.data(), layers3, 3461 * M, 4132 * M, false) == 2);
+            // Head card cannot fit drafter -> moves to card with largest bottleneck slots
+            const uint64_t tight_head[3] = {46000 * M, 46000 * M, 5000 * M};
+            CHECK(choose_drafter_card_n(3, tight_head, base3, slot3.data(), layers3, 3461 * M, 4132 * M, false) == 0);
+        }
+
+        // split_peer_budgets_n for 3 compute stages sharing 1 peer GPU (4-card split+peer): zero overcommit
+        {
+            const uint64_t res600 = 600 * M, oh = 128 * M;
+            const uint64_t w3[3] = {14, 14, 12};
+            const SplitPeerBudgets b3p = split_peer_budgets_n({48 * GiB}, {res600}, oh, 3, w3);
+            const uint64_t usable = 48 * GiB - res600 - 3 * oh;
+            CHECK(b3p.cap[0].size() == 1 && b3p.cap[1].size() == 1 && b3p.cap[2].size() == 1);
+            CHECK((b3p.cap[0][0] - res600) + (b3p.cap[1][0] - res600) + (b3p.cap[2][0] - res600) == usable);
+            CHECK(b3p.cap[0][0] == b3p.cap[1][0] && b3p.cap[2][0] < b3p.cap[0][0]);
+        }
+
+        // L20 replica memory-plan bytes: 368 B/row FP8 (~175 MiB @ 500K, ~351 MiB @ 1M), 1280 B/row FP16
+        {
+            const uint64_t rep500k_f8 = cache_bytes(500000, {1}, F8);
+            const uint64_t rep1m_f8 = cache_bytes(1000000, {1}, F8);
+            const uint64_t rep1m_f16 = cache_bytes(1000000, {1}, F16);
+            CHECK(rep500k_f8 == 500001ull * 368ull);
+            CHECK(rep1m_f8 == 1000001ull * 368ull);
+            CHECK(rep1m_f16 == 1000001ull * 1280ull);
+        }
+
+        // RunningState::further byte accounting across 3 compute stages (S0 regions + S1 peer_regions + S2 further[0])
+        {
+            basalt::core::RunningState rs;
+            rs.regions.push_back({nullptr, 14 * 4096});
+            rs.peer_regions.push_back({nullptr, 14 * 4096});
+            basalt::core::RunningState::LaterCard s2;
+            s2.device = 2;
+            s2.regions.push_back({nullptr, 12 * 4096});
+            rs.further.push_back(s2);
+            CHECK(rs.bytes() == 40 * 4096);
+        }
+    }
 
     if (g_fail == 0) std::printf("context_policy_test: ok\n");
     return g_fail ? 1 : 0;

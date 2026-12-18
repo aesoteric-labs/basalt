@@ -23,6 +23,7 @@ struct AttnCaches {
     std::vector<float*>* st_sc = nullptr;
     const float* freq[2] = {nullptr, nullptr};   ///< rotary tables of the two layer kinds
     const RopeTable* rope = nullptr;             ///< [2]
+    int device = -1;                             ///< CUDA device owning these caches (-1: current device)
 };
 
 class AttnBatch {
@@ -33,6 +34,9 @@ public:
     virtual bool run(int layer, int64_t pos0, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
     /// Only the compressor of a kv-source layer over T tokens: their compressed latents and index keys.
     virtual bool compress_only(int layer, int64_t pos0, int n_tokens, const float* x, void* stream, std::string& err) = 0;
+    /// Candidate block ids `[cap][kMaxCandBlocks]` and counts `[cap]` written by L20 Level1 and read by Level2 layers.
+    virtual int32_t* cand_ids() const { return nullptr; }
+    virtual int32_t* cand_n() const { return nullptr; }
 };
 
 /// The workspaces of a batch of up to `max_tokens` tokens per call. They are a prompt's workspaces: opened and

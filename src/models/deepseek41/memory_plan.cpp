@@ -20,24 +20,6 @@
 
 namespace basalt::models::deepseek41 {
 
-namespace {
-
-constexpr uint64_t kPlanSplitPromptFloor = 1ull << 30;
-
-uint64_t plan_layer_cache_bytes(const Geometry& g, int il, int64_t positions, CacheFormat f) {
-    uint64_t bytes = (uint64_t) kWindowSlots * (uint64_t) win_row_bytes(f);
-    const int ratio = g.compress_ratio[(size_t) il];
-    if (ratio == 0) return bytes;
-    if (ctxp::owns_cache(il, ratio)) {
-        const uint64_t rows = ctxp::cache_rows(positions, ratio);
-        bytes += rows * (ctxp::latent_row_bytes(f) + ctxp::index_row_bytes(f));
-        bytes += 2ull * (uint64_t) ratio * kLatent * 4 + compress_workspace_bytes();
-    }
-    return bytes;
-}
-
-}  // namespace
-
 void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const model::LoadRequest& req = ask.req;
     if (req.gpus.mode != program::GpuMode::One && req.gpus.mode != program::GpuMode::Peer &&
@@ -71,8 +53,13 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     m.tiers_ = req;
     m.path_ = req.paths.front();
     m.gpus_ = req.gpus;
-    m.tier_lo_ = {0, 0};
-    m.tier_n_ = {g.n_layers, g.n_layers};
+    m.nc_ = 1;
+    m.split_cuts_.fill(0);
+    m.split_cuts_[1] = g.n_layers;
+    m.card_devs_.fill(-1);
+    m.rep_kv_layer_.fill(-1);
+    m.tier_lo_.fill(0);
+    m.tier_n_.fill(g.n_layers);
     const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kDeepseek41Reserve.mib, 0);
     m.tiers_.vram_reserve_mib = reserve.mib;
     const int64_t want = ask.context > 0 ? ask.context : ctxp_default();
@@ -101,229 +88,136 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             p.why = "deepseek41: --diag-gpu-same takes two cards";
             return;
         }
-        model::GpuCards split_gpus = DsModel::split_compute_gpus(req.gpus);
-        for (size_t c = 0; c < 2 && c < split_gpus.cards.size(); ++c) split_gpus.cards[c].free = ask.cards[c].free;
-
-        // Build the same mandatory + expert-weighted SplitSpec as DsModel::split_spec().
-        model::SplitSpec mandatory;
-        for (int l = 0; l < g.n_layers; ++l) {
-            uint64_t bytes = 0;
-            for (const auto& [name, t] : m.pack_.tensors)
-                if (model::pack_json::tensor_layer(name) == l) bytes += tensor_dev_bytes(name, t);
-            bytes += plan_layer_cache_bytes(g, l, want, fmt);
-            mandatory.layer.push_back(bytes);
-        }
-        uint64_t head_side = 0, card0_side = 0;
-        for (const auto& [name, t] : m.pack_.tensors)
-            if (model::pack_json::tensor_layer(name) < 0 && name != "token_embd.weight" && name != "per_layer_token_embd.weight")
-                head_side += tensor_dev_bytes(name, t);
-        const uint64_t ws_bytes = ctxp::workspace_bytes(want);
-        uint64_t dsp_head = 0, dsp_card0 = 0, dsp_weights_head = 0, dsp_weights_card0 = 0;
-        const bool dfly_pinned_head = req.draft && !req.dfly_model.empty();
-        if (dfly_pinned_head) {
-            uint64_t dfb = 0;
-            std::string derr;
-            if (dfly_dir_weight_bytes(req.dfly_model, dfb, derr)) {
-                dsp_weights_head = dsp_weights_card0 = dfb;
-                dsp_head = dsp_card0 = dfb + kDrafterScratch;
-                head_side += dsp_head;
-            }
-        } else if (req.draft && !m.pack_.dspark.empty()) {
-            uint64_t dsp = 0;
-            std::string derr;
-            if (dspark_weight_bytes(m.pack_, req.draft_experts, req.profile_dir, dsp, derr)) {
-                const TensorRef* ow = m.pack_.find("output.weight");
-                dsp_weights_head = dsp;
-                dsp_weights_card0 = dsp + (ow ? ow->bytes : 0);
-                dsp_head = dsp_weights_head + kDrafterScratch;
-                dsp_card0 = dsp_weights_card0 + kDrafterScratch;
-                if (req.drafter_device >= 0 && req.drafter_device == ask.cards[0].device &&
-                    req.drafter_device != ask.cards[1].device) {
-                    card0_side += dsp_card0;
-                } else if (req.drafter_device < 0 || req.drafter_device == ask.cards[1].device) {
-                    head_side += dsp_head;
-                }
+        model::GpuCards gpus_with_free = req.gpus;
+        for (size_t c = 0; c < ask.cards.size() && c < gpus_with_free.cards.size(); ++c)
+            gpus_with_free.cards[c].free = ask.cards[c].free;
+        model::GpuCards split_gpus = DsModel::split_compute_gpus(gpus_with_free);
+        const int nc = (int) split_gpus.cards.size();
+        if (!req.peer_reserves_mib.empty()) {
+            const size_t n_peers = ask.cards.size() > (size_t) nc ? ask.cards.size() - (size_t) nc : 0;
+            if (n_peers == 0 || req.peer_reserves_mib.size() != n_peers) {
+                p.why = "deepseek41: --peer-reserve-mib: expected " + std::to_string(n_peers) +
+                        (n_peers == 1 ? " peer" : " peers") + " for " + std::to_string(nc) + "-stage split, got " +
+                        std::to_string(req.peer_reserves_mib.size());
+                return;
             }
         }
-        mandatory.fixed = {kPlanSplitPromptFloor + ws_bytes + card0_side, kPlanSplitPromptFloor + ws_bytes + head_side};
-        const uint64_t room_arr[2] = {ask.cards[0].free, ask.cards[1].free};
-        mandatory.room = req.gpus.diag_same
-                             ? std::vector<uint64_t>{std::numeric_limits<uint64_t>::max(), std::numeric_limits<uint64_t>::max()}
-                             : std::vector<uint64_t>{room_arr[0], room_arr[1]};
-        model::SplitSpec cut_spec = mandatory;
-        uint64_t base_total = cut_spec.fixed[0] + cut_spec.fixed[1];
-        int n_moe = 0;
-        for (int l = 0; l < g.n_layers; ++l) {
-            base_total += cut_spec.layer[(size_t) l];
-            if ((size_t) l < m.pack_.experts.size() && m.pack_.experts[(size_t) l].blob_bytes > 0) ++n_moe;
+        std::vector<uint64_t> room_v((size_t) nc, 0);
+        std::vector<int> dev_v((size_t) nc, 0);
+        for (int c = 0; c < nc; ++c) {
+            room_v[(size_t) c] = ask.cards[(size_t) c].free;
+            dev_v[(size_t) c] = req.gpus.diag_same ? ask.cards[0].device : ask.cards[(size_t) c].device;
         }
-        const uint64_t room_total = room_arr[0] + room_arr[1];
-        if (!req.gpus.diag_same && req.gpus.diag_cut <= 0 && ask.cards[0].device != ask.cards[1].device && n_moe > 0 &&
-            room_total > base_total) {
-            const uint64_t per_moe = (room_total - base_total) * 3 / 4 / (uint64_t) n_moe;
-            for (int l = 0; l < g.n_layers && (size_t) l < m.pack_.experts.size(); ++l) {
-                const uint64_t full_e = m.pack_.experts[(size_t) l].total_bytes(g.n_expert);
-                if (full_e > 0) cut_spec.layer[(size_t) l] += std::min(per_moe, full_e);
-            }
-        }
-        const model::SplitCut cut = model::split_cut(split_gpus, cut_spec);
-        if (!cut.error.empty()) {
-            p.why = "deepseek41: " + cut.error;
+        const DsModel::SplitPlanOutcome sp = m.plan_split_layout(split_gpus, req, want, room_v, dev_v);
+        if (!sp.error.empty()) {
+            p.why = "deepseek41: " + sp.error;
             return;
         }
-        const std::vector<int> valid_cuts = ctxp::split_cuts(g.n_layers);
-        if (valid_cuts.empty()) {
-            p.why = "deepseek41: gpu-mode split: " + std::to_string(g.n_layers) + " layers leave no cut between the cache layers";
-            return;
-        }
-        const int wanted = cut.first[1];
-        const auto count_at = [&](int at, uint64_t need[2]) {
-            need[0] = mandatory.fixed[0];
-            need[1] = mandatory.fixed[1];
-            for (int l = 0; l < g.n_layers; ++l) need[l >= at] += mandatory.layer[(size_t) l];
-        };
-        const bool same_dev = req.gpus.diag_same || ask.cards[0].device == ask.cards[1].device;
-        const auto fits_room = [&](const uint64_t need[2]) {
-            if (same_dev) return need[0] + need[1] <= room_arr[0];
-            return need[0] <= room_arr[0] && need[1] <= room_arr[1];
-        };
-        int cut_l = wanted;
-        uint64_t need[2] = {0, 0};
-        if (std::find(valid_cuts.begin(), valid_cuts.end(), wanted) == valid_cuts.end()) {
-            std::vector<int> order = valid_cuts;
-            std::sort(order.begin(), order.end(), [&](int a, int b) {
-                const int da = std::abs(a - wanted), db = std::abs(b - wanted);
-                return da != db ? da < db : a < b;
-            });
-            bool found = false;
-            for (int at : order) {
-                count_at(at, need);
-                if (fits_room(need)) {
-                    cut_l = at;
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) {
-                cut_l = order.front();
-                count_at(cut_l, need);
-                for (int c = 0; c < 2; ++c)
-                    if (need[c] > room_arr[c]) {
-                        p.why = "deepseek41: gpu-mode split: no cut between the cache layers fits both cards: before layer " +
-                                std::to_string(cut_l) + ", card " + std::to_string(c) + " holds " + model::gib(need[c]) +
-                                " and has only " + model::gib(room_arr[c]);
-                        return;
-                    }
-            }
-        }
-        count_at(cut_l, need);
-        const bool forced_card0 = !dfly_pinned_head && req.drafter_device >= 0 &&
-                                  req.drafter_device == ask.cards[0].device && req.drafter_device != ask.cards[1].device;
-        const bool forced_card1 = dfly_pinned_head || (req.drafter_device >= 0 && req.drafter_device == ask.cards[1].device);
-        const bool forced_other = !dfly_pinned_head && req.drafter_device >= 0 && !forced_card0 && !forced_card1;
-        const uint64_t base_no_drafter[2] = {
-            forced_card0 && need[0] > dsp_card0 ? need[0] - dsp_card0 : need[0],
-            (!forced_card0 && !forced_other && need[1] > dsp_head) ? need[1] - dsp_head : need[1],
-        };
-        std::vector<uint64_t> layer_avg_blob((size_t) g.n_layers, 0);
-        for (int l = 0; l < g.n_layers && (size_t) l < m.pack_.experts.size(); ++l) {
-            const ExpertLayer& el = m.pack_.experts[(size_t) l];
-            layer_avg_blob[(size_t) l] =
-                el.has_per_expert() ? (el.total_bytes(g.n_expert) / (uint64_t) el.expert_bytes.size()) : el.blob_bytes;
-        }
-        uint64_t expert_slot_bytes[2] = {0, 0};
-        ctxp::mean_expert_slot_bytes(layer_avg_blob, cut_l, expert_slot_bytes);
-        int drafter_card = 1;
-        if (forced_card0) drafter_card = 0;
-        else if (forced_card1 || forced_other) drafter_card = 1;
-        else drafter_card = ctxp::choose_drafter_card(room_arr, base_no_drafter, expert_slot_bytes, dsp_head, dsp_card0,
-                                                      same_dev, (uint64_t) std::max(g.n_used, 1), (uint64_t) g.n_expert);
+        bool same_dev = req.gpus.diag_same;
+        for (int a = 0; !same_dev && a < nc; ++a)
+            for (int b = a + 1; b < nc; ++b)
+                if (dev_v[(size_t) a] == dev_v[(size_t) b]) same_dev = true;
 
         m.device_ = ask.cards[0].device;
-        m.second_ = ask.cards[1].device;
-        m.cut_ = cut_l;
-        m.drafter_card_ = drafter_card;
-        m.tier_lo_ = {0, cut_l};
-        m.tier_n_ = {cut_l, g.n_layers - cut_l};
+        m.nc_ = nc;
+        m.split_cuts_.fill(0);
+        m.card_devs_.fill(-1);
+        m.rep_kv_layer_.fill(-1);
+        m.tier_lo_.fill(0);
+        m.tier_n_.fill(0);
+        for (int c = 0; c < nc; ++c) {
+            const int lo = sp.first[(size_t) c];
+            const int hi = c + 1 < nc ? sp.first[(size_t) c + 1] : g.n_layers;
+            m.split_cuts_[(size_t) c] = lo;
+            m.card_devs_[(size_t) c] = dev_v[(size_t) c];
+            m.rep_kv_layer_[(size_t) c] = sp.rep_kv[(size_t) c];
+            m.tier_lo_[(size_t) c] = lo;
+            m.tier_n_[(size_t) c] = hi - lo;
+        }
+        m.split_cuts_[(size_t) nc] = g.n_layers;
+        m.drafter_card_ = sp.drafter_card;
         m.ctx_ = want;
-        const size_t np = ask.cards.size() > 2 ? ask.cards.size() - 2 : 0;
+        const size_t np = ask.cards.size() > (size_t) nc ? ask.cards.size() - (size_t) nc : 0;
         m.split_peer_free_.clear();
         for (size_t j = 0; j < np; ++j) {
-            uint64_t pf = ask.cards[2 + j].free;
-            if (forced_other && req.drafter_device == ask.cards[2 + j].device && dsp_weights_card0 > 0)
-                pf = pf > dsp_weights_card0 ? pf - dsp_weights_card0 : 0;
+            uint64_t pf = ask.cards[(size_t) nc + j].free;
+            if (sp.forced_other_dev && req.drafter_device == ask.cards[(size_t) nc + j].device && sp.dsp_weights_other > 0)
+                pf = pf > sp.dsp_weights_other ? pf - sp.dsp_weights_other : 0;
             m.split_peer_free_.push_back(pf);
         }
 
-        model::CardMemory cm[2];
-        for (int c = 0; c < 2; ++c) {
-            cm[c].device = ask.cards[(size_t) c].device;
-            cm[c].visible = ask.cards[(size_t) c].visible;
-            cm[c].role = c == 0 ? "main" : "split";
-            cm[c].free = ask.cards[(size_t) c].free;
-            cm[c].total = ask.cards[(size_t) c].total;
-            cm[c].reserve = (uint64_t) reserve.mib << 20;
+        std::array<model::CardMemory, kMaxSplitCards> cm;
+        for (int c = 0; c < nc; ++c) {
+            cm[(size_t) c].device = ask.cards[(size_t) c].device;
+            cm[(size_t) c].visible = ask.cards[(size_t) c].visible;
+            cm[(size_t) c].role = c == 0 ? "main" : "split";
+            cm[(size_t) c].free = ask.cards[(size_t) c].free;
+            cm[(size_t) c].total = ask.cards[(size_t) c].total;
+            cm[(size_t) c].reserve = (uint64_t) reserve.mib << 20;
         }
         for (const auto& [name, t] : m.pack_.tensors) {
             const uint64_t b = core::cuda_malloc_bytes(tensor_dev_bytes(name, t));
             if (b == 0) continue;
             const int tl = model::pack_json::tensor_layer(name);
-            cm[tl >= 0 ? m.card_of(tl) : m.head_card()].weights += b;
+            cm[(size_t) (tl >= 0 ? m.card_of(tl) : m.head_card())].weights += b;
         }
-        for (int c = 0; c < 2; ++c) {
-            std::vector<int> ratios;
-            for (int il = 0; il < g.n_layers; ++il)
-                if (m.card_of(il) == c && ctxp::owns_cache(il, g.compress_ratio[(size_t) il]))
-                    ratios.push_back(g.compress_ratio[(size_t) il]);
-            const uint64_t weights_w = same_dev ? cm[0].weights + cm[1].weights : cm[c].weights;
-            const uint64_t free_w = cm[c].free > weights_w ? cm[c].free - weights_w : 0;
+        uint64_t all_weights = 0;
+        for (int c = 0; c < nc; ++c) all_weights += cm[(size_t) c].weights;
+        for (int c = 0; c < nc; ++c) {
+            const std::vector<int> ratios = m.card_cache_ratios(c);
+            const uint64_t weights_w = same_dev ? all_weights : cm[(size_t) c].weights;
+            const uint64_t free_w = cm[(size_t) c].free > weights_w ? cm[(size_t) c].free - weights_w : 0;
             const ctxp::Plan cp = ctxp::plan_context(want, g.context_length, free_w, ratios, fmt);
             if (p.why.empty()) {
-                if (weights_w > cm[c].free)
+                if (weights_w > cm[(size_t) c].free)
                     p.why = "deepseek41: card " + std::to_string(c) + ": out of device memory for " +
-                            std::to_string(weights_w >> 20) + " MiB of weights, " + std::to_string(cm[c].free >> 20) + " MiB are free";
+                            std::to_string(weights_w >> 20) + " MiB of weights, " +
+                            std::to_string(cm[(size_t) c].free >> 20) + " MiB are free";
                 else if (!cp.error.empty())
                     p.why = "deepseek41: card " + std::to_string(c) + ": " + cp.error;
             }
-            cm[c].kv = ctxp::context_bytes(0, ratios, fmt);
-            cm[c].kv_full = ctxp::context_bytes(want, ratios, fmt);
-            cm[c].kv_per_token = (ctxp::context_bytes(want + 1024, ratios, fmt) - cm[c].kv_full) / 1024;
-            cm[c].workspace = m.session_bytes();
+            cm[(size_t) c].kv = ctxp::context_bytes(0, ratios, fmt);
+            cm[(size_t) c].kv_full = ctxp::context_bytes(want, ratios, fmt);
+            cm[(size_t) c].kv_per_token = (ctxp::context_bytes(want + 1024, ratios, fmt) - cm[(size_t) c].kv_full) / 1024;
+            cm[(size_t) c].workspace = m.session_bytes();
         }
-        if (!forced_other && dsp_weights_head > 0) {
-            cm[drafter_card].weights += (drafter_card == 0 ? dsp_weights_card0 : dsp_weights_head);
+        if (!sp.forced_other_dev && sp.dsp_weights_head > 0) {
+            cm[(size_t) sp.drafter_card].weights +=
+                (sp.drafter_card == m.head_card() ? sp.dsp_weights_head : sp.dsp_weights_other);
         }
 
-        // KV floor across both split cards
-        model::TierAsk ta[2];
+        // KV floor across all compute split cards
+        std::array<model::TierAsk, kMaxSplitCards> ta;
         if (p.why.empty()) {
+            uint64_t all_w_now = 0;
+            for (int c = 0; c < nc; ++c) all_w_now += cm[(size_t) c].weights;
             std::vector<model::KvFloorAt> fk;
             const uint64_t prompt_keep =
                 prefillp::chunk_bytes(m.prompt_dims(), prefillp::kGridChunk, prefillp::kGridChunk) + prefillp::kMargin;
-            for (int c = 0; c < 2; ++c) {
-                const uint64_t weights_now = same_dev ? cm[0].weights + cm[1].weights : cm[c].weights;
-                const uint64_t free_now = cm[c].free > weights_now ? cm[c].free - weights_now : 0;
-                const uint64_t keep = cm[c].reserve + prompt_keep;
+            for (int c = 0; c < nc; ++c) {
+                const uint64_t weights_now = same_dev ? all_w_now : cm[(size_t) c].weights;
+                const uint64_t free_now = cm[(size_t) c].free > weights_now ? cm[(size_t) c].free - weights_now : 0;
+                const uint64_t keep = cm[(size_t) c].reserve + prompt_keep;
                 const uint64_t slots = (uint64_t) (std::max(req.sessions, 1) - 1) * m.slot_buffer_bytes(c);
-                fk.push_back({m.kv_floor_shape(c), free_now > cm[c].kv ? free_now - cm[c].kv : 0,
-                              free_now > keep ? free_now - keep : 0, slots, cm[c].kv});
+                fk.push_back({m.kv_floor_shape(c), free_now > cm[(size_t) c].kv ? free_now - cm[(size_t) c].kv : 0,
+                              free_now > keep ? free_now - keep : 0, slots, cm[(size_t) c].kv});
             }
             std::vector<model::KvFloorLaid> laid;
             p.why = model::plan_kv_floor(req.kv_floor, fk, laid);
-            for (int c = 0; c < 2; ++c) model::lay_kv_floor(cm[c], laid[(size_t) c], &ta[c]);
+            for (int c = 0; c < nc; ++c) model::lay_kv_floor(cm[(size_t) c], laid[(size_t) c], &ta[(size_t) c]);
         }
 
         const uint64_t per_tier_oh = np > 0 ? m.split_peer_overhead_bytes() : 0;
         std::vector<model::CardMemory> peer_cm(np);
         for (size_t j = 0; j < np; ++j) {
-            peer_cm[j].device = ask.cards[2 + j].device;
-            peer_cm[j].visible = ask.cards[2 + j].visible;
+            peer_cm[j].device = ask.cards[(size_t) nc + j].device;
+            peer_cm[j].visible = ask.cards[(size_t) nc + j].visible;
             peer_cm[j].role = "peer";
-            peer_cm[j].free = ask.cards[2 + j].free;
-            peer_cm[j].total = ask.cards[2 + j].total;
-            peer_cm[j].runtime = 2 * per_tier_oh;
-            if (forced_other && req.drafter_device == peer_cm[j].device && dsp_weights_card0 > 0)
-                peer_cm[j].weights += dsp_weights_card0;
+            peer_cm[j].free = ask.cards[(size_t) nc + j].free;
+            peer_cm[j].total = ask.cards[(size_t) nc + j].total;
+            peer_cm[j].runtime = (uint64_t) nc * per_tier_oh;
+            if (sp.forced_other_dev && req.drafter_device == peer_cm[j].device && sp.dsp_weights_other > 0)
+                peer_cm[j].weights += sp.dsp_weights_other;
         }
 
         platform::HostMemory hm;
@@ -354,11 +248,11 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             return core::policy::cap_peer_to_overflow(t.n_expert, base_f.room, copies_c, peer_homes, ram_slots_c, ram_cap_c);
         };
 
-        for (int c = 0; c < 2; ++c) {
+        for (int c = 0; c < nc; ++c) {
             const core::ExpertTierSpec spec = m.tier_spec(c, /*for_plan=*/true);
             const core::ExpertTier::Reserve r = m.tier_reserve(c);
             const int nl = m.tier_n_[(size_t) c];
-            model::TierAsk& t = ta[c];
+            model::TierAsk& t = ta[(size_t) c];
             for (const core::ExpertTierSpec::Layer& l : spec.layers) t.blob.push_back(l.blob_bytes);
             t.n_expert = g.n_expert;
             t.top_k = g.n_used;
@@ -367,24 +261,28 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             t.beside_homes = r.beside_homes;
             t.modules = r.modules;
             t.caches = r.caches;
-            t.vram_floor = cm[c].reserve;
+            t.vram_floor = cm[(size_t) c].reserve;
             t.cap = req.expert_cache > 0 ? req.expert_cache / g.n_layers : -1;
             const uint64_t host_used = p.host.ple + host_planned;
             t.host_available = host_avail_0 > host_used ? host_avail_0 - host_used : 0;
             t.host_buffers = p.host.ple;
-            // Scale host_total proportionally to this half's layer share so plan_tier's ram_cap matches ExpertTier::open().
+            // Scale host_total proportionally to this stage's layer share so plan_tier's ram_cap matches ExpertTier::open().
             const uint64_t whole_room = core::ram_tier_room(host_total_all > p.host.ple ? host_total_all - p.host.ple : 0, ram_res, true);
             const uint64_t slice_room = core::policy::split_ram_share(whole_room, nl, g.n_layers);
             t.host_total = ram_res + slice_room + (slice_room + 35) / 36 + t.host_buffers;
             t.ram_reserve = ram_res;
             t.resident_budget = req.resident_budget;
-            uint64_t before = cm[c].weights + cm[c].kv + cm[c].workspace + cm[c].runtime + cm[c].vision;
+            uint64_t before = cm[(size_t) c].weights + cm[(size_t) c].kv + cm[(size_t) c].workspace +
+                              cm[(size_t) c].runtime + cm[(size_t) c].vision;
             if (same_dev) {
-                before += (c == 0)
-                              ? (cm[1].weights + cm[1].kv + cm[1].workspace + cm[1].runtime + cm[1].vision)
-                              : cm[0].used();
+                for (int o = 0; o < nc; ++o) {
+                    if (o == c) continue;
+                    before += o < c ? cm[(size_t) o].used()
+                                    : (cm[(size_t) o].weights + cm[(size_t) o].kv + cm[(size_t) o].workspace +
+                                       cm[(size_t) o].runtime + cm[(size_t) o].vision);
+                }
             }
-            t.free = cm[c].free > before ? cm[c].free - before : 0;
+            t.free = cm[(size_t) c].free > before ? cm[(size_t) c].free - before : 0;
 
             if (np > 0 && p.why.empty()) {
                 model::PeerSpec ps;
@@ -429,12 +327,12 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             if (p.why.empty() && f.main == 0 && f.base < t.top_k)
                 p.why = "deepseek41: card " + std::to_string(c) + ": not enough device memory for the expert tier";
             if (!p.why.empty()) f = {};
-            cm[c].experts = f.start * nl;
-            cm[c].expert_bytes = (uint64_t) f.start * f.one_each;
-            const uint64_t grown = cm[c].kv_full > cm[c].kv ? cm[c].kv_full - cm[c].kv : 0;
+            cm[(size_t) c].experts = f.start * nl;
+            cm[(size_t) c].expert_bytes = (uint64_t) f.start * f.one_each;
+            const uint64_t grown = cm[(size_t) c].kv_full > cm[(size_t) c].kv ? cm[(size_t) c].kv_full - cm[(size_t) c].kv : 0;
             const uint64_t grow = grown > t.caches ? grown - t.caches : 0;
             const int64_t give = f.one_each ? (int64_t) ((grow + f.one_each - 1) / f.one_each) : 0;
-            cm[c].experts_full = std::max<int64_t>(std::max<int64_t>(f.start - give, f.main), 0) * nl;
+            cm[(size_t) c].experts_full = std::max<int64_t>(std::max<int64_t>(f.start - give, f.main), 0) * nl;
             const int64_t held = std::min<int64_t>(f.start + f.peer, t.n_expert);
             p.host.experts += std::max<int64_t>(0, (int64_t) t.n_expert - held) * nl;
             const uint64_t ram_b = (uint64_t) f.ram * f.one_each_ram;
@@ -442,13 +340,12 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             host_planned += ram_b;
         }
         if (!p.why.empty()) {
-            for (int c = 0; c < 2; ++c) cm[c].experts = cm[c].experts_full = cm[c].expert_bytes = 0;
+            for (int c = 0; c < nc; ++c) cm[(size_t) c].experts = cm[(size_t) c].experts_full = cm[(size_t) c].expert_bytes = 0;
             for (model::CardMemory& pm : peer_cm) pm.experts = pm.experts_full = pm.expert_bytes = 0;
             p.host.experts = 0;
             p.host.expert_bytes = 0;
         }
-        p.cards.push_back(cm[0]);
-        p.cards.push_back(cm[1]);
+        for (int c = 0; c < nc; ++c) p.cards.push_back(cm[(size_t) c]);
         for (size_t j = 0; j < np; ++j) p.cards.push_back(peer_cm[j]);
         return;
     }

@@ -245,20 +245,23 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
     ra.weight_scale = g_.weight_scale;
     std::string err;
     if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router on this card's stream
-    const int32_t* wpos[2] = {nullptr, nullptr};
+    const int32_t* wpos[kMaxSplitCards] = {};
     kernels::PdlScope pdl(!pdl_force_off_, /*first_plain=*/true);
     for (int il = il_lo; il < il_hi; ++il) {
-        const bool expand = il > 0 && !(split_ && il == xcut_);   // the previous layer's expansion into x_, on its own card
-        if (allow_cross_stage && split_ && il == xcut_) {   // card 0's part ends here: its last expansion lands on card 0, then the rows cross
-            hc_post(ffn_sum_, x2_, coef_f_[(xcut_ - 1) & 1], kHcCoef, R, (int) n, x_, st);
-            if (!hand_off_rows(R)) return false;
-            if (drafter_ && drafter_card_ == head_) drafter_->after_staging(stream_on(head_));   // the last staging has read the head's rows
-            set_card(head_);
+        const bool expand = il > 0 && !is_cut(il);   // the previous layer's expansion into x_, on its own card
+        if (allow_cross_stage && is_cut(il)) {   // previous card's part ends here: last expansion, hand-off, taps
+            const int dst_card = m_.card_of(il);
+            const int src_card = dst_card - 1;
+            hc_post(ffn_sum_, x2_, coef_f_[(il - 1) & 1], kHcCoef, R, (int) n, x_, st);
+            if (!hand_off_rows_batch(src_card, v)) return false;
+            if (drafter_ && drafter_card_ == dst_card) drafter_->after_staging(stream_on(dst_card));
+            set_card(dst_card);
             st = stream_;
             if (lossy_) lossy_->publish_held(stream_);
-            if (drafter_ && drafter_card_ == head_)
-                for (int i = 0; i < v.n; ++i)
-                    if (!carry_feature_slots(*seg(i), rows(i), 0, head_)) return false;
+            if (drafter_ && drafter_card_ == dst_card)
+                for (int sc = 0; sc < dst_card; ++sc)
+                    for (int i = 0; i < v.n; ++i)
+                        if (!carry_feature_slots(*seg(i), rows(i), sc, dst_card)) return false;
             kernels::pdl_state().plain = 1;
         }
         const size_t card = m_.card_of(il);   // the follower sessions' rows on the card that runs this layer
@@ -354,18 +357,18 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
         DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
         kernels::pdl_state().plain = 1;
         if (!ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_)) return false;
-        if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(v.reqs[0].pos, R);
+        if (il == 0 || is_cut(il)) ops_->begin_token(v.reqs[0].pos, R);
         if (drafter_ && il == feat_last_) {
             // every target row is in the sessions' feature rows: the drafter stages one session's beside the window (it
             // holds one staging); the others' go in when they next draft (inject), as a window that could not stage
             Session* s = seg(v.n - 1);
-            // a drafter on the first card reads no cross there: card 1's taps cross here instead, behind the last
-            // staging that still reads the drafter's rows. In split-pipeline mode card 1 never touches card 0's
-            // drafter; flush_features() injects every session's taps cleanly on card 0 during draft_batch().
-            const bool crossed = allow_cross_stage && split_ && drafter_card_ == 0 && card == 1;
+            // if the drafter lives on an earlier card than feat_last_, carry taps across here in serial mode.
+            // In split-pipeline mode card 1 never touches card 0's drafter; flush_features() injects on drafter_card_.
+            const bool crossed = allow_cross_stage && split_ && (int) card != drafter_card_;
             if (crossed) {
                 drafter_->after_staging(stream_on(drafter_card_));
-                if (!carry_feature_slots(*s, rows(v.n - 1), 1, 0)) return false;
+                for (int sc = 0; sc < nc_; ++sc)
+                    if (sc != drafter_card_ && !carry_feature_slots(*s, rows(v.n - 1), sc, drafter_card_)) return false;
                 kernels::pdl_state().plain = 1;
             }
             if (card == (size_t) drafter_card_ || crossed) {
@@ -439,25 +442,27 @@ bool Session::batch_layers(const model::BatchView& v) {
     return true;   // the leader stays on the head card, where its take and draw are served from
 }
 
-// Split-pipeline stage 0 (card 0 only): layers [0, xcut_), last expansion, hand-off out, and card 0 tier pump.
+// Split-pipeline stage 0 (card 0 only): layers [0, cut1), last expansion, hand-off out, and card 0 tier pump.
 bool Session::batch_layers_stage0(const model::BatchView& v) {
     const size_t n = (size_t) g_.n_embd;
     const int R = v.w.rows;
+    const int hi = m_.split_end(0);
     set_card(0);
-    if (!batch_layers_range(v, 0, xcut_, /*allow_cross_stage=*/false)) return false;
-    hc_post(ffn_sum_, x2_, coef_f_[(xcut_ - 1) & 1], kHcCoef, R, (int) n, x_, stream_);
-    if (!hand_off_out(R)) return false;
+    if (!batch_layers_range(v, 0, hi, /*allow_cross_stage=*/false)) return false;
+    hc_post(ffn_sum_, x2_, coef_f_[(hi - 1) & 1], kHcCoef, R, (int) n, x_, stream_);
+    if (!hand_off_out_batch(0, v, 0)) return false;
     op_[0]->end_window();
     return true;
 }
 
-// Split-pipeline stage 1 (card 1 only): hand-off in, layers [xcut_, L), head, and card 1 tier pump.
+// Split-pipeline stage 1 (card 1 only): hand-off in, layers [cut1, L), head, and card 1 tier pump.
 bool Session::batch_layers_stage1(const model::BatchView& v) {
     const size_t n = (size_t) g_.n_embd;
     const int R = v.w.rows;
+    const int lo = m_.split_at(head_);
     set_card(head_);
-    if (!hand_off_in(R)) return false;
-    if (!batch_layers_range(v, xcut_, g_.n_layers, /*allow_cross_stage=*/false)) return false;
+    if (!hand_off_in_batch(head_ - 1, v, 0)) return false;
+    if (!batch_layers_range(v, lo, g_.n_layers, /*allow_cross_stage=*/false)) return false;
     void* st = stream_;
     {
         kernels::PdlScope pdl(!pdl_force_off_, /*first_plain=*/true);

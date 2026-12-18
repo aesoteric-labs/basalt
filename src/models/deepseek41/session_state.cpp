@@ -1,6 +1,8 @@
 // src/models/deepseek41/session_state.cpp - Session state: running state, memory limits, expert counts and map, cell save and restore, KV trim and room.
 #include "models/deepseek41/session_internal.hpp"
 
+#include <thread>
+
 namespace basalt::models::deepseek41 {
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& s) {
@@ -12,10 +14,17 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     }
     op_[(size_t) 0]->turn_regions(s.regions);
     s.stream = stream_on(0);
-    if (split_) {   // the head card's pieces follow the others in the checkpoint's bytes, moved on their own card
-        op_[(size_t) head_]->turn_regions(s.peer_regions);
-        s.peer_stream = stream_on(head_);
-        s.peer_device = cs_[(size_t) head_].dev;
+    if (nc_ >= 2) {   // card 1's pieces follow card 0's in the checkpoint's bytes, moved on card 1
+        op_[(size_t) 1]->turn_regions(s.peer_regions);
+        s.peer_stream = stream_on(1);
+        s.peer_device = cs_[(size_t) 1].dev;
+    }
+    for (int c = 2; c < nc_; ++c) {   // cards 2..nc_-1 follow peer_regions in card order
+        core::RunningState::LaterCard later;
+        op_[(size_t) c]->turn_regions(later.regions);
+        later.stream = stream_on(c);
+        later.device = cs_[(size_t) c].dev;
+        s.further.push_back(std::move(later));
     }
     return {};
 }
@@ -37,7 +46,7 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
 
 model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
     std::string e;
-    core::ExpertTier* t[2] = {nullptr, nullptr};
+    core::ExpertTier* t[kMaxSplitCards] = {};
     for (int c = 0; c < nc_; ++c) {
         t[c] = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
         if (t[c] == nullptr) return {model::Status::Error, e.empty() ? std::string("this session has no expert tier") : e};
@@ -73,7 +82,7 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
 
 model::Result Session::set_vram_reserve(int64_t mib, int64_t& expert_slots) {
     std::string e;
-    core::ExpertTier* t[2] = {nullptr, nullptr};
+    core::ExpertTier* t[kMaxSplitCards] = {};
     for (int c = 0; c < nc_; ++c) {
         t[c] = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
         if (t[c] == nullptr) return {model::Status::Error, e.empty() ? std::string("this session has no expert tier") : e};
@@ -126,29 +135,43 @@ size_t Session::cells_bytes(int64_t positions) const {
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (!ops_) return {model::Status::Error, "no state yet"};
     std::string e;
-    std::vector<core::ConversationKv> part;
-    if (!op_[(size_t) 0]->save_cache(stream_on(0), positions, kv, e)) return {model::Status::Error, e};
-    if (split_) {   // each card saves its own caches, in the global layer order the two lists keep together
-        if (!op_[(size_t) head_]->save_cache(stream_on(head_), positions, part, e)) return {model::Status::Error, e};
+    kv.clear();
+    for (int c = 0; c < nc_; ++c) {
+        std::vector<core::ConversationKv> part;
+        if (!op_[(size_t) c]->save_cache(stream_on(c), positions, part, e)) return {model::Status::Error, e};
         kv.insert(kv.end(), std::make_move_iterator(part.begin()), std::make_move_iterator(part.end()));
     }
     return {};
 }
 
 // The tokens below `positions` come back with them, so the n-gram history is the caller's `tokens`.
+// Each card restores its own owned + replicated caches (uploading L20 to both Stage 1 and Stage 2 in parallel on 3+ stages).
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (!ops_) return {model::Status::Error, "no state yet"};
     std::string e;
     if (!ensure_positions(positions, e))
         return {any_kv_pool_short() ? model::Status::Refused : model::Status::Error, e};
-    if (!op_[(size_t) 0]->restore_cache(stream_on(0), kv, e)) return {model::Status::Error, e};
-    if (split_) {
-        size_t n0 = 0;
-        for (int il = 0; il < g_.n_layers; ++il)
-            if (m_.card_of(il) == 0 && ctxp::owns_cache(il, g_.compress_ratio[(size_t) il])) ++n0;
-        const size_t at = std::min(n0, kv.size());
-        const std::vector<core::ConversationKv> head_kv(kv.begin() + (ptrdiff_t) at, kv.end());
-        if (!op_[(size_t) head_]->restore_cache(stream_on(head_), head_kv, e)) return {model::Status::Error, e};
+    bool all_distinct = nc_ > 1;
+    for (int a = 0; all_distinct && a < nc_; ++a)
+        for (int b = a + 1; b < nc_; ++b)
+            if (cs_[(size_t) a].dev == cs_[(size_t) b].dev) all_distinct = false;
+    if (nc_ > 2 && all_distinct) {
+        std::array<std::string, kMaxSplitCards> errs;
+        std::array<bool, kMaxSplitCards> ok{};
+        std::vector<std::thread> th;
+        th.reserve((size_t) (nc_ - 1));
+        for (int c = 1; c < nc_; ++c) {
+            th.emplace_back([&, c] {
+                ok[(size_t) c] = op_[(size_t) c]->restore_cache(stream_on(c), kv, errs[(size_t) c]);
+            });
+        }
+        ok[0] = op_[0]->restore_cache(stream_on(0), kv, errs[0]);
+        for (std::thread& t : th) t.join();
+        for (int c = 0; c < nc_; ++c)
+            if (!ok[(size_t) c]) return {model::Status::Error, errs[(size_t) c]};
+    } else {
+        for (int c = 0; c < nc_; ++c)
+            if (!op_[(size_t) c]->restore_cache(stream_on(c), kv, e)) return {model::Status::Error, e};
     }
     kv_valid_ = positions;
     running_guard_.on_restore();

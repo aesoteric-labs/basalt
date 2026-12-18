@@ -213,11 +213,16 @@ public:
     /// layers' window ring, its kv-source layers' compressor state, and `extra_fixed` bytes of the session's own rows.
     static uint64_t fixed_bytes(const DsModel& m, int card, uint64_t extra_fixed);
 
-    // each kv-source layer's latents and index keys, in layer order
+    // each primary-owned kv-source layer's latents and index keys, in layer order (excludes read-only replicas so
+    // parked conversations stay 100% compatible with 1/2-GPU layouts with zero duplicate host/disk bytes)
+    bool owns_kv(int il) const {
+        return il >= 0 && il < g_.n_layers && m_.card_of(il) == card_ && ctxp::owns_cache(il, g_.compress_ratio[(size_t) il]);
+    }
+    bool replicates_kv(int il) const { return m_.card_replicates_kv(card_, il); }
     template <class Fn>
     void each_cache(int64_t positions, Fn fn) const {
         for (int il = 0; il < g_.n_layers; ++il) {
-            if (pk_[(size_t) il].empty()) continue;
+            if (!owns_kv(il) || pk_[(size_t) il].empty()) continue;
             const uint64_t rows = (uint64_t) positions / (uint64_t) g_.compress_ratio[(size_t) il] + 1;
             fn(comp_kv_[(size_t) il], rows * lat_b_);
             fn(comp_ik_[(size_t) il], rows * idx_b_);
@@ -271,6 +276,17 @@ public:
     bool attention_rows(int il, int n_segs, LayerOps* const* segs, const int* row0, const int* n, int rows, const int32_t* pos,
                         const float* x, float* out, void* stream, std::string& err) override;
     const int32_t* window_positions(const int32_t* pos, int rows, void* stream) override;
+
+    uint8_t* comp_kv_ptr(int il) const override {
+        return (il >= 0 && (size_t) il < comp_kv_.size()) ? comp_kv_[(size_t) il] : nullptr;
+    }
+    uint8_t* comp_ik_ptr(int il) const override {
+        return (il >= 0 && (size_t) il < comp_ik_.size()) ? comp_ik_[(size_t) il] : nullptr;
+    }
+    int32_t* decode_cand_ids() const override { return cand_; }
+    int32_t* decode_cand_n() const override { return cand_n_; }
+    int32_t* batch_cand_ids() const override { return batch_ ? batch_->cand_ids() : nullptr; }
+    int32_t* batch_cand_n() const override { return batch_ ? batch_->cand_n() : nullptr; }
 
     void* fixed_extra() const override { return extra_; }
     bool attn_rows(int il, int n_segs, KernelOps* const* seg, const int* row0, const int* nr, int R, const int32_t* qpos,

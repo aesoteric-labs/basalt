@@ -341,9 +341,13 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
     }
     for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap /= 2) {
         std::string e;
-        LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};
-        void* sts[2] = {stream_on(0), stream_on(head_)};
-        prefill_ = split_ ? make_prefill(m_, ops_a, sts, cap, e) : make_prefill(m_, *op_[0], stream_on(0), cap, e);
+        LayerOps* ops_a[kMaxSplitCards] = {};
+        void* sts[kMaxSplitCards] = {};
+        for (int c = 0; c < nc_; ++c) {
+            ops_a[c] = op_[(size_t) c].get();
+            sts[c] = stream_on(c);
+        }
+        prefill_ = split_ ? make_prefill(m_, ops_a, sts, nc_, cap, e) : make_prefill(m_, *op_[0], stream_on(0), cap, e);
         const uint64_t after = prefillp::chunk_bytes(d, cap, plan_t) - prefillp::workspace_bytes(d, cap) + margin;
         bool fits = prefill_ != nullptr;
         for (int c = 0; fits && c < nc_; ++c) {
@@ -494,7 +498,7 @@ void Session::close_prompt_path(bool reset_prompt, bool warm_for_decode, bool re
     std::string e;
     core::ExpertTier* t = ops_->expert_tier(e);
     if (!t) return;
-    std::array<std::vector<float>, 2> hists;
+    std::array<std::vector<float>, kMaxSplitCards> hists;
     if (warm_for_decode && prefill_) {
         for (int c = 0; c < nc_; ++c) {
             const std::vector<float>& rh = prefill_->route_hist(c);
@@ -585,8 +589,12 @@ bool Session::flush_features(int64_t upto, std::string& err) {
         if (!err.empty()) return false;
     }
     if (!q) return true;
-    if (!split_ && drafter_->device() == cs_[0].dev) {
-        return drafter_->inject_device(dwin_, feat_pos0_, q, dfeat_, stream_, err);
+    bool all_taps_on_drafter = drafter_->device() == cs_[(size_t) drafter_card_].dev;
+    for (int l : feat_layers_)
+        if (l >= 0 && m_.card_of(l) != drafter_card_) all_taps_on_drafter = false;
+    if (all_taps_on_drafter) {
+        core::OnDevice here(cs_[(size_t) drafter_card_].dev);
+        return drafter_->inject_device(dwin_, feat_pos0_, q, dfeat_on(drafter_card_), stream_on(drafter_card_), err);
     }
     const size_t ff = (size_t) drafter_->feature_floats(), n = (size_t) g_.n_embd;
     if (!split_) {

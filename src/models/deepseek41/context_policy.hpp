@@ -6,11 +6,18 @@
 #include "basalt/models/deepseek41/attn_index.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdint>
+#include <functional>
+#include <limits>
 #include <string>
 #include <vector>
 
 namespace basalt::models::deepseek41::ctxp {
+
+/// Maximum compute cards in a layer split (gpu-mode split). Extra cards past these act as shared peer expert stores.
+inline constexpr int kMaxSplitCards = 4;
 
 /// --kv's values: fp8 (the default) the packed rows, fp16 plain rows (attn_index.hpp's CacheFormat). An empty or other
 /// name gives false.
@@ -31,6 +38,17 @@ constexpr int64_t kMinContext = 1024;
 
 /// Single source of truth for the kv-source layers (shared by owns_cache, split_cuts, and ops_kernels_internal.hpp's kv_source).
 inline constexpr int kSplitCuts[] = {2, 8, 14, 20};
+/// Single source of truth for the index-source layers (shared by layer_ops.hpp's index_source and 3+ stage split planning).
+/// Every cut in kIndexCuts avoids transferring top-k `ids_` across cards; cuts > 20 replicate only L20's ratio-1 KV + `cand_`.
+inline constexpr int kIndexCuts[] = {2, 8, 14, 20, 24, 28, 32, 36};
+
+/// The kv-source layer whose compressed rows layer `il` reads (-1 before the first kv source).
+inline int kv_source(int il) {
+    int s = -1;
+    for (int b : kSplitCuts)
+        if (b <= il) s = b;
+    return s;
+}
 
 /// The kv-source layers: the ones that own compressed caches (ratio != 0 and one of the source layer indices).
 inline bool owns_cache(int layer, int ratio) {
@@ -40,15 +58,113 @@ inline bool owns_cache(int layer, int ratio) {
     return false;
 }
 
-/// The layer split's valid cuts (gpu-mode split): every layer reads its kv source's caches through device pointers, and
-/// those stand on the card that runs the layer that owns them, so the cut can only fall ON a kv-source layer - and it
-/// must leave the second card a layer. The only exception-free 50/50 cut of a 40-layer pack is 20: the first card keeps
-/// the caches of layers 2, 8 and 14, the second runs layers 20..39 over layer 20's.
+/// The layer split's valid clean cuts (zero cross-card KV traffic): every layer reads its kv source's caches through device
+/// pointers, and those stand on the card that runs the layer that owns them, so a zero-replication cut falls ON a kv-source
+/// layer and leaves the upper card at least one layer.
 inline std::vector<int> split_cuts(int n_layers) {
     std::vector<int> cuts;
     for (int b : kSplitCuts)
         if (b < n_layers) cuts.push_back(b);
     return cuts;
+}
+
+/// Index-source boundaries below `n_layers` (zero cross-card `ids_` traffic; cuts > 20 replicate L20's ratio-1 KV + `cand_`).
+inline std::vector<int> index_cuts(int n_layers) {
+    std::vector<int> cuts;
+    for (int b : kIndexCuts)
+        if (b < n_layers) cuts.push_back(b);
+    return cuts;
+}
+
+/// Returns the kv-source layer a stage covering `[cut_lo, cut_hi)` must replicate (read-only) from an earlier card,
+/// or -1 if every layer in `[cut_lo, cut_hi)` reads only caches owned within `[cut_lo, cut_hi)`.
+/// Only ratio-1 L20 cuts (`cut_lo > 20`) replicate L20; cuts in `kSplitCuts` (`<= 20`) replicate nothing.
+inline int replicated_kv_source(int cut_lo, int cut_hi) {
+    if (cut_lo <= 0 || cut_lo >= cut_hi) return -1;
+    const int ks = kv_source(cut_lo);
+    return (ks >= 0 && ks < cut_lo) ? ks : -1;
+}
+
+/// Hardware summary of one chosen GPU for deciding compute-stage count vs split+peer fallback.
+struct SplitCardInfo {
+    uint64_t mem_bytes = 0;   ///< free VRAM if known, else total VRAM (0 = unknown)
+    double mem_gbps = 0.0;    ///< peak memory bandwidth in GB/s (0 = unknown)
+    int cc_major = 0;         ///< compute capability major (0 = unknown)
+    int cc_minor = 0;         ///< compute capability minor
+};
+
+/// Decides how many leading cards act as compute stages in `--gpu-mode split` (remaining cards become shared peer stores).
+/// Uses 3 compute stages for 3+ homogeneous/near-equal cards (e.g. 3x RTX A6000 -> 14|14|12), falling back to 2 compute
+/// stages (+ peers) when the 3rd card is strongly asymmetric (<50% VRAM or <50% bandwidth of cards 0..1, or mismatched CC)
+/// or when `--diag-gpu-same` / `--diag-gpu-cut` constrains the split to 2 stages.
+inline int split_compute_count(const std::vector<SplitCardInfo>& cards, bool diag_same = false, int diag_cut = 0) {
+    if (cards.size() <= 2) return (int) cards.size();
+    if (diag_same || diag_cut > 0) return 2;
+    const SplitCardInfo& c0 = cards[0];
+    const SplitCardInfo& c1 = cards[1];
+    const SplitCardInfo& c2 = cards[2];
+    if (c0.cc_major > 0 && c2.cc_major > 0 && (c2.cc_major != c0.cc_major || c2.cc_minor != c0.cc_minor)) return 2;
+    if (c0.mem_bytes > 0 && c1.mem_bytes > 0 && c2.mem_bytes > 0) {
+        const uint64_t ref_mem = std::min(c0.mem_bytes, c1.mem_bytes);
+        if (c2.mem_bytes * 2 < ref_mem) return 2;
+    }
+    if (c0.mem_gbps > 0.0 && c1.mem_gbps > 0.0 && c2.mem_gbps > 0.0) {
+        const double ref_bw = std::min(c0.mem_gbps, c1.mem_gbps);
+        if (c2.mem_gbps * 2.0 < ref_bw) return 2;
+    }
+    return 3;
+}
+
+/// Snaps `wanted` stage start layers (`wanted.size() == nc`, `wanted[0] == 0`) to valid boundaries for `nc` stages
+/// (`2 <= nc <= kMaxSplitCards`):
+/// - `nc == 2`: `first[1]` in `split_cuts(n_layers)` (zero KV replication, identical to 2-card behavior).
+/// - `nc >= 3`: `first[1..nc-2]` in `split_cuts(n_layers)` (clean KV boundaries, keeping L20 on stage `nc - 2` or earlier)
+///   and `first[nc-1]` in `index_cuts(n_layers)` (zero `ids_` traffic; `first[nc-1] > 20` replicates only ratio-1 L20 KV + `cand_`,
+///   e.g. `14 | 14 | 12` on 40 layers -> `{0, 14, 28}`).
+/// Picks the valid strictly increasing tuple minimizing L1 distance to `wanted` that satisfies `fits(first)` (ties: smaller
+/// cuts first). Returns true with `out` populated if a fitting cut exists; otherwise sets `out` to the nearest valid cut
+/// (or empty if no valid cut exists) and returns false.
+inline bool snap_split_cuts(int n_layers, int nc, const std::vector<int>& wanted,
+                            const std::function<bool(const std::vector<int>&)>& fits, std::vector<int>& out,
+                            bool allow_l20_rep = true) {
+    out.clear();
+    if (nc < 2 || nc > kMaxSplitCards || (int) wanted.size() != nc) return false;
+    const std::vector<int> kv_c = split_cuts(n_layers);
+    const std::vector<int> idx_c = allow_l20_rep ? index_cuts(n_layers) : kv_c;
+    if (kv_c.empty() || (int) idx_c.size() < nc - 1) return false;
+    std::vector<std::vector<int>> candidates;
+    std::vector<int> cur((size_t) nc, 0);
+    const std::function<void(int, int)> gen = [&](int k, int min_l) {
+        if (k == nc) {
+            candidates.push_back(cur);
+            return;
+        }
+        const std::vector<int>& pool = (nc >= 3 && k == nc - 1) ? idx_c : kv_c;
+        for (int b : pool) {
+            if (b <= min_l) continue;
+            cur[(size_t) k] = b;
+            gen(k + 1, b);
+        }
+    };
+    gen(1, 0);
+    if (candidates.empty()) return false;
+    const auto dist = [&](const std::vector<int>& c) {
+        int d = 0;
+        for (int k = 1; k < nc; ++k) d += std::abs(c[(size_t) k] - wanted[(size_t) k]);
+        return d;
+    };
+    std::sort(candidates.begin(), candidates.end(), [&](const std::vector<int>& a, const std::vector<int>& b) {
+        const int da = dist(a), db = dist(b);
+        return da != db ? da < db : a < b;
+    });
+    for (const auto& cand : candidates) {
+        if (fits(cand)) {
+            out = cand;
+            return true;
+        }
+    }
+    out = candidates.front();
+    return false;
 }
 
 /// Rows a cache holds for `positions` positions at a compression ratio.
@@ -88,43 +204,120 @@ inline int choose_drafter_card(const uint64_t room[2], const uint64_t base_no_dr
     return 1;
 }
 
-/// Per-tier peer VRAM budgets when a 2-card layer split shares one or more peer expert-store GPUs (`gpus[2..N-1]`).
-/// Each peer GPU `p` starts with `peer_free[p]` free bytes (before either split tier opens on it), keeps physical
+/// Generalized drafter card selector for `nc` split compute cards (`2 <= nc <= kMaxSplitCards`).
+/// For `nc == 2`, delegates directly to `choose_drafter_card()`.
+/// For `nc >= 3`, prefers `head = nc - 1` when it fits and keeps all DSpark taps + output.weight local without starving
+/// (especially when `stage_layers[head]` is smaller than earlier stages, e.g. `14 | 14 | 12` where `12L + head + draft ~= 14.1L`).
+inline int choose_drafter_card_n(int nc, const uint64_t* room, const uint64_t* base_no_drafter,
+                                 const uint64_t* expert_slot_bytes, const int* stage_layers,
+                                 uint64_t drafter_on_head, uint64_t drafter_on_other, bool same_device,
+                                 uint64_t expert_floor = 8, uint64_t max_expert_slots = UINT64_MAX) {
+    if (nc <= 1) return 0;
+    if (nc == 2)
+        return choose_drafter_card(room, base_no_drafter, expert_slot_bytes, drafter_on_head, drafter_on_other,
+                                   same_device, expert_floor, max_expert_slots);
+    const int head = nc - 1;
+    if (same_device || drafter_on_head == 0) return head;
+    const auto need_on = [&](int cand, int k) -> uint64_t {
+        uint64_t b = base_no_drafter[k];
+        if (k == cand) b += (cand == head ? drafter_on_head : drafter_on_other);
+        return b;
+    };
+    const auto fits = [&](int cand) -> bool {
+        for (int k = 0; k < nc; ++k)
+            if (need_on(cand, k) > room[k]) return false;
+        return true;
+    };
+    const auto min_slots = [&](int cand) -> uint64_t {
+        uint64_t least = max_expert_slots;
+        for (int k = 0; k < nc; ++k)
+            if (expert_slot_bytes[k] > 0) least = std::min(least, (room[k] - need_on(cand, k)) / expert_slot_bytes[k]);
+        return least;
+    };
+    int max_other_layers = 0;
+    for (int k = 0; k < head; ++k) max_other_layers = std::max(max_other_layers, stage_layers ? stage_layers[k] : 0);
+    const bool head_lighter = stage_layers != nullptr && stage_layers[head] < max_other_layers;
+    if (fits(head)) {
+        const uint64_t sh = min_slots(head);
+        if (head_lighter && sh >= expert_floor) return head;
+        int best = head;
+        uint64_t best_s = sh;
+        for (int c = 0; c < head; ++c) {
+            if (!fits(c)) continue;
+            const uint64_t sc = min_slots(c);
+            if (sc > best_s) {
+                best_s = sc;
+                best = c;
+            }
+        }
+        return best;
+    }
+    int best = -1;
+    uint64_t best_s = 0;
+    for (int c = 0; c < head; ++c) {
+        if (!fits(c)) continue;
+        const uint64_t sc = min_slots(c);
+        if (best < 0 || sc > best_s) {
+            best = c;
+            best_s = sc;
+        }
+    }
+    return best >= 0 ? best : head;
+}
+
+/// Per-tier peer VRAM budgets when an `nc`-card layer split shares one or more peer expert-store GPUs (`gpus[nc..N-1]`).
+/// Each peer GPU `p` starts with `peer_free[p]` free bytes (before any split tier opens on it), keeps physical
 /// reserve `peer_reserve[p]`, and spends `per_tier_overhead` fixed bytes of PeerExperts / PeerShare buffers for EACH
-/// split tier. The remaining usable bytes are partitioned proportionally to `tier_weight[0]` : `tier_weight[1]`
-/// (defaulting to 50/50 when both weights are zero). Returns each tier's `ExpertTierSpec::peer_max_bytes` cap
+/// split tier. The remaining usable bytes are partitioned proportionally to `tier_weight[0..nc-1]`
+/// (defaulting to equal weights when all weights are zero). Returns each tier's `ExpertTierSpec::peer_max_bytes` cap
 /// (`share + peer_reserve[p]`), since each tier subtracts `peer_reserve[p]` from its capped room when sizing slots,
 /// fetch scratch, and prefill reserve.
 struct SplitPeerBudgets {
-    std::vector<uint64_t> cap[2];   ///< [split_card][peer_idx]
+    std::vector<uint64_t> cap[kMaxSplitCards];   ///< [split_card][peer_idx]
 };
+
+inline SplitPeerBudgets split_peer_budgets_n(const std::vector<uint64_t>& peer_free,
+                                             const std::vector<uint64_t>& peer_reserve,
+                                             uint64_t per_tier_overhead,
+                                             int nc, const uint64_t* tier_weight) {
+    SplitPeerBudgets out;
+    const int n_cards = std::clamp(nc, 1, kMaxSplitCards);
+    const size_t np = peer_free.size();
+    for (int c = 0; c < n_cards; ++c) out.cap[c].assign(np, 0);
+    if (np == 0) return out;
+    uint64_t wsum = 0;
+    uint64_t w[kMaxSplitCards] = {};
+    for (int c = 0; c < n_cards; ++c) {
+        w[c] = tier_weight ? tier_weight[c] : 0;
+        wsum += w[c];
+    }
+    if (wsum == 0) {
+        for (int c = 0; c < n_cards; ++c) w[c] = 1;
+        wsum = (uint64_t) n_cards;
+    }
+    for (size_t p = 0; p < np; ++p) {
+        const uint64_t res = p < peer_reserve.size() ? peer_reserve[p] : 0;
+        const uint64_t fixed = res + (uint64_t) n_cards * per_tier_overhead;
+        if (peer_free[p] <= fixed) continue;
+        const uint64_t usable = peer_free[p] - fixed;
+        uint64_t used = 0;
+        for (int c = 0; c < n_cards; ++c) {
+            const uint64_t share =
+                (c + 1 == n_cards)
+                    ? (usable - used)
+                    : std::min<uint64_t>(usable - used, (uint64_t) ((double) usable * ((double) w[c] / (double) wsum)));
+            used += share;
+            out.cap[c][p] = share + res;
+        }
+    }
+    return out;
+}
 
 inline SplitPeerBudgets split_peer_budgets(const std::vector<uint64_t>& peer_free,
                                            const std::vector<uint64_t>& peer_reserve,
                                            uint64_t per_tier_overhead,
                                            const uint64_t tier_weight[2]) {
-    SplitPeerBudgets out;
-    const size_t np = peer_free.size();
-    out.cap[0].assign(np, 0);
-    out.cap[1].assign(np, 0);
-    if (np == 0) return out;
-    uint64_t w0 = tier_weight[0], w1 = tier_weight[1];
-    if (w0 == 0 && w1 == 0) {
-        w0 = 1;
-        w1 = 1;
-    }
-    const double frac0 = (double) w0 / (double) (w0 + w1);
-    for (size_t p = 0; p < np; ++p) {
-        const uint64_t res = p < peer_reserve.size() ? peer_reserve[p] : 0;
-        const uint64_t fixed = res + 2 * per_tier_overhead;
-        if (peer_free[p] <= fixed) continue;
-        const uint64_t usable = peer_free[p] - fixed;
-        const uint64_t u0 = std::min<uint64_t>(usable, (uint64_t) ((double) usable * frac0));
-        const uint64_t u1 = usable - u0;
-        out.cap[0][p] = u0 + res;
-        out.cap[1][p] = u1 + res;
-    }
-    return out;
+    return split_peer_budgets_n(peer_free, peer_reserve, per_tier_overhead, 2, tier_weight);
 }
 
 /// Sums each layer's mean routed-expert blob size onto its split card for `choose_drafter_card`.
@@ -132,6 +325,19 @@ inline void mean_expert_slot_bytes(const std::vector<uint64_t>& layer_avg_blob, 
     out[0] = 0;
     out[1] = 0;
     for (int l = 0; l < (int) layer_avg_blob.size(); ++l) out[l >= cut] += layer_avg_blob[(size_t) l];
+}
+
+/// Sums each layer's mean routed-expert blob size onto each of `first.size()` split cards.
+inline void mean_expert_slot_bytes_n(const std::vector<uint64_t>& layer_avg_blob, const std::vector<int>& first,
+                                     std::vector<uint64_t>& out) {
+    const size_t nc = first.size();
+    out.assign(nc, 0);
+    const int n_layers = (int) layer_avg_blob.size();
+    for (size_t c = 0; c < nc; ++c) {
+        const int lo = first[c];
+        const int hi = c + 1 < nc ? first[c + 1] : n_layers;
+        for (int l = std::max(0, lo); l < std::min(hi, n_layers); ++l) out[c] += layer_avg_blob[(size_t) l];
+    }
 }
 
 /// Device bytes of the compressed latents and index keys of every kv-source layer at `positions`.

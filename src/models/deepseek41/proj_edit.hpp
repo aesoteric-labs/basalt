@@ -37,12 +37,13 @@ struct ProjEditHost {
     double max_orth_err = 0.0;         ///< max_b,j<k | b_j . b_k | across loaded bases
 };
 
-/// Device-resident copy of a loaded projection edit, replicated onto each active compute card (1 or 2 in split mode).
+/// Device-resident copy of a loaded projection edit, replicated onto each active compute card (1..kProjEditMaxCards).
+constexpr int kProjEditMaxCards = 4;
 struct ProjEditDevice {
     int n_layers = 0;
     int n_embd = 0;
-    std::array<float*, 2> d_bases {nullptr, nullptr};
-    std::array<int, 2> devices {-1, -1};
+    std::array<float*, kProjEditMaxCards> d_bases {nullptr, nullptr, nullptr, nullptr};
+    std::array<int, kProjEditMaxCards> devices {-1, -1, -1, -1};
     std::vector<size_t> basis_offset;
     std::vector<int> basis_rank;
     std::vector<int> layer_basis;

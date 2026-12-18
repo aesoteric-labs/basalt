@@ -179,6 +179,14 @@ public:
         (void) out;
         return false;
     }
+
+    /// Device pointers for cross-card KV replication (3+ stage split: L20 comp_kv / comp_ik and L20 Level1 cand buffers).
+    virtual uint8_t* comp_kv_ptr(int il) const { (void) il; return nullptr; }
+    virtual uint8_t* comp_ik_ptr(int il) const { (void) il; return nullptr; }
+    virtual int32_t* decode_cand_ids() const { return nullptr; }
+    virtual int32_t* decode_cand_n() const { return nullptr; }
+    virtual int32_t* batch_cand_ids() const { return nullptr; }
+    virtual int32_t* batch_cand_n() const { return nullptr; }
 };
 
 /// Ops built from the kernel groups' entry points (ops_kernels.cpp). With gpu-mode split, `card` says which card's layers

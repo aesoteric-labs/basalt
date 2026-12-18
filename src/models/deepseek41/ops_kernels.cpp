@@ -50,20 +50,26 @@ bool KernelOps::init(uint64_t extra_fixed, std::string& err) {
     st_sc_.assign((size_t) nl, nullptr);
     cws_l_.assign((size_t) nl, nullptr);
     for (int il = 0; il < nl; ++il) {
-        if (m_.card_of(il) != card_) continue;   // a card allocates only the layers it runs (and its streams above)
-        // the ring and the compressor's state live with the conversation (fixed regions of the pool)
-        ring_[il] = carve((uint64_t) kWindowSlots * win_row_bytes(fmt_));
-        if (g_.compress_ratio[(size_t) il] && kv_source(il) == il) {
+        const bool own_layer = m_.card_of(il) == card_;
+        const bool own_kv = owns_kv(il);
+        const bool rep_kv = replicates_kv(il);
+        if (!own_layer && !rep_kv) continue;
+        // the ring lives with the card that runs the layer
+        if (own_layer) ring_[il] = carve((uint64_t) kWindowSlots * win_row_bytes(fmt_));
+        if (own_kv || rep_kv) {
             const int ratio = g_.compress_ratio[(size_t) il];
             // the caches reserve the address range of the whole context and are backed from the model's KV pool as
-            // positions arrive, a row at a time (a layer's PooledKv counts its rows)
+            // positions arrive, a row at a time (a layer's PooledKv counts its rows). Read-only replicas (e.g. L20
+            // on Stage 2) allocate pk_[il] only and skip compressor state st_kv_/st_sc_/cws_l_.
             const int64_t cap = (int64_t) ctx_ / ratio + 1;
             comp_kv_[il] = static_cast<uint8_t*>(pk_[il].add(lat_b_, cap, err));
             comp_ik_[il] = comp_kv_[il] ? static_cast<uint8_t*>(pk_[il].add(idx_b_, cap, err)) : nullptr;
             if (!comp_ik_[il]) return false;
-            st_kv_[il] = (float*) carve((uint64_t) ratio * kLatent * 4);
-            st_sc_[il] = (float*) carve((uint64_t) ratio * kLatent * 4);
-            cws_l_[il] = carve(compress_workspace_bytes());
+            if (own_kv) {
+                st_kv_[il] = (float*) carve((uint64_t) ratio * kLatent * 4);
+                st_sc_[il] = (float*) carve((uint64_t) ratio * kLatent * 4);
+                cws_l_[il] = carve(compress_workspace_bytes());
+            }
         }
     }
     float tab[kRopePairs];
@@ -151,14 +157,15 @@ size_t KernelOps::cache_bytes(int64_t positions) const {
     return total;
 }
 
-// Each kv-source layer as a K/V entry: its latents and index keys by row, a row being `ratio` cells, tagged with
-// the rows' format.
+// Each primary-owned kv-source layer as a K/V entry: its latents and index keys by row, a row being `ratio` cells,
+// tagged with the rows' format. Read-only replicas (e.g. L20 on Stage 2) are skipped so parked conversations match
+// 1-GPU / 2-GPU layouts with zero duplicate host/disk bytes.
 bool KernelOps::save_cache(void* stream, int64_t positions, std::vector<core::ConversationKv>& kv, std::string& err) {
     core::OnDevice here(dev_);
     cudaStreamSynchronize((cudaStream_t) stream);
     kv.clear();
     for (int il = 0; il < g_.n_layers; ++il) {
-        if (pk_[(size_t) il].empty()) continue;
+        if (!owns_kv(il) || pk_[(size_t) il].empty()) continue;
         const int64_t ratio = g_.compress_ratio[(size_t) il];
         if (lat_b_ % (uint64_t) ratio || idx_b_ % (uint64_t) ratio) {
             err = "deepseek41: compress ratio " + std::to_string(ratio) + " does not divide a cache row";
@@ -185,26 +192,31 @@ bool KernelOps::save_cache(void* stream, int64_t positions, std::vector<core::Co
     return true;
 }
 
+// Restores every cache resident on this card (both primary-owned and read-only replicated) by indexing into `kv` in
+// global kv-source layer order (L2, L8, L14, L20).
 bool KernelOps::restore_cache(void* stream, const std::vector<core::ConversationKv>& kv, std::string& err) {
     core::OnDevice here(dev_);
     cudaStreamSynchronize((cudaStream_t) stream);
-    size_t i = 0;
+    size_t global_idx = 0;
     for (int il = 0; il < g_.n_layers; ++il) {
-        if (pk_[(size_t) il].empty()) continue;
-        if (i >= kv.size() || kv[i].page_size != g_.compress_ratio[(size_t) il] || kv[i].format != ctxp::cell_format(fmt_)) {
-            err = "deepseek41: a parked conversation has other caches";
-            return false;
+        if (!ctxp::owns_cache(il, g_.compress_ratio[(size_t) il])) continue;
+        if (!pk_[(size_t) il].empty()) {
+            if (global_idx >= kv.size() || kv[global_idx].page_size != g_.compress_ratio[(size_t) il] ||
+                kv[global_idx].format != ctxp::cell_format(fmt_)) {
+                err = "deepseek41: a parked conversation has other caches";
+                return false;
+            }
+            const auto up = [&](uint8_t* dev, const core::ConversationBuffer& from) {
+                return from.visit(0, from.size(), [&](const uint8_t* p, size_t n, size_t at) {
+                    return basalt::core::device_copy(dev + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
+                });
+            };
+            if (!up(comp_kv_[(size_t) il], kv[global_idx].k) || !up(comp_ik_[(size_t) il], kv[global_idx].v)) {
+                err = "deepseek41: writing a cache back failed";
+                return false;
+            }
         }
-        const auto up = [&](uint8_t* dev, const core::ConversationBuffer& from) {
-            return from.visit(0, from.size(), [&](const uint8_t* p, size_t n, size_t at) {
-                return basalt::core::device_copy(dev + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
-            });
-        };
-        if (!up(comp_kv_[(size_t) il], kv[i].k) || !up(comp_ik_[(size_t) il], kv[i].v)) {
-            err = "deepseek41: writing a cache back failed";
-            return false;
-        }
-        ++i;
+        ++global_idx;
     }
     return true;
 }
@@ -262,6 +274,7 @@ bool KernelOps::open_batch(int max_tokens, std::string& err) {
     c.freq[0] = freq_[0];
     c.freq[1] = freq_[1];
     c.rope = rope_;
+    c.device = dev_;
     batch_ = make_attn_batch(m_, c, max_tokens, ctx_, err);
     return batch_ != nullptr;
 }
@@ -439,13 +452,10 @@ uint64_t KernelOps::fixed_bytes(const DsModel& m, int card, uint64_t extra_fixed
 }
 
 core::KvFloorShape DsModel::kv_floor_shape(int card) const {
-    const Geometry& g = geo();
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
     const uint64_t fixed = KernelOps::fixed_bytes(*this, card, session_rows_bytes(card));
     const uint64_t lat_b = ctxp::latent_row_bytes(cache_format()), idx_b = ctxp::index_row_bytes(cache_format());
-    std::vector<int> ratios;   // the card's kv-source layers: their caches' rows over the whole context
-    for (int il = 0; il < g.n_layers; ++il)
-        if (card_of(il) == card && g.compress_ratio[(size_t) il] && kv_source(il) == il) ratios.push_back(g.compress_ratio[(size_t) il]);
+    const std::vector<int> ratios = card_cache_ratios(card);   // the card's owned + replicated kv-source caches
     const int64_t ctx = context();
     core::KvFloorShape s;
     s.label = cards() > 1 ? "CUDA" + std::to_string(card_device(card)) : std::string();

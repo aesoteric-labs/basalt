@@ -220,8 +220,8 @@ bool Session::run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, 
 // Uses kMaxWindow-sized windows when CUDA graphs are available; falls back to 1 token when dumping or without graphs.
 bool Session::step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, const std::function<void(int)>& progress,
                         const std::function<bool()>& stop, std::string& err) {
-    const bool can_win = dump_dir_.empty() && op_[0] && op_[0]->graph_capable() &&
-                         (!split_ || (op_[(size_t) head_] && op_[(size_t) head_]->graph_capable()));
+    bool can_win = dump_dir_.empty();
+    for (int c = 0; c < nc_ && can_win; ++c) can_win = op_[(size_t) c] && op_[(size_t) c]->graph_capable();
     const int wmax = can_win ? kMaxWindow : 1;
     for (int i = 0; i < n;) {
         const int w = std::min(wmax, n - i);
@@ -315,10 +315,11 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         for (int c = 0; c < nc_; ++c)
             if (!op_[(size_t) c]->stage_token(pos, T, stream_on(c), se)) return fail(se);
     }
-    if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router, on each card's stream
-    if (split_ && cs_[(size_t) head_].lossy) cs_[(size_t) head_].lossy->publish_held(cs_[(size_t) head_].stream);
-    const bool graphs =
-        dump_dir_.empty() && op_[(size_t) 0]->graph_capable() && (!split_ || op_[(size_t) head_]->graph_capable());
+    for (int c = 0; c < nc_; ++c) {
+        if (core::ExpertTier* lt = (c == card_ ? lossy_ : cs_[(size_t) c].lossy)) lt->publish_held(stream_on(c));
+    }
+    bool graphs = dump_dir_.empty();
+    for (int c = 0; c < nc_ && graphs; ++c) graphs = op_[(size_t) c] && op_[(size_t) c]->graph_capable();
     fused_ = graphs;
 
     // Upload 1x embeddings to cur_; layer 0 broadcasts cur_ -> x_ (four streams) on device in parallel with rms_norm.
@@ -350,17 +351,22 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
 
     for (int il = 0; il < g_.n_layers; ++il) {
         const int card_run = m_.card_of(il);   // the card current runs this layer
-        if (split_ && il == xcut_) {   // the window crosses to the head card: its last tail, the rows, the taps
+        if (is_cut(il)) {   // the window crosses to the next card: its last tail, the rows, L20 KV/cand, the taps
+            const int prev_card = card_run - 1;
             if (tail_pending) {
                 if (!run_tail(il - 1, pos, T)) return false;
                 tail_pending = false;
             }
-            if (!hand_off_rows(T)) return false;
-            // the drafter's rows on the head card must not change while one stage still reads them
-            if (drafter_ && drafter_card_ == head_) drafter_->after_staging(stream_on(head_));
-            set_card(head_);
+            Session* self = this;
+            if (!hand_off_rows(prev_card, T, 1, &self, &pos, &T)) return false;
+            // the drafter's rows on the destination card must not change while one stage still reads them
+            if (drafter_ && drafter_card_ == card_run) drafter_->after_staging(stream_on(card_run));
+            set_card(card_run);
             st = stream_;
-            if (drafter_ && drafter_card_ == head_ && !carry_feature_slots(*this, T, 0, head_)) return false;
+            if (drafter_ && drafter_card_ == card_run) {
+                for (int sc = 0; sc < card_run; ++sc)
+                    if (!carry_feature_slots(*this, T, sc, card_run)) return false;
+            }
         }
 
         // the window's first taps on this card's rows wait for the last staging to have read them, and for the
@@ -396,21 +402,21 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         if (!graphs) {
             if (!enqueue_head(il, pos, token, st, false)) return false;
             if (!en.layers.empty() && il == en.layers[efirst_]) engram_ask(false);
-            if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(pos, T);
+            if (il == 0 || is_cut(il)) ops_->begin_token(pos, T);
             if (!ops_->routed_experts_staged(il, normed_, ids_, rw_, moe_out_, st, err_)) return false;
             if (!enqueue_tail(il, pos, st)) return false;
         } else {
             if (!run_head(il, pos, token, tail_pending, T)) return false;
             if (!en.layers.empty() && il == en.layers[efirst_]) engram_ask(false);
-            if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(pos, T);
+            if (il == 0 || is_cut(il)) ops_->begin_token(pos, T);
             tail_pending = true;
             if (drafter_ && il == feat_last_) {   // every target row of the window is in the drafter's rows: their latents are made beside it
-                // a drafter on the first card reads no cross there: card 1's taps cross here instead, behind the
-                // last staging that still reads the drafter's rows
-                const bool crossed = split_ && drafter_card_ == 0 && card_run == 1;
+                // if the drafter lives on an earlier card than feat_last_, carry taps from every other card here
+                const bool crossed = split_ && card_run != drafter_card_;
                 if (crossed) {
                     drafter_->after_staging(stream_on(drafter_card_));
-                    if (!carry_feature_slots(*this, T, 1, 0)) return false;
+                    for (int sc = 0; sc < nc_; ++sc)
+                        if (sc != drafter_card_ && !carry_feature_slots(*this, T, sc, drafter_card_)) return false;
                 }
                 if (card_run == drafter_card_ || crossed) {
                     ToCard dc(*this, drafter_card_);   // stage() runs with the drafter's card current

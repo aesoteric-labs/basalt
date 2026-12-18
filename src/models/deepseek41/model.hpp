@@ -16,6 +16,7 @@
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
 #include "basalt/vision/mmproj.hpp"
+#include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/graph_cache_policy.hpp"
 #include "models/deepseek41/pack.hpp"
 #include "models/deepseek41/proj_edit.hpp"
@@ -60,6 +61,8 @@ class Session;
 
 /// The most second cards whose expert tiers a start uses (gpu-mode peer takes no more cards than the main card and these).
 constexpr int kMaxSecondCards = 4;
+/// Maximum compute cards in a layer split (gpu-mode split).
+constexpr int kMaxSplitCards = ctxp::kMaxSplitCards;
 
 /// The drafter's weights ride with the card that runs it (context_policy.hpp's choose_drafter_card): its scratch takes
 /// this much beside them whatever the session count.
@@ -161,19 +164,43 @@ public:
     void set_tiers(const model::LoadRequest& req) { tiers_ = req; }
     /// The CUDA device the dense tensors live on.
     int device() const { return device_; }
-    /// The cards the run splits its layers over: 1, or 2 with gpu-mode split.
-    int cards() const { return cut_ > 0 ? 2 : 1; }
+    /// The cards the run splits its layers over: 1, or 2..kMaxSplitCards with gpu-mode split.
+    int cards() const { return nc_; }
     /// The card that runs layer `l` and owns its caches (0 with one card).
-    int card_of(int l) const { return cut_ > 0 && l >= cut_ ? 1 : 0; }
-    /// The CUDA device card `card` runs on (the main device with one card, and with --diag-gpu-same for both).
-    int card_device(int card) const { return card == 0 || second_ < 0 ? device_ : second_; }
-    /// The layer card 1's part starts at (0: no split).
-    int split_at() const { return cut_; }
-    /// The card that runs the output head, the logits and the sampling: the second one with a split.
-    int head_card() const { return cut_ > 0 ? 1 : 0; }
-    /// The card the drafter runs on: the head card, or the first one where the split's byte balance leaves the larger
-    /// expert slots (context_policy.hpp's choose_drafter_card); 0 without a split.
-    int drafter_card() const { return cut_ > 0 ? drafter_card_ : 0; }
+    int card_of(int l) const {
+        for (int c = nc_ - 1; c > 0; --c)
+            if (l >= split_cuts_[(size_t) c]) return c;
+        return 0;
+    }
+    /// The CUDA device card `card` runs on (the main device with one card, and with --diag-gpu-same for all parts).
+    int card_device(int card) const {
+        return (card >= 0 && card < nc_ && card_devs_[(size_t) card] >= 0) ? card_devs_[(size_t) card] : device_;
+    }
+    /// First layer run by card `card` (default card = 1; 0 when no split or card == 0).
+    int split_at(int card = 1) const { return (nc_ > 1 && card > 0 && card < nc_) ? split_cuts_[(size_t) card] : 0; }
+    /// One past the last layer run by card `card`.
+    int split_end(int card) const {
+        return (card >= 0 && card < nc_ && split_cuts_[(size_t) card + 1] > 0) ? split_cuts_[(size_t) card + 1]
+                                                                               : pack_.geo.n_layers;
+    }
+    /// The card that runs the output head, the logits and the sampling: the last compute card (`nc_ - 1`).
+    int head_card() const { return nc_ - 1; }
+    /// The card the drafter runs on: chosen by `choose_drafter_card_n` (head card on 3+ stages when lighter); 0 without a split.
+    int drafter_card() const { return nc_ > 1 ? drafter_card_ : 0; }
+    /// Read-only replicated kv-source layer stored on `card` (e.g. L20 on Stage 2 of 14|14|12), or -1 if none.
+    int replicated_kv_layer(int card) const {
+        return (card >= 0 && card < nc_) ? rep_kv_layer_[(size_t) card] : -1;
+    }
+    /// True if `card` holds a read-only replica of kv-source layer `il` (ratio-1 L20).
+    bool card_replicates_kv(int card, int il) const { return il >= 0 && replicated_kv_layer(card) == il; }
+    /// True if `card` holds compressed caches for layer `il` (either primary owner or read-only replica).
+    bool card_has_kv(int card, int il) const {
+        if (il < 0 || il >= pack_.geo.n_layers) return false;
+        const int ratio = pack_.geo.compress_ratio[(size_t) il];
+        return (card_of(il) == card && ctxp::owns_cache(il, ratio)) || card_replicates_kv(card, il);
+    }
+    /// Compress ratios of every kv-source cache resident on `card` (primary owned + replicated).
+    std::vector<int> card_cache_ratios(int card) const;
     /// The sizes the prompt path's workspaces depend on.
     prefillp::Dims prompt_dims() const;
     /// Device bytes of the compressed caches of a full context.
@@ -210,10 +237,30 @@ public:
     /// Pass `for_plan = true` in dry-run sizing so no CPU worker pool is spawned.
     core::ExpertTierSpec tier_spec(int card = 0, bool for_plan = false) const;
     /// Fixed per-tier peer GPU overhead (PeerExperts + STQ scratch or MMQ PeerShare + slack) used when partitioning
-    /// shared peer GPU VRAM across the two halves of a split+peer run.
+    /// shared peer GPU VRAM across the compute halves of a split+peer run.
     uint64_t split_peer_overhead_bytes() const;
-    /// Extracts the two compute cards for a 2-stage layer split (leaving any extra cards[2..N-1] as shared peer stores).
+    /// Extracts the compute cards for a layer split (2 or 3 stages; any extra cards[nc..N-1] act as shared peer stores).
     static model::GpuCards split_compute_gpus(const model::GpuCards& gpus);
+    /// Shared split spec + cut + drafter planner used by both live `split_open()` and dry-run `plan_memory()`.
+    struct SplitPlanOutcome {
+        std::vector<int> first;                  ///< [nc] first layer per compute stage
+        std::vector<int> rep_kv;                 ///< [nc] replicated kv-source layer per stage (-1 if none)
+        std::vector<uint64_t> need;              ///< [nc] mandatory non-expert bytes per stage (with drafter on drafter_card)
+        int drafter_card = 0;                    ///< chosen drafter compute card index
+        uint64_t dsp_head = 0, dsp_other = 0;    ///< drafter weights + scratch on head vs other cards
+        uint64_t dsp_weights_head = 0, dsp_weights_other = 0;
+        bool forced_other_dev = false;           ///< true if --drafter-device targets a non-compute card
+        std::string error;
+    };
+    SplitPlanOutcome plan_split_layout(const model::GpuCards& compute_gpus, const model::LoadRequest& req,
+                                       int64_t want_ctx, const std::vector<uint64_t>& room,
+                                       const std::vector<int>& devices, const model::SplitCut* precomputed = nullptr) const;
+    /// Builds the mandatory + expert-weighted SplitSpec for `model::split_cut()`.
+    model::SplitSpec build_split_spec(const model::GpuCards& compute_gpus, const model::LoadRequest& req,
+                                      int64_t want_ctx, const std::vector<uint64_t>& room,
+                                      model::SplitSpec* mandatory_out = nullptr,
+                                      uint64_t* dsp_head_out = nullptr, uint64_t* dsp_other_out = nullptr,
+                                      uint64_t* dsp_w_head_out = nullptr, uint64_t* dsp_w_other_out = nullptr) const;
     /// The global layer index card `card`'s tier layer 0 covers (0 with one card, where every layer is the tier's).
     int tier_lo(int card = 0) const { return tier_lo_[(size_t) card]; }
     /// The layer count of card `card`'s tier (every layer with one card).
@@ -242,38 +289,42 @@ private:
     CacheFormat cache_format_ = CacheFormat::Fp8;
     Pack pack_;
     model::ModelDesc desc_;
-    std::array<void*, 2> dense_slab_{nullptr, nullptr};
-    std::array<int, 2> dense_slab_dev_{-1, -1};
+    std::array<void*, kMaxSplitCards> dense_slab_{};
+    std::array<int, kMaxSplitCards> dense_slab_dev_{-1, -1, -1, -1};
     std::map<std::string, DevTensor> dev_;
     void* vhead_proxy_ = nullptr;             ///< 2-bit proxy of Q6_K output.weight on card_device(head_card())
     void* vhead_ws_ = nullptr;                ///< shared 256 KiB scratch for kernels::q6k_vhead on head_card()
     std::string diag_dump_, path_;
     int diag_tier_ram_ = -1, diag_tier_vram_ = -1;
     model::GpuCards gpus_;                    ///< the cards the load received
-    int device_ = 0, cut_ = 0, second_ = -1;  ///< the split: card 1's first layer and its CUDA device (-1: no split)
-    int drafter_card_ = 0;                    ///< gpu-mode split: the card the drafter runs on (0 or 1, the head card by default)
+    int device_ = 0;
+    int nc_ = 1;                              ///< active compute cards (1, or 2..kMaxSplitCards in split mode)
+    std::array<int, kMaxSplitCards + 1> split_cuts_{0, 0, 0, 0, 0}; ///< [0..nc_] layer boundaries per compute card
+    std::array<int, kMaxSplitCards> card_devs_{-1, -1, -1, -1};     ///< CUDA device per compute card
+    std::array<int, kMaxSplitCards> rep_kv_layer_{-1, -1, -1, -1};  ///< replicated kv-source layer per card (-1: none)
+    int drafter_card_ = 0;                    ///< gpu-mode split: the card the drafter runs on (0..nc_-1)
     mutable uint64_t split_dsp_head_ = 0;     ///< gpu-mode split: the drafter's bytes on the head card (0: no drafter counted)
-    mutable uint64_t split_dsp_card0_ = 0;    ///< ... on card 0, its copy of the output matrix included
+    mutable uint64_t split_dsp_other_ = 0;    ///< ... on a non-head card, its copy of the output matrix included
     std::vector<uint64_t> split_need_;        ///< the split's bytes on each card, as the cut counted them
     mutable std::vector<uint64_t> split_room_;   ///< what each card had for the model at the cut
-    std::vector<uint64_t> split_peer_free_;   ///< split+peer: initial free VRAM of peer cards gpus_[2..N-1] before tier open
-    mutable model::SplitSpec split_spec_;     ///< the spec split_spec built, kept so a moved cut can re-count both cards' bytes
+    std::vector<uint64_t> split_peer_free_;   ///< split+peer: initial free VRAM of peer cards gpus_[nc_..N-1] before tier open
+    mutable model::SplitSpec split_spec_;     ///< the spec split_spec built, kept so a moved cut can re-count cards' bytes
     const model::LoadRequest* req_ = nullptr; ///< what split_spec reads while plan runs
-    std::array<int, 2> tier_lo_ {0, 0};       ///< the first global layer each card's tier covers
-    std::array<int, 2> tier_n_ {0, 0};        ///< the MoE layers each card's tier holds
+    std::array<int, kMaxSplitCards> tier_lo_{};       ///< the first global layer each card's tier covers
+    std::array<int, kMaxSplitCards> tier_n_{};        ///< the MoE layers each card's tier holds
     model::LoadRequest tiers_;
     mutable PromptHost prompt_host_;   // before the tier: the tier goes first
     mutable uint32_t split_ram_only_mask_ = 0;   // bits of cards whose tiers reported 0 file-backed experts
-    mutable std::array<std::shared_ptr<void>, 2> decode_iws_;
-    mutable std::array<std::shared_ptr<void>, 2> ops_scratch_, window_rows_;   // before shared_tier_: peers drain before ex_rows_ is freed
-    mutable std::array<SharedTier, 2> shared_tier_;
+    mutable std::array<std::shared_ptr<void>, kMaxSplitCards> decode_iws_;
+    mutable std::array<std::shared_ptr<void>, kMaxSplitCards> ops_scratch_, window_rows_;   // before shared_tier_: peers drain before ex_rows_ is freed
+    mutable std::array<SharedTier, kMaxSplitCards> shared_tier_;
     mutable prefillp::HeldPrompt held_prompt_;
     mutable SoloGraphOwner<Session> solo_graph_owner_;
-    mutable std::shared_ptr<kernels::cpu::ExpertPool> split_pool_;   // gpu-mode split: one CPU pool both cards' tiers join
+    mutable std::shared_ptr<kernels::cpu::ExpertPool> split_pool_;   // gpu-mode split: one CPU pool all cards' tiers join
     mutable std::weak_ptr<DsparkDrafter> shared_drafter_;
     mutable std::weak_ptr<DflyDrafter> shared_dfly_;
     mutable model::BatchShared batch_;
-    mutable std::array<core::SharedKvPool, 2> kv_pool_;
+    mutable std::array<core::SharedKvPool, kMaxSplitCards> kv_pool_;
     mutable VisionBlas vision_blas_;
     int64_t ctx_ = 0;
     uint64_t context_room_ = 0;

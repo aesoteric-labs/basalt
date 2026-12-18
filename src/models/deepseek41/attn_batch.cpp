@@ -65,9 +65,18 @@ constexpr size_t kTokenBytes = 4 * (5 + kTopK + 1 + kMaxCandBlocks + 1);
 
 class Impl final : public AttnBatch {
 public:
-    Impl(const DsModel& m, const AttnCaches& c, int cap, int max_pos) : m_(m), g_(m.geo()), c_(c), cap_(cap), max_pos_(max_pos) {}
+    Impl(const DsModel& m, const AttnCaches& c, int cap, int max_pos)
+        : m_(m), g_(m.geo()), c_(c), cap_(cap), max_pos_(max_pos) {
+        if (c.device >= 0) {
+            dev_ = c.device;
+        } else {
+            int cur = m_.device();
+            (void) cudaGetDevice(&cur);
+            dev_ = cur;
+        }
+    }
     ~Impl() override {
-        core::OnDevice g(m_.device());
+        core::OnDevice g(dev_);
         if (pos_copied_) {
             if (pos_live_) cudaEventSynchronize(pos_copied_);
             cudaEventDestroy(pos_copied_);
@@ -137,6 +146,9 @@ public:
             if (!compress_sub(il, x + (size_t) s0 * kAttnEmbd, d_pos_ + s0, std::min(kSub, T - s0), stream, err)) return false;
         return true;
     }
+
+    int32_t* cand_ids() const override { return cand_; }
+    int32_t* cand_n() const override { return cand_n_; }
 
 private:
     // positions, window bounds and visible compressed rows of the whole chunk
@@ -389,6 +401,7 @@ private:
     const DsModel& m_;
     const Geometry& g_;
     AttnCaches c_;
+    int dev_ = 0;
     int cap_, max_pos_;
     int64_t chunk_pos0_ = -1;
     int chunk_n_ = 0;

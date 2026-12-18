@@ -24,6 +24,7 @@
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"
+#include "models/deepseek41/prefill_split.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
 #include "basalt/core/expert_tier.hpp"
 
@@ -49,15 +50,11 @@ double ms_since(std::chrono::steady_clock::time_point a, std::chrono::steady_clo
     return std::chrono::duration<double, std::milli>(b - a).count();
 }
 
-constexpr int kMinSplitShareTokens = 128;
-constexpr uint64_t kSplitShareHeadroom = 128ull << 20;
-
 class PrefillImpl final : public Prefill {
 public:
-    PrefillImpl(DsModel& m, LayerOps* const ops[2], void* const stream[2], int cap)
+    PrefillImpl(DsModel& m, LayerOps* const* ops, void* const* stream, int n_cards, int cap)
         : m_(m), g_(m.geo()), cap_(cap) {
-        nc_ = m_.cards() > 1 ? 2 : 1;
-        xcut_ = m_.split_at();
+        nc_ = std::clamp(n_cards, 1, kMaxSplitCards);
         for (int c = 0; c < nc_; ++c) {
             op_[c] = ops[c];
             st_[c] = (cudaStream_t) stream[c];
@@ -90,15 +87,18 @@ public:
             if (cd_[c].stage_ready) cudaEventDestroy(cd_[c].stage_ready);
             if (cd_[c].stage_raw) cudaFree(cd_[c].stage_raw);
             if (cd_[c].stage_st) cudaStreamDestroy(cd_[c].stage_st);
+            if (rep_ev_[c]) cudaEventDestroy(rep_ev_[c]);
             cd_[c].ffn.reset();
         }
-        if (ev_link_) {
-            core::OnDevice here(dev_[0]);
-            cudaEventDestroy(ev_link_);
-        }
-        if (ev_in_) {
-            core::OnDevice here(dev_[1]);
-            cudaEventDestroy(ev_in_);
+        for (int k = 0; k + 1 < nc_; ++k) {
+            if (ev_link_[k]) {
+                core::OnDevice here(dev_[k]);
+                cudaEventDestroy(ev_link_[k]);
+            }
+            if (ev_in_[k]) {
+                core::OnDevice here(dev_[k + 1]);
+                cudaEventDestroy(ev_in_[k]);
+            }
         }
         if (h_x_) cudaFreeHost(h_x_);
         if (h_c_) cudaFreeHost(h_c_);
@@ -108,16 +108,24 @@ public:
         const size_t n = (size_t) g_.n_embd, C = (size_t) cap_;
         const size_t cols = (size_t) m_.pack().engram.hash.n_cols() * 256;
         dump_dir_ = m_.diag_dump();
-        if (nc_ > 1) {   // the chunk crosses the cut over the link where the cards reach each other's memory
-            int can = 0;
-            cudaDeviceCanAccessPeer(&can, dev_[0], dev_[1]);
-            peer_ = can != 0;
-            if (!peer_ && dev_[0] != dev_[1]) {
-                if (cudaMallocHost((void**) &h_x_, C * kHcMult * n * sizeof(float)) != cudaSuccess ||
-                    cudaMallocHost((void**) &h_c_, C * kHcCoef * sizeof(float)) != cudaSuccess) {
-                    err = "out of pinned memory for the split hand-off";
-                    return false;
-                }
+        bool need_host_handoff = false;
+        for (int a = 0; a < nc_; ++a) {
+            for (int b = 0; b < nc_; ++b) {
+                if (a == b || dev_[a] == dev_[b]) continue;
+                int can = 0;
+                cudaDeviceCanAccessPeer(&can, dev_[a], dev_[b]);
+                peer_mat_[a][b] = can != 0;
+            }
+        }
+        for (int k = 0; k + 1 < nc_; ++k) {
+            peer_[k] = peer_mat_[k][k + 1];
+            if (!peer_[k] && dev_[k] != dev_[k + 1]) need_host_handoff = true;
+        }
+        if (need_host_handoff) {
+            if (cudaMallocHost((void**) &h_x_, C * kHcMult * n * sizeof(float)) != cudaSuccess ||
+                cudaMallocHost((void**) &h_c_, C * kHcCoef * sizeof(float)) != cudaSuccess) {
+                err = "out of pinned memory for the split hand-off";
+                return false;
             }
         }
         const size_t q8 = std::max<size_t>(kernels::native_q8_1_bytes((int) std::max<size_t>(cols, n), 8), 1 << 16);
@@ -195,16 +203,23 @@ public:
                 return false;
             }
         }
-        if (nc_ > 1) {
+        for (int k = 0; k + 1 < nc_; ++k) {
             {
-                core::OnDevice here(dev_[0]);
-                if (cudaEventCreate(&ev_link_) != cudaSuccess) ev_link_ = nullptr;
+                core::OnDevice here(dev_[k]);
+                if (cudaEventCreate(&ev_link_[k]) != cudaSuccess) ev_link_[k] = nullptr;
             }
             {
-                core::OnDevice here(dev_[1]);
-                if (cudaEventCreate(&ev_in_) != cudaSuccess) ev_in_ = nullptr;
+                core::OnDevice here(dev_[k + 1]);
+                if (cudaEventCreate(&ev_in_[k]) != cudaSuccess) ev_in_[k] = nullptr;
             }
-            if (!ev_link_ || !ev_in_) {
+            if (!ev_link_[k] || !ev_in_[k]) {
+                err = "cannot create a CUDA event";
+                return false;
+            }
+        }
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(dev_[c]);
+            if (cudaEventCreateWithFlags(&rep_ev_[c], cudaEventDisableTiming) != cudaSuccess) {
                 err = "cannot create a CUDA event";
                 return false;
             }
@@ -233,137 +248,17 @@ public:
     }
 
     void open_split_shares(int total_tokens) override {
-        if (nc_ < 2 || dev_[0] == dev_[1] || total_tokens < kMinSplitShareTokens) return;
-        if (split_share_[0] || split_share_[1] || split_stq_[0] || split_stq_[1]) return;
-        const size_t slot = m_.prompt_host().slot;
-        if (slot == 0) return;
-        bool all_exl3 = !m_.pack().experts.empty();
-        bool any_exl3 = false;
-        uint64_t max_stq_blob[2] = {0, 0};
-        for (size_t il = 0; il < m_.pack().experts.size(); ++il) {
-            const ExpertLayer& e = m_.pack().experts[il];
-            bool exl3 = kernels::cpu::exl3_supported(e.gu_type) || kernels::cpu::stq_pair_supported(e.gu_type);
-            if (!exl3)
-                for (int t : e.expert_gu_type)
-                    if (kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t)) { exl3 = true; break; }
-            if (exl3) {
-                any_exl3 = true;
-                const int c = m_.card_of((int) il);
-                for (int i = 0; i < g_.n_expert; ++i)
-                    max_stq_blob[(size_t) c] = std::max<uint64_t>(max_stq_blob[(size_t) c], e.blob_size(i));
-            } else {
-                all_exl3 = false;
-            }
-        }
-        const double macs = 3.0 * (double) g_.n_embd * (double) g_.n_ff_exp;
-        const core::DeviceRates r[2] = {core::device_rates(dev_[0]), core::device_rates(dev_[1])};
-        prefill::ShareRates rates[2]{};
-        for (int c = 0; c < 2; ++c) {
-            const core::DeviceRates &rm = r[c], &rp = r[1 - c];
-            rates[c].link0 = rm.link_bytes;
-            rates[c].link1 = rp.link_bytes;
-            rates[c].rows0 = rm.sm_hz * prefill::kMmqMacsPerSmCycle / macs;
-            rates[c].rows1 = rp.sm_hz * prefill::kMmqMacsPerSmCycle / macs;
-            rates[c].sm_hz0 = rm.sm_hz;
-        }
-        uint64_t floor_c[2] = {0, 0};
-        for (int c = 0; c < 2; ++c) {
-            std::string te;
-            if (const core::ExpertTier* t = op_[c] ? op_[c]->expert_tier(te) : nullptr) floor_c[c] = t->free_floor();
-        }
-        if (any_exl3) {
-            const int max_t = std::min(cap_, total_tokens);
-            for (int c = 0; c < 2; ++c) {
-                if (max_stq_blob[c] == 0) continue;
-                std::string te;
-                if (const core::ExpertTier* t = op_[c] ? op_[c]->expert_tier(te) : nullptr; t && t->peer()) continue;
-                const int p = 1 - c;
-                StqPeerPrefill::Dims d;
-                d.main_device = dev_[c];
-                d.peer_device = dev_[p];
-                d.n_embd = g_.n_embd;
-                d.n_ff = g_.n_ff_exp;
-                d.max_tokens = max_t;
-                d.max_rows = (int64_t) max_t * g_.n_used;
-                d.max_blob_bytes = (size_t) max_stq_blob[c];
-                d.peer_reserve_bytes = std::max(kSplitShareHeadroom, floor_c[p]);
-                d.enable_reduce = true;
-                d.allow_fp16_x = true;
-                auto sp = std::make_unique<StqPeerPrefill>();
-                std::string ignore;
-                if (!sp->open(d, ignore)) continue;
-                split_stq_[c] = std::move(sp);
-                if (cd_[c].ffn) cd_[c].ffn->set_split_stq(split_stq_[c].get(), rates[c]);
-            }
-            if (split_stq_[0] || split_stq_[1])
-                basalt::log::info("basalt deepseek41",
-                                  "split prompt StqPeerPrefill: card 0->1 %s%s, card 1->0 %s%s (up to %d tokens)",
-                                  split_stq_[0] ? "active" : "off",
-                                  (split_stq_[0] && split_stq_[0]->has_reduce()) ? "+reduce" : "",
-                                  split_stq_[1] ? "active" : "off",
-                                  (split_stq_[1] && split_stq_[1]->has_reduce()) ? "+reduce" : "", max_t);
-        }
-        if (all_exl3) return;
-        const int64_t pairs = (int64_t) std::min(cap_, total_tokens) * (int64_t) g_.n_used;
-        uint64_t ahead_need[2] = {0, 0};
-        for (int c = 0; c < 2; ++c)
-            if (pairs >= prefillp::kAheadPairs) ahead_need[c] = prefillp::ahead_bytes(m_.prompt_dims());
-        const auto make_dims = [&](int lrows, int bufs) {
-            prefill::PeerShare::Dims d;
-            d.n_embd = g_.n_embd;
-            d.n_ff = g_.n_ff_exp;
-            d.launch_experts = 6;
-            d.launch_rows = lrows;
-            d.stage_bufs = std::min(bufs, 2);
-            d.bufs = bufs;
-            d.group_bytes = slot * (size_t) d.launch_experts;
-            d.act_bytes = basalt::prefill::mmq::q8_bytes(cap_, g_.n_embd);
-            d.max_tokens = cap_;
-            d.max_rows = (int64_t) cap_ * g_.n_used;
-            d.n_expert = g_.n_expert;
-            return d;
-        };
-        const auto try_open = [&](int c, int lrows, int bufs) -> bool {
-            const int p = 1 - c;
-            const prefill::PeerShare::Dims d = make_dims(lrows, bufs);
-            const uint64_t need_peer =
-                prefill::PeerShare::peer_bytes(d) + ahead_need[p] + std::max(kSplitShareHeadroom, floor_c[p]);
-            const uint64_t need_main = basalt::prefill::mmq::q8_bytes(2048, g_.n_embd) + ahead_need[c] +
-                                       std::max(kSplitShareHeadroom, floor_c[c]);
-            uint64_t free_p = 0, free_m = 0, tot = 0;
-            std::string why;
-            if (!core::device_memory(dev_[p], free_p, tot, why) || free_p < need_peer) return false;
-            if (!core::device_memory(dev_[c], free_m, tot, why) || free_m < need_main) return false;
-            auto sh = std::make_unique<prefill::PeerShare>();
-            std::string ignore;
-            if (!sh->open(dev_[c], dev_[p], d, ignore)) return false;
-            split_share_[c] = std::move(sh);
-            if (cd_[c].ffn) cd_[c].ffn->set_split_share(split_share_[c].get(), rates[c]);
-            return true;
-        };
-        for (int c = 0; c < 2; ++c) {
-            std::string te;
-            if (const core::ExpertTier* t = op_[c] ? op_[c]->expert_tier(te) : nullptr; t && t->peer_share()) continue;
-            if (!try_open(c, 2048, 3)) (void) try_open(c, 1024, 2);
-        }
-        if (split_share_[0] || split_share_[1])
-            basalt::log::info("basalt deepseek41", "split prompt PeerShare: card 0->1 %s, card 1->0 %s (up to %d tokens)",
-                              split_share_[0] ? "active" : "off", split_share_[1] ? "active" : "off", cap_);
+        std::array<PrefillFfn*, kMaxSplitCards> ffns{};
+        for (int c = 0; c < nc_; ++c) ffns[(size_t) c] = cd_[c].ffn.get();
+        split_shares_.open(m_, nc_, cap_, total_tokens, dev_, peer_mat_, op_, ffns);
     }
 
     void close_split_shares() override {
-        if (!split_share_[0] && !split_share_[1] && !split_stq_[0] && !split_stq_[1]) return;
+        if (!split_shares_.any_open(nc_)) return;
         sync_streams();
-        for (int c = 0; c < nc_; ++c) {
-            if (cd_[c].ffn) {
-                cd_[c].ffn->set_split_share(nullptr, {});
-                cd_[c].ffn->set_split_stq(nullptr, {});
-            }
-        }
-        split_share_[0].reset();
-        split_share_[1].reset();
-        split_stq_[0].reset();
-        split_stq_[1].reset();
+        std::array<PrefillFfn*, kMaxSplitCards> ffns{};
+        for (int c = 0; c < nc_; ++c) ffns[(size_t) c] = cd_[c].ffn.get();
+        split_shares_.close(nc_, ffns);
     }
 
     const std::vector<float>& route_hist(int card = 0) const override {
@@ -586,8 +481,10 @@ private:
         return t ? (const float*) t->ptr : nullptr;
     }
     void sync_streams() {
-        cudaStreamSynchronize(st_[0]);
-        if (nc_ > 1) cudaStreamSynchronize(st_[1]);
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(dev_[c]);
+            cudaStreamSynchronize(st_[c]);
+        }
     }
     void abort_cards() {
         sync_streams();   // layers queued so far (and live host ticks) finish before side streams and prefetch drain
@@ -598,48 +495,128 @@ private:
         }
     }
 
-    // The chunk's rows and the last FFN's pre-mix cross to card 1, which runs layer `xcut_` on from here: over the
-    // peer link where the cards reach each other's memory, or on one device (--diag-gpu-same) as a plain
-    // device-to-device copy behind card 0's stream, or through pinned staging when neither works. Card 0's part is
-    // whole before the copy starts; the chunk syncs both streams at its end, so the staging is free again next chunk.
-    bool hand_off(int T, float*& pre_prev) {
+    // Replicates ratio-1 kv-source layer `il` (L20) compressed KV + index keys for `[pos0 .. pos0+T)` from `src`
+    // to every later card `dst` that replicates `il`, UNCONDITIONALLY even when `Tf == 0` / `cut == T` (`prompt_skip`
+    // invariant so subsequent chunks and decode steps find L20 KV intact on Stage 2). When `Tf > 0`, also replicates
+    // Level1 candidate blocks `cand_[0..Tf)` and `cand_n_[0..Tf)` for Level2 layers on `dst`.
+    bool replicate_kv_after(int src, int il, int64_t pos0, int T, int Tf) {
+        if (nc_ < 3 || g_.compress_ratio[(size_t) il] != 1) return true;
+        bool any = false;
+        for (int dst = src + 1; dst < nc_; ++dst)
+            if (m_.card_replicates_kv(dst, il)) { any = true; break; }
+        if (!any) return true;
+        const uint64_t lat_b = ctxp::latent_row_bytes(m_.cache_format());
+        const uint64_t idx_b = ctxp::index_row_bytes(m_.cache_format());
+        const size_t kv_off = (size_t) pos0 * lat_b, kv_bytes = (size_t) T * lat_b;
+        const size_t ik_off = (size_t) pos0 * idx_b, ik_bytes = (size_t) T * idx_b;
+        const size_t cand_bytes = (size_t) Tf * kMaxCandBlocks * sizeof(int32_t);
+        const size_t cand_n_bytes = (size_t) Tf * sizeof(int32_t);
+        const uint8_t* src_kv = op_[src]->comp_kv_ptr(il);
+        const uint8_t* src_ik = op_[src]->comp_ik_ptr(il);
+        const int32_t* src_cand = op_[src]->batch_cand_ids();
+        const int32_t* src_cand_n = op_[src]->batch_cand_n();
+        if (!src_kv || !src_ik || (Tf > 0 && (!src_cand || !src_cand_n)))
+            return fail("deepseek41: missing L" + std::to_string(il) + " KV/candidate buffers for replication");
+        {
+            core::OnDevice here(dev_[src]);
+            DS_CUDA(cudaEventRecord(rep_ev_[src], st_[src]));
+        }
+        bool host_staged = false;
+        for (int dst = src + 1; dst < nc_; ++dst) {
+            if (!m_.card_replicates_kv(dst, il)) continue;
+            std::string e;
+            if (!op_[dst]->ensure_positions(pos0 + T, e)) return fail(e);
+            uint8_t* dst_kv = op_[dst]->comp_kv_ptr(il);
+            uint8_t* dst_ik = op_[dst]->comp_ik_ptr(il);
+            int32_t* dst_cand = op_[dst]->batch_cand_ids();
+            int32_t* dst_cand_n = op_[dst]->batch_cand_n();
+            if (!dst_kv || !dst_ik || (Tf > 0 && (!dst_cand || !dst_cand_n)))
+                return fail("deepseek41: missing replicated L" + std::to_string(il) + " buffers on card " + std::to_string(dst));
+            if (peer_mat_[src][dst] || dev_[src] == dev_[dst]) {
+                core::OnDevice here(dev_[dst]);
+                DS_CUDA(cudaStreamWaitEvent(st_[dst], rep_ev_[src], 0));
+                if (peer_mat_[src][dst]) {
+                    DS_CUDA(cudaMemcpyPeerAsync(dst_kv + kv_off, dev_[dst], src_kv + kv_off, dev_[src], kv_bytes, st_[dst]));
+                    DS_CUDA(cudaMemcpyPeerAsync(dst_ik + ik_off, dev_[dst], src_ik + ik_off, dev_[src], ik_bytes, st_[dst]));
+                    if (Tf > 0) {
+                        DS_CUDA(cudaMemcpyPeerAsync(dst_cand, dev_[dst], src_cand, dev_[src], cand_bytes, st_[dst]));
+                        DS_CUDA(cudaMemcpyPeerAsync(dst_cand_n, dev_[dst], src_cand_n, dev_[src], cand_n_bytes, st_[dst]));
+                    }
+                } else {
+                    DS_CUDA(cudaMemcpyAsync(dst_kv + kv_off, src_kv + kv_off, kv_bytes, cudaMemcpyDeviceToDevice, st_[dst]));
+                    DS_CUDA(cudaMemcpyAsync(dst_ik + ik_off, src_ik + ik_off, ik_bytes, cudaMemcpyDeviceToDevice, st_[dst]));
+                    if (Tf > 0) {
+                        DS_CUDA(cudaMemcpyAsync(dst_cand, src_cand, cand_bytes, cudaMemcpyDeviceToDevice, st_[dst]));
+                        DS_CUDA(cudaMemcpyAsync(dst_cand_n, src_cand_n, cand_n_bytes, cudaMemcpyDeviceToDevice, st_[dst]));
+                    }
+                }
+            } else {
+                if (!rep_host_.ensure((size_t) cap_, lat_b, idx_b))
+                    return fail("out of pinned memory for L20 KV replication");
+                if (!host_staged) {
+                    core::OnDevice here(dev_[src]);
+                    DS_CUDA(cudaMemcpyAsync(rep_host_.h_kv, src_kv + kv_off, kv_bytes, cudaMemcpyDeviceToHost, st_[src]));
+                    DS_CUDA(cudaMemcpyAsync(rep_host_.h_ik, src_ik + ik_off, ik_bytes, cudaMemcpyDeviceToHost, st_[src]));
+                    if (Tf > 0) {
+                        DS_CUDA(cudaMemcpyAsync(rep_host_.h_cand, src_cand, cand_bytes, cudaMemcpyDeviceToHost, st_[src]));
+                        DS_CUDA(cudaMemcpyAsync(rep_host_.h_cand_n, src_cand_n, cand_n_bytes, cudaMemcpyDeviceToHost, st_[src]));
+                    }
+                    DS_CUDA(cudaStreamSynchronize(st_[src]));
+                    host_staged = true;
+                }
+                core::OnDevice here(dev_[dst]);
+                DS_CUDA(cudaMemcpyAsync(dst_kv + kv_off, rep_host_.h_kv, kv_bytes, cudaMemcpyHostToDevice, st_[dst]));
+                DS_CUDA(cudaMemcpyAsync(dst_ik + ik_off, rep_host_.h_ik, ik_bytes, cudaMemcpyHostToDevice, st_[dst]));
+                if (Tf > 0) {
+                    DS_CUDA(cudaMemcpyAsync(dst_cand, rep_host_.h_cand, cand_bytes, cudaMemcpyHostToDevice, st_[dst]));
+                    DS_CUDA(cudaMemcpyAsync(dst_cand_n, rep_host_.h_cand_n, cand_n_bytes, cudaMemcpyHostToDevice, st_[dst]));
+                }
+            }
+        }
+        return true;
+    }
+
+    // Active rows `[r0 .. r0+rows)` and the last FFN's pre-mix cross from card `cut` to card `cut + 1` at layer
+    // `m_.split_at(cut + 1)`: over P2P where cards reach each other, D2D on the same device, or pinned host staging.
+    bool hand_off(int cut, int r0, int rows, float*& pre_prev) {
         const size_t n = (size_t) g_.n_embd;
-        const size_t xb = (size_t) T * kHcMult * n * sizeof(float), czb = (size_t) T * kHcCoef * sizeof(float);
-        Card& a = cd_[0];
-        Card& b = cd_[1];
-        const int pf = (xcut_ - 1) & 1;   // the parity of the layer whose FFN mix card 0 last wrote
+        const size_t x_off = (size_t) r0 * kHcMult * n, c_off = (size_t) r0 * kHcCoef;
+        const size_t xb = (size_t) rows * kHcMult * n * sizeof(float), czb = (size_t) rows * kHcCoef * sizeof(float);
+        Card& a = cd_[cut];
+        Card& b = cd_[cut + 1];
+        const int pf = (m_.split_at(cut + 1) - 1) & 1;
         float* const ca = a.coef_f[pf];
         float* const cb = b.coef_f[pf];
-        if (peer_ || dev_[0] == dev_[1]) {
+        if (peer_[cut] || dev_[cut] == dev_[cut + 1]) {
             {
-                core::OnDevice here(dev_[0]);
-                DS_CUDA(cudaEventRecord(ev_link_, st_[0]));   // card 0's part, queued to here
+                core::OnDevice here(dev_[cut]);
+                DS_CUDA(cudaEventRecord(ev_link_[cut], st_[cut]));
             }
-            core::OnDevice here(dev_[1]);
-            DS_CUDA(cudaStreamWaitEvent(st_[1], ev_link_, 0));
-            DS_CUDA(cudaEventRecord(ev_in_, st_[1]));   // card 1's part of the chunk starts here
+            core::OnDevice here(dev_[cut + 1]);
+            DS_CUDA(cudaStreamWaitEvent(st_[cut + 1], ev_link_[cut], 0));
+            DS_CUDA(cudaEventRecord(ev_in_[cut], st_[cut + 1]));
             for (int q = 0; q < 2; ++q) {
-                const float* src = q ? ca : a.x;
-                float* dst = q ? cb : b.x;
+                const float* src = q ? (ca + c_off) : (a.x + x_off);
+                float* dst = q ? (cb + c_off) : (b.x + x_off);
                 const size_t bytes = q ? czb : xb;
-                if (peer_)
-                    DS_CUDA(cudaMemcpyPeerAsync(dst, dev_[1], src, dev_[0], bytes, st_[1]));
+                if (peer_[cut])
+                    DS_CUDA(cudaMemcpyPeerAsync(dst, dev_[cut + 1], src, dev_[cut], bytes, st_[cut + 1]));
                 else
-                    DS_CUDA(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, st_[1]));
+                    DS_CUDA(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, st_[cut + 1]));
             }
-        } else {   // no link: out to pinned staging, drained, then in on card 1's stream
+        } else {
             {
-                core::OnDevice here(dev_[0]);
-                DS_CUDA(cudaMemcpyAsync(h_x_, a.x, xb, cudaMemcpyDeviceToHost, st_[0]));
-                DS_CUDA(cudaMemcpyAsync(h_c_, ca, czb, cudaMemcpyDeviceToHost, st_[0]));
-                DS_CUDA(cudaStreamSynchronize(st_[0]));   // the staging is whole before card 1 reads it
+                core::OnDevice here(dev_[cut]);
+                DS_CUDA(cudaMemcpyAsync(h_x_, a.x + x_off, xb, cudaMemcpyDeviceToHost, st_[cut]));
+                DS_CUDA(cudaMemcpyAsync(h_c_, ca + c_off, czb, cudaMemcpyDeviceToHost, st_[cut]));
+                DS_CUDA(cudaStreamSynchronize(st_[cut]));
             }
-            core::OnDevice here(dev_[1]);
-            DS_CUDA(cudaEventRecord(ev_in_, st_[1]));
-            DS_CUDA(cudaMemcpyAsync(b.x, h_x_, xb, cudaMemcpyHostToDevice, st_[1]));
-            DS_CUDA(cudaMemcpyAsync(cb, h_c_, czb, cudaMemcpyHostToDevice, st_[1]));
+            core::OnDevice here(dev_[cut + 1]);
+            DS_CUDA(cudaEventRecord(ev_in_[cut], st_[cut + 1]));
+            DS_CUDA(cudaMemcpyAsync(b.x + x_off, h_x_, xb, cudaMemcpyHostToDevice, st_[cut + 1]));
+            DS_CUDA(cudaMemcpyAsync(cb + c_off, h_c_, czb, cudaMemcpyHostToDevice, st_[cut + 1]));
         }
-        pre_prev = cb;   // card 1 reads its own copy of the mix
+        pre_prev = cb;
         return true;
     }
 
@@ -712,12 +689,14 @@ private:
         {
             std::vector<int> layer_tokens((size_t) (cut == T ? yl : g_.n_layers));
             for (size_t il = 0; il < layer_tokens.size(); ++il) layer_tokens[il] = T - (yl > 0 && (int) il >= yl ? cut : 0);
-            // the FFNs take their card's layers in its order: card 0's entries are layer 0 up, card 1's the cut up
-            const size_t n0 = std::min(layer_tokens.size(), nc_ > 1 ? (size_t) xcut_ : layer_tokens.size());
-            if (cd_[0].ffn && n0 > 0)
-                cd_[0].ffn->chunk_layers(std::vector<int>(layer_tokens.begin(), layer_tokens.begin() + (ptrdiff_t) n0));
-            if (nc_ > 1 && cd_[1].ffn && layer_tokens.size() > (size_t) xcut_)
-                cd_[1].ffn->chunk_layers(std::vector<int>(layer_tokens.begin() + xcut_, layer_tokens.end()));
+            // Each card's FFN takes its own slice of active layers in order.
+            for (int c = 0; c < nc_; ++c) {
+                const size_t lo = (size_t) m_.tier_lo(c);
+                const size_t hi = std::min(layer_tokens.size(), lo + (size_t) m_.tier_layers(c));
+                if (cd_[c].ffn && lo < hi)
+                    cd_[c].ffn->chunk_layers(std::vector<int>(layer_tokens.begin() + (ptrdiff_t) lo,
+                                                              layer_tokens.begin() + (ptrdiff_t) hi));
+            }
         }
 
         EngramTiming timing;   // the chunk's Engram staging: SSD wait, CPU dequant, and the GPU's wait at its layer
@@ -737,7 +716,7 @@ private:
         };
         // rows_all (and the raw staging beside it) holds one layer's rows per card: the next layer is staged ahead only
         // once the staged one has been used, or its copies would land under the layer still reading them.
-        bool held[2] = {false, false};
+        bool held[kMaxSplitCards] = {};
         const auto stage_ahead = [&](int il) -> bool {
             const size_t nk = next_unstaged();
             if (nk >= en.layers.size() || en.layers[nk] == il) return true;
@@ -779,7 +758,13 @@ private:
             core::OnDevice here(dev_[(size_t) card]);
             Card& cd = cd_[(size_t) card];
             cudaStream_t st = st_[(size_t) card];
-            if (nc_ > 1 && il == xcut_ && !hand_off(T, pre_prev)) return false;   // the layers from here run on card 1
+            // past layer yl only the rows from the cut on; at it every row reaches the attention sublayer's input
+            const int r0 = yl > 0 && il > yl ? cut : 0;
+            const int r1 = yl > 0 && il >= yl ? cut : 0;
+            const int Ta = T - r0, Tf = T - r1;
+            if (nc_ > 1 && il > 0 && card != m_.card_of(il - 1)) {
+                if (!hand_off(card - 1, r0, Ta, pre_prev)) return false;
+            }
             // A later Engram layer's rows are dequantized and copied as soon as their reads have landed, under the
             // layers before it: the CPU never waits on the SSD to start them, and the layer only waits for the rest.
             if (!embd && !stage_ahead(il)) return false;
@@ -807,10 +792,6 @@ private:
                 if (!stage_ahead(il)) return false;
             }
 
-            // past layer yl only the rows from the cut on; at it every row reaches the attention sublayer's input
-            const int r0 = yl > 0 && il > yl ? cut : 0;
-            const int r1 = yl > 0 && il >= yl ? cut : 0;
-            const int Ta = T - r0, Tf = T - r1;
             if (layer_tap) layer_tap(il, cd.x + (size_t) r0 * 4 * n, Ta, st);
             // attention sublayer
             hc_mixes_prompt(cd.x + (size_t) r0 * 4 * n, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"),
@@ -827,6 +808,7 @@ private:
             if (Tf > 0 && !op_[card]->attention_batch(il, pos0 + r1, Tf, tokens + r1, cd.normed + (size_t) r1 * n, cd.attn + (size_t) r1 * n, (int) n, st, err))
                 return fail(err);
             cudaEventRecord(ev_[(size_t) il * 3 + 1], st);
+            if (!replicate_kv_after(card, il, pos0, T, Tf)) return false;
             if (Tf > 0) {
                 dump_rows("attn_out", il, pos0 + r1, Tf, cd.attn + (size_t) r1 * n, n, card);
                 hc_post(cd.attn + (size_t) r1 * n, cd.x + (size_t) r1 * 4 * n, cd.coef_a + (size_t) r1 * kHcCoef, kHcCoef, Tf, (int) n, cd.x2 + (size_t) r1 * 4 * n, st);
@@ -868,8 +850,10 @@ private:
                 cudaLaunchHostFunc(st, &PrefillImpl::tick, &ticks_[(size_t) il]);
             }
         }
-        DS_CUDA(cudaStreamSynchronize(st_[0]));
-        if (nc_ > 1) DS_CUDA(cudaStreamSynchronize(st_[1]));
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(dev_[c]);
+            DS_CUDA(cudaStreamSynchronize(st_[c]));
+        }
         auto elapsed_ms = [](cudaEvent_t a, cudaEvent_t b) -> float {
             float ms = 0.f;
             if (cudaEventElapsedTime(&ms, a, b) != cudaSuccess) {
@@ -891,13 +875,22 @@ private:
                 ffn_ms += elapsed_ms(ev_[(size_t) il * 3 + 1], ev_[(size_t) il * 3 + 2]);
             }
             // the whole is each card's span, end to end; events only time across one card's timeline
-            const int last0 = std::min(n_run, nc_ > 1 ? xcut_ : n_run) - 1;
-            all_ms = elapsed_ms(ev_.back(), ev_[(size_t) last0 * 3 + 2]);
+            const int last0 = std::min(n_run, m_.split_end(0)) - 1;
+            {
+                core::OnDevice here(dev_[0]);
+                all_ms = elapsed_ms(ev_.back(), ev_[(size_t) last0 * 3 + 2]);
+            }
             // the first layer also carries the one-time tier load; the rest scale to a whole pass
             float rest_ms = all_ms;
-            if (last0 > 0) rest_ms = elapsed_ms(ev_[2], ev_[(size_t) last0 * 3 + 2]);
-            if (nc_ > 1 && n_run > xcut_) {
-                const float t = elapsed_ms(ev_in_, ev_[(size_t) (n_run - 1) * 3 + 2]);
+            if (last0 > 0) {
+                core::OnDevice here(dev_[0]);
+                rest_ms = elapsed_ms(ev_[2], ev_[(size_t) last0 * 3 + 2]);
+            }
+            for (int c = 1; c < nc_; ++c) {
+                if (n_run <= m_.split_at(c)) break;
+                const int last_c = std::min(n_run, m_.split_end(c)) - 1;
+                core::OnDevice here(dev_[c]);
+                const float t = elapsed_ms(ev_in_[c - 1], ev_[(size_t) last_c * 3 + 2]);
                 all_ms += t;
                 rest_ms += t;
             }
@@ -939,19 +932,20 @@ private:
     DsModel& m_;
     const Geometry& g_;
     int cap_;
-    int nc_ = 1;      // the cards the run divides its layers over
-    int xcut_ = 0;    // the first layer card 1 runs
-    bool peer_ = false;   // the cards can copy to each other's memory directly
-    LayerOps* op_[2] = {nullptr, nullptr};
-    cudaStream_t st_[2] = {nullptr, nullptr};
-    int dev_[2] = {0, 0};
-    Card cd_[2];
-    std::unique_ptr<prefill::PeerShare> split_share_[2];   // [0]: card 0->1, [1]: card 1->0 temporary prompt helpers
-    std::unique_ptr<StqPeerPrefill> split_stq_[2];         // [0]: card 0->1, [1]: card 1->0 temporary STQ prompt helpers
+    int nc_ = 1;                                    // the cards the run divides its layers over
+    bool peer_[kMaxSplitCards - 1] = {};            // adjacent cards (c, c+1) can copy P2P
+    bool peer_mat_[kMaxSplitCards][kMaxSplitCards] = {};
+    LayerOps* op_[kMaxSplitCards] = {};
+    cudaStream_t st_[kMaxSplitCards] = {};
+    int dev_[kMaxSplitCards] = {};
+    Card cd_[kMaxSplitCards];
+    PrefillSplitShares split_shares_;
+    PrefillRepHost rep_host_;
     std::vector<cudaEvent_t> ev_;
-    cudaEvent_t ev_link_ = nullptr;   // card 0's part, queued to the hand-off (recorded on card 0)
-    cudaEvent_t ev_in_ = nullptr;     // card 1's part: its span's start (recorded and timed on card 1)
-    float* h_x_ = nullptr;   // the pinned staging of a hand-off with no link: the rows, and the FFN's pre-mix
+    cudaEvent_t ev_link_[kMaxSplitCards - 1] = {};  // card c's part, queued to the hand-off (recorded on card c)
+    cudaEvent_t ev_in_[kMaxSplitCards - 1] = {};    // card c+1's part: its span's start (recorded on card c+1)
+    cudaEvent_t rep_ev_[kMaxSplitCards] = {};       // L20 KV/candidate ready event on owner card
+    float* h_x_ = nullptr;                          // non-P2P pinned hand-off staging
     float* h_c_ = nullptr;
     std::string err_;
     std::string dump_dir_;
@@ -960,16 +954,16 @@ private:
 }  // namespace
 
 std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps& ops, void* stream, int max_chunk, std::string& err) {
-    LayerOps* op[2] = { &ops, &ops };
-    void* st[2] = { stream, stream };
-    auto p = std::make_unique<PrefillImpl>(model, op, st, max_chunk);
+    LayerOps* op[1] = { &ops };
+    void* st[1] = { stream };
+    auto p = std::make_unique<PrefillImpl>(model, op, st, 1, max_chunk);
     if (!p->init(err)) return nullptr;
     return p;
 }
 
-std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps* const ops[2], void* const stream[2], int max_chunk,
-                                      std::string& err) {
-    auto p = std::make_unique<PrefillImpl>(model, ops, stream, max_chunk);
+std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps* const* ops, void* const* stream, int n_cards,
+                                      int max_chunk, std::string& err) {
+    auto p = std::make_unique<PrefillImpl>(model, ops, stream, n_cards, max_chunk);
     if (!p->init(err)) return nullptr;
     return p;
 }
