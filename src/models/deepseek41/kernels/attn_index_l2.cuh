@@ -38,6 +38,7 @@ namespace {
 // ---- Level-2 union workspace layout ---------------------------------------------------------------------------
 
 constexpr uint16_t kL2SlotNone = 0xffffu;
+static_assert(kMaxT * sizeof(uint16_t) == sizeof(uint4), "L2 slot rows must match uint4 width");
 
 struct alignas(16) L2UnionHdr {
     int32_t n_union;
@@ -45,10 +46,10 @@ struct alignas(16) L2UnionHdr {
     int32_t pad[2];
 };
 
-__host__ __device__ __forceinline__ size_t align16_sz(size_t n) { return (n + 15u) & ~static_cast<size_t>(15u); }
-__host__ __device__ __forceinline__ size_t align256_sz(size_t n) { return (n + 255u) & ~static_cast<size_t>(255u); }
+__host__ __device__ __forceinline__ constexpr size_t align16_sz(size_t n) { return (n + 15u) & ~static_cast<size_t>(15u); }
+__host__ __device__ __forceinline__ constexpr size_t align256_sz(size_t n) { return (n + 255u) & ~static_cast<size_t>(255u); }
 
-__host__ __device__ __forceinline__ size_t l2_union_seg_bytes(int cap) {
+__host__ __device__ __forceinline__ constexpr size_t l2_union_seg_bytes(int cap) {
     const size_t blk_b = align16_sz((size_t) cap * sizeof(int32_t));
     const size_t nslot_b = align16_sz((size_t) cap * sizeof(uint16_t));
     const size_t slot_b = align16_sz((size_t) cap * (size_t) kMaxT * sizeof(uint16_t));
@@ -375,7 +376,7 @@ idx_score_l2_shared_batch_tc_kernel(const float* iq, const float* iw, const int3
     const bool all_blks = u.hdr->all_blks != 0;
     const int n_union = u.hdr->n_union;
     const int n_eff = eff_rows(pos, nt, ratio, n_comp);
-    const int n_rows_u = all_blks ? n_eff : min(n_comp, n_union * block_size);
+    const int n_rows_u = all_blks ? n_eff : (n_union * block_size);
     if (blockIdx.x * kTcRows >= n_rows_u) return;
 
     const int32_t* ublk = u.blk_a;

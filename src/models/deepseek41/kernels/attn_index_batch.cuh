@@ -293,7 +293,7 @@ void run_level2_tc(const IndexerArgs& a, const float* iq, const float* iw, const
         kernels::launch_pdl(l2_union_cands_batch_kernel, dim3(1), dim3(kL2UnionThreads), 0, s, a.cand_ids, a.cand_n,
                             a.block_size, uws, desc);
         check_launch("l2_union_cands");
-        const int max_u_rows = std::min(a.n_comp, union_cap * a.block_size);
+        const int max_u_rows = union_cap * a.block_size;
         const int n_tiles = (max_u_rows + kTcRows - 1) / kTcRows;
         const int sms = device_sms();
         if (n_tokens == 2) {

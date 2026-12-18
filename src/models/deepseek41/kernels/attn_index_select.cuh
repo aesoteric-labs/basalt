@@ -71,9 +71,12 @@ struct alignas(256) SelState {
     uint32_t eq_cnt;
     uint32_t thr_bin;
     uint32_t prefix22;
-    int32_t need_in_bin;
+    int32_t need1;
+    int32_t need2;
     int32_t all;
-    int32_t mode;
+    int32_t mode0;
+    int32_t mode1;
+    int32_t mode2;
 };
 
 __device__ __forceinline__ int sel_rows(int n, const int32_t* pos, int ratio, int block_size) {
@@ -160,7 +163,7 @@ __device__ void select_begin_stage(const float* s, int rows, int K, int32_t* __r
                                    int32_t* __restrict__ out_n, SelState* st) {
     if (rows <= kSelOneBlock) {
         topk_block_impl(s, rows, K, out, out_ld, out_n);
-        if (threadIdx.x == 0) st->mode = kSelDone;
+        if (threadIdx.x == 0) st->mode0 = kSelDone;
         return;
     }
     const int tid = threadIdx.x;
@@ -173,16 +176,19 @@ __device__ void select_begin_stage(const float* s, int rows, int K, int32_t* __r
         st->eq_cnt = 0u;
         st->thr_bin = 0u;
         st->prefix22 = 0u;
-        st->need_in_bin = K;
+        st->need1 = K;
+        st->need2 = K;
         st->all = 0;
-        st->mode = kSelMulti;
+        st->mode0 = kSelMulti;
+        st->mode1 = kSelMulti;
+        st->mode2 = kSelMulti;
     }
 }
 
 // Stage 2 (512 threads, read #1): coalesced float4 12-bit coarse histogram + valid count.
 __device__ void select_hist12_stage(const float* s, int rows, int blk_x, int grid_x, SelState* st) {
-    if (st->mode == kSelDone) return;
-    __shared__ uint32_t sh[kSelBins];
+    if (st->mode0 == kSelDone) return;
+    __shared__ __align__(16) uint32_t sh[kSelBins];
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     uint4* sh4 = reinterpret_cast<uint4*>(sh);
@@ -282,8 +288,8 @@ __device__ __forceinline__ void emit_sel_warp(bool is_gt, bool is_eq, uint32_t k
 // Stage 3 (256 threads, read #2): pick 12-bit threshold bin; collect directly if bin_cnt <= kSelEqCap,
 // otherwise emit strictly-above IDs and build the 10-bit refinement histogram (bits 19..10).
 __device__ void select_collect1_stage(const float* s, int rows, int K, int blk_x, int grid_x, SelState* st) {
-    if (st->mode == kSelDone) return;
-    __shared__ uint32_t sh2[1024];
+    if (st->mode0 == kSelDone) return;
+    __shared__ __align__(16) uint32_t sh2[1024];
     __shared__ int wsum[8];
     __shared__ uint32_t s_thr_bin;
     __shared__ int s_need, s_bin_cnt;
@@ -334,9 +340,9 @@ __device__ void select_collect1_stage(const float* s, int rows, int K, int blk_x
     const bool fast = all || (s_bin_cnt <= kSelEqCap);
     if (blk_x == 0 && tid == 0) {
         st->thr_bin = thr_bin;
-        st->need_in_bin = s_need;
+        st->need1 = s_need;
         st->all = all ? 1 : 0;
-        st->mode = fast ? kSelFast : kSelPass2;
+        st->mode1 = fast ? kSelFast : kSelPass2;
     }
     if (!fast) {
         reinterpret_cast<uint4*>(sh2)[tid] = make_uint4(0u, 0u, 0u, 0u);
@@ -394,8 +400,8 @@ __device__ void select_collect1_stage(const float* s, int rows, int K, int blk_x
 // Stage 3b (256 threads, skipped immediately on kSelFast; read #3 only when a 12-bit bin exceeds kSelEqCap):
 // pick 22-bit prefix from hist2[1024] and collect across all SMs, or build hist3[1024] for exact massive ties.
 __device__ void select_collect2_stage(const float* s, int rows, int blk_x, int grid_x, SelState* st) {
-    if (st->mode != kSelPass2) return;
-    __shared__ uint32_t sh3[1024];
+    if (st->mode0 == kSelDone || st->mode1 != kSelPass2) return;
+    __shared__ __align__(16) uint32_t sh3[1024];
     __shared__ int wsum[8];
     __shared__ uint32_t s_bin2;
     __shared__ int s_need2, s_cnt2;
@@ -403,7 +409,7 @@ __device__ void select_collect2_stage(const float* s, int rows, int blk_x, int g
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const uint32_t thr_bin = st->thr_bin;
-    const int need1 = st->need_in_bin;
+    const int need1 = st->need1;
     if (tid == 0) { s_bin2 = 0u; s_need2 = need1; s_cnt2 = 0; }
     __syncthreads();
     pick_bin1024_t256(st->hist2, need1, wsum, s_bin2, s_need2, s_cnt2);
@@ -412,8 +418,8 @@ __device__ void select_collect2_stage(const float* s, int rows, int blk_x, int g
     const bool fast = s_cnt2 <= kSelEqCap;
     if (blk_x == 0 && tid == 0) {
         st->prefix22 = prefix22;
-        st->need_in_bin = s_need2;
-        st->mode = fast ? kSelFast : kSelOverflow;
+        st->need2 = s_need2;
+        st->mode2 = fast ? kSelFast : kSelOverflow;
     }
     if (!fast) {
         reinterpret_cast<uint4*>(sh3)[tid] = make_uint4(0u, 0u, 0u, 0u);
@@ -469,7 +475,7 @@ __device__ void select_collect2_stage(const float* s, int rows, int blk_x, int g
 // Stage 4 (1024 threads): finalize winning IDs in smem and output ascending row IDs padded with -1.
 __device__ void select_final_stage(const float* s, int rows, int32_t* __restrict__ out, int out_ld,
                                    int32_t* __restrict__ out_n, SelState* st) {
-    if (st->mode == kSelDone) return;
+    if (st->mode0 == kSelDone) return;
     __shared__ int ids[kTopkMax];
     __shared__ uint32_t eq_keys[kTopkMax];
     __shared__ int eq_ids[kTopkMax];
@@ -490,9 +496,10 @@ __device__ void select_final_stage(const float* s, int rows, int32_t* __restrict
 
     int cnt = gt_cnt;
     if (!st->all) {
-        if (st->mode == kSelFast) {
+        const int final_mode = (st->mode1 == kSelPass2) ? st->mode2 : st->mode1;
+        const int need = (st->mode1 == kSelPass2) ? st->need2 : st->need1;
+        if (final_mode == kSelFast) {
             const int eq_cnt = min((int) st->eq_cnt, kSelEqCap);
-            const int need = st->need_in_bin;
             if (eq_cnt <= kTopkMax) {
                 for (int i = tid; i < eq_cnt; i += kTopkThreads) {
                     eq_keys[i] = st->eq_keys[i];
@@ -605,7 +612,7 @@ __device__ void select_final_stage(const float* s, int rows, int32_t* __restrict
         } else {
             // Exact massive-tie tail: hist3[1024] already holds the bottom 10 bits of prefix22.
             const uint32_t prefix22 = st->prefix22;
-            const int prev_need = st->need_in_bin;
+            const int prev_need = need;
             pick_bin1024(st->hist3, prev_need, wsum, s_bin, s_need, s_cnt);
             if (tid == 0) s_thr = (prefix22 << 10) | s_bin;
             __syncthreads();

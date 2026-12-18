@@ -520,6 +520,12 @@ void test_indexer(Verdict& v) {
     }
 }
 
+void poison_ws(Dev<char>& ws) {
+    const size_t nf = ws.n / sizeof(float);
+    std::vector<float> p(nf, 1e20f);
+    check(cudaMemcpy(ws.p, p.data(), nf * sizeof(float), cudaMemcpyHostToDevice), "poison_ws");
+}
+
 // The many-block top-k against the one-block kernel, bit for bit: random scores, ties across the cut, rows that are not
 // valid, fewer rows than K, and a capacity above the visible rows.
 void test_top_rows(Verdict& v) {
@@ -547,6 +553,7 @@ void test_top_rows(Verdict& v) {
                 Dev<int32_t> a((size_t) std::max(K, 2048)), b((size_t) std::max(K, 2048)), na(1), nb(1);
                 Dev<int32_t> pos(std::vector<int32_t>{n - 1});
                 Dev<char> ws(top_rows_workspace_bytes(cap));
+                poison_ws(ws);
                 top_rows(ds.p, cap, K, a.p, std::max(K, 2048), na.p, pos.p, 1, 0, nullptr, nullptr);
                 top_rows(ds.p, cap, K, b.p, std::max(K, 2048), nb.p, pos.p, 1, 0, ws.p, nullptr);
                 check(cudaDeviceSynchronize(), "top_rows");
@@ -555,6 +562,44 @@ void test_top_rows(Verdict& v) {
                 v.expect(ga == gb && gna == gnb, "top_rows many blocks = one block");
                 ++cases;
             }
+        }
+    }
+    // Dense single-12-bit-bin stress: exercises kSelPass2 -> kSelFast (eq_cnt <= 2048 and 2048 < eq_cnt <= 8192)
+    // and kSelPass2 -> kSelOverflow with gt_in_p22 > 0.
+    auto bits_f = [](uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; };
+    for (int K : {kTopK, 2048}) {
+        for (int pat = 0; pat < 3; ++pat) {
+            const int n = 32768;
+            std::vector<float> s((size_t) n);
+            for (int i = 0; i < n; ++i) {
+                if (pat == 0) {
+                    if (i < 100) s[(size_t) i] = 2.0f;
+                    else if (i < 20100) s[(size_t) i] = bits_f(0x3f800000u | (uint32_t) (((i * 37) & 1023) << 10) | (uint32_t) ((i * 13) & 1023));
+                    else s[(size_t) i] = 0.5f;
+                } else if (pat == 1) {
+                    if (i < 100) s[(size_t) i] = 2.0f;
+                    else if (i < 4196) s[(size_t) i] = bits_f(0x3f800000u | (1023u << 10) | (uint32_t) ((i * 29) & 1023));
+                    else if (i < 16000) s[(size_t) i] = bits_f(0x3f800000u | (uint32_t) (i & 1023));
+                    else s[(size_t) i] = 0.5f;
+                } else {
+                    if (i < 50) s[(size_t) i] = 2.0f;
+                    else if (i < 170) s[(size_t) i] = bits_f(0x3f800000u | (512u << 10) | (uint32_t) (900 + (i % 100)));
+                    else if (i < 15170) s[(size_t) i] = bits_f(0x3f800000u | (512u << 10) | 500u);
+                    else s[(size_t) i] = bits_f(0x3f800000u | (512u << 10) | 100u);
+                }
+            }
+            Dev<float> ds(s);
+            Dev<int32_t> a(2048), b(2048), na(1), nb(1);
+            Dev<int32_t> pos(std::vector<int32_t>{n - 1});
+            Dev<char> ws(top_rows_workspace_bytes(n));
+            poison_ws(ws);
+            top_rows(ds.p, n, K, a.p, 2048, na.p, pos.p, 1, 0, nullptr, nullptr);
+            top_rows(ds.p, n, K, b.p, 2048, nb.p, pos.p, 1, 0, ws.p, nullptr);
+            check(cudaDeviceSynchronize(), "top_rows dense bin");
+            const auto ga = a.down(), gb = b.down(), gna = na.down(), gnb = nb.down();
+            if (ga != gb || gna != gnb) std::printf("  top_rows dense differs: K=%d pat=%d (%d vs %d)\n", K, pat, gna[0], gnb[0]);
+            v.expect(ga == gb && gna == gnb, "top_rows dense 12-bit bin = one block");
+            ++cases;
         }
     }
     std::printf("top_rows: %d cases, ids bit for bit against the one-block kernel\n", cases);
@@ -712,7 +757,7 @@ void test_kv_window_batch(Verdict& v) {
 void test_indexer_batch(Verdict& v) {
     constexpr int kSegs = 6;
     const int nr[kSegs] = {1, 5, 3, 5, 2, 5};
-    const int seg_ncomp[kSegs] = {1800, 6000, 4200, 6000, 3100, 5500};
+    const int seg_ncomp[kSegs] = {1800, 16384, 4200, 16389, 3100, 12289};
     int row0[kSegs], R = 0;
     for (int i = 0; i < kSegs; ++i) { row0[i] = R; R += nr[i]; }
     const int ratio = 1, bs = 8, cand_blocks = 300;
@@ -737,12 +782,13 @@ void test_indexer_batch(Verdict& v) {
     Dev<int32_t> dqpos(qpos);
     Dev<int32_t> ids_ref((size_t) R * kTopK), n_ref(R), cand_ref((size_t) R * kMaxCandBlocks), cn_ref(R);
     Dev<int32_t> ids_bat((size_t) R * kTopK), n_bat(R), cand_bat((size_t) R * kMaxCandBlocks), cn_bat(R);
-    const size_t ws_bytes = indexer_workspace_bytes(6000) * 4;
-    Dev<char> ws_ref(indexer_workspace_bytes(6000)), ws_bat(ws_bytes);
+    const size_t ws_bytes = indexer_workspace_bytes(16389) * 4;
+    Dev<char> ws_ref(indexer_workspace_bytes(16389)), ws_bat(ws_bytes);
 
     for (int mode = 0; mode < 3; ++mode) {
         const IndexMode m = mode == 0 ? IndexMode::Full : mode == 1 ? IndexMode::Level1 : IndexMode::Level2;
         for (int i = 0; i < kSegs; ++i) {
+            poison_ws(ws_ref);
             IndexerArgs a;
             a.mode = m; a.ratio = ratio; a.n_comp = seg_ncomp[i]; a.block_size = bs; a.cand_blocks = cand_blocks;
             a.w_q = mode == 2 ? dwq2.p : dwq.p; a.w_proj = mode == 2 ? dwp2.p : dwp.p;
@@ -754,6 +800,7 @@ void test_indexer_batch(Verdict& v) {
             indexer_select(a, dqr.p + (size_t) row0[i] * 1280, dx.p + (size_t) row0[i] * D, dqpos.p + row0[i], nr[i],
                            ws_ref.p, nullptr);
         }
+        poison_ws(ws_bat);
         IndexerBatchArgs ba;
         ba.mode = m; ba.ratio = ratio; ba.n_embd = D; ba.block_size = bs; ba.cand_blocks = cand_blocks;
         ba.format = g_fmt; ba.w_q = mode == 2 ? dwq2.p : dwq.p; ba.w_proj = mode == 2 ? dwp2.p : dwp.p;
@@ -778,6 +825,76 @@ void test_indexer_batch(Verdict& v) {
     }
 }
 
+void test_l2_edge_cases(Verdict& v) {
+    const auto freq = make_table(true);
+    Dev<uint16_t> dwq(rand_bf16((size_t) kIdxHeads * kIdxDim * 1280, 501, 0.03f));
+    Dev<uint16_t> dwp(rand_bf16((size_t) kIdxHeads * D, 502, 0.03f));
+    Dev<float> dfreq(freq);
+    auto run_case = [&](const char* label, int n_comp, int bs, int cand_blocks, const std::vector<int32_t>& h_cids,
+                        const std::vector<int32_t>& h_cn) {
+        constexpr int kNr = 5;
+        Dev<uint8_t> dik(key_rows(n_comp, 505u + (uint32_t) n_comp));
+        Dev<float> dqr(randn((size_t) kNr * 1280, 511, 1.f)), dx(randn((size_t) kNr * D, 512, 1.f));
+        Dev<float> iq_buf((size_t) kNr * kIdxHeads * kIdxDim), iw_buf((size_t) kNr * kIdxHeads);
+        std::vector<int32_t> h_pos(kNr);
+        for (int t = 0; t < kNr; ++t) h_pos[t] = n_comp - kNr + t;
+        Dev<int32_t> dpos(h_pos), dcids(h_cids), dcn(h_cn);
+        Dev<int32_t> ids_ref((size_t) kNr * kTopK), n_ref(kNr);
+        Dev<int32_t> ids_seg((size_t) kNr * kTopK), n_seg(kNr);
+        Dev<int32_t> ids_bat((size_t) kNr * kTopK), n_bat(kNr);
+        const size_t ws_sz = indexer_workspace_bytes(n_comp);
+        Dev<char> ws_ref(ws_sz), ws_seg(ws_sz), ws_bat(ws_sz);
+        IndexerArgs a;
+        a.mode = IndexMode::Level2; a.ratio = 1; a.n_comp = n_comp; a.block_size = bs; a.cand_blocks = cand_blocks;
+        a.format = CacheFormat::Fp8; a.w_q = dwq.p; a.w_proj = dwp.p; a.rope_freq = dfreq.p; a.comp_ik = dik.p;
+        for (int t = 0; t < kNr; ++t) {
+            poison_ws(ws_ref);
+            a.cand_ids = dcids.p + (size_t) t * kMaxCandBlocks; a.cand_n = dcn.p + t;
+            a.out_ids = ids_ref.p + (size_t) t * kTopK; a.out_n = n_ref.p + t;
+            indexer_select(a, dqr.p + (size_t) t * 1280, dx.p + (size_t) t * D, dpos.p + t, 1, ws_ref.p, nullptr);
+        }
+        poison_ws(ws_seg);
+        a.cand_ids = dcids.p; a.cand_n = dcn.p; a.out_ids = ids_seg.p; a.out_n = n_seg.p;
+        indexer_select(a, dqr.p, dx.p, dpos.p, kNr, ws_seg.p, nullptr);
+        poison_ws(ws_bat);
+        IndexerBatchArgs ba;
+        ba.mode = IndexMode::Level2; ba.ratio = 1; ba.n_embd = D; ba.block_size = bs; ba.cand_blocks = cand_blocks;
+        ba.format = CacheFormat::Fp8; ba.w_q = dwq.p; ba.w_proj = dwp.p; ba.rope_freq = dfreq.p;
+        ba.n_segs = 1; ba.n_rows = kNr; ba.comp_ik[0] = dik.p; ba.seg_row0[0] = 0; ba.seg_nr[0] = kNr;
+        ba.seg_n_comp[0] = n_comp; ba.cand_ids = dcids.p; ba.cand_n = dcn.p; ba.out_ids = ids_bat.p; ba.out_n = n_bat.p;
+        indexer_weights_batch(ba, dx.p, iw_buf.p, nullptr);
+        indexer_rank_batch(ba, dqr.p, dpos.p, iq_buf.p, iw_buf.p, ws_bat.p, ws_sz, nullptr);
+        check(cudaDeviceSynchronize(), label);
+        const auto r_ids = ids_ref.down(), s_ids = ids_seg.down(), b_ids = ids_bat.down();
+        const auto r_n = n_ref.down(), s_n = n_seg.down(), b_n = n_bat.down();
+        bool in_bounds = true;
+        for (int id : b_ids) if (id >= n_comp) in_bounds = false;
+        const bool ok = (r_ids == s_ids && r_n == s_n && r_ids == b_ids && r_n == b_n && in_bounds);
+        std::printf("[fp8] %s: %s\n", label, ok ? "bitwise" : "DIFF");
+        v.expect(ok, label);
+    };
+    // Case (d): n_union == n_blk && n_comp % block_size != 0 with !all_blks and poisoned workspace.
+    {
+        const int n_comp = 2401, bs = 8, n_blk = 301, cand_blocks = 300;
+        std::vector<int32_t> cids((size_t) 5 * kMaxCandBlocks, -1), cn(5, cand_blocks);
+        for (int t = 0; t < 5; ++t) {
+            int p = 0;
+            for (int b = 0; b < n_blk; ++b) if (b != t) cids[(size_t) t * kMaxCandBlocks + p++] = b;
+        }
+        run_case("L2 partial-tail n_union==n_blk (2401, bs=8)", n_comp, bs, cand_blocks, cids, cn);
+    }
+    // Case (c): sorted-merge union fallback (n_blk > 131072).
+    {
+        const int n_comp = 131080, bs = 1, cand_blocks = 128;
+        std::vector<int32_t> cids((size_t) 5 * kMaxCandBlocks, -1), cn(5, cand_blocks);
+        for (int t = 0; t < 5; ++t) {
+            for (int j = 0; j < cand_blocks; ++j) cids[(size_t) t * kMaxCandBlocks + j] = (j < 120) ? (j * 1000 + t * 17) : (131072 + j - 120);
+            std::sort(cids.begin() + (size_t) t * kMaxCandBlocks, cids.begin() + (size_t) t * kMaxCandBlocks + cand_blocks);
+        }
+        run_case("L2 sorted-merge fallback (n_blk=131080 > 131072)", n_comp, bs, cand_blocks, cids, cn);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -792,6 +909,7 @@ int main(int argc, char** argv) {
     }
     test_frozen(v);
     g_fmt = CacheFormat::Fp8;
+    test_l2_edge_cases(v);
     test_top_rows(v);
     bench();
     bench_top_rows();

@@ -223,7 +223,8 @@ __device__ __forceinline__ float idx_ue8m0_to_f32(uint32_t e) {
 }
 
 // Cooperatively unpack `kRows` MXFP4 key rows from `Bcur + row_off * kIdxRowWords` into XOR-swizzled BF16 smem.
-// Every E2M1 x UE8M0 value is exact in BF16 with zero rounding, overflow, or underflow.
+// Exact in BF16 for normalized UE8M0 scales (1 <= e <= 252); extreme subnormals (e <= 1) flush to zero in BF16 MMA
+// and e >= 253 overflows to +/-Inf.
 template <int kRows, int kThreads>
 __device__ __forceinline__ void unpack_keys_to_bf16(const uint32_t* Bcur, int row_off, uint16_t* Bs_bf16) {
     constexpr int kChunks = kRows * (kIdxDim / 8);  // 16 chunks of 8 values per row

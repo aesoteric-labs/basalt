@@ -267,7 +267,10 @@ void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int
     const int n_blk = (a.n_comp + a.block_size - 1) / a.block_size;
     const float w_scale = 1.0f / sqrtf((float) (kIdxHeads * kIdxDim));
     if (a.format == CacheFormat::Fp8 && a.mode == IndexMode::Level2) {
-        run_level2_tc(a, w.iq, w.iw, pos, n_tokens, w_scale, w.scores, w.bscore, s);
+        // Level-2 Fp8 does not use w.sel (kMaxT * SelState, 256-byte aligned); reuse it for the shared union buffer.
+        static_assert(l2_union_seg_bytes(kMaxT * kMaxCandBlocks) <= (size_t) kMaxT * align256_sz(sizeof(SelState)),
+                      "w.sel region must hold worst-case Level-2 union workspace");
+        run_level2_tc(a, w.iq, w.iw, pos, n_tokens, w_scale, w.scores, w.sel, s);
         return;
     }
     if (a.format == CacheFormat::Fp8) {
@@ -350,6 +353,13 @@ void indexer_rank_batch(const IndexerBatchArgs& a, const float* qr, const int32_
                         const float* iw_buf, void* workspace, size_t workspace_bytes, void* stream) {
     if (a.n_segs < 1 || a.n_segs > kMaxRows || a.n_rows < 1 || a.n_rows > kMaxRows)
         throw std::invalid_argument("indexer_rank_batch: bad args");
+    int row_cursor = 0;
+    for (int i = 0; i < a.n_segs; ++i) {
+        if (a.seg_nr[i] < 1 || a.seg_nr[i] > kMaxT || a.seg_n_comp[i] < 1 || a.seg_row0[i] != row_cursor)
+            throw std::invalid_argument("indexer_rank_batch: bad segment layout");
+        row_cursor += a.seg_nr[i];
+    }
+    if (row_cursor != a.n_rows) throw std::invalid_argument("indexer_rank_batch: seg_nr sum != n_rows");
     cudaStream_t s = as_stream(stream);
     gemv_bf16(a.w_q, qr, a.n_rows, 1280, kIdxHeads * kIdxDim, iq_buf, stream);
     kernels::launch_pdl(idx_rope_round_kernel, dim3(a.n_rows, kIdxHeads), dim3(kIdxDim), 0, s, iq_buf, qpos,
@@ -416,7 +426,7 @@ void indexer_rank_batch(const IndexerBatchArgs& a, const float* qr, const int32_
                 const int nr = a.seg_nr[idx];
                 const int n_blk = (n_comp + a.block_size - 1) / a.block_size;
                 const int u_cap = std::max(1, std::min(n_blk, nr * cand_cap));
-                const int s_ld = std::min(n_comp, cand_cap * a.block_size);
+                const int s_ld = std::min(n_blk, cand_cap) * a.block_size;
                 const size_t add_sf = (size_t) nr * (size_t) s_ld;
                 const size_t add_ub = l2_union_seg_bytes(u_cap);
                 const size_t need = align256_sz((score_floats + add_sf) * sizeof(float)) + union_bytes + add_ub;
@@ -438,7 +448,7 @@ void indexer_rank_batch(const IndexerBatchArgs& a, const float* qr, const int32_
                 union_bytes += add_ub;
                 g_rows += nr;
                 max_nr = std::max(max_nr, nr);
-                max_u_rows = std::max(max_u_rows, std::min(n_comp, u_cap * a.block_size));
+                max_u_rows = std::max(max_u_rows, u_cap * a.block_size);
                 ++g_segs;
             }
             float* scores_base = reinterpret_cast<float*>(ws_aligned);
