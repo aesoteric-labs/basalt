@@ -126,7 +126,8 @@ struct MqaBatchSeg {
 };
 
 /// Ragged batch sparse MQA across 1..kAttnMaxRows rows belonging to 1..kAttnMaxRows segments; bitwise identical to
-/// calling sparse_mqa() once per segment.
+/// calling sparse_mqa() once per segment on the exact FP32 path and equivalent within FP16 tensor-core tolerance on
+/// the packed/FP16 TC path (independent of `ws_cap`).
 struct MqaBatchArgs {
     int n_rows = 0;                                    ///< total rows across segments (1..kAttnMaxRows)
     int n_segs = 0;                                    ///< segments (1..kAttnMaxRows)
