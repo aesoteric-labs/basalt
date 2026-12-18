@@ -360,6 +360,28 @@ int main() {
         }
     }
 
+    // 4. Main-model batch CUDA graph LRU policy (kBatchMaxCachedBuckets = 6) & (R, lossy) key packing
+    {
+        CHECK(kBatchMaxCachedBuckets == 6);
+        CHECK(batch_graph_key(1, false) != batch_graph_key(1, true));
+        CHECK(batch_graph_key(8, false) == 16 && batch_graph_key(8, true) == 17);
+        BatchGraphLru<kBatchMaxCachedBuckets> lru;
+        for (int r = 1; r <= kBatchMaxCachedBuckets; ++r) CHECK(lru.touch(batch_graph_key(r, false)) == -1);
+        CHECK(lru.size() == kBatchMaxCachedBuckets);
+        // Touch R=1 (normal) so R=2 becomes LRU victim; inserting R=1 (lossy) must evict R=2 (normal)
+        CHECK(lru.touch(batch_graph_key(1, false)) == -1);
+        CHECK(lru.touch(batch_graph_key(1, true)) == batch_graph_key(2, false));
+        CHECK(lru.size() == kBatchMaxCachedBuckets);
+        CHECK(lru.contains(batch_graph_key(1, false)) && lru.contains(batch_graph_key(1, true)));
+        CHECK(!lru.contains(batch_graph_key(2, false)));
+        // Sweep R=7..20: size never exceeds kBatchMaxCachedBuckets
+        for (int r = kBatchMaxCachedBuckets + 1; r <= 20; ++r) {
+            const int v = lru.touch(batch_graph_key(r, (r & 1) != 0));
+            CHECK(v >= 0);
+            CHECK(lru.size() == kBatchMaxCachedBuckets);
+        }
+    }
+
     if (g_fail) return 1;
     std::printf("ds41_graph_cache_policy_test: ok\n");
     return 0;

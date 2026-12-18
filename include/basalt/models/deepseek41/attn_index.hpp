@@ -80,6 +80,12 @@ static_assert(sizeof(KvWindowBatch) <= 4096, "KvWindowBatch must fit comfortably
 void kv_window_batch(const float* kv_raw, const float* norm_w, const int32_t* pos, int n_rows, float rms_eps,
                      const float* rope_freq, const KvWindowBatch& batch, CacheFormat fmt, void* stream);
 
+/// Graph-capturable batched kv_window reading per-segment ring pointers and row_seg from fixed device memory;
+/// bitwise identical to kv_window_batch().
+void kv_window_batch_dev(const float* kv_raw, const float* norm_w, const int32_t* pos, int n_rows, float rms_eps,
+                         const float* rope_freq, void* const* layer_rings, const uint8_t* row_seg, CacheFormat fmt,
+                         void* stream);
+
 // ---- compressor (kv-source layers) ----------------------------------------------------------------------------
 
 /// Bytes of device workspace compress() needs.

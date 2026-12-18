@@ -429,6 +429,7 @@ void Session::open_prompt_path(int n_tokens) {
     if (!t || prefill_) return;
     short_prompt_ = n_tokens <= prefillp::kShortPrompt;   // its workspaces fit beside the copies
     if (short_prompt_) return;
+    release_any_solo_graphs();
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e)) tc->shrink();

@@ -66,6 +66,312 @@ const int32_t* KernelOps::window_positions(const int32_t* pos, int rows, void* s
     return sc_->wpos;
 }
 
+bool KernelOps::stage_batch_attn(int n_segs, LayerOps* const* segs, const int* row0, const int* nr,
+                                 const int32_t* pos, int rows, void* stream, std::string& err) {
+    if (n_segs < 1 || n_segs > kMaxRows || rows < 1 || rows > m_.batch_rows() || rows > kMaxRows) {
+        err = "deepseek41: a batch window of " + std::to_string(rows) + " rows";
+        return false;
+    }
+    KernelOps* ops[kMaxRows];
+    int covered = 0;
+    for (int i = 0; i < n_segs; ++i) {
+        ops[i] = static_cast<KernelOps*>(segs[i]);
+        if (nr[i] < 1 || row0[i] != covered || covered + nr[i] > rows) {
+            err = "deepseek41: window attention segment row range out of bounds";
+            return false;
+        }
+        if (nr[i] > ops[i]->staged_T_ || nr[i] > kMaxT) {
+            err = "deepseek41: window attention called for a window that was not staged";
+            return false;
+        }
+        covered += nr[i];
+    }
+    if (covered != rows) {
+        err = "deepseek41: window attention segments do not cover every row";
+        return false;
+    }
+    auto* hdr = reinterpret_cast<BatchAttnMetaHeader*>(sc_->h_attn_meta);
+    auto** rings = reinterpret_cast<void**>(sc_->h_attn_meta + sizeof(BatchAttnMetaHeader));
+    for (int i = 0; i < n_segs; ++i) {
+        hdr->dpos_base[i] = ops[i]->dpos_;
+        for (int t = 0; t < nr[i]; ++t) {
+            const int r = row0[i] + t;
+            hdr->row_seg[r] = (uint8_t) i;
+            hdr->row_local[r] = (uint8_t) t;
+            hdr->wpos[r] = pos[r];
+        }
+    }
+    for (int s = 0; s < sc_->n_kv_src; ++s) {
+        const int ks = sc_->kv_src_layers[s];
+        for (int i = 0; i < n_segs; ++i) hdr->comp_kv[s][i] = ops[i]->comp_kv_[(size_t) ks];
+    }
+    for (int li = 0; li < sc_->nl_card; ++li) {
+        const int il = sc_->il_lo + li;
+        void** lring = rings + (size_t) li * kMaxRows;
+        for (int i = 0; i < n_segs; ++i) lring[i] = ops[i]->ring_[(size_t) il];
+    }
+    if (cudaMemcpyAsync(sc_->d_attn_meta, sc_->h_attn_meta, sc_->attn_meta_bytes, cudaMemcpyHostToDevice,
+                        (cudaStream_t) stream) != cudaSuccess) {
+        err = std::string("deepseek41: batch attention metadata upload: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    return true;
+}
+
+bool KernelOps::attn_layer_capturable(int il) const {
+    const int ratio = g_.compress_ratio[(size_t) il];
+    const bool compressing = ratio && kv_source(il) == il;
+    const bool indexing = ratio && index_source(il) == il;
+    return !compressing && !indexing;
+}
+
+bool KernelOps::attention_rows_full_graph(int il, int R, const float* x, float* out, void* stream, std::string& err) {
+    const int li = il - sc_->il_lo;
+    if (li < 0 || li >= sc_->nl_card) {
+        err = "deepseek41: layer " + std::to_string(il) + " does not belong to card " + std::to_string(card_);
+        return false;
+    }
+    const int ratio = g_.compress_ratio[(size_t) il];
+    const int kind = ratio ? 1 : 0;
+    auto W = [&](const char* s) { return m_.tensor(il, s); };
+    const DevTensor *wkv = W("attn_kv.weight"), *kvn = W("attn_kv_a_norm.weight"), *qa = W("attn_q_a.weight"),
+                    *qan = W("attn_q_a_norm.weight"), *qb = W("attn_q_b.weight"), *oa = W("attn_output_a.weight"),
+                    *ob = W("attn_output_b.weight"), *sk = W("attn_sinks.weight");
+    if (!wkv || !kvn || !qa || !qan || !qb || !oa || !ob || !sk) {
+        err = "deepseek41: layer " + std::to_string(il) + " lacks attention tensors";
+        return false;
+    }
+    cudaStream_t ms = (cudaStream_t) stream;
+    const auto failed = [&](const char* what) {
+        err = std::string("deepseek41: ") + what + ": " + cudaGetErrorString(cudaGetLastError());
+        return false;
+    };
+    const auto* d_hdr = reinterpret_cast<const BatchAttnMetaHeader*>(sc_->d_attn_meta);
+    void* const* d_rings =
+        reinterpret_cast<void* const*>(sc_->d_attn_meta + sizeof(BatchAttnMetaHeader)) + (size_t) li * kMaxRows;
+    kernels::native_quantize_q8_1(x, xq_, kAttnEmbd, R, stream);
+    if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
+    kernels::pdl_state().plain = 1;
+    kernels::native_mmvq(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
+    kv_window_batch_dev(kvraw_, (const float*) kvn->ptr, d_hdr->wpos, R, g_.rms_eps, sc_->freq[kind], d_rings,
+                        d_hdr->row_seg, fmt_, br_[0]);
+    QPathWeights qw{qa->ptr, qa->type, (const float*) qan->ptr, qb->ptr, qb->type, g_.rms_eps};
+    q_latent(xq_, qw, R, qr_, xq2_, stream);
+    q_heads(qw, R, d_hdr->wpos, rope_[kind], xq2_, q_, stream);
+    if (!after(br_[0], ms, br_ev_[4])) return failed("attention branch");
+    kernels::pdl_state().plain = 1;
+    const int kv_slot = sc_->layer_kv_slot[(size_t) li];
+    MqaBatchDevArgs ba;
+    ba.n_rows = R;
+    ba.pos_stride = kMaxT;
+    ba.dpos_layer_offset = il * kPosStride;
+    ba.win_cap = kWindowSlots;
+    ba.win_type = fmt_ == CacheFormat::Fp8 ? LatentType::Fp8 : LatentType::F16;
+    ba.comp_type = fmt_ == CacheFormat::Fp8 ? LatentType::Fp4 : LatentType::F16;
+    ba.n_sel = ratio ? kTopK : 0;
+    ba.q = q_;
+    ba.sel = ratio ? ids_ : nullptr;
+    ba.sinks = (const float*) sk->ptr;
+    ba.qpos = d_hdr->wpos;
+    ba.rope = rope_[kind];
+    ba.out = attn_;
+    ba.seg_win = d_rings;
+    ba.seg_comp = (ratio && kv_slot >= 0) ? d_hdr->comp_kv[kv_slot] : nullptr;
+    ba.seg_dpos = d_hdr->dpos_base;
+    ba.row_seg = d_hdr->row_seg;
+    ba.row_local = d_hdr->row_local;
+    sparse_mqa_batch_dev(ba, mws_cap_, mws_, stream);
+    AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};
+    attn_out(attn_, ow, R, xq_, oa_, out, stream);
+    m_.apply_proj_edit(il, ProjEditSite::AttnWoB, out, R, stream);
+    return true;
+}
+
+bool KernelOps::attention_rows_pre_graph(int il, int R, const float* x, void* stream, std::string& err) {
+    const int li = il - sc_->il_lo;
+    if (li < 0 || li >= sc_->nl_card) {
+        err = "deepseek41: layer " + std::to_string(il) + " does not belong to card " + std::to_string(card_);
+        return false;
+    }
+    const int ratio = g_.compress_ratio[(size_t) il];
+    const int kind = ratio ? 1 : 0;
+    const bool indexing = ratio && index_source(il) == il;
+    auto W = [&](const char* s) { return m_.tensor(il, s); };
+    const DevTensor *wkv = W("attn_kv.weight"), *kvn = W("attn_kv_a_norm.weight"), *qa = W("attn_q_a.weight"),
+                    *qan = W("attn_q_a_norm.weight"), *qb = W("attn_q_b.weight");
+    if (!wkv || !kvn || !qa || !qan || !qb) {
+        err = "deepseek41: layer " + std::to_string(il) + " lacks attention tensors";
+        return false;
+    }
+    const DevTensor* ipj = indexing ? W("indexer.proj.weight") : nullptr;
+    if (indexing && !ipj) {
+        err = "deepseek41: layer " + std::to_string(il) + " lacks indexer tensors";
+        return false;
+    }
+    cudaStream_t ms = (cudaStream_t) stream;
+    const auto failed = [&](const char* what) {
+        err = std::string("deepseek41: ") + what + ": " + cudaGetErrorString(cudaGetLastError());
+        return false;
+    };
+    const auto* d_hdr = reinterpret_cast<const BatchAttnMetaHeader*>(sc_->d_attn_meta);
+    void* const* d_rings =
+        reinterpret_cast<void* const*>(sc_->d_attn_meta + sizeof(BatchAttnMetaHeader)) + (size_t) li * kMaxRows;
+    kernels::native_quantize_q8_1(x, xq_, kAttnEmbd, R, stream);
+    if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
+    kernels::pdl_state().plain = 1;
+    kernels::native_mmvq(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
+    kv_window_batch_dev(kvraw_, (const float*) kvn->ptr, d_hdr->wpos, R, g_.rms_eps, sc_->freq[kind], d_rings,
+                        d_hdr->row_seg, fmt_, br_[0]);
+    if (indexing) {
+        if (!after(ms, br_[1], br_ev_[1])) return failed("attention branch");
+        kernels::pdl_state().plain = 1;
+        gemv_bf16((const uint16_t*) ipj->ptr, x, R, kAttnEmbd, kIdxHeads, idx_iw_, br_[1]);
+    }
+    QPathWeights qw{qa->ptr, qa->type, (const float*) qan->ptr, qb->ptr, qb->type, g_.rms_eps};
+    q_latent(xq_, qw, R, qr_, xq2_, stream);
+    if (!after(br_[0], ms, br_ev_[4]) || (indexing && !after(br_[1], ms, br_ev_[5])))
+        return failed("attention branch");
+    kernels::pdl_state().plain = 1;
+    return true;
+}
+
+bool KernelOps::attention_rows_mid_eager(int il, int n_segs, LayerOps* const* segs, const int* row0, const int* nr,
+                                         int R, const float* x, void* stream, std::string& err) {
+    const int ratio = g_.compress_ratio[(size_t) il];
+    const int kind = ratio ? 1 : 0;
+    const int ks = ratio ? kv_source(il) : -1;
+    const bool compressing = ratio && ks == il;
+    const bool indexing = ratio && index_source(il) == il;
+    auto W = [&](const char* s) { return m_.tensor(il, s); };
+    const DevTensor *qa = W("attn_q_a.weight"), *qan = W("attn_q_a_norm.weight"), *qb = W("attn_q_b.weight");
+    if (!qa || !qan || !qb) {
+        err = "deepseek41: layer " + std::to_string(il) + " lacks attention tensors";
+        return false;
+    }
+    KernelOps* seg[kMaxRows];
+    for (int i = 0; i < n_segs; ++i) seg[i] = static_cast<KernelOps*>(segs[i]);
+    cudaStream_t ms = (cudaStream_t) stream;
+    const auto failed = [&](const char* what) {
+        err = std::string("deepseek41: ") + what + ": " + cudaGetErrorString(cudaGetLastError());
+        return false;
+    };
+    const auto* d_hdr = reinterpret_cast<const BatchAttnMetaHeader*>(sc_->d_attn_meta);
+    if (compressing || indexing) {
+        if (!after(ms, br_[1], br_ev_[2])) return failed("attention branch");
+        kernels::pdl_state().plain = 1;
+    }
+    if (compressing) {
+        if (!W("attn_compressor_kv.weight") || !W("attn_compressor_norm.weight") ||
+            (ratio == 2 && !W("attn_compressor_gate.weight"))) {
+            err = "deepseek41: layer " + std::to_string(il) + " lacks compressor tensors";
+            return false;
+        }
+        for (int i = 0; i < n_segs; ++i) {
+            const CompressArgs ca = seg[i]->compress_args(il);
+            const float* xs = x + (size_t) row0[i] * kAttnEmbd;
+            const int32_t* dp = seg[i]->dpos_ + il * kPosStride;
+            if (nr[i] > 1) compress_window(ca, xs, dp, nr[i], seg[i]->cws_l_[il], br_[1]);
+            else compress(ca, xs, dp, 1, cws_, br_[1]);
+        }
+    }
+    if (indexing) {
+        const DevTensor *iqb = W("indexer.attn_q_b.weight"), *ipj = W("indexer.proj.weight");
+        if (!iqb || !ipj) {
+            err = "deepseek41: layer " + std::to_string(il) + " lacks indexer tensors";
+            return false;
+        }
+        const int max_n_comp = ctx_ / ratio + 1;
+        IndexerBatchArgs iba;
+        iba.mode = index_mode(il);
+        iba.ratio = ratio;
+        iba.format = fmt_;
+        iba.n_embd = kAttnEmbd;
+        iba.w_q = (const uint16_t*) iqb->ptr;
+        iba.w_proj = (const uint16_t*) ipj->ptr;
+        iba.rope_freq = sc_->freq[1];
+        iba.n_segs = n_segs;
+        iba.n_rows = R;
+        iba.cand_ids = cand_;
+        iba.cand_n = cand_n_;
+        iba.out_ids = ids_;
+        iba.out_n = idn_;
+        for (int i = 0; i < n_segs; ++i) {
+            iba.comp_ik[i] = seg[i]->comp_ik_[ks];
+            iba.seg_row0[i] = row0[i];
+            iba.seg_nr[i] = nr[i];
+            if (seg[i]->staged_pos_ >= 0) {
+                const int64_t max_p = seg[i]->staged_pos_ + nr[i] - 1;
+                iba.seg_n_comp[i] = std::max(1, std::min(max_n_comp, (int) (max_p / ratio) + 1));
+            } else {
+                iba.seg_n_comp[i] = max_n_comp;
+            }
+        }
+        indexer_rank_batch(iba, qr_, d_hdr->wpos, idx_iq_, idx_iw_, iws_, iws_bytes_, br_[1]);
+        for (int i = 0; i < n_segs; ++i) {
+            if (seg[i]->dfly_sel_) {
+                for (size_t s = 0; s < seg[i]->dfly_idx_layers_.size(); ++s) {
+                    if (seg[i]->dfly_idx_layers_[s] == il) {
+                        cudaMemcpyAsync(seg[i]->dfly_sel_ + s * (size_t) kMaxT * kTopK,
+                                        ids_ + (size_t) row0[i] * kTopK,
+                                        (size_t) nr[i] * kTopK * sizeof(int32_t), cudaMemcpyDeviceToDevice, br_[1]);
+                        if (i + 1 < n_segs) kernels::pdl_state().plain = 1;
+                    }
+                }
+            }
+        }
+    }
+    kernels::pdl_state().plain = 1;
+    QPathWeights qw{qa->ptr, qa->type, (const float*) qan->ptr, qb->ptr, qb->type, g_.rms_eps};
+    q_heads(qw, R, d_hdr->wpos, rope_[kind], xq2_, q_, stream);
+    if ((compressing || indexing) && !after(br_[1], ms, br_ev_[5])) return failed("attention branch");
+    kernels::pdl_state().plain = 1;
+    return true;
+}
+
+bool KernelOps::attention_rows_post_graph(int il, int R, float* out, void* stream, std::string& err) {
+    const int li = il - sc_->il_lo;
+    if (li < 0 || li >= sc_->nl_card) {
+        err = "deepseek41: layer " + std::to_string(il) + " does not belong to card " + std::to_string(card_);
+        return false;
+    }
+    const int ratio = g_.compress_ratio[(size_t) il];
+    const int kind = ratio ? 1 : 0;
+    auto W = [&](const char* s) { return m_.tensor(il, s); };
+    const DevTensor *oa = W("attn_output_a.weight"), *ob = W("attn_output_b.weight"), *sk = W("attn_sinks.weight");
+    if (!oa || !ob || !sk) {
+        err = "deepseek41: layer " + std::to_string(il) + " lacks attention tensors";
+        return false;
+    }
+    const auto* d_hdr = reinterpret_cast<const BatchAttnMetaHeader*>(sc_->d_attn_meta);
+    void* const* d_rings =
+        reinterpret_cast<void* const*>(sc_->d_attn_meta + sizeof(BatchAttnMetaHeader)) + (size_t) li * kMaxRows;
+    const int kv_slot = sc_->layer_kv_slot[(size_t) li];
+    MqaBatchDevArgs ba;
+    ba.n_rows = R;
+    ba.pos_stride = kMaxT;
+    ba.dpos_layer_offset = il * kPosStride;
+    ba.win_cap = kWindowSlots;
+    ba.win_type = fmt_ == CacheFormat::Fp8 ? LatentType::Fp8 : LatentType::F16;
+    ba.comp_type = fmt_ == CacheFormat::Fp8 ? LatentType::Fp4 : LatentType::F16;
+    ba.n_sel = ratio ? kTopK : 0;
+    ba.q = q_;
+    ba.sel = ratio ? ids_ : nullptr;
+    ba.sinks = (const float*) sk->ptr;
+    ba.qpos = d_hdr->wpos;
+    ba.rope = rope_[kind];
+    ba.out = attn_;
+    ba.seg_win = d_rings;
+    ba.seg_comp = (ratio && kv_slot >= 0) ? d_hdr->comp_kv[kv_slot] : nullptr;
+    ba.seg_dpos = d_hdr->dpos_base;
+    ba.row_seg = d_hdr->row_seg;
+    ba.row_local = d_hdr->row_local;
+    sparse_mqa_batch_dev(ba, mws_cap_, mws_, stream);
+    AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};
+    attn_out(attn_, ow, R, xq_, oa_, out, stream);
+    m_.apply_proj_edit(il, ProjEditSite::AttnWoB, out, R, stream);
+    return true;
+}
+
 // Attention of a window's rows on the card's scratch: the projections over every row (each row's bits its own:
 // native_mmvq's columns), each segment's ring, compressor, indexer and sparse attention through its session's
 // state, as its own window of that many rows. `qpos`: the rows' positions on the device.

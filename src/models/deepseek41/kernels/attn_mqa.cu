@@ -454,6 +454,59 @@ mqa_tc_partial_batch_kernel(MqaBatchArgs a, int row0, int n_win, int n_chunks_to
                           (size_t) n_chunks_total * 2, o0, (size_t) n_chunks_total * kAttnHeadDim);
 }
 
+template <bool kPacked>
+__global__ void __launch_bounds__(kBlockThreads, 2)
+mqa_tc_partial_batch_dev_kernel(MqaBatchDevArgs a, int row0, int n_win, int n_chunks_total, float* o_part, float* ml) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
+    const int slot = (int) blockIdx.x;
+    const bool kWindow = slot < n_win;
+    const int c = kWindow ? slot : slot - n_win;
+    const int g = (int) blockIdx.y;
+    const int local_r = (int) blockIdx.z;
+    const int gr = row0 + local_r;
+    const int tid = (int) threadIdx.x;
+    const int si = (int) a.row_seg[gr];
+    const int lt = (int) a.row_local[gr];
+    const int32_t* dpos = a.seg_dpos[si] + a.dpos_layer_offset;
+
+    __shared__ int rowid[kAttnChunk];
+    int r = -1;
+    if (tid < kAttnChunk) {
+        const int j = c * kAttnChunk + tid;
+        if (kWindow) {
+            const int wn = dpos[2 * a.pos_stride + lt];
+            if (j < wn) {
+                const int ws = dpos[a.pos_stride + lt];
+                const int cap = a.win_cap;
+                r = (int) (((int64_t) ws + j) % cap);
+                if (r < 0) r += cap;
+            }
+        } else if (j < a.n_sel) {
+            const int id = a.sel[(size_t) gr * a.n_sel + j];
+            const int lim = dpos[3 * a.pos_stride + lt];
+            if (id >= 0 && id < lim) r = id;
+        }
+        rowid[tid] = r;
+    }
+    const bool any = __syncthreads_or(tid < kAttnChunk && r >= 0);
+    const int head0 = g * kTcHeads;
+    float* mlp0 = ml + (((size_t) local_r * kAttnHeads + head0) * n_chunks_total + slot) * 2;
+    if (!any) {
+        if (tid < kTcHeads) {
+            float* m = mlp0 + (size_t) tid * n_chunks_total * 2;
+            m[0] = -INFINITY;
+            m[1] = 0.f;
+        }
+        return;
+    }
+    const float* q_ptr = a.q + ((size_t) gr * kAttnHeads + head0) * kAttnHeadDim;
+    float* o0 = o_part + (((size_t) local_r * kAttnHeads + head0) * n_chunks_total + slot) * kAttnHeadDim;
+    const void* base = kWindow ? a.seg_win[si] : a.seg_comp[si];
+    mqa_tc_chunk<kPacked>(kWindow, static_cast<const uint8_t*>(base), q_ptr, a.scale, rowid, mlp0,
+                          (size_t) n_chunks_total * 2, o0, (size_t) n_chunks_total * kAttnHeadDim);
+}
+
 // Blocks [0, n_win) are window chunks (rows of type W, indexing the ring), the rest compressed chunks (rows of type C,
 // indexing the selected ids).
 template <class W, class C, int HB>
@@ -566,6 +619,66 @@ __global__ void __launch_bounds__(kBlockThreads) mqa_partial_batch_kernel(MqaBat
                     (size_t) n_chunks_total * 2, o0, (size_t) n_chunks_total * kAttnHeadDim);
 }
 
+template <class W, class C, int HB>
+__global__ void __launch_bounds__(kBlockThreads)
+mqa_partial_batch_dev_kernel(MqaBatchDevArgs a, int row0, int n_win, int n_chunks_total, float* o_part, float* ml) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
+    const int slot = blockIdx.x;
+    const bool kWindow = slot < n_win;
+    const int c = kWindow ? slot : slot - n_win;
+    const int g = blockIdx.y;
+    const int local_r = blockIdx.z;
+    const int gr = row0 + local_r;
+    const int tid = threadIdx.x;
+    const int si = (int) a.row_seg[gr];
+    const int lt = (int) a.row_local[gr];
+    const int32_t* dpos = a.seg_dpos[si] + a.dpos_layer_offset;
+
+    __shared__ float4 qs[HB * kAttnHeadDim / 4];
+    __shared__ float sc[HB][kAttnChunk];
+    __shared__ int rowid[kAttnChunk];
+
+    int r = -1;
+    if (tid < kAttnChunk) {
+        const int j = c * kAttnChunk + tid;
+        if (kWindow) {
+            const int wn = dpos[2 * a.pos_stride + lt];
+            if (j < wn) {
+                const int ws = dpos[a.pos_stride + lt];
+                const int cap = a.win_cap;
+                r = (int) (((int64_t) ws + j) % cap);
+                if (r < 0) r += cap;
+            }
+        } else if (j < a.n_sel) {
+            const int id = a.sel[(size_t) gr * a.n_sel + j];
+            const int lim = dpos[3 * a.pos_stride + lt];
+            if (id >= 0 && id < lim) r = id;
+        }
+        rowid[tid] = r;
+    }
+    const bool any = __syncthreads_or(tid < kAttnChunk && r >= 0);
+    const int head0 = g * HB;
+    float* mlp0 = ml + (((size_t) local_r * kAttnHeads + head0) * n_chunks_total + slot) * 2;
+    if (!any) {
+        if (tid < HB) {
+            float* m = mlp0 + (size_t) tid * n_chunks_total * 2;
+            m[0] = -INFINITY;
+            m[1] = 0.f;
+        }
+        return;
+    }
+
+    const float4* qg = reinterpret_cast<const float4*>(a.q + ((size_t) gr * kAttnHeads + head0) * kAttnHeadDim);
+    for (int i = tid; i < HB * kAttnHeadDim / 4; i += kBlockThreads) qs[i] = qg[i];
+    __syncthreads();
+
+    float* o0 = o_part + (((size_t) local_r * kAttnHeads + head0) * n_chunks_total + slot) * kAttnHeadDim;
+    const void* base = kWindow ? a.seg_win[si] : a.seg_comp[si];
+    mqa::chunk<W, C, HB, 0>(kWindow, static_cast<const uint8_t*>(base), a.scale, qs, sc, rowid, mlp0,
+                    (size_t) n_chunks_total * 2, o0, (size_t) n_chunks_total * kAttnHeadDim);
+}
+
 // ---- merge of the chunks with the sink, then the inverse RoPE -------------------------------------------------
 
 __global__ void __launch_bounds__(256) mqa_merge_kernel(const float* o_part, const float* ml, int n_chunks,
@@ -630,6 +743,19 @@ void launch_partial_batch(const MqaBatchArgs& a, int row0, int tile_rows, int n_
         kernels::launch_pdl(mqa_partial_batch_kernel<W, C, 16>, dim3(n_total, kAttnHeads / 16, tile_rows),
                             dim3(kBlockThreads), 0, s, a, row0, n_win, n_total, o_part, ml);
     check_launch("mqa_partial_batch");
+}
+
+template <class W, class C>
+void launch_partial_batch_dev(const MqaBatchDevArgs& a, int row0, int tile_rows, int n_win, int n_total, float* o_part,
+                              float* ml, cudaStream_t s) {
+    const int sms = sm_count_dev();
+    if (n_total * (kAttnHeads / 8) * tile_rows <= sms)
+        kernels::launch_pdl(mqa_partial_batch_dev_kernel<W, C, 8>, dim3(n_total, kAttnHeads / 8, tile_rows),
+                            dim3(kBlockThreads), 0, s, a, row0, n_win, n_total, o_part, ml);
+    else
+        kernels::launch_pdl(mqa_partial_batch_dev_kernel<W, C, 16>, dim3(n_total, kAttnHeads / 16, tile_rows),
+                            dim3(kBlockThreads), 0, s, a, row0, n_win, n_total, o_part, ml);
+    check_launch("mqa_partial_batch_dev");
 }
 
 }  // namespace
@@ -713,6 +839,40 @@ void sparse_mqa_batch(const MqaBatchArgs& a, int ws_cap, float* workspace, void*
         } else if (w == LatentType::F16 && c == LatentType::F32) launch_partial_batch<RowF16, RowF32>(a, r0, tr, nw, n_chunks, o_part, ml, s);
         else if (w == LatentType::F32 && c == LatentType::F32) launch_partial_batch<RowF32, RowF32>(a, r0, tr, nw, n_chunks, o_part, ml, s);
         else throw std::invalid_argument("sparse_mqa_batch: latent types");
+        kernels::launch_pdl(mqa_merge_kernel, dim3(kAttnHeads, tr), dim3(256), 0, s, o_part, ml, n_chunks, a.sinks,
+                            a.qpos + r0, a.rope, a.out + (size_t) r0 * kAttnHeads * kAttnHeadDim);
+        check_launch("mqa_merge");
+    }
+}
+
+void sparse_mqa_batch_dev(const MqaBatchDevArgs& a, int ws_cap, float* workspace, void* stream) {
+    if (a.n_rows < 1 || a.n_rows > kAttnMaxRows) throw std::invalid_argument("sparse_mqa_batch_dev: n_rows");
+    if (a.n_sel > 512 || a.n_sel < 0) throw std::invalid_argument("sparse_mqa_batch_dev: n_sel");
+    if (a.win_cap < 1 || a.pos_stride < 1 || ws_cap < 1) throw std::invalid_argument("sparse_mqa_batch_dev: bad stride/cap");
+    const bool sparse = a.sel != nullptr && a.n_sel > 0;
+    if (!a.seg_win || !a.seg_dpos || !a.row_seg || !a.row_local || (sparse && !a.seg_comp))
+        throw std::invalid_argument("sparse_mqa_batch_dev: null device table");
+    cudaStream_t s = (cudaStream_t) stream;
+    const int nw = win_chunks();
+    const int n_chunks = nw + sel_chunks(sparse ? a.n_sel : 0);
+    const LatentType w = a.win_type,
+                     c = sparse ? a.comp_type : w == LatentType::Fp8 ? LatentType::Fp4 : w == LatentType::F16 ? LatentType::F16 : LatentType::F32;
+
+    for (int r0 = 0; r0 < a.n_rows; r0 += ws_cap) {
+        const int tr = std::min(ws_cap, a.n_rows - r0);
+        float* o_part = workspace;
+        float* ml = workspace + (size_t) tr * kAttnHeads * n_chunks * kAttnHeadDim;
+        if (w == LatentType::Fp8 && c == LatentType::Fp4) {
+            kernels::launch_pdl(mqa_tc_partial_batch_dev_kernel<true>, dim3(n_chunks, kAttnHeads / kTcHeads, tr),
+                                dim3(kBlockThreads), 0, s, a, r0, nw, n_chunks, o_part, ml);
+            check_launch("mqa_tc_partial_batch_dev");
+        } else if (w == LatentType::F16 && c == LatentType::F16) {
+            kernels::launch_pdl(mqa_tc_partial_batch_dev_kernel<false>, dim3(n_chunks, kAttnHeads / kTcHeads, tr),
+                                dim3(kBlockThreads), 0, s, a, r0, nw, n_chunks, o_part, ml);
+            check_launch("mqa_tc_partial_batch_dev");
+        } else if (w == LatentType::F16 && c == LatentType::F32) launch_partial_batch_dev<RowF16, RowF32>(a, r0, tr, nw, n_chunks, o_part, ml, s);
+        else if (w == LatentType::F32 && c == LatentType::F32) launch_partial_batch_dev<RowF32, RowF32>(a, r0, tr, nw, n_chunks, o_part, ml, s);
+        else throw std::invalid_argument("sparse_mqa_batch_dev: latent types");
         kernels::launch_pdl(mqa_merge_kernel, dim3(kAttnHeads, tr), dim3(256), 0, s, o_part, ml, n_chunks, a.sinks,
                             a.qpos + r0, a.rope, a.out + (size_t) r0 * kAttnHeads * kAttnHeadDim);
         check_launch("mqa_merge");

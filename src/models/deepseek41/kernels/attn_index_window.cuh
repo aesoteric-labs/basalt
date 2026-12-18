@@ -182,6 +182,16 @@ __global__ void kv_window_batch_kernel(const float* raw, const float* __restrict
     kv_window_row(raw + (size_t) t * kLatent, norm_w, pos[t], eps, freq, nullptr, batch.ring[batch.row_seg[t]], packed);
 }
 
+__global__ void kv_window_batch_dev_kernel(const float* raw, const float* __restrict__ norm_w,
+                                           const int32_t* pos, float eps, const float* __restrict__ freq,
+                                           void* const* layer_rings, const uint8_t* row_seg, bool packed) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
+    const int t = blockIdx.x;
+    kv_window_row(raw + (size_t) t * kLatent, norm_w, pos[t], eps, freq, nullptr,
+                  static_cast<uint8_t*>(layer_rings[row_seg[t]]), packed);
+}
+
 // ---- compressor -----------------------------------------------------------------------------------------------
 
 // One block, 512 threads (a channel each); tokens run in order so a group closed inside the call sees the rows of
