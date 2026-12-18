@@ -150,7 +150,7 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
         same_f32 = std::memcmp(v2.data(), got.data(), got.size() * 4) == 0;
     }
 
-    // token t alone must give the same bits as inside the batch
+    // token t alone must match its slice inside the batch (bitwise on exact FP32, < 5e-4 rms_rel on dynamic split-K TC)
     bool same = true;
     for (int t = 0; t < c.T && same; ++t) {
         MqaArgs b = a;
@@ -161,7 +161,14 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
         sparse_mqa(b, dws.p, s);
         dstest::check(cudaStreamSynchronize(s), "run1");
         const auto v = o1.down();
-        same = std::memcmp(v.data(), got.data() + (size_t) t * 64 * 512, v.size() * sizeof(float)) == 0;
+        if (!tc_path) {
+            same = std::memcmp(v.data(), got.data() + (size_t) t * 64 * 512, v.size() * sizeof(float)) == 0;
+        } else {
+            std::vector<float> slice(got.begin() + (ptrdiff_t) ((size_t) t * 64 * 512),
+                                     got.begin() + (ptrdiff_t) ((size_t) (t + 1) * 64 * 512));
+            const auto diff = dstest::compare(v, slice, 1e-2);
+            same = diff.rms_rel < 5e-4;
+        }
     }
     if (bench) {
         const double us = dstest::bench_us([&] { sparse_mqa(a, dws.p, nullptr); });
@@ -312,10 +319,12 @@ int main() {
         sparse_mqa_batch(ba, 32, ws32.p, nullptr);
         cudaDeviceSynchronize();
         const auto r_ref = out_ref.down(), r_b8 = out_b8.down(), r_b32 = out_b32.down();
-        const bool ok8 = std::memcmp(r_ref.data(), r_b8.data(), r_ref.size() * sizeof(float)) == 0;
-        const bool ok32 = std::memcmp(r_ref.data(), r_b32.data(), r_ref.size() * sizeof(float)) == 0;
-        std::printf("ragged batch 8 segs R=%d fp8/fp4: ws8=%s ws32=%s\n", R, ok8 ? "bitwise" : "DIFF", ok32 ? "bitwise" : "DIFF");
-        v.expect(ok8 && ok32, "ragged sparse_mqa_batch bitwise parity");
+        const bool eq_ws = std::memcmp(r_b8.data(), r_b32.data(), r_b8.size() * sizeof(float)) == 0;
+        const auto e8 = dstest::compare(r_b8, r_ref, 1e-2);
+        const auto e32 = dstest::compare(r_b32, r_ref, 1e-2);
+        std::printf("ragged batch 8 segs R=%d fp8/fp4: ws8 vs ws32=%s  vs per-seg rms_rel=%.2e/%.2e\n",
+                    R, eq_ws ? "bitwise" : "DIFF", e8.rms_rel, e32.rms_rel);
+        v.expect(eq_ws && e8.rms_rel < 5e-4 && e32.rms_rel < 5e-4, "ragged sparse_mqa_batch parity");
 
         const double bytes = (double) R * (kAttnWindow * kWinRowBytes + kSel * kCompRowBytes + 2 * kAttnHeads * kAttnHeadDim * 4);
         dstest::bench_line("mqa 8-seg seq R=36 fp8/fp4", dstest::bench_us([&] {
@@ -384,6 +393,126 @@ int main() {
             dstest::bench_line(lbl8, dstest::bench_us([&] { bat.out = o8.p; sparse_mqa_batch(bat, kMaxT, ws8.p, nullptr); }, 60), bbytes);
             dstest::bench_line(lbl32, dstest::bench_us([&] { bat.out = o32.p; sparse_mqa_batch(bat, 32, ws32.p, nullptr); }, 60), bbytes);
         }
+    }
+    // Single-pass vs split-K matrix across R = {1, 5, 10, 16, 20, 30, 64}, both fp8/fp4 and fp16,
+    // both window-only (L0..1, n_sel=0) and sparse (L2..39, n_sel=512), 400K positions, plus CUDA graph capture.
+    {
+        struct SweepCfg { int R, n_segs; };
+        const SweepCfg cfgs[] = {{1, 1}, {5, 1}, {10, 2}, {16, 4}, {20, 4}, {30, 6}, {64, 8}};
+        constexpr int kComp = 600, kSel = 512;
+        Dev<float> ws8(sparse_mqa_workspace_floats(kMaxT, kSel)), ws32(sparse_mqa_workspace_floats(32, kSel));
+        auto sinks = dstest::randn(kAttnHeads, 701, 1.5f);
+        Dev<float> dsinks(sinks);
+        cudaStream_t gs;
+        dstest::check(cudaStreamCreate(&gs), "graph stream");
+
+        for (bool fp16 : {false, true}) {
+            const LatentType wt = fp16 ? LatentType::F16 : LatentType::Fp8;
+            const LatentType ct = fp16 ? LatentType::F16 : LatentType::Fp4;
+            for (bool sparse : {false, true}) {
+                const int n_sel = sparse ? kSel : 0;
+                const RopeTable rope = sparse ? rope_table_compressed() : rope_table_window();
+                for (const SweepCfg& cfg : cfgs) {
+                    const int R = cfg.R, n_segs = cfg.n_segs;
+                    const int per_seg = R / n_segs;
+                    const uint32_t seed = 800u + (uint32_t) R * 7u + (fp16 ? 1000u : 0u) + (sparse ? 2000u : 0u);
+                    std::mt19937 rng(seed);
+                    auto q = dstest::randn((size_t) R * kAttnHeads * kAttnHeadDim, seed + 1, 0.6f);
+                    std::vector<int32_t> sel((size_t) R * std::max(n_sel, 1), -1), qpos(R);
+                    std::deque<Dev<uint8_t>> dwin, dcomp;
+                    std::deque<Dev<int32_t>> ddpos;
+                    std::vector<std::vector<float>> hwin, hcomp;
+                    std::vector<std::vector<int32_t>> hdp;
+
+                    for (int s = 0; s < n_segs; ++s) {
+                        auto w_raw = dstest::randn((size_t) kWindowSlots * kAttnHeadDim, seed + 10u + (uint32_t) s);
+                        auto c_raw = dstest::randn((size_t) kComp * kAttnHeadDim, seed + 50u + (uint32_t) s);
+                        dwin.emplace_back(device_rows(w_raw, wt));
+                        dcomp.emplace_back(device_rows(c_raw, ct));
+                        hwin.push_back(std::move(w_raw));
+                        hcomp.push_back(std::move(c_raw));
+                        std::vector<int32_t> dp(4 * kMaxT, 0);
+                        const int base_pos = 395000 + s * 137;
+                        for (int t = 0; t < per_seg; ++t) {
+                            const int r = s * per_seg + t;
+                            const bool empty_row = (R == 64 && s == n_segs - 1 && t == per_seg - 1);
+                            dp[t] = base_pos + t;
+                            dp[kMaxT + t] = std::max(0, dp[t] - (kAttnWindow - 1));
+                            dp[2 * kMaxT + t] = empty_row ? 0 : (t == 0 && s == 1 ? 33 : kAttnWindow);
+                            dp[3 * kMaxT + t] = empty_row ? 0 : (kComp * 3 / 4);
+                            qpos[r] = dp[t];
+                            for (int j = 0; j < n_sel; ++j)
+                                sel[(size_t) r * n_sel + j] = (j % 13 == 0) ? -1 : (int32_t) (rng() % kComp);
+                        }
+                        ddpos.emplace_back(dp);
+                        hdp.push_back(std::move(dp));
+                    }
+
+                    Dev<float> dq(q), o8((size_t) R * kAttnHeads * kAttnHeadDim),
+                        o32((size_t) R * kAttnHeads * kAttnHeadDim), ograph((size_t) R * kAttnHeads * kAttnHeadDim);
+                    Dev<int32_t> dsel(sel), dqpos(qpos);
+                    MqaBatchArgs ba{};
+                    ba.n_rows = R; ba.n_segs = n_segs; ba.pos_stride = kMaxT; ba.win_cap = kWindowSlots;
+                    ba.win_type = wt; ba.comp_type = ct; ba.n_sel = n_sel;
+                    ba.q = dq.p; ba.sel = sparse ? dsel.p : nullptr; ba.sinks = dsinks.p; ba.qpos = dqpos.p; ba.rope = rope;
+                    for (int s = 0; s < n_segs; ++s) {
+                        ba.seg[s] = {dwin[s].p, sparse ? dcomp[s].p : nullptr, ddpos[s].p};
+                        for (int t = 0; t < per_seg; ++t) {
+                            ba.row_seg[s * per_seg + t] = (uint8_t) s;
+                            ba.row_local[s * per_seg + t] = (uint8_t) t;
+                        }
+                    }
+
+                    ba.out = o8.p;  sparse_mqa_batch(ba, kMaxT, ws8.p, gs);
+                    ba.out = o32.p; sparse_mqa_batch(ba, 32, ws32.p, gs);
+                    dstest::check(cudaStreamSynchronize(gs), "sweep sync");
+                    const auto h8 = o8.down(), h32 = o32.down();
+                    const bool ws_eq = std::memcmp(h8.data(), h32.data(), h8.size() * sizeof(float)) == 0;
+
+                    // Verify representative rows (first, middle, last including empty_row) against FP64 CPU reference.
+                    double worst_rms = 0.0;
+                    const int check_rows[] = {0, R / 2, R - 1};
+                    for (int cr : check_rows) {
+                        const int s = ba.row_seg[cr], t = ba.row_local[cr];
+                        Case c1{1, n_sel, kWindowSlots, kComp, wt, ct, false, {hdp[s][2 * kMaxT + t]}};
+                        std::vector<float> q1(q.begin() + (ptrdiff_t) ((size_t) cr * kAttnHeads * kAttnHeadDim),
+                                              q.begin() + (ptrdiff_t) ((size_t) (cr + 1) * kAttnHeads * kAttnHeadDim));
+                        std::vector<int32_t> sel1(std::max(n_sel, 1), -1);
+                        if (n_sel > 0) std::copy_n(&sel[(size_t) cr * n_sel], n_sel, sel1.begin());
+                        std::vector<int32_t> lim1{hdp[s][3 * kMaxT + t]}, ws1{hdp[s][kMaxT + t]}, pos1{qpos[cr]};
+                        const auto ref1 = reference(c1, q1, hwin[s], hcomp[s], sel1, lim1, ws1, sinks, pos1, rope);
+                        std::vector<float> got1(h32.begin() + (ptrdiff_t) ((size_t) cr * kAttnHeads * kAttnHeadDim),
+                                                h32.begin() + (ptrdiff_t) ((size_t) (cr + 1) * kAttnHeads * kAttnHeadDim));
+                        const auto er = dstest::compare(got1, ref1, 1e-2);
+                        worst_rms = std::max(worst_rms, er.rms_rel);
+                    }
+
+                    // CUDA Graph capture & replay bitwise parity on key widths (split-K R=5,30 and fused R=64).
+                    bool graph_eq = true;
+                    if (R == 5 || R == 30 || R == 64) {
+                        ba.out = ograph.p;
+                        cudaGraph_t graph = nullptr;
+                        cudaGraphExec_t exec = nullptr;
+                        dstest::check(cudaStreamBeginCapture(gs, cudaStreamCaptureModeThreadLocal), "cap begin");
+                        sparse_mqa_batch(ba, 32, ws32.p, gs);
+                        dstest::check(cudaStreamEndCapture(gs, &graph), "cap end");
+                        dstest::check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "cap inst");
+                        dstest::check(cudaGraphLaunch(exec, gs), "cap launch");
+                        dstest::check(cudaStreamSynchronize(gs), "cap sync");
+                        const auto hg = ograph.down();
+                        graph_eq = std::memcmp(h32.data(), hg.data(), h32.size() * sizeof(float)) == 0;
+                        cudaGraphExecDestroy(exec);
+                        cudaGraphDestroy(graph);
+                    }
+
+                    std::printf("sweep %-4s %-6s R=%2d segs=%d | ws8=ws32 %s | ref rms_rel %.2e | graph %s\n",
+                                fp16 ? "fp16" : "fp8", sparse ? "sparse" : "win", R, n_segs,
+                                ws_eq ? "bitwise" : "DIFF", worst_rms, graph_eq ? "bitwise" : "DIFF");
+                    v.expect(ws_eq && worst_rms < 5e-4 && graph_eq, "sweep single-pass/split-K/graph parity");
+                }
+            }
+        }
+        cudaStreamDestroy(gs);
     }
     std::printf(v.failures ? "FAILED\n" : "PASSED\n");
     return v.failures ? 1 : 0;
