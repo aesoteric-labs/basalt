@@ -44,29 +44,29 @@ namespace {
 constexpr int kGemvWarps = 4;   // warps per block
 constexpr int kGemvAhead = 4;   // weight chunks a lane loads before it sums them
 
-// Stage: output `row` of token `t`, one warp. Lane l sums the 8-wide chunks l, l + 32, ... in order and the warp then
-// sums the lanes, so a (row, token) pair has the same sum whichever warp computes it.
-__device__ __forceinline__ void gemv_bf16_row(const uint16_t* __restrict__ w, const float* x, int in,
-                                              int out, int row, int t, float* __restrict__ y) {
+// Stage: output `row` for `kTok` consecutive tokens starting at `t0`, one warp. Each loaded BF16 weight chunk is
+// unpacked once and reused across the warp's tokens; lane l sums the 8-wide chunks l, l + 32, ... in order and the
+// warp then sums the lanes, so every (row, token) pair is bitwise identical to single-token gemv_bf16_row.
+template <int kTok>
+__device__ __forceinline__ void gemv_bf16_row_multi(const uint16_t* __restrict__ w, const float* x, int in,
+                                                    int out, int row, int t0, int nt, float* __restrict__ y) {
+    constexpr int kAhead = kTok >= 4 ? 2 : kGemvAhead;
     const int lane = threadIdx.x & 31, n8 = in / 8;
     const uint4* wr = reinterpret_cast<const uint4*>(w + (size_t) row * in);
-    const float* xt = x + (size_t) t * in;
-    float acc = 0.f;
-    for (int c0 = lane; c0 < n8; c0 += 32 * kGemvAhead) {
-        uint4 q[kGemvAhead];
-        float4 a[kGemvAhead], b[kGemvAhead];
+    float acc[kTok];
 #pragma unroll
-        for (int k = 0; k < kGemvAhead; ++k) {
+    for (int dt = 0; dt < kTok; ++dt) acc[dt] = 0.f;
+    for (int c0 = lane; c0 < n8; c0 += 32 * kAhead) {
+        uint4 q[kAhead];
+#pragma unroll
+        for (int k = 0; k < kAhead; ++k) {
             const int c = c0 + 32 * k;
-            if (c < n8) {
-                q[k] = wr[c];
-                a[k] = *reinterpret_cast<const float4*>(xt + c * 8);
-                b[k] = *reinterpret_cast<const float4*>(xt + c * 8 + 4);
-            }
+            if (c < n8) q[k] = wr[c];
         }
 #pragma unroll
-        for (int k = 0; k < kGemvAhead; ++k) {
-            if (c0 + 32 * k >= n8) break;
+        for (int k = 0; k < kAhead; ++k) {
+            const int c = c0 + 32 * k;
+            if (c >= n8) break;
             const uint32_t u[4] = {q[k].x, q[k].y, q[k].z, q[k].w};
             float wf[8];
 #pragma unroll
@@ -74,24 +74,40 @@ __device__ __forceinline__ void gemv_bf16_row(const uint16_t* __restrict__ w, co
                 wf[2 * i] = __uint_as_float(u[i] << 16);
                 wf[2 * i + 1] = __uint_as_float(u[i] & 0xffff0000u);
             }
-            acc += wf[0] * a[k].x + wf[1] * a[k].y + wf[2] * a[k].z + wf[3] * a[k].w + wf[4] * b[k].x +
-                   wf[5] * b[k].y + wf[6] * b[k].z + wf[7] * b[k].w;
+#pragma unroll
+            for (int dt = 0; dt < kTok; ++dt) {
+                if (dt < nt) {
+                    const float* xt = x + (size_t) (t0 + dt) * in + c * 8;
+                    const float4 a = *reinterpret_cast<const float4*>(xt);
+                    const float4 b = *reinterpret_cast<const float4*>(xt + 4);
+                    acc[dt] += wf[0] * a.x + wf[1] * a.y + wf[2] * a.z + wf[3] * a.w + wf[4] * b.x +
+                               wf[5] * b.y + wf[6] * b.z + wf[7] * b.w;
+                }
+            }
         }
     }
-    const float s = warp_sum(acc);
-    if (lane == 0) y[(size_t) t * out + row] = s;
+#pragma unroll
+    for (int dt = 0; dt < kTok; ++dt) {
+        if (dt < nt) {
+            const float s = warp_sum(acc[dt]);
+            if (lane == 0) y[(size_t) (t0 + dt) * out + row] = s;
+        }
+    }
 }
 
-// A warp per (output row, token): the tokens of a row run on neighbouring warps and share its weight reads in cache.
+// A warp per (output row, token chunk of up to kTok): weight rows are read once per chunk in registers.
+template <int kTok>
 __global__ void __launch_bounds__(32 * kGemvWarps)
 gemv_bf16_kernel(const uint16_t* __restrict__ w, const float* x, int n_tokens, int in, int out,
                  float* __restrict__ y) {
     kernels::pdl_wait();
     kernels::pdl_launch_dependents();
+    const int n_chunks = (n_tokens + kTok - 1) / kTok;
     const int g = blockIdx.x * kGemvWarps + (threadIdx.x >> 5);
-    const int row = g / n_tokens;
+    const int row = g / n_chunks;
     if (row >= out) return;
-    gemv_bf16_row(w, x, in, out, row, g - row * n_tokens, y);
+    const int t0 = (g - row * n_chunks) * kTok;
+    gemv_bf16_row_multi<kTok>(w, x, in, out, row, t0, min(kTok, n_tokens - t0), y);
 }
 
 inline cudaStream_t as_stream(void* s) { return static_cast<cudaStream_t>(s); }

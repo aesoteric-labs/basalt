@@ -102,6 +102,8 @@ bool KernelOps::shared_scratch() {
             !c->alloc((void**) &c->q, (size_t) R * kAttnHeads * kAttnHeadDim * 4) ||
             !c->alloc((void**) &c->attn, (size_t) R * kAttnHeads * kAttnHeadDim * 4) ||
             !c->alloc((void**) &c->oa, attn_out_scratch_floats(R) * 4) ||
+            !c->alloc((void**) &c->idx_iq, (size_t) R * kIdxHeads * kIdxDim * 4) ||
+            !c->alloc((void**) &c->idx_iw, (size_t) R * kIdxHeads * 4) ||
             !c->alloc(&c->cws, compress_workspace_bytes()) || !c->alloc((void**) &c->ids, (size_t) R * kTopK * 4) ||
             !c->alloc((void**) &c->idn, (size_t) R * 4) || !c->alloc((void**) &c->cand, (size_t) R * kMaxCandBlocks * 4) ||
             !c->alloc((void**) &c->cand_n, (size_t) R * 4) || !c->alloc((void**) &c->wpos, (size_t) R * 4) ||
@@ -131,6 +133,8 @@ bool KernelOps::shared_scratch() {
     q_ = sc_->q;
     attn_ = sc_->attn;
     oa_ = sc_->oa;
+    idx_iq_ = sc_->idx_iq;
+    idx_iw_ = sc_->idx_iw;
     mws_ = sc_->mws;
     mws_cap_ = sc_->mws_cap;
     ids_ = sc_->ids;

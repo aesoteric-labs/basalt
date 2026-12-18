@@ -125,47 +125,58 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
             else compress(ca, xs, dpos(i), 1, cws_, br_[1]);
         }
     }
-    IndexerArgs ia;
+    IndexerBatchArgs iba;
     if (indexing) {
         const DevTensor *iqb = W("indexer.attn_q_b.weight"), *ipj = W("indexer.proj.weight");
         if (!iqb || !ipj) {
             err = "deepseek41: layer " + std::to_string(il) + " lacks indexer tensors";
             return false;
         }
-        ia.mode = index_mode(il);
-        ia.ratio = ratio;
-        ia.format = fmt_;
-        ia.n_embd = kAttnEmbd;
-        ia.n_comp = ctx_ / ratio + 1;   // the buffers' row capacity; only the visible rows are scored
-        ia.w_q = (const uint16_t*) iqb->ptr;
-        ia.w_proj = (const uint16_t*) ipj->ptr;
-        ia.rope_freq = freq_[1];
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        const bool capturing =
+            cudaStreamIsCapturing(ms, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone;
+        const int max_n_comp = ctx_ / ratio + 1;
+        iba.mode = index_mode(il);
+        iba.ratio = ratio;
+        iba.format = fmt_;
+        iba.n_embd = kAttnEmbd;
+        iba.w_q = (const uint16_t*) iqb->ptr;
+        iba.w_proj = (const uint16_t*) ipj->ptr;
+        iba.rope_freq = freq_[1];
+        iba.n_segs = n_segs;
+        iba.n_rows = R;
+        iba.cand_ids = cand_;
+        iba.cand_n = cand_n_;
+        iba.out_ids = ids_;
+        iba.out_n = idn_;
+        for (int i = 0; i < n_segs; ++i) {
+            iba.comp_ik[i] = seg[i]->comp_ik_[ks];
+            iba.seg_row0[i] = row0[i];
+            iba.seg_nr[i] = nr[i];
+            if (!capturing && seg[i]->staged_pos_ >= 0) {
+                const int64_t max_p = seg[i]->staged_pos_ + nr[i] - 1;
+                iba.seg_n_comp[i] = std::max(1, std::min(max_n_comp, (int) (max_p / ratio) + 1));
+            } else {
+                iba.seg_n_comp[i] = max_n_comp;
+            }
+        }
+        indexer_weights_batch(iba, x, idx_iw_, br_[1]);
     }
-    const auto index_seg = [&](int i) {   // the indexer's head weights then its selection share one workspace
-        ia.comp_ik = seg[i]->comp_ik_[ks];
-        ia.cand_ids = cand_ + (size_t) row0[i] * kMaxCandBlocks;
-        ia.cand_n = cand_n_ + row0[i];
-        ia.out_ids = ids_ + (size_t) row0[i] * kTopK;
-        ia.out_n = idn_ + row0[i];
-        indexer_weights(ia, x + (size_t) row0[i] * kAttnEmbd, nr[i], iws_, br_[1]);
-    };
-    if (indexing) index_seg(0);
 
     // query path; its latent is also the indexer's input
     QPathWeights qw{qa->ptr, qa->type, (const float*) qan->ptr, qb->ptr, qb->type, g_.rms_eps};
     q_latent(xq_, qw, R, qr_, xq2_, stream);
     if (indexing) {
-        // the selection waits for the latent, the head weights and the layer's index keys; each later segment's
-        // head weights follow the last selection on the same branch (one workspace)
+        // the selection waits for the latent, the batched head weights and the layer's index keys
         if (!after(ms, br_[1], br_ev_[2])) return failed("attention branch");
         kernels::pdl_state().plain = 1;
+        indexer_rank_batch(iba, qr_, qpos, idx_iq_, idx_iw_, iws_, iws_bytes_, br_[1]);
         for (int i = 0; i < n_segs; ++i) {
-            if (i > 0) index_seg(i);
-            indexer_rank(ia, qr_ + (size_t) row0[i] * kAttnQRank, dpos(i), nr[i], iws_, br_[1]);
             if (seg[i]->dfly_sel_) {
                 for (size_t s = 0; s < seg[i]->dfly_idx_layers_.size(); ++s) {
                     if (seg[i]->dfly_idx_layers_[s] == il) {
-                        cudaMemcpyAsync(seg[i]->dfly_sel_ + s * (size_t) kMaxT * kTopK, ia.out_ids,
+                        cudaMemcpyAsync(seg[i]->dfly_sel_ + s * (size_t) kMaxT * kTopK,
+                                        ids_ + (size_t) row0[i] * kTopK,
                                         (size_t) nr[i] * kTopK * sizeof(int32_t), cudaMemcpyDeviceToDevice, br_[1]);
                         if (i + 1 < n_segs) kernels::pdl_state().plain = 1;
                     }

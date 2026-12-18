@@ -159,6 +159,38 @@ void indexer_select(const IndexerArgs& a, const float* qr, const float* x, const
 void indexer_weights(const IndexerArgs& a, const float* x, int n_tokens, void* workspace, void* stream);
 void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int n_tokens, void* workspace, void* stream);
 
+/// Multi-segment ragged batch indexing (1..kMaxRows rows across 1..kMaxRows segments): batches w_proj, w_q,
+/// RoPE/rounding, scoring, and top-k across all segments in one pass, bitwise identical per segment to calling
+/// indexer_weights + indexer_rank per segment.
+struct IndexerBatchArgs {
+    IndexMode mode = IndexMode::Full;
+    int ratio = 2;
+    int n_embd = 5120;
+    int block_size = 8;
+    int cand_blocks = kMaxCandBlocks;
+    CacheFormat format = CacheFormat::Fp8;
+    const uint16_t* w_q = nullptr;      ///< bf16 [4096][1280]  (indexer.attn_q_b)
+    const uint16_t* w_proj = nullptr;   ///< bf16 [32][n_embd]  (indexer.proj)
+    const float* rope_freq = nullptr;   ///< the layer's table
+    int n_segs = 0;
+    int n_rows = 0;                     ///< sum of seg_nr[0..n_segs), <= kMaxRows
+    const uint8_t* comp_ik[kMaxRows] = {};
+    int seg_row0[kMaxRows] = {};
+    int seg_nr[kMaxRows] = {};
+    int seg_n_comp[kMaxRows] = {};      ///< per-segment row capacity (>= max visible rows of the segment)
+    int32_t* cand_ids = nullptr;        ///< [n_rows][kMaxCandBlocks]
+    int32_t* cand_n = nullptr;          ///< [n_rows]
+    int32_t* out_ids = nullptr;         ///< [n_rows][kTopK]
+    int32_t* out_n = nullptr;           ///< [n_rows]
+};
+
+/// Batched head weights for all `a.n_rows` rows into `iw_buf[a.n_rows][kIdxHeads]`.
+void indexer_weights_batch(const IndexerBatchArgs& a, const float* x, float* iw_buf, void* stream);
+/// Batched query projection, RoPE/rounding, scoring, and top-k across all segments in `a`, using scratch
+/// `iq_buf[a.n_rows][kIdxHeads * kIdxDim]`, precomputed `iw_buf[a.n_rows][kIdxHeads]`, and `workspace[workspace_bytes]`.
+void indexer_rank_batch(const IndexerBatchArgs& a, const float* qr, const int32_t* qpos, float* iq_buf,
+                        const float* iw_buf, void* workspace, size_t workspace_bytes, void* stream);
+
 /// The K highest finite scores of one token (ties to the lower row), row ids ascending, `out` padded with -1 to out_ld.
 /// `n` rows are the buffer's capacity and pos[0] says how many are visible, as for the indexer. With `workspace`
 /// (top_rows_workspace_bytes) the rows are read over many blocks; without it over one, as the prompt path does.
@@ -166,7 +198,7 @@ void top_rows(const float* scores, int n, int K, int32_t* out, int out_ld, int32
               int block_size, void* workspace, void* stream);
 size_t top_rows_workspace_bytes(int max_rows);
 
-/// y[t][o] = dot(w[o][0..in), x[t][0..in)) with bf16 weights, in a multiple of 8, T <= kMaxT.
+/// y[t][o] = dot(w[o][0..in), x[t][0..in)) with bf16 weights, in a multiple of 8, T <= kMaxRows.
 void gemv_bf16(const uint16_t* w, const float* x, int n_tokens, int in, int out, float* y, void* stream);
 
 }  // namespace basalt::models::deepseek41

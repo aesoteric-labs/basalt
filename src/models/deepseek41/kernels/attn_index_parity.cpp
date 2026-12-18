@@ -709,6 +709,75 @@ void test_kv_window_batch(Verdict& v) {
     v.expect(ok, "kv_window_batch bitwise parity");
 }
 
+void test_indexer_batch(Verdict& v) {
+    constexpr int kSegs = 6;
+    const int nr[kSegs] = {1, 5, 3, 5, 2, 5};
+    const int seg_ncomp[kSegs] = {1800, 6000, 4200, 6000, 3100, 5500};
+    int row0[kSegs], R = 0;
+    for (int i = 0; i < kSegs; ++i) { row0[i] = R; R += nr[i]; }
+    const int ratio = 1, bs = 8, cand_blocks = 300;
+    const auto freq = make_table(true);
+    const auto wq = rand_bf16((size_t) kIdxHeads * kIdxDim * 1280, 401, 0.03f);
+    const auto wp = rand_bf16((size_t) kIdxHeads * D, 402, 0.03f);
+    const auto wq2 = rand_bf16((size_t) kIdxHeads * kIdxDim * 1280, 403, 0.03f);
+    const auto wp2 = rand_bf16((size_t) kIdxHeads * D, 404, 0.03f);
+    const auto qr = randn((size_t) R * 1280, 405, 1.f);
+    const auto x = randn((size_t) R * D, 406, 1.f);
+    std::vector<int32_t> qpos(R);
+    std::deque<Dev<uint8_t>> seg_ik;
+    for (int i = 0; i < kSegs; ++i) {
+        seg_ik.emplace_back(key_rows(seg_ncomp[i], 410u + (uint32_t) i));
+        for (int t = 0; t < nr[i]; ++t) {
+            qpos[row0[i] + t] = std::max(0, seg_ncomp[i] - nr[i] + t);
+        }
+    }
+    Dev<uint16_t> dwq(wq), dwp(wp), dwq2(wq2), dwp2(wp2);
+    Dev<float> dqr(qr), dx(x), dfreq(freq);
+    Dev<float> iq_buf((size_t) R * kIdxHeads * kIdxDim), iw_buf((size_t) R * kIdxHeads);
+    Dev<int32_t> dqpos(qpos);
+    Dev<int32_t> ids_ref((size_t) R * kTopK), n_ref(R), cand_ref((size_t) R * kMaxCandBlocks), cn_ref(R);
+    Dev<int32_t> ids_bat((size_t) R * kTopK), n_bat(R), cand_bat((size_t) R * kMaxCandBlocks), cn_bat(R);
+    const size_t ws_bytes = indexer_workspace_bytes(6000) * 4;
+    Dev<char> ws_ref(indexer_workspace_bytes(6000)), ws_bat(ws_bytes);
+
+    for (int mode = 0; mode < 3; ++mode) {
+        const IndexMode m = mode == 0 ? IndexMode::Full : mode == 1 ? IndexMode::Level1 : IndexMode::Level2;
+        for (int i = 0; i < kSegs; ++i) {
+            IndexerArgs a;
+            a.mode = m; a.ratio = ratio; a.n_comp = seg_ncomp[i]; a.block_size = bs; a.cand_blocks = cand_blocks;
+            a.w_q = mode == 2 ? dwq2.p : dwq.p; a.w_proj = mode == 2 ? dwp2.p : dwp.p;
+            a.rope_freq = dfreq.p; a.comp_ik = seg_ik[i].p; a.format = g_fmt;
+            a.cand_ids = cand_ref.p + (size_t) row0[i] * kMaxCandBlocks;
+            a.cand_n = cn_ref.p + row0[i];
+            a.out_ids = ids_ref.p + (size_t) row0[i] * kTopK;
+            a.out_n = n_ref.p + row0[i];
+            indexer_select(a, dqr.p + (size_t) row0[i] * 1280, dx.p + (size_t) row0[i] * D, dqpos.p + row0[i], nr[i],
+                           ws_ref.p, nullptr);
+        }
+        IndexerBatchArgs ba;
+        ba.mode = m; ba.ratio = ratio; ba.n_embd = D; ba.block_size = bs; ba.cand_blocks = cand_blocks;
+        ba.format = g_fmt; ba.w_q = mode == 2 ? dwq2.p : dwq.p; ba.w_proj = mode == 2 ? dwp2.p : dwp.p;
+        ba.rope_freq = dfreq.p; ba.n_segs = kSegs; ba.n_rows = R;
+        ba.cand_ids = mode == 2 ? cand_ref.p : cand_bat.p;
+        ba.cand_n = mode == 2 ? cn_ref.p : cn_bat.p;
+        ba.out_ids = ids_bat.p; ba.out_n = n_bat.p;
+        for (int i = 0; i < kSegs; ++i) {
+            ba.comp_ik[i] = seg_ik[i].p;
+            ba.seg_row0[i] = row0[i];
+            ba.seg_nr[i] = nr[i];
+            ba.seg_n_comp[i] = seg_ncomp[i];
+        }
+        indexer_weights_batch(ba, dx.p, iw_buf.p, nullptr);
+        indexer_rank_batch(ba, dqr.p, dqpos.p, iq_buf.p, iw_buf.p, ws_bat.p, ws_bytes, nullptr);
+        check(cudaDeviceSynchronize(), "indexer_rank_batch");
+        const bool ok_ids = ids_ref.down() == ids_bat.down() && n_ref.down() == n_bat.down();
+        const bool ok_cand = mode != 1 || (cand_ref.down() == cand_bat.down() && cn_ref.down() == cn_bat.down());
+        std::printf("[%s] indexer_rank_batch mode=%d %d segs R=%d: %s\n",
+                    packed() ? "fp8" : "fp16", mode, kSegs, R, (ok_ids && ok_cand) ? "bitwise" : "DIFF");
+        v.expect(ok_ids && ok_cand, "indexer_rank_batch bitwise parity vs per-segment");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -719,6 +788,7 @@ int main(int argc, char** argv) {
         test_kv_window_batch(v);
         test_compress(v);
         test_indexer(v);
+        test_indexer_batch(v);
     }
     test_frozen(v);
     g_fmt = CacheFormat::Fp8;

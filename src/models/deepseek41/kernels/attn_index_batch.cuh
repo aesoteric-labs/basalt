@@ -26,6 +26,8 @@
 #include "attn_index_common.cuh"
 #include "attn_index_score.cuh"
 #include "attn_index_topk.cuh"
+#include "attn_index_select.cuh"
+#include "attn_index_l2.cuh"
 #include "attn_index_window.cuh"
 
 #include "basalt/models/deepseek41/attn_index.hpp"
@@ -249,8 +251,70 @@ void launch_idx_score_tc(dim3 g, cudaStream_t s, const float* iq, const float* i
                         ratio, w_scale, scores);
 }
 
+template <int kTok>
+void launch_idx_score_l2_shared_batch_tc(dim3 g, cudaStream_t s, const float* iq, const float* iw, const int32_t* qpos,
+                                         int ratio, int block_size, float w_scale, uint8_t* union_ws, float* scores,
+                                         const L2BatchDesc& desc) {
+    constexpr size_t kSmem = tc_smem_bytes<kTok>();
+    static_assert(kSmem <= 49152, "MXFP4 L2 shared indexer smem fits in default 48 KB dynamic shared memory");
+    kernels::launch_pdl(idx_score_l2_shared_batch_tc_kernel<kTok>, g, dim3(kTok * 64), kSmem, s, iq, iw, qpos, ratio,
+                        block_size, w_scale, union_ws, scores, desc);
+}
+
+template <int kTok>
+void launch_idx_score_seg_batch_tc(dim3 g, cudaStream_t s, const float* iq, const float* iw, const int32_t* qpos,
+                                   int ratio, float w_scale, float* scores, const SegScoreDesc& desc) {
+    constexpr size_t kSmem = tc_smem_bytes<kTok>();
+    static_assert(kSmem <= 49152, "MXFP4 batched indexer smem fits in default 48 KB dynamic shared memory");
+    kernels::launch_pdl(idx_score_seg_batch_tc_kernel<kTok>, g, dim3(kTok * 64), kSmem, s, iq, iw, qpos, ratio,
+                        w_scale, scores, desc);
+}
+
 void run_level2_tc(const IndexerArgs& a, const float* iq, const float* iw, const int32_t* pos, int n_tokens,
-                   float w_scale, float* scores, cudaStream_t s) {
+                   float w_scale, float* scores, void* union_ws, cudaStream_t s) {
+    const int n_blk = (a.n_comp + a.block_size - 1) / a.block_size;
+    if (union_ws != nullptr && n_tokens >= 2 && n_tokens <= kMaxT) {
+        const int cand_cap = std::min(a.cand_blocks, kMaxCandBlocks);
+        const int union_cap = std::max(1, std::min(n_blk, n_tokens * cand_cap));
+        L2BatchDesc desc{};
+        desc.comp_ik[0] = a.comp_ik;
+        desc.row0[0] = 0;
+        desc.nr[0] = n_tokens;
+        desc.n_comp[0] = a.n_comp;
+        desc.score_ld[0] = a.n_comp;
+        desc.union_cap[0] = union_cap;
+        desc.score_off[0] = 0;
+        desc.union_off[0] = 0;
+        for (int t = 0; t < n_tokens; ++t) {
+            desc.row_seg[t] = 0;
+            desc.row_local[t] = static_cast<uint8_t>(t);
+        }
+        uint8_t* uws = static_cast<uint8_t*>(union_ws);
+        kernels::launch_pdl(l2_union_cands_batch_kernel, dim3(1), dim3(kL2UnionThreads), 0, s, a.cand_ids, a.cand_n,
+                            a.block_size, uws, desc);
+        check_launch("l2_union_cands");
+        const int max_u_rows = std::min(a.n_comp, union_cap * a.block_size);
+        const int n_tiles = (max_u_rows + kTcRows - 1) / kTcRows;
+        const int sms = device_sms();
+        if (n_tokens == 2) {
+            const dim3 g(std::max(1, std::min(n_tiles, 6 * sms)), 1);
+            launch_idx_score_l2_shared_batch_tc<2>(g, s, iq, iw, pos, a.ratio, a.block_size, w_scale, uws, scores, desc);
+        } else if (n_tokens <= 4) {
+            const dim3 g(std::max(1, std::min(n_tiles, 4 * sms)), 1);
+            launch_idx_score_l2_shared_batch_tc<4>(g, s, iq, iw, pos, a.ratio, a.block_size, w_scale, uws, scores, desc);
+        } else if (n_tokens == 5) {
+            const dim3 g(std::max(1, std::min(n_tiles, 3 * sms)), 1);
+            launch_idx_score_l2_shared_batch_tc<5>(g, s, iq, iw, pos, a.ratio, a.block_size, w_scale, uws, scores, desc);
+        } else {
+            const dim3 g(std::max(1, std::min(n_tiles, 2 * sms)), 1);
+            launch_idx_score_l2_shared_batch_tc<8>(g, s, iq, iw, pos, a.ratio, a.block_size, w_scale, uws, scores, desc);
+        }
+        check_launch("idx_score_l2_shared_tc");
+        kernels::launch_pdl(topk_l2_shared_batch_kernel, dim3(n_tokens), dim3(kTopkThreads), 0, s, scores, kTopK,
+                            a.out_ids, kTopK, a.out_n, pos, a.ratio, a.block_size, a.cand_ids, a.cand_n, desc);
+        check_launch("idx_topk_l2_shared");
+        return;
+    }
     const int max_cand = std::min(a.n_comp, std::min(a.cand_blocks, kMaxCandBlocks) * a.block_size);
     const int n_tiles = (max_cand + kTcRows - 1) / kTcRows;
     const int target = std::max(kL2Blocks, (6 * device_sms()) / n_tokens);
