@@ -167,8 +167,12 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
             std::vector<float> slice(got.begin() + (ptrdiff_t) ((size_t) t * 64 * 512),
                                      got.begin() + (ptrdiff_t) ((size_t) (t + 1) * 64 * 512));
             const auto diff = dstest::compare(v, slice, 1e-2);
-            same = diff.rms_rel < 5e-4;
+            same = std::isfinite(diff.rms_rel) && diff.rms_rel < 5e-4;
         }
+    }
+    bool all_finite = true;
+    for (float f : got) {
+        if (!std::isfinite(f)) { all_finite = false; break; }
     }
     if (bench) {
         const double us = dstest::bench_us([&] { sparse_mqa(a, dws.p, nullptr); });
@@ -184,7 +188,7 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
                 name, c.T, c.n_sel, c.win_n[0], e.max_abs, e.rms_rel, same ? "yes" : "NO",
                 tc_path ? "tc" : (same_f32 ? "yes" : "NO"), (unsigned long long) hash);
     cudaStreamDestroy(s);
-    return {e.max_abs, e.rms_rel, same && same_f32};
+    return {e.max_abs, e.rms_rel, all_finite && std::isfinite(e.rms_rel) && same && same_f32};
 }
 
 }  // namespace
@@ -200,6 +204,7 @@ int main() {
         {"window only fp8 T2", {2, 0, 136, 10, LatentType::Fp8, LatentType::Fp4, false, {128, 33}}},
         {"full fp16 T3", {3, 512, 136, 4096, LatentType::F16, LatentType::F16, true, {128, 128, 64}}},
         {"window only fp16 T2", {2, 0, 136, 10, LatentType::F16, LatentType::F16, false, {128, 33}}},
+        {"small wcap wrap fp8 T2", {2, 64, 37, 256, LatentType::Fp8, LatentType::Fp4, true, {128, 85}}},
         {"drafter f16/f32 T4", {4, 4, 136, 300, LatentType::F16, LatentType::F32, false, {128, 128, 2, 77}}},
         {"short sel f32 T2", {2, 200, 128, 300, LatentType::F32, LatentType::F32, false, {128, 20}}},
         {"window only T4", {4, 0, 128, 10, LatentType::F32, LatentType::F32, false, {128, 5, 77, 1}}},
@@ -212,7 +217,7 @@ int main() {
         const bool tc_path = (r.c.wt == LatentType::Fp8 && (r.c.n_sel == 0 || r.c.ct == LatentType::Fp4)) ||
                              (r.c.wt == LatentType::F16 && (r.c.n_sel == 0 || r.c.ct == LatentType::F16));
         const auto res = run(r.c, 100 + (uint32_t) (&r - &rows[0]), false, r.name);
-        v.expect(res.rms_rel < (tc_path ? 5e-4 : 2e-6), r.name);
+        v.expect(std::isfinite(res.rms_rel) && res.rms_rel < (tc_path ? 5e-4 : 2e-6), r.name);
         v.expect(res.token_independent, "token independence, packed rows equal fp32 rows");
     }
     run(rows[0].c, 7, true, "mqa T1 sel512 win128 f32");
@@ -324,7 +329,8 @@ int main() {
         const auto e32 = dstest::compare(r_b32, r_ref, 1e-2);
         std::printf("ragged batch 8 segs R=%d fp8/fp4: ws8 vs ws32=%s  vs per-seg rms_rel=%.2e/%.2e\n",
                     R, eq_ws ? "bitwise" : "DIFF", e8.rms_rel, e32.rms_rel);
-        v.expect(eq_ws && e8.rms_rel < 5e-4 && e32.rms_rel < 5e-4, "ragged sparse_mqa_batch parity");
+        v.expect(eq_ws && std::isfinite(e8.rms_rel) && e8.rms_rel < 5e-4 &&
+                 std::isfinite(e32.rms_rel) && e32.rms_rel < 5e-4, "ragged sparse_mqa_batch parity");
 
         const double bytes = (double) R * (kAttnWindow * kWinRowBytes + kSel * kCompRowBytes + 2 * kAttnHeads * kAttnHeadDim * 4);
         dstest::bench_line("mqa 8-seg seq R=36 fp8/fp4", dstest::bench_us([&] {
@@ -435,14 +441,19 @@ int main() {
                         const int base_pos = 395000 + s * 137;
                         for (int t = 0; t < per_seg; ++t) {
                             const int r = s * per_seg + t;
-                            const bool empty_row = (R == 64 && s == n_segs - 1 && t == per_seg - 1);
+                            // Exercise all-empty and win_n==0 + tail-only-selected rows at split-K (R=5,30) and R=64.
+                            const bool special_width = (R == 5 || R == 30 || R == 64);
+                            const bool empty_row = special_width && (r == R - 1);
+                            const bool tail_sel_row = special_width && (r == R / 2);
                             dp[t] = base_pos + t;
                             dp[kMaxT + t] = std::max(0, dp[t] - (kAttnWindow - 1));
-                            dp[2 * kMaxT + t] = empty_row ? 0 : (t == 0 && s == 1 ? 33 : kAttnWindow);
+                            dp[2 * kMaxT + t] = (empty_row || tail_sel_row) ? 0 : (t == 0 && s == 1 ? 33 : kAttnWindow);
                             dp[3 * kMaxT + t] = empty_row ? 0 : (kComp * 3 / 4);
                             qpos[r] = dp[t];
-                            for (int j = 0; j < n_sel; ++j)
-                                sel[(size_t) r * n_sel + j] = (j % 13 == 0) ? -1 : (int32_t) (rng() % kComp);
+                            for (int j = 0; j < n_sel; ++j) {
+                                if (tail_sel_row && j < n_sel - 16) sel[(size_t) r * n_sel + j] = -1;
+                                else sel[(size_t) r * n_sel + j] = (j % 13 == 0) ? -1 : (int32_t) (rng() % kComp);
+                            }
                         }
                         ddpos.emplace_back(dp);
                         hdp.push_back(std::move(dp));
@@ -469,7 +480,11 @@ int main() {
                     const auto h8 = o8.down(), h32 = o32.down();
                     const bool ws_eq = std::memcmp(h8.data(), h32.data(), h8.size() * sizeof(float)) == 0;
 
-                    // Verify representative rows (first, middle, last including empty_row) against FP64 CPU reference.
+                    // Verify finite outputs across the full buffer and representative rows against FP64 CPU reference.
+                    bool ref_ok = true;
+                    for (float f : h32) {
+                        if (!std::isfinite(f)) { ref_ok = false; break; }
+                    }
                     double worst_rms = 0.0;
                     const int check_rows[] = {0, R / 2, R - 1};
                     for (int cr : check_rows) {
@@ -484,10 +499,12 @@ int main() {
                         std::vector<float> got1(h32.begin() + (ptrdiff_t) ((size_t) cr * kAttnHeads * kAttnHeadDim),
                                                 h32.begin() + (ptrdiff_t) ((size_t) (cr + 1) * kAttnHeads * kAttnHeadDim));
                         const auto er = dstest::compare(got1, ref1, 1e-2);
-                        worst_rms = std::max(worst_rms, er.rms_rel);
+                        ref_ok = ref_ok && std::isfinite(er.rms_rel) && er.rms_rel < 5e-4;
+                        if (std::isfinite(er.rms_rel)) worst_rms = std::max(worst_rms, er.rms_rel);
                     }
 
-                    // CUDA Graph capture & replay bitwise parity on key widths (split-K R=5,30 and fused R=64).
+                    // CUDA Graph capture & replay bitwise parity on key widths (R=5, 30, 64; split-K vs fused
+                    // depends on sm_count, e.g. sparse R=64 is fused on <=170-SM GPUs and 2-split on >=171-SM GPUs).
                     bool graph_eq = true;
                     if (R == 5 || R == 30 || R == 64) {
                         ba.out = ograph.p;
@@ -505,10 +522,11 @@ int main() {
                         cudaGraphDestroy(graph);
                     }
 
-                    std::printf("sweep %-4s %-6s R=%2d segs=%d | ws8=ws32 %s | ref rms_rel %.2e | graph %s\n",
+                    std::printf("sweep %-4s %-6s R=%2d segs=%d | ws8=ws32 %s | ref %s (%.2e) | graph %s\n",
                                 fp16 ? "fp16" : "fp8", sparse ? "sparse" : "win", R, n_segs,
-                                ws_eq ? "bitwise" : "DIFF", worst_rms, graph_eq ? "bitwise" : "DIFF");
-                    v.expect(ws_eq && worst_rms < 5e-4 && graph_eq, "sweep single-pass/split-K/graph parity");
+                                ws_eq ? "bitwise" : "DIFF", ref_ok ? "ok" : "FAIL", worst_rms,
+                                graph_eq ? "bitwise" : "DIFF");
+                    v.expect(ws_eq && ref_ok && graph_eq, "sweep single-pass/split-K/graph parity");
                 }
             }
         }
