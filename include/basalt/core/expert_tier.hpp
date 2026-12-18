@@ -363,8 +363,8 @@ public:
     const prefill::ShareRates* share_rates_for(int layer) const {
         return (size_t) layer < rates_.size() ? &rates_[(size_t) layer] : nullptr;
     }
-    /// Peer-card VRAM reserve in bytes (`peer_reserve_mib`).
-    uint64_t peer_reserve_bytes() const { return (uint64_t) s_.peer_reserve_mib << 20; }
+    /// Peer-card VRAM reserve in bytes for peer `card` (respects per-peer `--peer-reserve-mib` lists).
+    uint64_t peer_reserve_bytes(size_t card = 0) const { return (uint64_t) std::max(s_.peer_reserve_for(card), 0) << 20; }
     /// Number of peer homes per layer (0 without peers) and whether v8 compact per-expert peer slots are active.
     int peer_homes() const { return homes_.peer; }
     /// Main card homes per layer (the same in every layer).

@@ -88,8 +88,10 @@ int main() {
     CHECK(drafter_card(24, 10, 2, 4, 2, 2, 2, 3, false) == 0);
     // --diag-gpu-same: one card backs both parts, the part that owns the head keeps the drafter
     CHECK(drafter_card(16, 16, 3, 4, 2, 4, 2, 3, true) == 1);
-    // equal scores on distinct cards: card 0 wins ties so 2-stage concurrent SplitPipe activates
-    CHECK(drafter_card(16, 16, 4, 4, 2, 2, 2, 2, false) == 0);
+    // equal scores on distinct cards below expert_floor (5 < 8): head keeps it
+    CHECK(drafter_card(16, 16, 4, 4, 2, 2, 2, 2, false) == 1);
+    // equal scores on distinct cards at or above expert_floor (13 >= 8): card 0 wins ties so 2-stage SplitPipe activates
+    CHECK(drafter_card(32, 32, 4, 4, 2, 2, 2, 2, false) == 0);
     // the head card cannot hold the drafter and its layers: card 0 takes it although its slots are smaller
     CHECK(drafter_card(16, 8, 4, 7, 2, 2, 2, 3, false) == 0);
     // no drafter to move

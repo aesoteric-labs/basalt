@@ -211,28 +211,19 @@ bool same_kernels(const basalt::kernels::NativeExpertLayout& a, const basalt::ke
 
 }  // namespace
 
-bool PeerExperts::preload_kernels(std::string& err) {
-    const auto& lay = basalt::kernels::cpu::expert_layout();
-    if (!lay.native) return true;
-    if ((int64_t) lay.fmt.size() < n_layers_) {
-        err = "peer experts: the expert layout has fewer layer formats than the peer was opened with";
-        return false;
-    }
+bool PeerExperts::preload_layouts(const std::vector<kernels::NativeExpertLayout>& layouts, std::string& err) {
     On on(device_);
     const cudaStream_t s = stream_;
+    // Eagerly load wait_word on this device (*go_ is 0 at open_plain, so waiting for 0 returns immediately).
+    if (go_map_ != nullptr && !armed_ && !queued_) basalt::kernels::wait_word(go_map_, 0, s);
     std::vector<kernels::NativeExpertLayout> preloaded;
-    for (int64_t layer = 0; layer < n_layers_; ++layer) {
-        const auto& f = lay.fmt[(size_t) layer];
-        auto L = basalt::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.swiglu_limit, f.up_type);
-        L.gate_softcap = f.gate_softcap;
-        L.up_softcap = f.up_softcap;
-        L.gelu = f.gelu;
-        if (is_exl3_family(f.gu_type)) continue;   // the v8 launcher loads its own images on its first launch; native_expert_grouped would warm the non-v8 ones
+    for (const kernels::NativeExpertLayout& L : layouts) {
+        if (is_exl3_family(L.gu_type) || is_exl3_family(L.d_type) || L.bytes == 0) continue;
         bool seen = false;
         for (const auto& o : preloaded) seen = seen || same_kernels(o, L);
         if (seen) continue;
         // the empty plan the warmups run over: the count word is 0, so no entries run, but the first launch of
-        // these kernels on this device must not wait for a graph to be running beside it
+        // these kernels on this device must not wait for a graph or concurrent SplitPipe wait_word beside it
         int32_t* none = nullptr;
         if (!ck(cudaMalloc(&none, 256), "preload plan", err)) return false;
         if (!ck(cudaMemsetAsync(none, 0, 256, s), "preload plan", err)) { cudaFree(none); return false; }
@@ -257,6 +248,8 @@ bool PeerExperts::preload_kernels(std::string& err) {
         basalt::kernels::native_grouped_set_dependents(dep_prev);
         cudaFree(none);
         preloaded.push_back(L);
+        if (std::none_of(loaded_.begin(), loaded_.end(), [&](const kernels::NativeExpertLayout& o) { return same_kernels(o, L); }))
+            loaded_.push_back(L);
     }
     float* dst = rows_map_;
     if (!dst && h_out_ != nullptr) {
@@ -267,12 +260,33 @@ bool PeerExperts::preload_kernels(std::string& err) {
     if (n_embd_ % 4 == 0) {
         if (dst == nullptr) dst = d_out_;   // the direct path has no host destination at open: warm the scatter on a self-copy
         int32_t* idx = nullptr;
-        if (!ck(cudaMalloc(&idx, sizeof(int32_t)), "preload scatter", err)) return false;
-        if (!ck(cudaMemsetAsync(idx, 0, sizeof(int32_t), s), "preload scatter", err)) { cudaFree(idx); return false; }
+        if (!ck(cudaMalloc(&idx, 2 * sizeof(int32_t)), "preload scatter", err)) return false;
+        if (!ck(cudaMemsetAsync(idx, 0, 2 * sizeof(int32_t), s), "preload scatter", err)) { cudaFree(idx); return false; }
         basalt::kernels::scatter_rows_f32(d_out_, dst, idx, 1, n_embd_, s);
+        basalt::kernels::scatter_rows_f32(d_out_, dst, idx, 1, n_embd_, s, idx + 1);
         cudaFree(idx);
     }
     return ck(cudaStreamSynchronize(s), "peer kernel preload", err);
+}
+
+bool PeerExperts::preload_kernels(std::string& err) {
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    if (!lay.native) return true;
+    if ((int64_t) lay.fmt.size() < n_layers_) {
+        err = "peer experts: the expert layout has fewer layer formats than the peer was opened with";
+        return false;
+    }
+    std::vector<kernels::NativeExpertLayout> layouts;
+    layouts.reserve((size_t) n_layers_);
+    for (int64_t layer = 0; layer < n_layers_; ++layer) {
+        const auto& f = lay.fmt[(size_t) layer];
+        auto L = basalt::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.swiglu_limit, f.up_type);
+        L.gate_softcap = f.gate_softcap;
+        L.up_softcap = f.up_softcap;
+        L.gelu = f.gelu;
+        layouts.push_back(L);
+    }
+    return preload_layouts(layouts, err);
 }
 
 bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,

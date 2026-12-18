@@ -78,7 +78,7 @@ inline int choose_drafter_card(const uint64_t room[2], const uint64_t base_no_dr
     if (!fits(0)) return 1;                                    // card 0 cannot take it: the head card keeps it whatever it costs
     if (!fits(1)) return 0;                                    // card 1 would starve under the drafter
     const uint64_t s0 = min_slots(0), s1 = min_slots(1);
-    if (s0 >= s1) return 0;   // ties (and wins) go to card 0 so 2-stage SplitPipe activates
+    if (s0 > s1 || (s0 == s1 && s0 >= expert_floor)) return 0;   // wins (and ties at or above expert_floor) go to card 0 so 2-stage SplitPipe activates
     // Prefer card 0 for SplitPipe when card 0 keeps at least `expert_floor` slots per layer and trails card 1 by at
     // most the output-matrix copy overhead (and within 10% of card 1's bottleneck slots).
     const uint64_t copy_bytes = drafter_on_card0 > drafter_on_head ? drafter_on_card0 - drafter_on_head : 0;

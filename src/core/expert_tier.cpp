@@ -57,6 +57,7 @@ ExpertTier::~ExpertTier() {
         }
         for (const auto& p : peers_)
             if (p) p->close();
+        shares_.clear();
         if (copy_stream_) cudaStreamSynchronize(copy_stream_);
         if (out_stream_) cudaStreamSynchronize(out_stream_);
         if (fetch_stream_) cudaStreamSynchronize(fetch_stream_);
@@ -76,9 +77,12 @@ ExpertTier::~ExpertTier() {
         cudaFreeHost(held_pin_);
         cudaFree(route_counts_);
         cudaFree(zero_row_);
+        ext_.close();
+        cache_.close();
     } else {
         for (const auto& p : peers_)
             if (p) p->close();
+        shares_.clear();
     }
     for (size_t l = 0; l < ram_.size(); ++l) {
         if (ram_[l] == nullptr) continue;
@@ -646,6 +650,7 @@ bool ExpertTier::peer_card(size_t card, int device, std::string& err) {
     bool ok = p->open_plain(device, n_layers_, n_expert_, s_.n_embd, s_.n_ff, peer_rows_, pe);
     if (ok) {
         const auto& lay = kernels::cpu::expert_layout();
+        std::vector<kernels::NativeExpertLayout> non_stq_layouts;
         for (int l = 0; l < n_layers_; ++l) {
             const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
             std::vector<int> gu_types, d_types;
@@ -663,11 +668,31 @@ bool ExpertTier::peer_card(size_t card, int device, std::string& err) {
             if (!layer_stq)
                 for (int t : d_types)
                     if (is_exl3_or_stq(t)) { layer_stq = true; break; }
-            if (layer_stq && !p->set_stq_layer(l, std::move(gu_types), std::move(d_types), pe)) {
-                ok = false;
-                break;
+            if (layer_stq) {
+                if (!p->set_stq_layer(l, std::move(gu_types), std::move(d_types), pe)) {
+                    ok = false;
+                    break;
+                }
+            } else if (el.blob_bytes > 0) {
+                auto add_layout = [&](int gt, int dt, int ut) {
+                    if (gt <= 0 || dt <= 0 || is_exl3_or_stq(gt) || is_exl3_or_stq(dt)) return;
+                    kernels::NativeExpertLayout L = kernels::native_expert_layout(gt, dt, s_.n_embd, s_.n_ff, el.clamp, ut);
+                    L.gate_softcap = el.gate_softcap;
+                    L.up_softcap = el.up_softcap;
+                    L.gelu = el.gelu;
+                    non_stq_layouts.push_back(L);
+                };
+                if (!gu_types.empty() && gu_types.size() == d_types.size()) {
+                    for (size_t e = 0; e < gu_types.size(); ++e) {
+                        const int ut = e < el.expert_up_type.size() ? el.expert_up_type[e] : gu_types[e];
+                        add_layout(gu_types[e], d_types[e], ut);
+                    }
+                } else {
+                    add_layout(el.gu_type, el.d_type, el.gu_type);
+                }
             }
         }
+        if (ok && !non_stq_layouts.empty()) ok = p->preload_layouts(non_stq_layouts, pe);
         if (ok) {
             peers_.push_back(std::move(p));
             ok = open_share(card - 1, pe);

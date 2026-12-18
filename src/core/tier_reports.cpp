@@ -20,21 +20,27 @@ model::ModelSession::ExpertCounts tier_counts(Tiers tiers) {
 
 std::vector<model::ModelSession::CardExperts> tier_cards(Tiers tiers) {
     std::vector<model::ModelSession::CardExperts> out;
+    auto merge = [&](const ExpertTier::CardSlots& s) {
+        for (auto& existing : out) {
+            if (existing.device == s.device) {
+                existing.slots += s.slots;
+                existing.bytes += s.bytes;
+                return;
+            }
+        }
+        out.push_back({s.device, s.slots, s.bytes});
+    };
+    // Emit all primary compute cards first, then merge peer cards after them so split+peer reports canonical
+    // [main, split, peer...] order instead of interleaving peers between compute cards.
+    std::vector<std::vector<ExpertTier::CardSlots>> all;
+    all.reserve(tiers.size());
     for (const ExpertTier* t : tiers) {
         if (!t) continue;
-        for (const ExpertTier::CardSlots& s : t->slots_by_card()) {
-            bool merged = false;
-            for (auto& existing : out) {
-                if (existing.device == s.device) {
-                    existing.slots += s.slots;
-                    existing.bytes += s.bytes;
-                    merged = true;
-                    break;
-                }
-            }
-            if (!merged) out.push_back({s.device, s.slots, s.bytes});
-        }
+        all.push_back(t->slots_by_card());
+        if (!all.back().empty()) merge(all.back()[0]);
     }
+    for (const auto& cards : all)
+        for (size_t i = 1; i < cards.size(); ++i) merge(cards[i]);
     return out;
 }
 

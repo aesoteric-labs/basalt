@@ -317,7 +317,8 @@ model::GpuCards DsModel::split_compute_gpus(const model::GpuCards& gpus) {
 
 uint64_t DsModel::split_peer_overhead_bytes() const {
     const Geometry& g = pack_.geo;
-    uint64_t oh = core::PeerExperts::device_overhead_bytes(g.n_embd, g.n_ff_exp);
+    const int64_t cap = std::max<int64_t>(core::PeerExperts::capacity(), (int64_t) batch_rows() * std::max(g.n_used, 1));
+    uint64_t oh = core::PeerExperts::device_overhead_bytes(g.n_embd, g.n_ff_exp, cap);
     bool has_stq = false;
     uint64_t share_stride = 0;
     auto is_stq = [](int t) { return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t); };
@@ -330,7 +331,6 @@ uint64_t DsModel::split_peer_overhead_bytes() const {
             for (int t : e.expert_d_type)
                 if (is_stq(t)) { has_stq = true; break; }
     }
-    const int64_t cap = std::max<int64_t>(core::PeerExperts::capacity(), (int64_t) batch_rows() * std::max(g.n_used, 1));
     if (has_stq) {
         const uint64_t stq_scr = (uint64_t) kernels::exl3_expert_scratch_bytes(cap, g.n_embd, g.n_ff_exp);
         const uint64_t nat_scr = (uint64_t) kernels::native_expert_scratch_bytes(cap, g.n_ff_exp);
@@ -424,7 +424,9 @@ core::ExpertTierSpec DsModel::tier_spec(int card, bool for_plan) const {
     s.vram_reserve_mib = tiers_.vram_reserve_mib;
     s.kv_floor_bytes = kv_pool_[(size_t) card].reservoir.floor_bytes();   // held before the tier opens (plan)
     s.kv_floor_one_conv = kv_pool_[(size_t) card].floor_one_conv;
-    s.expert_cache = tiers_.expert_cache;
+    s.expert_cache = (cards() > 1 && tiers_.expert_cache > 0 && g.n_layers > 0)
+                         ? std::max(1, (int) ((int64_t) tiers_.expert_cache * n / g.n_layers))
+                         : tiers_.expert_cache;
     s.resident_budget = tiers_.resident_budget;
     if (cards() == 1 || for_plan) {
         s.pool_workers = tiers_.pool_workers;
@@ -970,19 +972,6 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     if (!req.proj_edit.empty() && !load_proj_edit_device(req.proj_edit, err))
         return {model::Status::Error, "deepseek41: " + err};
     if (!resolve_context(req.max_context, err)) return {model::Status::Error, err};
-    // Snapshot each shared peer GPU's free VRAM once before either split tier allocates on it so tier_spec(0) and
-    // tier_spec(1) compute consistent, non-overlapping per-peer byte caps.
-    if (cards() > 1 && gpus_.cards.size() >= 3) {
-        for (size_t i = 2; i < gpus_.cards.size(); ++i) {
-            core::OnDevice here(gpus_.cards[i].device);
-            uint64_t free_b = 0, total_b = 0;
-            std::string why;
-            if (!core::device_memory(-1, free_b, total_b, why))
-                return {model::Status::Error, "deepseek41: cannot query peer GPU " + std::to_string(gpus_.cards[i].device) +
-                                                  " free memory: " + why};
-            split_peer_free_.push_back(free_b);
-        }
-    }
     // the first session (the drafter takes its memory with it), then the KV pool and the expert tier, sized from what it
     // leaves, opened by the first session; what those share queues its reads in the start's plan. The slots beside it are
     // made once the tier is placed: the start's placement is the one-slot placement, and their own buffers come out of
@@ -1027,6 +1016,22 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     };
     // one slot: no slot's buffers come out of the budgets later, so the floors are checked before the tier opens
     if (r.ok() && req.sessions <= 1) check_floors();
+    // Snapshot each shared peer GPU's free VRAM after make_session_impl() (so any --drafter-device targeting a peer
+    // GPU is already accounted for) and before either split tier opens on it in prepare(), so tier_spec(0) and
+    // tier_spec(1) compute consistent, non-overlapping per-peer byte caps.
+    if (r.ok() && cards() > 1 && gpus_.cards.size() >= 3) {
+        for (size_t i = 2; i < gpus_.cards.size(); ++i) {
+            core::OnDevice here(gpus_.cards[i].device);
+            uint64_t free_b = 0, total_b = 0;
+            std::string why;
+            if (!core::device_memory(-1, free_b, total_b, why)) {
+                r = {model::Status::Error, "deepseek41: cannot query peer GPU " +
+                                               std::to_string(gpus_.cards[i].device) + " free memory: " + why};
+                break;
+            }
+            split_peer_free_.push_back(free_b);
+        }
+    }
     if (r.ok()) r = sessions.front()->prepare();
     for (int i = 1; r.ok() && i < std::max(req.sessions, 1); ++i) {
         std::unique_ptr<model::ModelSession> s = make_session_impl(*this, err);

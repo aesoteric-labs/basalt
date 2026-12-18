@@ -89,6 +89,9 @@ public:
     bool arm(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,
              std::string& err);
     bool preload_kernels(std::string& err);  // load launch() kernels on this device while no window runs
+    /// Eagerly loads peer CUDA kernel modules for an explicit set of layouts (for models that do not populate the
+    /// global expert_layout() singleton), plus wait_word and scatter_rows_f32, avoiding lazy module loads during SplitPipe.
+    bool preload_layouts(const std::vector<kernels::NativeExpertLayout>& layouts, std::string& err);
     bool raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err);
     /// open_plain: `n` scratch slots of `bytes` each, for experts the card computes for one share without holding them.
     bool open_scratch(int n, uint64_t bytes, std::string& err);
@@ -115,8 +118,8 @@ public:
     static uint64_t slot_bytes(int64_t layer);
     void close();
     /// The device bytes `open` allocates besides the expert slots (buffers and kernel scratch), taken before the
-    /// slots are sized from what is left.
-    static uint64_t device_overhead_bytes(int64_t n_embd, int64_t n_ff);
+    /// slots are sized from what is left. When `cap > 0`, sizes for that entry capacity instead of the global `g_cap`.
+    static uint64_t device_overhead_bytes(int64_t n_embd, int64_t n_ff, int64_t cap = -1);
     /// The least scratch a tier opens with, for a model whose experts need more than the native kernels (before any open).
     static void set_min_scratch(size_t bytes);
     /// The most entries (rows x routed experts) a launch takes, for a model whose wide windows use the tier (before any open); never less than the default.

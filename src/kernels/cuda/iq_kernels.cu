@@ -86,11 +86,20 @@ __global__ void __launch_bounds__(256, 2) native_down_stream_kernel(const unsign
 
 // The SMs of the current device: the persistent grids take as many blocks as fit on every one.
 int sm_count() {
-    static int sms[64] = {};
+    static std::atomic<int> sms[64]{};
     int dev = 0;
     cudaGetDevice(&dev);
-    if (sms[dev] == 0) cudaDeviceGetAttribute(&sms[dev], cudaDevAttrMultiProcessorCount, dev);
-    return sms[dev];
+    if (dev < 0 || dev >= 64) {
+        int v = 0;
+        cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev);
+        return v;
+    }
+    int v = sms[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
+        cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev);
+        sms[dev].store(v, std::memory_order_relaxed);
+    }
+    return v;
 }
 
 // The shared memory the stream grids take beyond 48 KB, set once a device for every instantiation.
@@ -104,11 +113,12 @@ bool stream_smem_one() {
                                 (int) kNvSmemBytes<TY, 1152, false, CT>) == cudaSuccess;
 }
 void stream_smem() {
-    static bool set[64] = {};
+    static std::atomic<bool> set[64]{};
     int dev = 0;
     cudaGetDevice(&dev);
-    if (set[dev]) return;
-    set[dev] = stream_smem_one<40, 1>() && stream_smem_one<40, 2>() && stream_smem_one<46, 1>() && stream_smem_one<46, 2>();
+    if (dev >= 0 && dev < 64 && set[dev].load(std::memory_order_acquire)) return;
+    const bool ok = stream_smem_one<40, 1>() && stream_smem_one<40, 2>() && stream_smem_one<46, 1>() && stream_smem_one<46, 2>();
+    if (ok && dev >= 0 && dev < 64) set[dev].store(true, std::memory_order_release);
 }
 
 template<int TY, int CT>

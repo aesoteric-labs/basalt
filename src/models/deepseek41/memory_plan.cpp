@@ -241,7 +241,12 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         m.ctx_ = want;
         const size_t np = ask.cards.size() > 2 ? ask.cards.size() - 2 : 0;
         m.split_peer_free_.clear();
-        for (size_t j = 0; j < np; ++j) m.split_peer_free_.push_back(ask.cards[2 + j].free);
+        for (size_t j = 0; j < np; ++j) {
+            uint64_t pf = ask.cards[2 + j].free;
+            if (forced_other && req.drafter_device == ask.cards[2 + j].device && dsp_weights_card0 > 0)
+                pf = pf > dsp_weights_card0 ? pf - dsp_weights_card0 : 0;
+            m.split_peer_free_.push_back(pf);
+        }
 
         model::CardMemory cm[2];
         for (int c = 0; c < 2; ++c) {
@@ -263,12 +268,13 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             for (int il = 0; il < g.n_layers; ++il)
                 if (m.card_of(il) == c && ctxp::owns_cache(il, g.compress_ratio[(size_t) il]))
                     ratios.push_back(g.compress_ratio[(size_t) il]);
-            const uint64_t free_w = cm[c].free > cm[c].weights ? cm[c].free - cm[c].weights : 0;
+            const uint64_t weights_w = same_dev ? cm[0].weights + cm[1].weights : cm[c].weights;
+            const uint64_t free_w = cm[c].free > weights_w ? cm[c].free - weights_w : 0;
             const ctxp::Plan cp = ctxp::plan_context(want, g.context_length, free_w, ratios, fmt);
             if (p.why.empty()) {
-                if (cm[c].weights > cm[c].free)
+                if (weights_w > cm[c].free)
                     p.why = "deepseek41: card " + std::to_string(c) + ": out of device memory for " +
-                            std::to_string(cm[c].weights >> 20) + " MiB of weights, " + std::to_string(cm[c].free >> 20) + " MiB are free";
+                            std::to_string(weights_w >> 20) + " MiB of weights, " + std::to_string(cm[c].free >> 20) + " MiB are free";
                 else if (!cp.error.empty())
                     p.why = "deepseek41: card " + std::to_string(c) + ": " + cp.error;
             }
@@ -288,7 +294,8 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             const uint64_t prompt_keep =
                 prefillp::chunk_bytes(m.prompt_dims(), prefillp::kGridChunk, prefillp::kGridChunk) + prefillp::kMargin;
             for (int c = 0; c < 2; ++c) {
-                const uint64_t free_now = cm[c].free > cm[c].weights ? cm[c].free - cm[c].weights : 0;
+                const uint64_t weights_now = same_dev ? cm[0].weights + cm[1].weights : cm[c].weights;
+                const uint64_t free_now = cm[c].free > weights_now ? cm[c].free - weights_now : 0;
                 const uint64_t keep = cm[c].reserve + prompt_keep;
                 const uint64_t slots = (uint64_t) (std::max(req.sessions, 1) - 1) * m.slot_buffer_bytes(c);
                 fk.push_back({m.kv_floor_shape(c), free_now > cm[c].kv ? free_now - cm[c].kv : 0,
@@ -308,6 +315,8 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             peer_cm[j].free = ask.cards[2 + j].free;
             peer_cm[j].total = ask.cards[2 + j].total;
             peer_cm[j].runtime = 2 * per_tier_oh;
+            if (forced_other && req.drafter_device == peer_cm[j].device && dsp_weights_card0 > 0)
+                peer_cm[j].weights += dsp_weights_card0;
         }
 
         platform::HostMemory hm;
@@ -315,6 +324,28 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         const uint64_t host_total_all = std::min(platform::total_physical_memory(), hm.cgroup_limit);
         const uint64_t ram_res = platform::ram_reserve();
         uint64_t host_planned = 0;
+        const auto cap_peer_slots = [](const model::TierAsk& t, int peer_homes) {
+            const model::TierFit base_f = model::plan_tier(t);
+            const uint64_t ram_places_raw = base_f.one_each_ram > 0
+                                                ? core::ram_tier_room(t.host_available, t.ram_reserve, true) / base_f.one_each_ram
+                                                : 0;
+            int ram_slots_c =
+                (int) std::min<uint64_t>(ram_places_raw > 0 ? ram_places_raw - 1 : 0, (uint64_t) t.n_expert);
+            if (t.resident_budget > 0 && base_f.one_each_ram > 0)
+                ram_slots_c = std::min(
+                    ram_slots_c, (int) std::min<uint64_t>(t.resident_budget / base_f.one_each_ram, (uint64_t) t.n_expert));
+            const uint64_t whole =
+                core::ram_tier_room(t.host_total > t.host_buffers ? t.host_total - t.host_buffers : 0, t.ram_reserve, true);
+            const uint64_t cap_pl = base_f.one_each_ram > 0 ? whole / base_f.one_each_ram : 0;
+            const int ram_cap_c =
+                t.resident_budget > 0 ? -1 : (int) std::min<uint64_t>(cap_pl > 0 ? cap_pl - 1 : 0, 1u << 20);
+            const int copies_c = (int) std::min<int64_t>(
+                core::policy::slots_beside(t.free + core::policy::kv_floor_credit(t.kv_floor, t.kv_floor_one_conv, t.caches,
+                                                                                  t.copies, t.modules),
+                                           t.copies + t.vram_floor, base_f.one_each, t.n_expert),
+                t.cap >= 0 ? t.cap : (int64_t) t.n_expert);
+            return core::policy::cap_peer_to_overflow(t.n_expert, base_f.room, copies_c, peer_homes, ram_slots_c, ram_cap_c);
+        };
 
         for (int c = 0; c < 2; ++c) {
             const core::ExpertTierSpec spec = m.tier_spec(c, /*for_plan=*/true);
@@ -331,14 +362,21 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             t.caches = r.caches;
             t.vram_floor = cm[c].reserve;
             t.cap = req.expert_cache > 0 ? req.expert_cache / g.n_layers : -1;
-            t.host_available = host_avail_0 > host_planned ? host_avail_0 - host_planned : 0;
-            t.host_buffers = c == 0 ? p.host.ple : 0;
+            const uint64_t host_used = p.host.ple + host_planned;
+            t.host_available = host_avail_0 > host_used ? host_avail_0 - host_used : 0;
+            t.host_buffers = p.host.ple;
             // Scale host_total proportionally to this half's layer share so plan_tier's ram_cap matches ExpertTier::open().
             const uint64_t whole_room = core::ram_tier_room(host_total_all > p.host.ple ? host_total_all - p.host.ple : 0, ram_res, true);
             const uint64_t slice_room = core::policy::split_ram_share(whole_room, nl, g.n_layers);
             t.host_total = ram_res + slice_room + (slice_room + 35) / 36 + t.host_buffers;
             t.ram_reserve = ram_res;
-            const uint64_t before = cm[c].weights + cm[c].kv + cm[c].workspace + cm[c].runtime + cm[c].vision;
+            t.resident_budget = req.resident_budget;
+            uint64_t before = cm[c].weights + cm[c].kv + cm[c].workspace + cm[c].runtime + cm[c].vision;
+            if (same_dev) {
+                before += (c == 0)
+                              ? (cm[1].weights + cm[1].kv + cm[1].workspace + cm[1].runtime + cm[1].vision)
+                              : cm[0].used();
+            }
             t.free = cm[c].free > before ? cm[c].free - before : 0;
 
             if (np > 0 && p.why.empty()) {
@@ -369,21 +407,7 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                 if (!perr.empty()) {
                     p.why = perr;
                 } else {
-                    const model::TierFit base_f = model::plan_tier(t);
-                    const uint64_t ram_places_raw = base_f.one_each_ram > 0
-                                                        ? core::ram_tier_room(t.host_available, ram_res, true) / base_f.one_each_ram
-                                                        : 0;
-                    const int ram_slots_c =
-                        (int) std::min<uint64_t>(ram_places_raw > 0 ? ram_places_raw - 1 : 0, (uint64_t) t.n_expert);
-                    const uint64_t cap_pl = base_f.one_each_ram > 0 ? slice_room / base_f.one_each_ram : 0;
-                    const int ram_cap_c = (int) std::min<uint64_t>(cap_pl > 0 ? cap_pl - 1 : 0, 1u << 20);
-                    const int copies_c = (int) std::min<int64_t>(
-                        core::policy::slots_beside(t.free + core::policy::kv_floor_credit(t.kv_floor, t.kv_floor_one_conv,
-                                                                                          t.caches, t.copies, t.modules),
-                                                   t.copies + t.vram_floor, base_f.one_each, t.n_expert),
-                        t.cap >= 0 ? t.cap : (int64_t) t.n_expert);
-                    t.peer_slots = core::policy::cap_peer_to_overflow(t.n_expert, base_f.room, copies_c, d.homes,
-                                                                      ram_slots_c, ram_cap_c);
+                    t.peer_slots = cap_peer_slots(t, d.homes);
                     for (size_t j = 0; j < np && 1 + j < d.first.size(); ++j) {
                         for (int l = d.first[1 + j]; l < d.end[1 + j]; ++l) {
                             peer_cm[j].experts += t.peer_slots;
@@ -409,6 +433,12 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             const uint64_t ram_b = (uint64_t) f.ram * f.one_each_ram;
             p.host.expert_bytes += ram_b;
             host_planned += ram_b;
+        }
+        if (!p.why.empty()) {
+            for (int c = 0; c < 2; ++c) cm[c].experts = cm[c].experts_full = cm[c].expert_bytes = 0;
+            for (model::CardMemory& pm : peer_cm) pm.experts = pm.experts_full = pm.expert_bytes = 0;
+            p.host.experts = 0;
+            p.host.expert_bytes = 0;
         }
         p.cards.push_back(cm[0]);
         p.cards.push_back(cm[1]);
@@ -474,17 +504,100 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     t.vram_floor = c.reserve;
     t.cap = req.expert_cache > 0 ? req.expert_cache / g.n_layers : -1;
     platform::HostMemory hm;
-    t.host_available = platform::host_available_memory(hm) ? hm.pinnable : ask.host_available;
+    const uint64_t host_avail_raw = platform::host_available_memory(hm) ? hm.pinnable : ask.host_available;
+    t.host_available = host_avail_raw > p.host.ple ? host_avail_raw - p.host.ple : 0;
     t.host_total = std::min(platform::total_physical_memory(), hm.cgroup_limit);
     t.host_buffers = p.host.ple;
     t.ram_reserve = platform::ram_reserve();
-    model::TierPeers peers;   // gpu-mode peer: the second cards' blocks, each card holding the peer kernels' buffers first
-    peers.cards = &req.gpus;
-    peers.rooms = ask.cards;
-    peers.keep = core::PeerExperts::device_overhead_bytes(spec.n_embd, spec.n_ff);
-    peers.reserve = (uint64_t) spec.peer_reserve_mib << 20;
-    for (size_t i = 0; i < spec.peer_reserves_mib.size(); ++i) peers.reserves.push_back((uint64_t) spec.peer_reserve_for(i) << 20);
-    model::plan_tier_card(c, t, g.n_layers, "deepseek41: not enough device memory for the expert tier", p, req.gpus.mode == program::GpuMode::Peer ? &peers : nullptr);
+    t.resident_budget = req.resident_budget;
+    if (req.gpus.mode == program::GpuMode::Peer && ask.cards.size() > 1) {
+        const uint64_t before = c.weights + c.kv + c.workspace + c.runtime + c.vision;
+        t.free = c.free > before ? c.free - before : 0;
+        const size_t np = ask.cards.size() - 1;
+        const int64_t peer_cap = std::max<int64_t>(core::PeerExperts::capacity(), (int64_t) m.batch_rows() * std::max(g.n_used, 1));
+        const uint64_t keep = core::PeerExperts::device_overhead_bytes(spec.n_embd, spec.n_ff, peer_cap);
+        std::vector<model::CardMemory> peer_cm(np);
+        std::vector<uint64_t> rooms(ask.cards.size(), 0);
+        for (size_t j = 0; j < np; ++j) {
+            peer_cm[j].device = ask.cards[1 + j].device;
+            peer_cm[j].visible = ask.cards[1 + j].visible;
+            peer_cm[j].role = "peer";
+            peer_cm[j].free = ask.cards[1 + j].free;
+            peer_cm[j].total = ask.cards[1 + j].total;
+            peer_cm[j].reserve = (uint64_t) std::max(spec.peer_reserve_for(j), 0) << 20;
+            peer_cm[j].runtime = keep;
+            rooms[1 + j] = ask.cards[1 + j].free > keep ? ask.cards[1 + j].free - keep : 0;
+        }
+        if (p.why.empty()) {
+            model::PeerSpec ps;
+            ps.deal = model::PeerDeal::Blocks;
+            for (uint64_t b : t.blob) ps.unit.push_back((b + 255) / 256 * 256);
+            ps.block_most = t.n_expert;
+            uint64_t min_room = UINT64_MAX;
+            for (size_t j = 0; j < np; ++j) min_room = std::min(min_room, rooms[1 + j]);
+            const uint64_t prefill_keep =
+                (spec.peer_prefill_reserve_bytes > 0 && min_room < UINT64_MAX)
+                    ? std::min<uint64_t>(spec.peer_prefill_reserve_bytes, min_room / 10)
+                    : 0;
+            ps.reserve = ((uint64_t) std::max(spec.peer_reserve_mib, 0) << 20) + prefill_keep;
+            for (size_t j = 0; j < np; ++j) ps.reserves.push_back(peer_cm[j].reserve + prefill_keep);
+            ps.main_holds_all = model::plan_tier(t).room >= t.n_expert;
+            std::string perr;
+            const model::PeerPlacement d = model::deal_peers(req.gpus, ps, rooms, perr);
+            if (!perr.empty()) {
+                p.why = perr;
+            } else {
+                const model::TierFit base_f = model::plan_tier(t);
+                const uint64_t ram_places_raw = base_f.one_each_ram > 0
+                                                    ? core::ram_tier_room(t.host_available, t.ram_reserve, true) / base_f.one_each_ram
+                                                    : 0;
+                int ram_slots_c =
+                    (int) std::min<uint64_t>(ram_places_raw > 0 ? ram_places_raw - 1 : 0, (uint64_t) t.n_expert);
+                if (t.resident_budget > 0 && base_f.one_each_ram > 0)
+                    ram_slots_c = std::min(
+                        ram_slots_c, (int) std::min<uint64_t>(t.resident_budget / base_f.one_each_ram, (uint64_t) t.n_expert));
+                const uint64_t whole =
+                    core::ram_tier_room(t.host_total > t.host_buffers ? t.host_total - t.host_buffers : 0, t.ram_reserve, true);
+                const uint64_t cap_pl = base_f.one_each_ram > 0 ? whole / base_f.one_each_ram : 0;
+                const int ram_cap_c =
+                    t.resident_budget > 0 ? -1 : (int) std::min<uint64_t>(cap_pl > 0 ? cap_pl - 1 : 0, 1u << 20);
+                const int copies_c = (int) std::min<int64_t>(
+                    core::policy::slots_beside(t.free + core::policy::kv_floor_credit(t.kv_floor, t.kv_floor_one_conv,
+                                                                                      t.caches, t.copies, t.modules),
+                                               t.copies + t.vram_floor, base_f.one_each, t.n_expert),
+                    t.cap >= 0 ? t.cap : (int64_t) t.n_expert);
+                t.peer_slots =
+                    core::policy::cap_peer_to_overflow(t.n_expert, base_f.room, copies_c, d.homes, ram_slots_c, ram_cap_c);
+                for (size_t j = 0; j < np && 1 + j < d.first.size(); ++j) {
+                    for (int l = d.first[1 + j]; l < d.end[1 + j]; ++l) {
+                        peer_cm[j].experts += t.peer_slots;
+                        peer_cm[j].expert_bytes += (uint64_t) t.peer_slots * ps.unit[(size_t) l];
+                    }
+                    peer_cm[j].experts_full = peer_cm[j].experts;
+                }
+            }
+        }
+        model::TierFit f = model::plan_tier(t);
+        if (p.why.empty() && f.main == 0 && f.base < t.top_k)
+            p.why = "deepseek41: not enough device memory for the expert tier";
+        if (!p.why.empty()) {
+            f = {};
+            for (model::CardMemory& pm : peer_cm) pm.experts = pm.experts_full = pm.expert_bytes = 0;
+        }
+        c.experts = f.start * g.n_layers;
+        c.expert_bytes = (uint64_t) f.start * f.one_each;
+        const uint64_t grown = c.kv_full > c.kv ? c.kv_full - c.kv : 0;
+        const uint64_t grow = grown > t.caches ? grown - t.caches : 0;
+        const int64_t give = f.one_each ? (int64_t) ((grow + f.one_each - 1) / f.one_each) : 0;
+        c.experts_full = std::max<int64_t>(std::max<int64_t>(f.start - give, f.main), 0) * g.n_layers;
+        p.cards.push_back(c);
+        for (size_t j = 0; j < np; ++j) p.cards.push_back(peer_cm[j]);
+        const int64_t held = std::min<int64_t>(f.start + f.peer, t.n_expert);
+        p.host.experts += std::max<int64_t>(0, (int64_t) t.n_expert - held) * g.n_layers;
+        p.host.expert_bytes += (uint64_t) f.ram * f.one_each_ram;
+        return;
+    }
+    model::plan_tier_card(c, t, g.n_layers, "deepseek41: not enough device memory for the expert tier", p, nullptr);
 }
 
 }  // namespace basalt::models::deepseek41

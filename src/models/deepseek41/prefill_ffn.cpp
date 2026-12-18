@@ -182,7 +182,7 @@ bool PrefillFfnImpl::init(std::string& err) {
             dims.max_tokens = cap_;
             dims.max_rows = (int64_t) cap_ * g_.n_used;
             dims.max_blob_bytes = max_blob;
-            dims.peer_reserve_bytes = tier_->peer_reserve_bytes();
+            dims.peer_reserve_bytes = tier_->peer_reserve_bytes(c);
             // In split+peer, card 0 opens its StqPeerPrefill before card 1 on the same shared peer GPU: hold back
             // card 1's minimum prefill footprint so card 0 does not consume all prefill headroom.
             if (m_.cards() > 1 && tier_lo_ == 0)

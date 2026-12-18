@@ -135,9 +135,11 @@ void PeerExperts::set_min_scratch(size_t bytes) { g_min_scratch = bytes; }
 void PeerExperts::set_capacity(int64_t entries) { g_cap = std::min<int64_t>(std::max<int64_t>(g_cap, entries), kMetaMax); }
 int64_t PeerExperts::capacity() { return g_cap; }
 
-uint64_t PeerExperts::device_overhead_bytes(int64_t n_embd, int64_t n_ff) {
-    return (uint64_t) scratch_bytes(n_ff) + (uint64_t) g_cap * n_embd * sizeof(float) * 2 + sizeof(Meta) +
-           (uint64_t) g_cap * act_row_bytes(n_embd);
+uint64_t PeerExperts::device_overhead_bytes(int64_t n_embd, int64_t n_ff, int64_t cap) {
+    const int64_t c = cap > 0 ? std::min<int64_t>(cap, kMetaMax) : g_cap;
+    const size_t scr = std::max<size_t>(g_min_scratch, basalt::kernels::native_expert_scratch_bytes(c, n_ff));
+    return (uint64_t) scr + (uint64_t) c * (uint64_t) n_embd * sizeof(float) * 2 + sizeof(Meta) +
+           (uint64_t) c * act_row_bytes(n_embd);
 }
 
 bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>>& ranked, const ExpertCache& primary,

@@ -288,6 +288,18 @@ bool KernelOps::ensure_tier(std::string& err) {
         }
         return true;
     }
+    struct HostStageGuard {
+        float*& hx;
+        float*& hr;
+        float*& dr;
+        bool active = true;
+        ~HostStageGuard() {
+            if (!active) return;
+            if (hx) cudaFreeHost(hx);
+            if (hr) cudaFreeHost(hr);
+            hx = hr = dr = nullptr;
+        }
+    } stage_guard{h_x_, h_rows_, d_rows_};
     if (cudaHostAlloc((void**) &h_x_, (size_t) rows * g_.n_embd * 4, kMapped) != cudaSuccess ||
         cudaHostAlloc((void**) &h_rows_, (size_t) routed * g_.n_embd * 4, kMapped) != cudaSuccess ||
         cudaHostGetDevicePointer((void**) &d_rows_, h_rows_, 0) != cudaSuccess) {
@@ -313,6 +325,7 @@ bool KernelOps::ensure_tier(std::string& err) {
                           p2p_peers, t->peers().size(), dev_);
     tier_ = t;
     shared = {std::move(t), h_x_, h_rows_};
+    stage_guard.active = false;
     return true;
 }
 
