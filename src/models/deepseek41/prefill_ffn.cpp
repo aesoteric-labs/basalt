@@ -99,10 +99,48 @@ bool PrefillFfnImpl::init(std::string& err) {
              dev(stq_v8_plan_, 2 * stq_v8_plan_words_ * sizeof(uint32_t)) &&
              pin(h_v8_plan_, 2 * stq_v8_plan_words_ * sizeof(uint32_t));
         for (int i = 0; i < 2; ++i) {
-            ok = ok && dev(dq_gu_[i], 2 * ff * n * sizeof(uint16_t)) &&
-                 dev(dq_dn_[i], n * ff * sizeof(uint16_t)) &&
+            ok = ok && dev(dq_gu_[i][0], 2 * ff * n * sizeof(uint16_t)) &&
+                 dev(dq_dn_[i][0], n * ff * sizeof(uint16_t)) &&
                  cudaEventCreateWithFlags(&dq_done_[i], cudaEventDisableTiming) == cudaSuccess &&
                  cudaEventCreateWithFlags(&dq_free_[i], cudaEventDisableTiming) == cudaSuccess;
+        }
+        stq_dq_batch_ = 1;
+        if (ok) {
+            uint64_t free_b = 0, total_b = 0;
+            std::string why;
+            if (core::device_memory(-1, free_b, total_b, why)) {
+                const uint64_t base_stage_cap = all_stq_ ? 1ull : (uint64_t) kStageExperts;
+                const uint64_t base_stage_bytes = 2ull * (slot_ * base_stage_cap + R * 4 + 2ull * kStageExperts * sizeof(void*));
+                const uint64_t per_extra = 2ull * (3ull * (uint64_t) ff * (uint64_t) n * sizeof(uint16_t) +
+                                                   (all_stq_ ? (uint64_t) slot_ : 0ull));
+                // Keep >= 1 GiB headroom above make_prefill_fit's post-allocation check so opportunistic batching
+                // never triggers chunk halving or extra tier lending on tight cards.
+                constexpr uint64_t kBatchHeadroom = 1024ull << 20;
+                int want_batch = 1;
+                for (int cand : {kStqDqBatch, 2}) {
+                    const uint64_t need = base_stage_bytes + (uint64_t) (cand - 1) * per_extra + kBatchHeadroom;
+                    if (free_b >= need) {
+                        want_batch = cand;
+                        break;
+                    }
+                }
+                if (want_batch > 1) {
+                    bool batch_ok = true;
+                    for (int i = 0; i < 2 && batch_ok; ++i) {
+                        for (int j = 1; j < want_batch && batch_ok; ++j) {
+                            batch_ok = dev(dq_gu_[i][j], 2 * ff * n * sizeof(uint16_t)) &&
+                                       dev(dq_dn_[i][j], n * ff * sizeof(uint16_t));
+                        }
+                    }
+                    if (batch_ok) {
+                        stq_dq_batch_ = want_batch;
+                    } else {
+                        (void) cudaGetLastError();
+                        for (int i = 0; i < 2; ++i)
+                            for (int j = 1; j < want_batch; ++j) dq_gu_[i][j] = dq_dn_[i][j] = nullptr;
+                    }
+                }
+            }
         }
         ok = ok && cudaStreamCreateWithFlags(&dq_st_, cudaStreamNonBlocking) == cudaSuccess &&
              cublasCreate(&blas_) == CUBLAS_STATUS_SUCCESS;
@@ -112,7 +150,8 @@ bool PrefillFfnImpl::init(std::string& err) {
         ok = ok && pin(h_tok_[i], E * 4) && pin(h_map_[i], E * 4) && pin(h_bnd_[i], bnd_cap * 4) &&
              cudaEventCreateWithFlags(&h_done_[i], cudaEventDisableTiming) == cudaSuccess;
     }
-    const size_t stage_cap = all_stq_ ? 1 : (size_t) kStageExperts;
+    const size_t stage_cap = all_stq_ ? (size_t) stq_dq_batch_ : (size_t) kStageExperts;
+    stq_stage_cap_ = stage_cap;
     for (int i = 0; i < 2; ++i) {
         Stage& b = stage_[i];
         b.host = host.stage[i];

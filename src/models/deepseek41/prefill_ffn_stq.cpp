@@ -353,9 +353,18 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         }
     }
 
-    // Phase 2: non-resident small experts (staged fused) and all large experts (double-buffered FP16 dequant + GEMM).
-    for (size_t i = 0; i < other.size(); ++i) {
-        const ActiveExp& ae = other[i];
+    // Phase 2: non-resident small experts (staged fused) and all large experts (batched double-buffered FP16 dequant + GEMM).
+    std::vector<ActiveExp> other_small, other_large;
+    other_small.reserve(other.size());
+    other_large.reserve(other.size());
+    for (const ActiveExp& ae : other) {
+        if (ae.ne <= kStqFusedRows) other_small.push_back(ae);
+        else other_large.push_back(ae);
+    }
+    // Small-row fast path: run fused exl3_expert_grouped directly on the compressed PAIR1 blob
+    // instead of writing and re-reading 70.8 MiB of FP16 weights for a handful of tokens.
+    for (size_t i = 0; i < other_small.size(); ++i) {
+        const ActiveExp& ae = other_small[i];
         const int e = ae.e;
         const int64_t pos = ae.pos;
         const int64_t ne = ae.ne;
@@ -393,54 +402,123 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
             cudaEventRecord(B.copied, copy_);
             blob_dev = B.blobs;
         }
-        // Small-row fast path: run fused exl3_expert_grouped directly on the compressed PAIR1 blob
-        // instead of writing and re-reading 70.8 MiB of FP16 weights for a handful of tokens.
-        if (ne <= kStqFusedRows) {
-            if (staged) cudaStreamWaitEvent(st, staged->copied, 0);
-            const size_t pslot = (size_t) buf * (size_t) NE + i;
-            StqFusedPlan& hp = h_fused_plan_[pslot];
-            hp.ptr = (unsigned long long) blob_dev;
-            hp.start[0] = 0;
-            hp.start[1] = (int32_t) ne;
-            hp.ng = 1;
-            StqFusedPlan* dp = stq_fused_plan_ + pslot;
-            cudaMemcpyAsync(dp, &hp, sizeof(StqFusedPlan), cudaMemcpyHostToDevice, st);
-            kernels::exl3_expert_grouped(L, &dp->ptr, dp->start, &dp->ng, ident_ + pos, tok_all_ + pos, 1, ne, x,
-                                         stq_fused_scr_, rows_, st, 1, limit);
-            if (staged) cudaEventRecord(staged->done, st);
-            continue;
+        if (staged) cudaStreamWaitEvent(st, staged->copied, 0);
+        const size_t pslot = (size_t) buf * (size_t) NE + i;
+        StqFusedPlan& hp = h_fused_plan_[pslot];
+        hp.ptr = (unsigned long long) blob_dev;
+        hp.start[0] = 0;
+        hp.start[1] = (int32_t) ne;
+        hp.ng = 1;
+        StqFusedPlan* dp = stq_fused_plan_ + pslot;
+        cudaMemcpyAsync(dp, &hp, sizeof(StqFusedPlan), cudaMemcpyHostToDevice, st);
+        kernels::exl3_expert_grouped(L, &dp->ptr, dp->start, &dp->ng, ident_ + pos, tok_all_ + pos, 1, ne, x,
+                                     stq_fused_scr_, rows_, st, 1, limit);
+        if (staged) cudaEventRecord(staged->done, st);
+    }
+
+    // Group large experts by (gu_type, d_type) so consecutive batches share an identical NativeExpertLayout and
+    // launch up to stq_dq_batch_ (<= 4) experts per exl3_dequant_*_multi call (each writes disjoint rows_ slices).
+    if (stq_dq_batch_ > 1 && other_large.size() > 1) {
+        std::stable_sort(other_large.begin(), other_large.end(), [](const ActiveExp& a, const ActiveExp& b) {
+            if (a.L.gu_type != b.L.gu_type) return a.L.gu_type < b.L.gu_type;
+            return a.L.d_type < b.L.d_type;
+        });
+    }
+    const int64_t chunk_rows = std::min<int64_t>(kStqChunkRows, max_rows_);
+    for (size_t i = 0; i < other_large.size();) {
+        const kernels::NativeExpertLayout& L0 = other_large[i].L;
+        int m = 0;
+        size_t n_staged = 0;
+        int n_file = 0;
+        while (i + (size_t) m < other_large.size() && m < stq_dq_batch_) {
+            const ActiveExp& cand = other_large[i + (size_t) m];
+            if (m > 0 && (cand.L.gu_type != L0.gu_type || cand.L.d_type != L0.d_type)) break;
+            const bool need_stage = cand.src.dev == nullptr;
+            const bool from_file = need_stage && !cand.src.pinned && !(cand.src.peer && tier_ && tier_->peer_for(tl));
+            if (need_stage && n_staged + 1 > stq_stage_cap_) break;
+            if (from_file && n_file + 1 > 1) break;
+            if (need_stage) ++n_staged;
+            if (from_file) ++n_file;
+            ++m;
+        }
+        const void* blob_devs[kStqDqBatch] = {};
+        Stage* staged = nullptr;
+        if (n_staged > 0) {
+            Stage& B = stage_[stq_stage_seq_++ & 1];
+            staged = &B;
+            cudaStreamWaitEvent(copy_, B.done, 0);
+            size_t sidx = 0;
+            int main_dev = -1;
+            for (int j = 0; j < m; ++j) {
+                const ActiveExp& ae = other_large[i + (size_t) j];
+                if (ae.src.dev) {
+                    blob_devs[j] = ae.src.dev;
+                    continue;
+                }
+                uint8_t* const dst_blob = B.blobs + sidx * slot_;
+                ++sidx;
+                if (ae.src.pinned) {
+                    cudaMemcpyAsync(dst_blob, ae.src.pinned, (size_t) ae.ebytes, cudaMemcpyHostToDevice, copy_);
+                } else if (ae.src.peer && tier_ && tier_->peer_for(tl)) {
+                    if (main_dev < 0) cudaGetDevice(&main_dev);
+                    const cudaError_t pe = cudaMemcpyPeerAsync(dst_blob, main_dev, ae.src.peer,
+                                                               tier_->peer_for(tl)->device(), (size_t) ae.ebytes, copy_);
+                    if (pe != cudaSuccess) {
+                        err = std::string("deepseek41: peer copy of an STQ expert blob failed: ") +
+                              cudaGetErrorString(pe);
+                        return false;
+                    }
+                } else {
+                    cudaEventSynchronize(B.copied);
+                    const uint64_t off = m_.pack().experts_range.offset + el.blob_offset(ae.e);
+                    if (!platform::pread_all(m_.experts_fd(), B.host, (size_t) ae.ebytes, off)) {
+                        err = "deepseek41: short read of an STQ expert blob";
+                        return false;
+                    }
+                    cudaMemcpyAsync(dst_blob, B.host, (size_t) ae.ebytes, cudaMemcpyHostToDevice, copy_);
+                }
+                blob_devs[j] = dst_blob;
+            }
+            cudaEventRecord(B.copied, copy_);
+        } else {
+            for (int j = 0; j < m; ++j) blob_devs[j] = other_large[i + (size_t) j].src.dev;
         }
         const int d = (int) (stq_dq_seq_++ & 1);
         if (staged) cudaStreamWaitEvent(dq_st_, staged->copied, 0);
         cudaStreamWaitEvent(dq_st_, dq_free_[d], 0);
-        kernels::exl3_dequant_gu_f16(L, blob_dev, dq_gu_[d], dq_st_);
-        kernels::exl3_dequant_down_f16(L, blob_dev, dq_dn_[d], dq_st_);
+        kernels::exl3_dequant_gu_f16_multi(L0, blob_devs, dq_gu_[d], m, dq_st_);
+        kernels::exl3_dequant_down_f16_multi(L0, blob_devs, dq_dn_[d], m, dq_st_);
         cudaEventRecord(dq_done_[d], dq_st_);
         if (staged) cudaEventRecord(staged->done, dq_st_);
 
         cudaStreamWaitEvent(st, dq_done_[d], 0);
-        const int64_t chunk_rows = std::min<int64_t>(kStqChunkRows, max_rows_);
-        for (int64_t r0 = 0; r0 < ne; r0 += chunk_rows) {
-            const int nc = (int) std::min<int64_t>(chunk_rows, ne - r0);
-            if (x_f16_)
-                gather_f16(x_f16_, tok_all_ + pos + r0, x_f16, nc, n, st);
-            else
-                gather_f32_to_f16(x, tok_all_ + pos + r0, x_f16, nc, n, st);
-            if (cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, 2 * ff, nc, n, &one, dq_gu_[d], CUDA_R_16F, n,
-                             x_f16, CUDA_R_16F, n, &zero, gu_, CUDA_R_32F, 2 * ff, CUBLAS_COMPUTE_32F,
-                             CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
-                err = "deepseek41: STQ prefill gate/up GEMM failed";
-                return false;
-            }
-            swiglu_interleaved_clamped_f16(gu_, h_f16, nc, ff, limit, st);
-            if (cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, n, nc, ff, &one, dq_dn_[d], CUDA_R_16F, ff,
-                             h_f16, CUDA_R_16F, ff, &zero, rows_ + (size_t) (pos + r0) * (size_t) n, CUDA_R_32F, n,
-                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
-                err = "deepseek41: STQ prefill down GEMM failed";
-                return false;
+        for (int j = 0; j < m; ++j) {
+            const ActiveExp& ae = other_large[i + (size_t) j];
+            const int64_t pos = ae.pos;
+            const int64_t ne = ae.ne;
+            for (int64_t r0 = 0; r0 < ne; r0 += chunk_rows) {
+                const int nc = (int) std::min<int64_t>(chunk_rows, ne - r0);
+                if (x_f16_)
+                    gather_f16(x_f16_, tok_all_ + pos + r0, x_f16, nc, n, st);
+                else
+                    gather_f32_to_f16(x, tok_all_ + pos + r0, x_f16, nc, n, st);
+                if (cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, 2 * ff, nc, n, &one, dq_gu_[d][j], CUDA_R_16F, n,
+                                 x_f16, CUDA_R_16F, n, &zero, gu_, CUDA_R_32F, 2 * ff, CUBLAS_COMPUTE_32F,
+                                 CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                    err = "deepseek41: STQ prefill gate/up GEMM failed";
+                    return false;
+                }
+                swiglu_interleaved_clamped_f16(gu_, h_f16, nc, ff, limit, st);
+                if (cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, n, nc, ff, &one, dq_dn_[d][j], CUDA_R_16F, ff,
+                                 h_f16, CUDA_R_16F, ff, &zero, rows_ + (size_t) (pos + r0) * (size_t) n, CUDA_R_32F, n,
+                                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                    err = "deepseek41: STQ prefill down GEMM failed";
+                    return false;
+                }
             }
         }
         cudaEventRecord(dq_free_[d], st);
+        i += (size_t) m;
     }
     if (pj.armed) {
         // the peer's rows must land before the weighted sum reads them
