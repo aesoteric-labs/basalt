@@ -50,8 +50,8 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
             }
         }
         dfly_pending_ = started;
-        const int c_end = split_ && split_pipe_overlap_ ? 1 : nc_;
-        for (int c = 0; c < c_end; ++c) {
+        for (int c = 0; c < nc_; ++c) {
+            if (split_ && (split_pipe_busy_mask_ & (1u << c))) continue;
             ToCard there(*this, c);
             op_[(size_t) c]->commit_window(pos, stream_);
             op_[(size_t) c]->end_window();
@@ -79,8 +79,8 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     if (!flush_features(pos, err) ||
         !drafter_->draft_begin(dwin_, anchor, pos, std::clamp(n, 1, cap), err, use_drawn ? &dm : nullptr))
         return {model::Status::Error, err};
-    const int c_end = split_ && split_pipe_overlap_ ? 1 : nc_;
-    for (int c = 0; c < c_end; ++c) {   // the compressor commits the drafter does not read run beside it (on their cards)
+    for (int c = 0; c < nc_; ++c) {   // the compressor commits on idle cards run beside drafting
+        if (split_ && (split_pipe_busy_mask_ & (1u << c))) continue;
         ToCard there(*this, c);
         op_[(size_t) c]->commit_window(pos, stream_);
         op_[(size_t) c]->end_window();   // what is still queued runs while it drafts
@@ -162,8 +162,8 @@ model::Result Session::draft_batch(ModelSession* const* peers, const int32_t* an
     }
     for (int i = 0; i < count; ++i) {
         Session* s = ss[(size_t) i];
-        const int c_end = s->split_ && s->split_pipe_overlap_ ? 1 : s->nc_;
-        for (int c = 0; c < c_end; ++c) {
+        for (int c = 0; c < s->nc_; ++c) {
+            if (s->split_ && (s->split_pipe_busy_mask_ & (1u << c))) continue;
             ToCard there(*s, c);
             s->op_[(size_t) c]->commit_window(pos[i], s->stream_);
             s->op_[(size_t) c]->end_window();

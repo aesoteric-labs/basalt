@@ -230,7 +230,11 @@ public:
     // the engine fits a single-window cost model (DraftCost) and prices each draft row against it instead of splitting rounds
     bool measured_rounds() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_expert, g_.n_used}; }
-    void set_split_pipeline_overlap(bool on) override { split_pipe_overlap_ = on; }
+    void set_split_pipeline_overlap(bool on) override { split_pipe_busy_mask_ = on ? (1u << 1) : 0u; }
+    void set_split_pipeline_busy_mask(uint32_t busy_mask) override { split_pipe_busy_mask_ = busy_mask; }
+    int split_pipeline_draft_stage() const override { return drafter_card_; }
+    bool split_pipeline_draft_on_stage1() const override { return split_ && drafter_card_ == head_; }
+    bool split_pipeline_overlap_check() const override { return split_pipeline_capable(); }
 
 protected:
     const char* batch_name() const override { return "deepseek41"; }
@@ -241,19 +245,32 @@ protected:
     cudaStream_t batch_stream() const override { return stream_on(head_); }
     bool batch_captured() const override { return false; }
     bool batch_stage0_capable() const override {
-        return split_ && nc_ == 2 && !dfly_ && (!drafter_ || drafter_card_ == 0) && cs_[0].dev != cs_[(size_t) head_].dev;
+        if (!split_ || dfly_) return false;
+        for (int a = 0; a < nc_; ++a)
+            for (int b = a + 1; b < nc_; ++b)
+                if (cs_[(size_t) a].dev == cs_[(size_t) b].dev) return false;
+        if (!drafter_) return true;
+        if (nc_ == 2) return drafter_card_ == 0;
+        if (drafter_card_ != head_ && drafter_card_ != 0) return false;
+        for (int l : feat_layers_)
+            if (l >= 0 && m_.card_of(l) != drafter_card_) return false;
+        return true;
     }
+    int batch_pipeline_stages() const override { return batch_stage0_capable() ? nc_ : 1; }
     cudaStream_t batch_stream_stage0() const override { return stream_on(0); }
     cudaStream_t batch_stream_stage1() const override { return stream_on(head_); }
+    cudaStream_t batch_stream_stage(int stage) const override { return stream_on(stage); }
     // session_batch.cpp
     bool batch_ready() const override;
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override;
     bool batch_reserve_stage0(const model::DecodeRequest& r, std::string& err) override;
     bool batch_reserve_stage1(const model::DecodeRequest& r, std::string& err) override;
+    bool batch_reserve_stage(int stage, const model::DecodeRequest& r, std::string& err) override;
     bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key&, std::string& err) override;
     bool batch_forward(const model::BatchView& v, std::string& err) override;
     bool batch_forward_stage0(const model::BatchView& v, std::string& err) override;
     bool batch_forward_stage1(const model::BatchView& v, std::string& err) override;
+    bool batch_forward_stage(int stage, const model::BatchView& v, std::string& err) override;
     void batch_take(const model::BatchView& v, int i) override;
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override;
     bool batch_end(std::optional<cudaError_t> synced) override;
@@ -424,11 +441,10 @@ private:
     void sync_rewind(int64_t pos);
     // session_batch.cpp
     bool run_batch_head(const model::BatchView& v, int R, void* st);
-    bool batch_prologue(const int32_t* tokens, int T, int64_t pos, bool card0_only);
+    bool batch_prologue(const int32_t* tokens, int T, int64_t pos, bool card0_only, bool reset_drafter = true);
     bool batch_layers_range(const model::BatchView& v, int il_lo, int il_hi, bool allow_cross_stage);
     bool batch_layers(const model::BatchView& v);
-    bool batch_layers_stage0(const model::BatchView& v);
-    bool batch_layers_stage1(const model::BatchView& v);
+    bool batch_layers_stage(int stage, const model::BatchView& v);
     // session_step.cpp
     bool step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out);
 
@@ -512,7 +528,7 @@ private:
     bool split_ = false;
     bool peer_[kMaxSplitCards - 1] = {};           // adjacent cards (c, c+1) can copy P2P
     bool peer_pair_[kMaxSplitCards][kMaxSplitCards] = {};
-    bool split_pipe_overlap_ = false;              // another microbatch's stage 1 is concurrently active on card 1
+    uint32_t split_pipe_busy_mask_ = 0;            // bit s = pipeline stage s is currently busy with another microbatch
     CardState cs_[kMaxSplitCards];
     float* h_feat_ = nullptr;                      // the feature rows a stage waits for, per slot and row
     std::unique_ptr<Prefill> prefill_;

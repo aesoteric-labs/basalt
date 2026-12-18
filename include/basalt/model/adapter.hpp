@@ -255,15 +255,20 @@ public:
             if (Result r = sessions[i]->decode_window(reqs[i]); !r.ok()) return r;
         return {};
     }
-    /// True when this session's decode_batch can overlap two disjoint microbatches across a 2-card layer split:
-    /// decode_batch_stage0 runs on card 0 (main thread) while decode_batch_stage1 of an earlier microbatch runs
-    /// concurrently on card 1 (worker thread). Default false: standard serial decode_batch.
+    /// True when this session's decode_batch can overlap disjoint microbatches across an N-stage layer split:
+    /// stages 0..N-1 run concurrently on distinct cards for disjoint microbatches. Default false: serial decode_batch.
     virtual bool split_pipeline_capable() const { return false; }
-    /// True when the drafter lives on card 1 (head card) rather than card 0,
-    /// so draft_batch runs while card 1 is idle before launching the next microbatch's stage 1.
+    /// Number of pipeline stages when split_pipeline_capable() is true (default: 2 if capable, else 1).
+    virtual int split_pipeline_stages() const { return split_pipeline_capable() ? 2 : 1; }
+    /// True when the drafter lives on the head (last) stage rather than stage 0,
+    /// so draft_batch runs while the head stage is idle.
     virtual bool split_pipeline_draft_on_stage1() const { return false; }
-    /// True when the batch check may run its overlapped pass on these sessions: decode_batch_stage0 of one call on the
-    /// calling thread while decode_batch_stage1 of the call before it (other sessions) runs on a second thread.
+    /// Which pipeline stage owns the drafter (0 .. split_pipeline_stages() - 1).
+    virtual int split_pipeline_draft_stage() const {
+        return split_pipeline_draft_on_stage1() ? std::max(0, split_pipeline_stages() - 1) : 0;
+    }
+    /// True when the batch check may run its overlapped pass on these sessions: disjoint microbatches running
+    /// concurrently across pipeline stages on separate threads.
     virtual bool split_pipeline_overlap_check() const { return false; }
     /// Stage 0 of a 2-card split-pipelined batch (card 0: reserve, stage, layers [0, cut), hand-off out) over n >= 1
     /// distinct sessions of this model (this one first).
@@ -278,9 +283,21 @@ public:
         (void) sessions; (void) reqs; (void) n;
         return {Status::NotImplemented, "split pipeline not supported"};
     }
+    /// Runs pipeline stage `stage` (`0 .. split_pipeline_stages() - 1`) of a split-pipelined batch.
+    /// Defaults bridge stage 0 -> decode_batch_stage0 and stage 1 -> decode_batch_stage1 for 2-stage models.
+    virtual Result decode_batch_stage(int stage, ModelSession* const* sessions, const DecodeRequest* reqs, int n) {
+        if (stage == 0) return decode_batch_stage0(sessions, reqs, n);
+        if (stage == 1) return decode_batch_stage1(sessions, reqs, n);
+        return {Status::NotImplemented, "split pipeline stage out of range"};
+    }
     /// Marks whether another microbatch's card-1 stage 1 is concurrently in flight, so card-0 drafting skips
     /// card-1 work that stage 1 owns.
     virtual void set_split_pipeline_overlap(bool) {}
+    /// Bitmask of pipeline stages currently executing other microbatches concurrently (bit s = stage s is busy),
+    /// so drafting on an idle stage skips window commits on busy stages. Default bridges bit 1 to set_split_pipeline_overlap.
+    virtual void set_split_pipeline_busy_mask(uint32_t busy_mask) {
+        set_split_pipeline_overlap((busy_mask & (1u << 1)) != 0);
+    }
     /// Before each batch round, with the `running` slots about to run (this one among them, the first): the model's upkeep
     /// between rounds (an expert tier that follows what the slots route); a failure ends the round.
     virtual Result round_begin(int running) {

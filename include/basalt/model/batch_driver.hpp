@@ -44,6 +44,7 @@ struct BatchView {
     const int* head;
     int n;
     cudaStream_t stream;
+    int handoff_slot = 0;   ///< double-buffer parity (0 or 1) for race-free per-cut SplitPipe handoff staging
 };
 
 /// What every session of one model shares for its batch windows: the graphs by composition. A model keeps one beside its
@@ -61,6 +62,7 @@ struct BatchShared {
     static constexpr uint8_t kSeenOnce = 1, kGraphless = 2;
     GraphLru<uint8_t> seen{kSeen};
     bool graph_short_noted = false;
+    std::atomic<uint32_t> handoff_seq{0};   ///< monotonic per-microbatch sequence for double-buffered SplitPipe handoffs
 };
 
 class BatchSession : public ModelSession {
@@ -198,87 +200,117 @@ public:
     }
 
     bool split_pipeline_capable() const override { return batch_stage0_capable() && !batch_captured() && batch_ready(); }
+    int split_pipeline_stages() const override { return split_pipeline_capable() ? batch_pipeline_stages() : 1; }
 
     Result decode_batch_stage0(ModelSession* const* peers, const DecodeRequest* reqs, int n) final {
-        if (n < 1) return {Status::Error, std::string(batch_name()) + ": empty split pipeline batch"};
-        const std::string who = batch_name();
-        if (!batch_stage0_capable() || batch_captured()) return {Status::NotImplemented, who + ": split pipeline not supported"};
-        std::vector<BatchSession*> ss;
-        ss.reserve((size_t) n);
-        for (int i = 0; i < n; ++i) {
-            BatchSession* s = dynamic_cast<BatchSession*>(peers[i]);
-            if (s == nullptr || &s->batch_shared() != &batch_shared() || std::find(ss.begin(), ss.end(), s) != ss.end())
-                return {Status::Error, who + ": a batch of sessions that are not distinct sessions of this model"};
-            ss.push_back(s);
-        }
-        if (ss[0] != this) return {Status::Error, who + ": a batch runs on its first session"};
-        if (std::any_of(ss.begin(), ss.end(), [](const BatchSession* s) { return !s->batch_ready(); }))
-            return {Status::NotImplemented, who + ": session not ready for split pipeline"};
-        BatchWindow w;
-        std::string err;
-        if (!w.build(reqs, n, batch_capacity(), batch_context(), err)) return {Status::Error, who + ": " + err};
-        const cudaStream_t st0 = batch_stream_stage0();
-        for (int i = 0; i < n; ++i)
-            if (!ss[(size_t) i]->batch_reserve_stage0(reqs[i], err)) return {Status::Refused, who + ": " + err};
-        for (int i = 1; i < n; ++i)
-            if (cudaStreamSynchronize(ss[(size_t) i]->batch_stream_stage0()) != cudaSuccess)
-                return {Status::Error, who + ": a session's stream failed"};
-        std::vector<int> head((size_t) n, 0);
-        for (int i = 0; i < n; ++i) {
-            const DecodeRequest& r = reqs[i];
-            head[(size_t) i] = r.row_tokens ? r.n_tokens : (r.next_token || r.logits) ? 1 : 0;
-        }
-        const BatchView v0{w, ss.data(), reqs, head.data(), n, st0};
-        GraphLru<core::CapturedGraph>::Key key;
-        if (!batch_stage(v0, key, err)) return {Status::Error, who + ": " + err};
-        if (!batch_forward_stage0(v0, err)) {
-            cudaStreamSynchronize(st0);
-            return {Status::Error, who + ": " + err};
-        }
-        if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return {Status::Error, who + ": CUDA: " + cudaGetErrorString(e)};
-        split_stage_.w = std::move(w);
-        split_stage_.ss = std::move(ss);
-        split_stage_.head = std::move(head);
-        split_stage_.active = true;
-        return {};
+        return decode_batch_stage(0, peers, reqs, n);
     }
 
     Result decode_batch_stage1(ModelSession* const* peers, const DecodeRequest* reqs, int n) final {
+        const int stages = batch_pipeline_stages();
+        return decode_batch_stage(stages > 1 ? stages - 1 : 1, peers, reqs, n);
+    }
+
+    Result decode_batch_stage(int stage, ModelSession* const* peers, const DecodeRequest* reqs, int n) final {
         const std::string who = batch_name();
-        if (!split_stage_.active || (int) split_stage_.ss.size() != n)
-            return {Status::Error, who + ": stage 1 called without a matching stage 0"};
+        const int stages = batch_pipeline_stages();
+        if (!batch_stage0_capable() || batch_captured() || stages < 2)
+            return {Status::NotImplemented, who + ": split pipeline not supported"};
+        if (stage < 0 || stage >= stages)
+            return {Status::Error, who + ": split pipeline stage out of range"};
+        if (stage == 0) {
+            if (n < 1) return {Status::Error, who + ": empty split pipeline batch"};
+            std::vector<BatchSession*> ss;
+            ss.reserve((size_t) n);
+            for (int i = 0; i < n; ++i) {
+                BatchSession* s = dynamic_cast<BatchSession*>(peers[i]);
+                if (s == nullptr || &s->batch_shared() != &batch_shared() || std::find(ss.begin(), ss.end(), s) != ss.end())
+                    return {Status::Error, who + ": a batch of sessions that are not distinct sessions of this model"};
+                ss.push_back(s);
+            }
+            if (ss[0] != this) return {Status::Error, who + ": a batch runs on its first session"};
+            if (std::any_of(ss.begin(), ss.end(), [](const BatchSession* s) { return !s->batch_ready(); }))
+                return {Status::NotImplemented, who + ": session not ready for split pipeline"};
+            BatchWindow w;
+            std::string err;
+            if (!w.build(reqs, n, batch_capacity(), batch_context(), err)) return {Status::Error, who + ": " + err};
+            const cudaStream_t st0 = batch_stream_stage(0);
+            for (int i = 0; i < n; ++i)
+                if (!ss[(size_t) i]->batch_reserve_stage(0, reqs[i], err)) return {Status::Refused, who + ": " + err};
+            for (int i = 1; i < n; ++i)
+                if (cudaStreamSynchronize(ss[(size_t) i]->batch_stream_stage(0)) != cudaSuccess)
+                    return {Status::Error, who + ": a session's stream failed"};
+            std::vector<int> head((size_t) n, 0);
+            for (int i = 0; i < n; ++i) {
+                const DecodeRequest& r = reqs[i];
+                head[(size_t) i] = r.row_tokens ? r.n_tokens : (r.next_token || r.logits) ? 1 : 0;
+            }
+            const int slot = (int) (batch_shared().handoff_seq.fetch_add(1u, std::memory_order_relaxed) & 1u);
+            const BatchView v0{w, ss.data(), reqs, head.data(), n, st0, slot};
+            GraphLru<core::CapturedGraph>::Key key;
+            if (!batch_stage(v0, key, err)) return {Status::Error, who + ": " + err};
+            if (!batch_forward_stage(0, v0, err)) {
+                cudaStreamSynchronize(st0);
+                return {Status::Error, who + ": " + err};
+            }
+            if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+                return {Status::Error, who + ": CUDA: " + cudaGetErrorString(e)};
+            split_stage_.w = std::move(w);
+            split_stage_.ss = std::move(ss);
+            split_stage_.head = std::move(head);
+            split_stage_.handoff_slot = slot;
+            split_stage_.next_stage = 1;
+            return {};
+        }
+        if (split_stage_.next_stage != stage || (int) split_stage_.ss.size() != n)
+            return {Status::Error, who + ": stage " + std::to_string(stage) + " called out of sequence"};
         for (int i = 0; i < n; ++i)
             if (split_stage_.ss[(size_t) i] != peers[i])
-                return {Status::Error, who + ": stage 1 sessions do not match stage 0"};
-        split_stage_.active = false;
+                return {Status::Error, who + ": stage " + std::to_string(stage) + " sessions do not match stage 0"};
         std::string err;
-        const cudaStream_t st1 = batch_stream_stage1();
+        const cudaStream_t sts = batch_stream_stage(stage);
+        const bool is_last = (stage == stages - 1);
+        if (is_last) split_stage_.next_stage = 0;
         struct End {
             BatchSession& s;
-            bool open = true;
+            bool open;
             ~End() {
                 if (open) s.batch_end(std::nullopt);
             }
-        } end{*this};
+        } end{*this, is_last};
         for (int i = 0; i < n; ++i)
-            if (!split_stage_.ss[(size_t) i]->batch_reserve_stage1(reqs[i], err)) return {Status::Refused, who + ": " + err};
+            if (!split_stage_.ss[(size_t) i]->batch_reserve_stage(stage, reqs[i], err)) {
+                split_stage_.next_stage = 0;
+                return {Status::Refused, who + ": " + err};
+            }
         for (int i = 1; i < n; ++i)
-            if (cudaStreamSynchronize(split_stage_.ss[(size_t) i]->batch_stream_stage1()) != cudaSuccess)
-                return {Status::Error, who + ": a session's stage-1 stream failed"};
-        const BatchView v1{split_stage_.w, split_stage_.ss.data(), reqs, split_stage_.head.data(), n, st1};
-        if (!batch_forward_stage1(v1, err)) {
-            cudaStreamSynchronize(st1);
+            if (cudaStreamSynchronize(split_stage_.ss[(size_t) i]->batch_stream_stage(stage)) != cudaSuccess) {
+                split_stage_.next_stage = 0;
+                return {Status::Error, who + ": a session's stage-" + std::to_string(stage) + " stream failed"};
+            }
+        const BatchView vs{split_stage_.w, split_stage_.ss.data(), reqs, split_stage_.head.data(), n, sts,
+                           split_stage_.handoff_slot};
+        if (!batch_forward_stage(stage, vs, err)) {
+            cudaStreamSynchronize(sts);
+            split_stage_.next_stage = 0;
             return {Status::Error, who + ": " + err};
         }
-        if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return {Status::Error, who + ": CUDA: " + cudaGetErrorString(e)};
+        if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) {
+            split_stage_.next_stage = 0;
+            return {Status::Error, who + ": CUDA: " + cudaGetErrorString(e)};
+        }
+        if (!is_last) {
+            split_stage_.next_stage = stage + 1;
+            return {};
+        }
         std::vector<const int32_t*> picks((size_t) n, nullptr);
         for (int i = 0; i < n; ++i) {
-            split_stage_.ss[(size_t) i]->batch_take(v1, i);
+            split_stage_.ss[(size_t) i]->batch_take(vs, i);
             if (split_stage_.head[(size_t) i] > 0 &&
-                (picks[(size_t) i] = split_stage_.ss[(size_t) i]->batch_draw(v1, i, err)) == nullptr)
+                (picks[(size_t) i] = split_stage_.ss[(size_t) i]->batch_draw(vs, i, err)) == nullptr)
                 return {Status::Error, who + ": " + err};
         }
-        const cudaError_t synced = cudaStreamSynchronize(st1);
+        const cudaError_t synced = cudaStreamSynchronize(sts);
         end.open = false;
         if (!batch_end(synced) || synced != cudaSuccess)
             return {Status::Error, who + (synced == cudaSuccess ? ": the window was stopped" : ": the batch window failed")};
@@ -337,18 +369,29 @@ protected:
     /// is taken.
     virtual bool batch_end(std::optional<cudaError_t> synced) { return synced == cudaSuccess; }
 
-    // ---- optional 2-card split-pipeline hooks (host-steered split models)
+    // ---- optional N-stage split-pipeline hooks (host-steered split models)
     virtual bool batch_stage0_capable() const { return false; }
+    virtual int batch_pipeline_stages() const { return batch_stage0_capable() ? 2 : 1; }
     virtual cudaStream_t batch_stream_stage0() const { return batch_stream(); }
     virtual cudaStream_t batch_stream_stage1() const { return batch_stream(); }
+    virtual cudaStream_t batch_stream_stage(int stage) const {
+        return stage == 0 ? batch_stream_stage0() : batch_stream_stage1();
+    }
     virtual bool batch_reserve_stage0(const DecodeRequest& r, std::string& err) { return batch_reserve(r, err); }
     virtual bool batch_reserve_stage1(const DecodeRequest&, std::string&) { return true; }
+    virtual bool batch_reserve_stage(int stage, const DecodeRequest& r, std::string& err) {
+        return stage == 0 ? batch_reserve_stage0(r, err) : batch_reserve_stage1(r, err);
+    }
     virtual bool batch_forward_stage0(const BatchView&, std::string&) { return false; }
     virtual bool batch_forward_stage1(const BatchView&, std::string&) { return false; }
+    virtual bool batch_forward_stage(int stage, const BatchView& v, std::string& err) {
+        return stage == 0 ? batch_forward_stage0(v, err) : batch_forward_stage1(v, err);
+    }
 
 private:
     struct SplitStageState {
-        bool active = false;
+        int next_stage = 0;
+        int handoff_slot = 0;
         BatchWindow w;
         std::vector<BatchSession*> ss;
         std::vector<int> head;

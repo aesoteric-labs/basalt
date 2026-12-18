@@ -449,6 +449,34 @@ int run_batch_plan_test() {
                             pipe_all = pipe_all && std::is_sorted(grp.begin(), grp.end());
                     }
         check(pipe_all, "split_pipeline_groups: sound and slot-ordered across all 3-window cases");
+        // 3-stage split pipelining: balances across 3 microbatches and falls back cleanly on <3 windows or overflow
+        check(split_pipeline_groups({4, 4}, 8, 3) == Groups{{0, 1}},
+              "split_pipeline_groups(n_stages=3): fewer than 3 windows falls back to batch_groups");
+        check(split_pipeline_groups({4, 4, 4}, 8, 3) == Groups{{0}, {1}, {2}},
+              "split_pipeline_groups(n_stages=3): 3 windows split into 3 microbatches");
+        check(split_pipeline_groups({4, 4, 4, 4, 4, 4}, 8, 3) == Groups{{0, 3}, {1, 4}, {2, 5}},
+              "split_pipeline_groups(n_stages=3): 6 equal windows balance 2+2+2 in slot order");
+        check(split_pipeline_groups({5, 1, 5, 1, 5, 1}, 8, 3) == Groups{{0, 1}, {2, 3}, {4, 5}},
+              "split_pipeline_groups(n_stages=3): uneven 6 windows balance row sums (6 vs 6 vs 6)");
+        const Groups g4_3 = split_pipeline_groups({4, 3, 2, 2}, 8, 3);
+        check(sound({4, 3, 2, 2}, g4_3, 8) && g4_3.size() == 3 && g4_3 == Groups({{0}, {1}, {2, 3}}),
+              "split_pipeline_groups(n_stages=3): 4 windows balance (4 vs 3 vs 4)");
+        const Rows ov3 = {6, 6, 6, 6};
+        check(sound(ov3, split_pipeline_groups(ov3, 8, 3), 8) && split_pipeline_groups(ov3, 8, 3).size() == 4,
+              "split_pipeline_groups(n_stages=3): overflow falls back to batch_groups");
+        bool pipe3_all = true;
+        for (int cap : {4, 8})
+            for (int a = 1; a <= cap; ++a)
+                for (int b = 1; b <= cap; ++b)
+                    for (int c = 1; c <= cap; ++c)
+                        for (int d = 1; d <= cap; ++d) {
+                            const Rows r = {a, b, c, d};
+                            const Groups g = split_pipeline_groups(r, cap, 3);
+                            pipe3_all = pipe3_all && sound(r, g, cap);
+                            for (const auto& grp : g)
+                                pipe3_all = pipe3_all && std::is_sorted(grp.begin(), grp.end());
+                        }
+        check(pipe3_all, "split_pipeline_groups(n_stages=3): sound and slot-ordered across all 4-window cases");
         // Half-batch planning in a 2-stage pipeline keeps full-round confidence threshold via active_slots
         const std::vector<std::vector<double>> half = {{0.8, 0.7, 0.35, 0.2}, {0.8, 0.7, 0.35, 0.2}};
         check(batch_confident_shares(half, 4, 8, 4) == Rows({3, 3}),

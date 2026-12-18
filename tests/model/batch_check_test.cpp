@@ -39,9 +39,10 @@ class Fake;
 
 struct Engine {
     Mode mode = Mode::Sound;
+    int stages = 2;                          // 2-stage or 3-stage fake pipeline
     bool last_batch = false;                 // the last window call was decode_batch (not decode_window)
     std::vector<std::pair<Fake*, uint64_t>> pending;   // commits not yet applied: session and its window's digest
-    uint64_t card1[kCap] = {};               // the card-1 hand-off buffer of a split pipeline, shared by the calls
+    uint64_t card1[kCap] = {};               // shared cut hand-off buffer (overwritten on concurrent earlier stage)
 };
 
 class Fake : public ModelSession {
@@ -50,32 +51,47 @@ public:
 
     int batch_rows() const override { return kCap; }
     bool split_pipeline_capable() const override { return true; }
+    int split_pipeline_stages() const override { return e_.stages; }
     bool split_pipeline_overlap_check() const override { return true; }
 
-    // stage 0 settles the state and hands its value to card 1; stage 1 computes the rows from the value it was given
-    Result decode_batch_stage0(ModelSession* const* sessions, const DecodeRequest* reqs, int n) override {
-        (void) reqs;
-        apply_pending();
-        e_.last_batch = true;
-        for (int i = 0; i < n; ++i) {
-            Fake* f = static_cast<Fake*>(sessions[i]);
-            f->staged_ = f->h_;
-            e_.card1[i] = f->h_;   // the hand-off value: the state the company pass computes from
+    // stage 0 settles state and hands value to stage 1; middle stage forwards; final stage computes the rows
+    Result decode_batch_stage(int stage, ModelSession* const* sessions, const DecodeRequest* reqs, int n) override {
+        if (stage == 0) {
+            apply_pending();
+            e_.last_batch = true;
+            for (int i = 0; i < n; ++i) {
+                Fake* f = static_cast<Fake*>(sessions[i]);
+                f->staged_ = f->h_;
+                e_.card1[i] = f->h_;
+            }
+            return {};
         }
-        return {};
-    }
-
-    Result decode_batch_stage1(ModelSession* const* sessions, const DecodeRequest* reqs, int n) override {
+        if (stage < e_.stages - 1) {
+            for (int i = 0; i < n; ++i) {
+                Fake* f = static_cast<Fake*>(sessions[i]);
+                f->staged_mid_ = f->staged_;
+                e_.card1[i] = f->staged_;   // Cut 1 shared buffer: overwritten if stage 1 races stage 2 in Overwrite mode
+            }
+            return {};
+        }
         for (int i = 0; i < n; ++i) {
             Fake* f = static_cast<Fake*>(sessions[i]);
             f->s1_index_ = i;
             f->s1_req_ = &reqs[i];
-            if (e_.mode != Mode::Overwrite) {   // the rows now; in the overwrite mode at the kept step
-                f->compute_from(f->staged_, reqs[i]);
+            if (e_.mode != Mode::Overwrite) {
+                f->compute_from(e_.stages >= 3 ? f->staged_mid_ : f->staged_, reqs[i]);
                 f->s1_req_ = nullptr;
             }
         }
         return {};
+    }
+
+    Result decode_batch_stage0(ModelSession* const* sessions, const DecodeRequest* reqs, int n) override {
+        return decode_batch_stage(0, sessions, reqs, n);
+    }
+
+    Result decode_batch_stage1(ModelSession* const* sessions, const DecodeRequest* reqs, int n) override {
+        return decode_batch_stage(e_.stages - 1, sessions, reqs, n);
     }
 
     Result prefill_chunk(const PrefillRequest& r) override {
@@ -150,6 +166,7 @@ private:
     uint64_t h_ = kSeed;
     uint64_t digest_ = kSeed;
     uint64_t staged_ = 0;                       // stage 0's value for this session's window
+    uint64_t staged_mid_ = 0;                   // middle stage's value for 3-stage pipeline
     const DecodeRequest* s1_req_ = nullptr;     // a stage 1 whose rows are not computed yet
     int s1_index_ = 0;                          // its position in the call
 };
@@ -160,9 +177,10 @@ std::vector<int32_t> make_prompt() {
     return p;
 }
 
-Result run(Mode mode, BatchCheck& out) {
+Result run(Mode mode, BatchCheck& out, int stages = 2) {
     Engine e;
     e.mode = mode;
+    e.stages = stages;
     std::vector<Fake> sessions;
     sessions.reserve(4);
     for (int i = 0; i < 4; ++i) sessions.emplace_back(e, i);
@@ -223,6 +241,25 @@ int main() {
         check(out.control_differ > 0, "late commit after batch calls: only the control pass shows it");
         check(out.failed(), "late commit after batch calls: the check fails through the control count");
         check(contains(out.summary(), "differ in the control pass: FAILED"), "late commit after batch calls: the summary names the control count");
+    }
+    {
+        BatchCheck out;
+        const Result r = run(Mode::Sound, out, 3);
+        check(r.ok(), "3-stage sound: the check runs");
+        check(contains(out.report, "staged pass (stages 0..N-1 per call): "), "3-stage sound: staged pass ran");
+        check(contains(out.report, "overlapped pass (N stages concurrent): "), "3-stage sound: overlapped pass ran");
+        check(out.differ == 0 && out.control_differ == 0 && out.staged_differ == 0 && out.overlap_differ == 0,
+              "3-stage sound: all passes are bitwise identical");
+        check(!out.failed(), "3-stage sound: the check passes");
+    }
+    {
+        BatchCheck out;
+        const Result r = run(Mode::Overwrite, out, 3);
+        check(r.ok(), "3-stage overwritten Cut-1 hand-off: the check runs");
+        check(out.differ == 0 && out.control_differ == 0 && out.staged_differ == 0,
+              "3-stage overwritten Cut-1 hand-off: non-overlapped passes agree");
+        check(out.overlap_differ > 0, "3-stage overwritten Cut-1 hand-off: overlapped pass catches the race");
+        check(out.failed(), "3-stage overwritten Cut-1 hand-off: the check fails");
     }
     std::printf("%s\n", failures ? "FAILED" : "PASSED");
     return failures ? 1 : 0;

@@ -187,8 +187,9 @@ Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& p
                 peers.push_back(ss[p.session]);
             }
             if (staged) {
-                if (Result e = peers[0]->decode_batch_stage0(peers.data(), reqs.data(), (int) peers.size()); !e.ok()) return e;
-                if (Result e = peers[0]->decode_batch_stage1(peers.data(), reqs.data(), (int) peers.size()); !e.ok()) return e;
+                const int stages = std::max(2, peers[0]->split_pipeline_stages());
+                for (int st = 0; st < stages; ++st)
+                    if (Result e = peers[0]->decode_batch_stage(st, peers.data(), reqs.data(), (int) peers.size()); !e.ok()) return e;
             } else if (Result e = peers[0]->decode_batch(peers.data(), reqs.data(), (int) peers.size()); !e.ok()) {
                 return e;
             }
@@ -242,19 +243,22 @@ Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& p
     compare(company_p, control_p);
     out.control_differ = control_p.differ;
     out.report += pass_line("control pass (company again)", control_p);
-    // staged: the same company windows through the two split-pipeline stages; must be bitwise the company pass
+    // staged: the same company windows through the split-pipeline stages; must be bitwise the company pass
     if (ss[0]->split_pipeline_capable()) {
         if (Result r = company(true, false, staged_p); !r.ok()) return r;
         compare(company_p, staged_p);
         out.staged_differ = staged_p.differ;
-        out.report += pass_line("staged pass (stage 0 then stage 1 per call)", staged_p);
+        const int pstages = std::max(2, ss[0]->split_pipeline_stages());
+        out.report += pass_line(
+            pstages == 2 ? "staged pass (stage 0 then stage 1 per call)" : "staged pass (stages 0..N-1 per call)",
+            staged_p);
     } else {
         out.report += "staged pass: not run (the sessions have no split pipeline)\n";
     }
-    // overlapped: two groups of sessions that share none take turns ({0,1} and {2,3}, then {0} and {1}), each session with its
-    // next alone window. A call's stage 0 runs here while the call before it runs its stage 1 on a second thread, then that
+    // overlapped: disjoint groups of sessions rotate concurrently across the split-pipeline stages, then each completed
     // call's kept rows are taken: the serve scheduler's order. Every window must be bitwise the session's alone window.
     if (ss[0]->split_pipeline_capable() && ss[0]->split_pipeline_overlap_check()) {
+        const int pstages = std::clamp(ss[0]->split_pipeline_stages(), 2, 8);
         struct Job {
             std::vector<Part> parts;
             std::vector<std::vector<int32_t>> picks;
@@ -273,19 +277,52 @@ Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& p
             for (int i : g) j->parts.push_back({i, used[(size_t) i]++});
             jobs.push_back(std::move(j));
         };
-        if (n >= 4 && cap >= 6) {   // (a window holds at most 3 rows)
-            const std::vector<int> a{0, 1}, b{2, 3};
-            const int half = std::min(std::min(count[0], count[1]), std::min(count[2], count[3])) / 2;
-            for (int k = 0; k < half && room(a) && room(b); ++k) {
-                add(a);
-                add(b);
+        if (pstages == 2) {
+            if (n >= 4 && cap >= 6) {   // (a window holds at most 3 rows)
+                const std::vector<int> a{0, 1}, b{2, 3};
+                const int half = std::min(std::min(count[0], count[1]), std::min(count[2], count[3])) / 2;
+                for (int k = 0; k < half && room(a) && room(b); ++k) {
+                    add(a);
+                    add(b);
+                }
             }
-        }
-        if (cap >= 3) {
-            const std::vector<int> a{0}, b{1};
-            while (room(a) && room(b)) {
-                add(a);
-                add(b);
+            if (cap >= 3) {
+                const std::vector<int> a{0}, b{1};
+                while (room(a) && room(b)) {
+                    add(a);
+                    add(b);
+                }
+            }
+        } else {
+            std::vector<int> active;
+            for (int i = 0; i < n; ++i)
+                if (count[(size_t) i] > 0) active.push_back(i);
+            if ((int) active.size() >= pstages * 2 && cap >= 6) {
+                std::vector<std::vector<int>> gs((size_t) pstages);
+                int min_c = count[(size_t) active[0]];
+                for (int s = 0; s < pstages; ++s) {
+                    const int a = active[(size_t) (2 * s)];
+                    const int b = active[(size_t) (2 * s + 1)];
+                    gs[(size_t) s] = {a, b};
+                    min_c = std::min(min_c, std::min(count[(size_t) a], count[(size_t) b]));
+                }
+                for (int k = 0; k < min_c / 2; ++k) {
+                    bool ok = true;
+                    for (int s = 0; s < pstages; ++s) ok = ok && room(gs[(size_t) s]);
+                    if (!ok) break;
+                    for (int s = 0; s < pstages; ++s) add(gs[(size_t) s]);
+                }
+            }
+            const int width = std::min((int) active.size(), pstages);
+            if (width >= 2 && cap >= 3) {
+                std::vector<std::vector<int>> gs((size_t) width);
+                for (int s = 0; s < width; ++s) gs[(size_t) s] = {active[(size_t) s]};
+                for (;;) {
+                    bool ok = true;
+                    for (int s = 0; s < width; ++s) ok = ok && room(gs[(size_t) s]);
+                    if (!ok) break;
+                    for (int s = 0; s < width; ++s) add(gs[(size_t) s]);
+                }
             }
         }
         Pass ps;
@@ -304,7 +341,7 @@ Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& p
                 j.peers.push_back(ss[p.session]);
             }
         };
-        const auto finish = [&](Job& j) -> Result {   // after its stage 1 was joined: the kept rows, then the comparison
+        const auto finish = [&](Job& j) -> Result {   // after its final stage joined: the kept rows, then the comparison
             if (!j.res.ok()) return j.res;
             const std::vector<int> ones(j.peers.size(), 1);
             if (Result e = j.peers[0]->decode_kept(j.peers.data(), ones.data(), (int) j.peers.size()); !e.ok()) return e;
@@ -323,26 +360,73 @@ Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& p
             std::vector<std::vector<int32_t>> seq((size_t) n);
             for (int i = 0; i < n; ++i)
                 if (Result r = read_prompt(i, seq[(size_t) i]); !r.ok()) return r;
-            std::thread th;
-            for (size_t j = 0; j < jobs.size(); ++j) {
-                Job& cur = *jobs[j];
-                fill(cur);
-                const Result r0 = cur.peers[0]->decode_batch_stage0(cur.peers.data(), cur.reqs.data(), (int) cur.peers.size());
-                if (th.joinable()) th.join();   // (joined before any return below)
-                if (j > 0) {
-                    if (Result e = finish(*jobs[j - 1]); !e.ok()) return e;
-                    jobs[j - 1].reset();
+            if (pstages == 2) {
+                std::thread th;
+                for (size_t j = 0; j < jobs.size(); ++j) {
+                    Job& cur = *jobs[j];
+                    fill(cur);
+                    const Result r0 = cur.peers[0]->decode_batch_stage0(cur.peers.data(), cur.reqs.data(), (int) cur.peers.size());
+                    if (th.joinable()) th.join();   // (joined before any return below)
+                    if (j > 0) {
+                        if (Result e = finish(*jobs[j - 1]); !e.ok()) return e;
+                        jobs[j - 1].reset();
+                    }
+                    if (!r0.ok()) return r0;
+                    Job* const cj = &cur;
+                    th = std::thread([cj] {
+                        cj->res = cj->peers[0]->decode_batch_stage1(cj->peers.data(), cj->reqs.data(), (int) cj->peers.size());
+                    });
                 }
-                if (!r0.ok()) return r0;
-                Job* const cj = &cur;
-                th = std::thread([cj] {
-                    cj->res = cj->peers[0]->decode_batch_stage1(cj->peers.data(), cj->reqs.data(), (int) cj->peers.size());
-                });
+                th.join();
+                if (Result e = finish(*jobs.back()); !e.ok()) return e;
+                out.overlap_differ = ps.differ;
+                out.report += pass_line("overlapped pass (stage 0 beside the call before's stage 1)", ps);
+            } else {
+                constexpr size_t kEmpty = SIZE_MAX;
+                size_t waiting[8];
+                std::fill(std::begin(waiting), std::end(waiting), kEmpty);
+                size_t next_j = 0;
+                const auto any_waiting = [&] {
+                    for (int s = 1; s < pstages; ++s)
+                        if (waiting[s] != kEmpty) return true;
+                    return false;
+                };
+                while (next_j < jobs.size() || any_waiting()) {
+                    size_t run[8];
+                    std::fill(std::begin(run), std::end(run), kEmpty);
+                    if (next_j < jobs.size()) {
+                        run[0] = next_j++;
+                        fill(*jobs[run[0]]);
+                    }
+                    for (int s = 1; s < pstages; ++s) {
+                        run[s] = waiting[s];
+                        waiting[s] = kEmpty;
+                    }
+                    std::thread th[8];
+                    for (int s = 0; s < pstages - 1; ++s) {
+                        if (run[s] == kEmpty) continue;
+                        Job* const cj = jobs[run[s]].get();
+                        th[s] = std::thread([cj, s] {
+                            cj->res = cj->peers[0]->decode_batch_stage(s, cj->peers.data(), cj->reqs.data(), (int) cj->peers.size());
+                        });
+                    }
+                    if (run[pstages - 1] != kEmpty) {
+                        Job* const cj = jobs[run[pstages - 1]].get();
+                        cj->res = cj->peers[0]->decode_batch_stage(pstages - 1, cj->peers.data(), cj->reqs.data(), (int) cj->peers.size());
+                    }
+                    for (int s = 0; s < pstages - 1; ++s)
+                        if (th[s].joinable()) th[s].join();
+                    if (run[pstages - 1] != kEmpty) {
+                        if (Result e = finish(*jobs[run[pstages - 1]]); !e.ok()) return e;
+                        jobs[run[pstages - 1]].reset();
+                    }
+                    for (int s = 0; s < pstages - 1; ++s)
+                        if (run[s] != kEmpty && !jobs[run[s]]->res.ok()) return jobs[run[s]]->res;
+                    for (int s = pstages - 2; s >= 0; --s) waiting[s + 1] = run[s];
+                }
+                out.overlap_differ = ps.differ;
+                out.report += pass_line("overlapped pass (N stages concurrent)", ps);
             }
-            th.join();
-            if (Result e = finish(*jobs.back()); !e.ok()) return e;
-            out.overlap_differ = ps.differ;
-            out.report += pass_line("overlapped pass (stage 0 beside the call before's stage 1)", ps);
         } else {
             out.report += "overlapped pass: not run (too few windows or rows)\n";
         }
