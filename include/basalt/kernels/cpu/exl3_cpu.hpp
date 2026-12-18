@@ -172,6 +172,18 @@ void exl3_down_rows(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const 
                     float* const* out, int r0, int r1);
 
 namespace exl3_detail {
+inline constexpr float kSwigluExpLo = -87.0f;
+inline constexpr float kSwigluExpHi = 88.0f;
+inline constexpr float kSwigluLog2E = 1.44269504088896341f;
+inline constexpr float kSwigluLn2Hi = -0.693145751953125f;       // -0x1.62e400p-1 (exact product for |k| <= 128)
+inline constexpr float kSwigluLn2Lo = -1.428606765330187045e-6f; // -0x1.7f7d1cp-20
+inline constexpr float kSwigluExpC1 = 1.0f;
+inline constexpr float kSwigluExpC2 = 0.5f;
+inline constexpr float kSwigluExpC3 = 0.1666666716337204f;
+inline constexpr float kSwigluExpC4 = 0.0416666679084301f;
+inline constexpr float kSwigluExpC5 = 0.008333333767950535f;
+inline constexpr float kSwigluExpC6 = 0.0013888889225199819f;
+
 void rows_avx2(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1);
 void rows_avx2_base(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1);
 void rows_avx2_vnni(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1);
@@ -179,9 +191,15 @@ void rows_avx512(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, in
 // the same values as the plain C++ in exl3_cpu.cpp
 void prep_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
 void prep_stq_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
+void prep_stq_avx512(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
 void finish_avx2(float* v, const uint8_t* svh_f16, int r0, int r1);
+void finish_avx512(float* v, const uint8_t* svh_f16, int r0, int r1);
 void prep_stq_neon(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
 void finish_neon(float* v, const uint8_t* svh_f16, int r0, int r1);
+// bit-exact vectorized clamped/unclamped SiLU(g) * u across scalar, AVX2, and AVX-512
+void swiglu_silu_scalar(const float* g, const float* u, float* out, int n, float limit);
+void swiglu_silu_avx2(const float* g, const float* u, float* out, int n, float limit);
+void swiglu_silu_avx512(const float* g, const float* u, float* out, int n, float limit);
 // the PAIR1 rows (stq_rows), n the halfword count; the same floats as the scalar kernel
 void stq_rows_avx2(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1);
 void stq_rows_avx2_vnni(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0,

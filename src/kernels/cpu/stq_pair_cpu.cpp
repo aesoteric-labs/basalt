@@ -220,7 +220,51 @@ void stq_rows(Exl3Isa isa, int type, const uint8_t* w, int n_in, const Exl3Act* 
     } else rows_scalar(n, w, n_in, a, nt, out, r0, r1);
 }
 
+namespace exl3_detail {
+
+void swiglu_silu_scalar(const float* g, const float* u, float* out, int n, float limit) {
+    const bool clamp = limit > 0.f;
+    for (int i = 0; i < n; ++i) {
+        float gv = g[i], uv = u[i];
+        if (clamp) {
+            gv = gv < limit ? gv : limit;
+            uv = uv < limit ? uv : limit;
+            uv = uv > -limit ? uv : -limit;
+        }
+        const float x = -gv;
+        float xc = x < kSwigluExpHi ? x : kSwigluExpHi;
+        xc = xc > kSwigluExpLo ? xc : kSwigluExpLo;
+        const int32_t k = (int32_t) std::lrintf(xc * kSwigluLog2E);
+        const float kf = (float) k;
+        float r = std::fma(kf, kSwigluLn2Hi, xc);
+        r = std::fma(kf, kSwigluLn2Lo, r);
+        float p = std::fma(kSwigluExpC6, r, kSwigluExpC5);
+        p = std::fma(p, r, kSwigluExpC4);
+        p = std::fma(p, r, kSwigluExpC3);
+        p = std::fma(p, r, kSwigluExpC2);
+        p = std::fma(p, r, kSwigluExpC1);
+        p = std::fma(p, r, 1.0f);
+        const uint32_t bits = (uint32_t) (k + 127) << 23;
+        float pow2k = 0.0f;
+        std::memcpy(&pow2k, &bits, sizeof(float));
+        const float e = x < kSwigluExpLo ? 0.0f : p * pow2k;
+        out[i] = x > kSwigluExpHi ? 0.0f : (gv / (1.0f + e)) * uv;
+    }
+}
+
+}  // namespace exl3_detail
+
 namespace {
+
+inline void apply_stq_swiglu(Exl3Isa isa, const SwiGlu& glu, const float* g, const float* u, float* out, int n) {
+    if (!glu.gelu && glu.gate_softcap <= 0.f) {
+        if (isa == Exl3Isa::avx512) exl3_detail::swiglu_silu_avx512(g, u, out, n, glu.limit);
+        else if (isa == Exl3Isa::avx2) exl3_detail::swiglu_silu_avx2(g, u, out, n, glu.limit);
+        else exl3_detail::swiglu_silu_scalar(g, u, out, n, glu.limit);
+        return;
+    }
+    for (int r = 0; r < n; ++r) out[r] = swiglu(glu, g[r], u[r]);
+}
 
 struct Scratch {
     Exl3Act a[kExl3MaxTokens];
@@ -254,8 +298,7 @@ void gu_group(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float*
         for (int t = 0; t < nt; ++t) exl3_finish(isa, s.v[m][t], svh[m], r0, r1);
     }
     const SwiGlu glu{f.swiglu_limit, f.gate_softcap, f.up_softcap, f.gelu};
-    for (int t = 0; t < nt; ++t)
-        for (int r = r0; r < r1; ++r) ff[t][r] = swiglu(glu, s.v[0][t][r], s.v[1][t][r]);
+    for (int t = 0; t < nt; ++t) apply_stq_swiglu(isa, glu, s.v[0][t] + r0, s.v[1][t] + r0, ff[t] + r0, r1 - r0);
 }
 
 void down_group(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float* const* h, int nt,
@@ -349,7 +392,7 @@ void stq_gu_finish_swiglu(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, 
     for (int t = 0; t < nt; ++t) {
         exl3_finish(isa, g_buf[t], svh_g, 0, nf);
         exl3_finish(isa, u_buf[t], svh_u, 0, nf);
-        for (int r = 0; r < nf; ++r) ff[t][r] = swiglu(glu, g_buf[t][r], u_buf[t][r]);
+        apply_stq_swiglu(isa, glu, g_buf[t], u_buf[t], ff[t], nf);
     }
 }
 

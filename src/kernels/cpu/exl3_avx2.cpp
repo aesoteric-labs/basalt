@@ -127,6 +127,56 @@ void finish_avx2(float* v, const uint8_t* svh_f16, int r0, int r1) {
     }
 }
 
+void swiglu_silu_avx2(const float* g, const float* u, float* out, int n, float limit) {
+    const __m256 v_zero = _mm256_setzero_ps();
+    const __m256 v_one = _mm256_set1_ps(1.0f);
+    const __m256 v_lim = _mm256_set1_ps(limit);
+    const __m256 v_nlim = _mm256_set1_ps(-limit);
+    const __m256 v_lo = _mm256_set1_ps(kSwigluExpLo);
+    const __m256 v_hi = _mm256_set1_ps(kSwigluExpHi);
+    const __m256 v_log2e = _mm256_set1_ps(kSwigluLog2E);
+    const __m256 v_ln2hi = _mm256_set1_ps(kSwigluLn2Hi);
+    const __m256 v_ln2lo = _mm256_set1_ps(kSwigluLn2Lo);
+    const __m256 v_c1 = _mm256_set1_ps(kSwigluExpC1);
+    const __m256 v_c2 = _mm256_set1_ps(kSwigluExpC2);
+    const __m256 v_c3 = _mm256_set1_ps(kSwigluExpC3);
+    const __m256 v_c4 = _mm256_set1_ps(kSwigluExpC4);
+    const __m256 v_c5 = _mm256_set1_ps(kSwigluExpC5);
+    const __m256 v_c6 = _mm256_set1_ps(kSwigluExpC6);
+    const __m256i v_127 = _mm256_set1_epi32(127);
+    const bool clamp = limit > 0.f;
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 gv = _mm256_loadu_ps(g + i);
+        __m256 uv = _mm256_loadu_ps(u + i);
+        if (clamp) {
+            gv = _mm256_min_ps(gv, v_lim);
+            uv = _mm256_max_ps(_mm256_min_ps(uv, v_lim), v_nlim);
+        }
+        const __m256 x = _mm256_sub_ps(v_zero, gv);
+        const __m256 xc = _mm256_max_ps(_mm256_min_ps(x, v_hi), v_lo);
+        const __m256i k = _mm256_cvtps_epi32(_mm256_mul_ps(xc, v_log2e));
+        const __m256 kf = _mm256_cvtepi32_ps(k);
+        __m256 r = _mm256_fmadd_ps(kf, v_ln2hi, xc);
+        r = _mm256_fmadd_ps(kf, v_ln2lo, r);
+        __m256 p = _mm256_fmadd_ps(v_c6, r, v_c5);
+        p = _mm256_fmadd_ps(p, r, v_c4);
+        p = _mm256_fmadd_ps(p, r, v_c3);
+        p = _mm256_fmadd_ps(p, r, v_c2);
+        p = _mm256_fmadd_ps(p, r, v_c1);
+        p = _mm256_fmadd_ps(p, r, v_one);
+        const __m256 pow2k = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(k, v_127), 23));
+        __m256 e = _mm256_mul_ps(p, pow2k);
+        const __m256 under = _mm256_cmp_ps(x, v_lo, _CMP_LT_OQ);
+        e = _mm256_andnot_ps(under, e);
+        __m256 res = _mm256_mul_ps(_mm256_div_ps(gv, _mm256_add_ps(v_one, e)), uv);
+        const __m256 over = _mm256_cmp_ps(x, v_hi, _CMP_GT_OQ);
+        res = _mm256_andnot_ps(over, res);
+        _mm256_storeu_ps(out + i, res);
+    }
+    if (i < n) swiglu_silu_scalar(g + i, u + i, out + i, n - i, limit);
+}
+
 void rows_avx2(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1) {
     static const bool vnni = cpu_avxvnni_ok();
     if (vnni) rows_avx2_vnni(k2, w, n_in, a, nt, out, r0, r1);
