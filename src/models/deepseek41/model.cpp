@@ -509,7 +509,14 @@ core::ExpertTierSpec DsModel::tier_spec(int card, bool for_plan) const {
             if (tiers_.vision && !vision_blas().open(err)) return false;
             return prompt_host_.open(*this, 0, sessions(), tiers_.vision, err);
         };
-        s.host.bytes = [this] { return prompt_host_.bytes() + (engram_ ? engram_->ram_bytes() : 0); };
+        s.host.bytes = [this] {
+            const uint64_t ple_eager = engram_ ? engram_->ram_bytes() + engram_->cache_capacity() * 8ull : 0;
+            return prompt_host_.bytes() + ple_eager;
+        };
+    }
+    if (engram_ && engram_->ram_bytes() == 0) {
+        // RowCache::blocks allocate lazily on miss; reserve their max host footprint before sizing RAM experts.
+        s.host.lazy_bytes = engram_->cache_capacity() * (uint64_t) pack_.engram.row_bytes;
     }
     s.host.set_ring = [this](int pieces, std::string& err) {
         if (pieces <= prompt_host_.ring_pieces) return true;

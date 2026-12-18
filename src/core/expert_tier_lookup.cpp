@@ -143,9 +143,12 @@ void ExpertTier::land_all() {
 void ExpertTier::settle() {
     std::string err;
     if (!await_reads(err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());
+    // Drain fetch_stream_ before land_all() so compact-RAM apply() memcpys never race an in-flight H2D read.
+    if (const cudaError_t ce = cudaStreamSynchronize(fetch_stream_); ce != cudaSuccess)
+        basalt::log::error(s_.area.c_str(), "tier settle fetch sync: %s", cudaGetErrorString(ce));
     land_all();
-    for (const auto& [name, st] : std::array<std::pair<const char*, cudaStream_t>, 3>{
-             {{"copy", copy_stream_}, {"out", out_stream_}, {"fetch", fetch_stream_}}}) {
+    for (const auto& [name, st] : std::array<std::pair<const char*, cudaStream_t>, 2>{
+             {{"copy", copy_stream_}, {"out", out_stream_}}}) {
         if (const cudaError_t ce = cudaStreamSynchronize(st); ce != cudaSuccess)
             basalt::log::error(s_.area.c_str(), "tier settle %s sync: %s", name, cudaGetErrorString(ce));
     }
@@ -978,6 +981,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         cudaEventRecord(fetch_ev_, fetch_stream_);
         (void) cudaStreamQuery(fetch_stream_);   // submit the copies now: the driver can hold queued work until a query
         cudaStreamWaitEvent(copy_stream_, fetch_ev_, 0);   // keep background promotions behind this layer's critical-path fetch
+        if (core::PeerExperts* p = peer_for(layer)) p->copies_after(fetch_ev_);
     }
     if (started > 0 || far_started > 0) {
         fetch_main_ = started > 0;

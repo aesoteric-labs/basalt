@@ -109,22 +109,28 @@ bool PrefillFfnImpl::init(std::string& err) {
             uint64_t free_b = 0, total_b = 0;
             std::string why;
             if (core::device_memory(-1, free_b, total_b, why)) {
-                const uint64_t base_stage_cap = all_stq_ ? 1ull : (uint64_t) kStageExperts;
-                const uint64_t base_stage_bytes = 2ull * (slot_ * base_stage_cap + R * 4 + 2ull * kStageExperts * sizeof(void*));
+                const uint64_t total_ws = prefillp::chunk_bytes(m_.prompt_dims(), cap_, cap_);
+                const uint64_t rem_ws = total_ws > dev_bytes_ ? total_ws - dev_bytes_ : 0;
+                const uint64_t extra_mixed_stage =
+                    all_stq_ ? 0ull : 2ull * (uint64_t) (kStageExperts - 1) * (uint64_t) slot_;
                 const uint64_t per_extra = 2ull * (3ull * (uint64_t) ff * (uint64_t) n * sizeof(uint16_t) +
                                                    (all_stq_ ? (uint64_t) slot_ : 0ull));
-                // Keep >= 1 GiB headroom above make_prefill_fit's post-allocation check so opportunistic batching
-                // never triggers chunk halving or extra tier lending on tight cards.
-                constexpr uint64_t kBatchHeadroom = 1024ull << 20;
+                const uint64_t floor_b = tier_ ? tier_->free_floor() : 0;
+                // Keep headroom above the remaining prefill workspaces and make_prefill_fit's margin/free_floor check
+                // so opportunistic batching never triggers chunk halving or extra tier lending.
+                const uint64_t headroom = std::max<uint64_t>(prefillp::kMargin, floor_b) + (128ull << 20);
                 int want_batch = 1;
                 for (int cand : {kStqDqBatch, 2}) {
-                    const uint64_t need = base_stage_bytes + (uint64_t) (cand - 1) * per_extra + kBatchHeadroom;
+                    const uint64_t need =
+                        rem_ws + extra_mixed_stage + (uint64_t) (cand - 1) * per_extra + headroom;
                     if (free_b >= need) {
                         want_batch = cand;
                         break;
                     }
                 }
                 if (want_batch > 1) {
+                    const size_t dev_mark = dev_.size();
+                    const uint64_t bytes_mark = dev_bytes_;
                     bool batch_ok = true;
                     for (int i = 0; i < 2 && batch_ok; ++i) {
                         for (int j = 1; j < want_batch && batch_ok; ++j) {
@@ -136,6 +142,11 @@ bool PrefillFfnImpl::init(std::string& err) {
                         stq_dq_batch_ = want_batch;
                     } else {
                         (void) cudaGetLastError();
+                        while (dev_.size() > dev_mark) {
+                            cudaFree(dev_.back());
+                            dev_.pop_back();
+                        }
+                        dev_bytes_ = bytes_mark;
                         for (int i = 0; i < 2; ++i)
                             for (int j = 1; j < want_batch; ++j) dq_gu_[i][j] = dq_dn_[i][j] = nullptr;
                     }

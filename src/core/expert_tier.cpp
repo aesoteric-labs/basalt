@@ -240,7 +240,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         free_raw = free_now;
         return free_now > reads.planned_ram_bytes ? free_now - reads.planned_ram_bytes : 0;
     };
-    uint64_t tier_reserve = ram_reserve;   // and the file cache's floor once experts stay in the file
+    const uint64_t base_reserve = ram_reserve + s_.host.lazy_bytes;
+    uint64_t tier_reserve = base_reserve;   // plus the file cache's floor once experts stay in the file
     // the image encoder's cuBLAS handle takes host memory when created, so it is taken before the reading
     if (s_.host.open && !s_.host.open(err)) return false;
     host_bytes_ = s_.host.bytes ? s_.host.bytes() : 0;
@@ -350,14 +351,14 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         if (!ram_given) {
             const uint64_t ram_avail = ram_avail_for(avail, main_homes);
             const uint64_t keep = core::pinned_cache_keep(
-                core::file_cache_keep(ram_avail, ram_reserve, true,
+                core::file_cache_keep(ram_avail, base_reserve, true,
                                       (uint64_t) (homes_.ram + homes_.file + 1) * one_each_ram, cache),
                 hm.available - hm.pinnable);
             // On unified memory, what the homes leave free is already free in the same pool for prompts/page cache; only
             // keep any file-cache requirement beyond it.
             const uint64_t beside = homes_room(main_homes);
             const uint64_t extra = unified ? (keep > beside ? keep - beside : 0) : keep;
-            tier_reserve = ram_reserve + extra;
+            tier_reserve = base_reserve + extra;
         }
         // On unified memory, carve a small pinned RAM LRU cache from main_homes when experts spill to the file so the
         // async file reader and VRAM promotion stay active (avoiding unpromotable synchronous mmap faults).

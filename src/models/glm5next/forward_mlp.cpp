@@ -183,10 +183,11 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
             }
             if (!peer->raise(tlayer, h_ids_ + (size_t) t0 * K, kind, err)) return false;
         }
-        bool cpu = false, reading = false;
+        bool cpu = false, reading = false, scratch = false;
         for (int i = 0; i < nu; ++i) {
             cpu = cpu || (!lk.dev[i] && !lk.peer[i] && !lk.reading[i] && !lk.dropped[i]);
             reading = reading || lk.reading[i];
+            scratch = scratch || lk.scratch[i];
         }
         // The pool's share goes first: it takes the longest, and its workers run while the card's share launches.
         if (cpu) tier->start_cpu_window(tlayer, h_x_ + (size_t) t0 * E, lk, use, model_.host_rows());
@@ -267,7 +268,7 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
         if (peer) peer_ok = peer->finish(nullptr, err);
         jw.raise();
         if (!peer_ok) return false;
-        if (cpu || reading) tier->promote(tlayer, lk);
+        if (cpu || reading || scratch) tier->promote(tlayer, lk);
         tier->mark_gap(session_.stream());   // the promotions' copies start behind the sum
     }
     add_shared(T);

@@ -76,11 +76,12 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     }
     // then the CPU's share: it takes longest, and the pool's workers run it while the main card's share launches;
     // the experts still being read from the file follow it
-    bool cpu = false, reading = false, on_peer = false;
+    bool cpu = false, reading = false, on_peer = false, scratch = false;
     for (int i = 0; i < nu; ++i) {
         cpu = cpu || (!lk.dev[i] && !lk.peer[i] && !lk.reading[i] && !lk.dropped[i]);
         reading = reading || lk.reading[i];
         on_peer = on_peer || lk.peer[i];
+        scratch = scratch || lk.scratch[i];
     }
     CpuJoin join;
     if (cpu) {
@@ -299,7 +300,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         join.tier = tier_.get();
         join.now();
     }
-    if (cpu || reading) tier_->promote(tl, lk);
+    if (cpu || reading || scratch) tier_->promote(tl, lk);
     if (!peer_join.now(err)) return false;
     jw.raise();
     tier_->mark_gap(st);   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
@@ -383,11 +384,12 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     }
     // then the CPU's share: it takes longest, and the pool's workers run it while the main card's share launches;
     // the experts still being read from the file follow it
-    bool cpu = false, reading = false, on_peer = false;
+    bool cpu = false, reading = false, on_peer = false, scratch = false;
     for (int k = 0; k < K; ++k) {
         cpu = cpu || (!lk.dev[k] && !lk.peer[k] && !lk.reading[k] && !lk.dropped[k]);
         reading = reading || lk.reading[k];
         on_peer = on_peer || lk.peer[k];
+        scratch = scratch || lk.scratch[k];
     }
     CpuJoin join;
     if (cpu) {
@@ -630,7 +632,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         join.tier = tier_.get();
         join.now();
     }
-    if (cpu || reading) tier_->promote(tl, lk);
+    if (cpu || reading || scratch) tier_->promote(tl, lk);
     if (!peer_join.now(err)) return false;
     jw.raise();
     tier_->mark_gap(st);

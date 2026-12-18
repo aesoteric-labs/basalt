@@ -82,8 +82,15 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     p.experts_total = (int64_t) g.n_layers * g.n_expert;
     for (const ExpertLayer& e : m.pack_.experts) p.experts_total_bytes += e.total_bytes(g.n_expert);
     p.host.available = ask.host_available;
-    if (req.ple_io == "ram" && m.pack_.engram.present) p.host.ple = m.pack_.engram.rows * (uint64_t) m.pack_.engram.row_bytes;
-    p.host.ple_mode = m.pack_.engram.present ? (req.ple_io.empty() ? "direct" : req.ple_io) : "";
+    if (m.pack_.engram.present) {
+        if (req.ple_io == "ram") {
+            p.host.ple = m.pack_.engram.rows * (uint64_t) m.pack_.engram.row_bytes;
+        } else {
+            const uint64_t rows = (uint64_t) (req.ple_row_cache / 8u) * 8ull;   // 8-way RowCache capacity
+            p.host.ple = rows * ((uint64_t) m.pack_.engram.row_bytes + 8ull);   // lazy blocks + 8B index entry
+        }
+        p.host.ple_mode = req.ple_io.empty() ? "direct" : req.ple_io;
+    }
 
     if (req.gpus.mode == program::GpuMode::Split) {
         if (ask.cards.size() < 2) {

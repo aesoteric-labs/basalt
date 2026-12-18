@@ -138,6 +138,7 @@ struct ExpertTierSpec {
     struct Host {
         std::function<bool(std::string&)> open;                 ///< before the RAM tier is sized
         std::function<uint64_t()> bytes;                        ///< what `open` took
+        uint64_t lazy_bytes = 0;                                ///< host RAM not yet allocated at `open` that grows lazily
         std::function<bool(int, std::string&)> set_ring;        ///< the pinned ring of file reads, `ring_pieces` experts
         std::function<void()> ram_only;                         ///< no expert is left in the file
     } host;
