@@ -151,6 +151,34 @@ static_assert(sizeof(MqaBatchArgs) <= 4096, "MqaBatchArgs must fit comfortably i
 /// Runs ragged sparse MQA over `a.n_rows` rows in tiles of at most `ws_cap` rows (workspace sized for `ws_cap`).
 void sparse_mqa_batch(const MqaBatchArgs& a, int ws_cap, float* workspace, void* stream);
 
+/// Graph-capturable ragged batch sparse MQA: fixed per-(card, layer, n_rows) geometry in kernel params, with
+/// per-segment pointers (`seg_win`, `seg_comp`, `seg_dpos`) and `row_seg`/`row_local` read from device memory at
+/// replay time. Bitwise identical to sparse_mqa_batch().
+struct MqaBatchDevArgs {
+    int n_rows = 0;                                    ///< total rows across segments (1..kAttnMaxRows)
+    int pos_stride = kAttnMaxTokens;                   ///< int32 stride inside each segment's dpos
+    int dpos_layer_offset = 0;                         ///< int32 offset into each segment's dpos for this layer
+    int win_cap = kAttnWindow;
+    LatentType win_type = LatentType::F32;
+    LatentType comp_type = LatentType::F32;
+    int n_sel = 0;                                     ///< at most 512
+    float scale = 0.044194174f;
+    const float* q = nullptr;                          ///< [n_rows][64][512]
+    const int32_t* sel = nullptr;                      ///< [n_rows][n_sel]; null or n_sel == 0: window only
+    const float* sinks = nullptr;                      ///< [64]
+    const int32_t* qpos = nullptr;                     ///< [n_rows] absolute positions (inverse RoPE)
+    RopeTable rope;
+    float* out = nullptr;                              ///< [n_rows][64][512]
+    const void* const* seg_win = nullptr;              ///< device ptr: [kAttnMaxRows] per-segment ring pointer
+    const void* const* seg_comp = nullptr;             ///< device ptr: [kAttnMaxRows] per-segment comp_kv pointer (null when n_sel == 0)
+    const int32_t* const* seg_dpos = nullptr;          ///< device ptr: [kAttnMaxRows] per-segment dpos base pointer
+    const uint8_t* row_seg = nullptr;                  ///< device ptr: [kAttnMaxRows] segment index of row r
+    const uint8_t* row_local = nullptr;                ///< device ptr: [kAttnMaxRows] local row index within segment
+};
+
+/// Runs graph-capturable ragged sparse MQA over `a.n_rows` rows in tiles of at most `ws_cap` rows.
+void sparse_mqa_batch_dev(const MqaBatchDevArgs& a, int ws_cap, float* workspace, void* stream);
+
 // ---- grouped output ---------------------------------------------------------------------------------------------
 
 struct AttnOutWeights {

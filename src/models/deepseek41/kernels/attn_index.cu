@@ -114,6 +114,16 @@ void kv_window_batch(const float* kv_raw, const float* norm_w, const int32_t* po
     check_launch("kv_window_batch");
 }
 
+void kv_window_batch_dev(const float* kv_raw, const float* norm_w, const int32_t* pos, int n_rows, float rms_eps,
+                         const float* rope_freq, void* const* layer_rings, const uint8_t* row_seg, CacheFormat fmt,
+                         void* stream) {
+    if (n_rows < 1 || n_rows > kMaxRows) throw std::invalid_argument("kv_window_batch_dev: bad row count");
+    if (!layer_rings || !row_seg) throw std::invalid_argument("kv_window_batch_dev: null device table");
+    kernels::launch_pdl(kv_window_batch_dev_kernel, dim3(n_rows), dim3(kLatent), 0, as_stream(stream), kv_raw, norm_w,
+                        pos, rms_eps, rope_freq, layer_rings, row_seg, fmt == CacheFormat::Fp8);
+    check_launch("kv_window_batch_dev");
+}
+
 namespace {
 // The index keys of the groups the call closed.
 void index_keys(const CompressArgs& a, const float* pre, const int32_t* row_of, const int32_t* pos, int n_tokens,

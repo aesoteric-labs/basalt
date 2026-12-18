@@ -140,6 +140,12 @@ public:
     /// batch window. Made by the first session on the card.
     std::shared_ptr<void>& ops_scratch(int card) const { return ops_scratch_[(size_t) card]; }
     std::shared_ptr<void>& window_rows(int card) const { return window_rows_[(size_t) card]; }
+    /// Per-card bounded LRU CUDA graph cache for batch decode (shared across all sessions; independent per card).
+    std::shared_ptr<void>& batch_graphs(int card) const { return batch_graphs_[(size_t) card]; }
+    /// Destroys every instantiated batch CUDA graph across all cards (called on memory pressure and teardown).
+    void release_batch_graphs() const;
+    /// Destroys every instantiated batch CUDA graph on card `card` only (returns true if any live graphs were freed).
+    bool release_batch_graphs(int card) const;
     /// The session currently holding a standing prompt workspace (`short_prompt_` or `between_hold_`): any session
     /// needing prompt room, KV growth, image encoding, or memory replans releases it first.
     prefillp::HeldPrompt& held_prompt() const { return held_prompt_; }
@@ -316,7 +322,7 @@ private:
     mutable PromptHost prompt_host_;   // before the tier: the tier goes first
     mutable uint32_t split_ram_only_mask_ = 0;   // bits of cards whose tiers reported 0 file-backed experts
     mutable std::array<std::shared_ptr<void>, kMaxSplitCards> decode_iws_;
-    mutable std::array<std::shared_ptr<void>, kMaxSplitCards> ops_scratch_, window_rows_;   // before shared_tier_: peers drain before ex_rows_ is freed
+    mutable std::array<std::shared_ptr<void>, kMaxSplitCards> ops_scratch_, window_rows_, batch_graphs_;   // before shared_tier_: peers drain before ex_rows_ is freed
     mutable std::array<SharedTier, kMaxSplitCards> shared_tier_;
     mutable prefillp::HeldPrompt held_prompt_;
     mutable SoloGraphOwner<Session> solo_graph_owner_;

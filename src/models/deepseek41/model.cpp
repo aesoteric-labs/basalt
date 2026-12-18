@@ -25,6 +25,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "models/deepseek41/attn_batch.hpp"
+#include "models/deepseek41/batch_graphs.hpp"
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dfly_meta.hpp"
 #include "models/deepseek41/dspark.hpp"
@@ -105,7 +106,20 @@ void DsModel::free_dense_slabs() {
         dense_slab_dev_[c] = -1;
     }
 }
+bool DsModel::release_batch_graphs(int card) const {
+    if (card < 0 || card >= nc_ || !batch_graphs_[(size_t) card]) return false;
+    auto* bg = static_cast<CardBatchGraphs*>(batch_graphs_[(size_t) card].get());
+    const bool had_live = bg->live_graphs() > 0;
+    bg->clear();
+    return had_live;
+}
+
+void DsModel::release_batch_graphs() const {
+    for (int c = 0; c < nc_; ++c) (void) release_batch_graphs(c);
+}
+
 DsModel::~DsModel() {
+    release_batch_graphs();
     // Drain and close both split tiers (and their PeerExperts streams) BEFORE freeing pinned host rows or
     // ops_scratch_ (which owns ex_rows_ for P2P scatter).
     for (int c = (int) shared_tier_.size() - 1; c >= 0; --c) {

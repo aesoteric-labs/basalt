@@ -1,0 +1,346 @@
+// src/models/deepseek41/batch_graphs.hpp - Per-card bounded LRU CUDA graph cache for DeepSeek-V4.1 batch decode.
+//
+// Each compute card `c` owns an independent CardBatchGraphs instance (zero cross-card contention under N-stage
+// SplitPipe). Captured batch graphs reference only card-shared fixed pointers (WindowRows, CardScratch, SharedTier,
+// DsModel dense weights) and device-indirect per-segment attention metadata uploaded once per card per window, so all
+// sessions reuse the same cached graphs regardless of which session leads the batch.
+#pragma once
+
+#include "basalt/core/on_device.hpp"
+#include "basalt/core/window_sync.hpp"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/log.hpp"
+#include "models/deepseek41/graph_cache_policy.hpp"
+
+#include <cuda_runtime.h>
+
+#include <array>
+#include <exception>
+#include <string>
+#include <vector>
+
+namespace basalt::models::deepseek41 {
+
+struct CardBatchGraphs {
+    struct LayerSlot {
+        cudaGraphExec_t part[2] = {nullptr, nullptr};
+        bool oom_skip[2] = {false, false};
+        bool with_prev_tail = false;
+    };
+
+    struct Bucket {
+        int key = -1;
+        std::vector<LayerSlot> layers;
+        cudaGraphExec_t head[2] = {nullptr, nullptr};
+        bool head_oom_skip[2] = {false, false};
+    };
+
+    int dev = 0;
+    int il_lo = 0;
+    int nl_card = 0;
+    BatchGraphLru<kBatchMaxCachedBuckets> lru;
+    std::array<Bucket, (size_t) kBatchMaxCachedBuckets> slots{};
+    bool pdl_force_off = false;
+    bool oom_warned = false;
+    int live_count = 0;
+    int capture_count = 0;
+    int capture_attempts = 0;
+    int eviction_count = 0;
+
+    CardBatchGraphs(int device, int first_layer, int num_layers)
+        : dev(device), il_lo(first_layer), nl_card(num_layers) {}
+
+    ~CardBatchGraphs() { clear(); }
+
+    CardBatchGraphs(const CardBatchGraphs&) = delete;
+    CardBatchGraphs& operator=(const CardBatchGraphs&) = delete;
+
+    int cached_buckets() const { return lru.size(); }
+    int live_graphs() const { return live_count; }
+
+    Bucket* find_bucket(int key) {
+        for (Bucket& b : slots)
+            if (b.key == key) return &b;
+        return nullptr;
+    }
+
+    bool destroy_bucket(Bucket& b, cudaStream_t sync_stream) {
+        bool any = false;
+        for (const LayerSlot& ls : b.layers)
+            if (ls.part[0] || ls.part[1]) {
+                any = true;
+                break;
+            }
+        if (!any && (b.head[0] || b.head[1])) any = true;
+        if (any) {
+            core::OnDevice here(dev);
+            if (sync_stream) (void) cudaStreamSynchronize(sync_stream);
+            for (LayerSlot& ls : b.layers) {
+                for (cudaGraphExec_t& e : ls.part) {
+                    if (e) {
+                        (void) cudaGraphExecDestroy(e);
+                        e = nullptr;
+                        --live_count;
+                    }
+                }
+                ls.oom_skip[0] = ls.oom_skip[1] = false;
+                ls.with_prev_tail = false;
+            }
+            for (cudaGraphExec_t& e : b.head) {
+                if (e) {
+                    (void) cudaGraphExecDestroy(e);
+                    e = nullptr;
+                    --live_count;
+                }
+            }
+            b.head_oom_skip[0] = b.head_oom_skip[1] = false;
+        } else {
+            for (LayerSlot& ls : b.layers) {
+                ls.oom_skip[0] = ls.oom_skip[1] = false;
+                ls.with_prev_tail = false;
+            }
+            b.head_oom_skip[0] = b.head_oom_skip[1] = false;
+        }
+        b.key = -1;
+        return any;
+    }
+
+    Bucket& touch_bucket(int key, cudaStream_t sync_stream) {
+        const int victim = lru.touch(key);
+        if (victim >= 0) {
+            if (Bucket* vb = find_bucket(victim)) {
+                if (destroy_bucket(*vb, sync_stream)) ++eviction_count;
+                if ((int) vb->layers.size() != nl_card) vb->layers.assign((size_t) nl_card, LayerSlot{});
+                vb->key = key;
+                return *vb;
+            }
+        }
+        if (Bucket* hit = find_bucket(key)) return *hit;
+        for (Bucket& b : slots) {
+            if (b.key == -1) {
+                if ((int) b.layers.size() != nl_card) b.layers.assign((size_t) nl_card, LayerSlot{});
+                b.key = key;
+                return b;
+            }
+        }
+        // Unreachable while lru.size() <= kBatchMaxCachedBuckets; keep total safety anyway.
+        Bucket& fallback = slots[0];
+        if (destroy_bucket(fallback, sync_stream)) ++eviction_count;
+        if ((int) fallback.layers.size() != nl_card) fallback.layers.assign((size_t) nl_card, LayerSlot{});
+        fallback.key = key;
+        return fallback;
+    }
+
+    bool evict_other_buckets(int keep_key, cudaStream_t sync_stream) {
+        bool freed = false;
+        for (;;) {
+            const int victim = lru.pop_lru_other(keep_key);
+            if (victim < 0) break;
+            if (Bucket* vb = find_bucket(victim)) {
+                if (destroy_bucket(*vb, sync_stream)) {
+                    freed = true;
+                    ++eviction_count;
+                }
+            }
+        }
+        return freed;
+    }
+
+    void reset_layer_part(Bucket& b, int local_il, int part, cudaStream_t sync_stream) {
+        LayerSlot& ls = b.layers[(size_t) local_il];
+        ls.oom_skip[(size_t) part] = false;
+        cudaGraphExec_t& e = ls.part[(size_t) part];
+        if (!e) return;
+        core::OnDevice here(dev);
+        if (sync_stream) (void) cudaStreamSynchronize(sync_stream);
+        (void) cudaGraphExecDestroy(e);
+        e = nullptr;
+        --live_count;
+    }
+
+    void clear(cudaStream_t sync_stream = nullptr) {
+        if (live_count > 0) {
+            core::OnDevice here(dev);
+            if (sync_stream) (void) cudaStreamSynchronize(sync_stream);
+            for (Bucket& b : slots) {
+                for (LayerSlot& ls : b.layers) {
+                    for (cudaGraphExec_t& e : ls.part) {
+                        if (e) {
+                            (void) cudaGraphExecDestroy(e);
+                            e = nullptr;
+                        }
+                    }
+                    ls.oom_skip[0] = ls.oom_skip[1] = false;
+                    ls.with_prev_tail = false;
+                }
+                for (cudaGraphExec_t& e : b.head) {
+                    if (e) {
+                        (void) cudaGraphExecDestroy(e);
+                        e = nullptr;
+                    }
+                }
+                b.head_oom_skip[0] = b.head_oom_skip[1] = false;
+                b.key = -1;
+            }
+            live_count = 0;
+        } else {
+            for (Bucket& b : slots) {
+                for (LayerSlot& ls : b.layers) {
+                    ls.oom_skip[0] = ls.oom_skip[1] = false;
+                    ls.with_prev_tail = false;
+                }
+                b.head_oom_skip[0] = b.head_oom_skip[1] = false;
+                b.key = -1;
+            }
+        }
+        lru.clear();
+    }
+
+    template <class BodyFn, class InstantiatorFn, class EvictExternalFn>
+    bool run_slot_impl(cudaGraphExec_t& exec, bool& oom_skip, int key, cudaStream_t stream, bool allow_capture,
+                       std::string& err, BodyFn&& body, InstantiatorFn&& instantiate, EvictExternalFn&& evict_external) {
+        if (exec) {
+            const cudaError_t le = core::window_sync::timed_graph_launch(exec, stream);
+            if (le != cudaSuccess) {
+                err = std::string("batch graph launch: ") + cudaGetErrorString(le);
+                return false;
+            }
+            return true;
+        }
+        if (!allow_capture || oom_skip) {
+            kernels::PdlScope pdl(!pdl_force_off && kernels::pdl_requested(), /*first_plain=*/true);
+            try {
+                if (!body()) return false;
+            } catch (const std::exception& e) {
+                err = e.what();
+                return false;
+            }
+            const cudaError_t ee = cudaGetLastError();
+            if (ee != cudaSuccess) {
+                err = std::string("batch eager launch: ") + cudaGetErrorString(ee);
+                return false;
+            }
+            return true;
+        }
+        for (;;) {
+            ++capture_attempts;
+            const bool pdl_try = !pdl_force_off && kernels::pdl_requested();
+            if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = "cannot begin a batch graph capture";
+                return false;
+            }
+            bool ok = false;
+            {
+                kernels::PdlScope pdl(pdl_try, /*first_plain=*/true);
+                try {
+                    ok = body();
+                } catch (const std::exception& e) {
+                    err = e.what();
+                    ok = false;
+                }
+            }
+            cudaGraph_t g = nullptr;
+            const cudaError_t ce = cudaStreamEndCapture(stream, &g);
+            if (!ok || ce != cudaSuccess) {
+                if (g) cudaGraphDestroy(g);
+                if (pdl_try) {
+                    const char* why = ok ? cudaGetErrorString(ce) : err.c_str();
+                    basalt::log::warn("basalt deepseek41",
+                                      "batch graph capture failed with programmatic dependent launch (%s): recapturing without",
+                                      why);
+                    (void) cudaGetLastError();
+                    err.clear();
+                    pdl_force_off = true;
+                    continue;
+                }
+                (void) cudaGetLastError();
+                if (ok) err = std::string("batch graph capture: ") + cudaGetErrorString(ce);
+                return false;
+            }
+            cudaError_t ci = cudaSuccess;
+            const GraphInstantiateResult ir = instantiate_with_oom_fallback(
+                oom_warned, ci,
+                [&]() {
+                    const cudaError_t e = instantiate(&exec, g);
+                    if (e != cudaSuccess) {
+                        if (exec) {
+                            (void) cudaGraphExecDestroy(exec);
+                            exec = nullptr;
+                        }
+                        (void) cudaGetLastError();
+                    }
+                    return e;
+                },
+                [](cudaError_t e) { return e == cudaSuccess; },
+                [](cudaError_t e) { return e == cudaErrorMemoryAllocation; },
+                [&]() {
+                    bool freed = evict_other_buckets(key, stream);
+                    if (evict_external()) freed = true;
+                    return freed;
+                });
+            cudaGraphDestroy(g);
+            if (ir.outcome == GraphInstantiateOutcome::Ready) {
+                ++live_count;
+                ++capture_count;
+                break;
+            }
+            if (ir.outcome == GraphInstantiateOutcome::FallbackEager) {
+                oom_skip = true;
+                if (ir.warn_eager) {
+                    basalt::log::warn("basalt deepseek41",
+                                      "batch graph instantiate out of memory: falling back to eager launch");
+                }
+                kernels::PdlScope pdl(pdl_try, /*first_plain=*/true);
+                try {
+                    if (!body()) return false;
+                } catch (const std::exception& e) {
+                    err = e.what();
+                    return false;
+                }
+                const cudaError_t ee = cudaGetLastError();
+                if (ee != cudaSuccess) {
+                    err = std::string("batch eager fallback: ") + cudaGetErrorString(ee);
+                    return false;
+                }
+                return true;
+            }
+            if (pdl_try) {
+                basalt::log::warn("basalt deepseek41",
+                                  "batch graph instantiate failed with programmatic dependent launch (%s): recapturing without",
+                                  cudaGetErrorString(ci));
+                (void) cudaGetLastError();
+                pdl_force_off = true;
+                continue;
+            }
+            err = std::string("batch graph instantiate: ") + cudaGetErrorString(ci);
+            return false;
+        }
+        const cudaError_t le = core::window_sync::timed_graph_launch(exec, stream);
+        if (le != cudaSuccess) {
+            err = std::string("batch graph launch: ") + cudaGetErrorString(le);
+            return false;
+        }
+        return true;
+    }
+
+    template <class BodyFn, class EvictExternalFn>
+    bool run_slot(cudaGraphExec_t& exec, bool& oom_skip, int key, cudaStream_t stream, bool allow_capture,
+                  std::string& err, BodyFn&& body, EvictExternalFn&& evict_external) {
+        return run_slot_impl(
+            exec, oom_skip, key, stream, allow_capture, err, std::forward<BodyFn>(body),
+            [](cudaGraphExec_t* out, cudaGraph_t g) {
+                return cudaGraphInstantiateWithFlags(out, g, cudaGraphInstantiateFlagUseNodePriority);
+            },
+            std::forward<EvictExternalFn>(evict_external));
+    }
+
+    template <class BodyFn>
+    bool run_slot(cudaGraphExec_t& exec, bool& oom_skip, int key, cudaStream_t stream, bool allow_capture,
+                  std::string& err, BodyFn&& body) {
+        return run_slot(exec, oom_skip, key, stream, allow_capture, err, std::forward<BodyFn>(body),
+                        []() { return false; });
+    }
+};
+
+}  // namespace basalt::models::deepseek41

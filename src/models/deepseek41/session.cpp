@@ -123,6 +123,8 @@ bool Session::init(std::string& err) {
         for (int c = 0; c + 1 < nc_; ++c) peer_[c] = peer_pair_[c][c + 1];
     }
     dump_dir_ = m_.diag_dump();
+    const char* no_bg = std::getenv("BASALT_NO_BATCH_GRAPHS");
+    use_batch_graphs_ = dump_dir_.empty() && !(no_bg && no_bg[0] && no_bg[0] != '0');
     const EngramInfo& en = m_.pack().engram;
     constexpr int W = kMaxWindow;
     const size_t cols = (size_t) en.hash.n_cols() * 256;
@@ -289,6 +291,13 @@ bool Session::init_card(int card, std::string& err) {
         shared = w;
     }
     rows_[(size_t) card] = std::static_pointer_cast<WindowRows>(shared);
+    std::shared_ptr<void>& bg = m_.batch_graphs(card);
+    if (!bg) {
+        const int il_lo = m_.split_at(card);
+        const int il_hi = m_.split_end(card);
+        bg = std::make_shared<CardBatchGraphs>(cs_[(size_t) card].dev, il_lo, std::max(0, il_hi - il_lo));
+    }
+    bgraphs_[(size_t) card] = std::static_pointer_cast<CardBatchGraphs>(bg);
     const WindowRows& wr = *rows_[(size_t) card];
     x_ = wr.x;
     x2_ = wr.x2;

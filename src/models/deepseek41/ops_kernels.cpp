@@ -127,6 +127,42 @@ bool KernelOps::shared_scratch() {
             }
         }
         c->mws_cap = mws_cap;
+        // Card-shared RoPE frequency tables and device-indirect batch attention metadata table for batch CUDA graphs.
+        const int il_lo = m_.split_at(card_);
+        const int il_hi = m_.split_end(card_);
+        const int nl_card = std::max(0, il_hi - il_lo);
+        c->il_lo = il_lo;
+        c->nl_card = nl_card;
+        c->layer_kv_slot.assign((size_t) nl_card, -1);
+        for (int li = 0; li < nl_card; ++li) {
+            const int il = il_lo + li;
+            if (!g_.compress_ratio[(size_t) il]) continue;
+            const int ks = kv_source(il);
+            int slot = -1;
+            for (int s = 0; s < c->n_kv_src; ++s)
+                if (c->kv_src_layers[s] == ks) { slot = s; break; }
+            if (slot < 0) {
+                if (c->n_kv_src >= kMaxKvSources) return false;
+                slot = c->n_kv_src++;
+                c->kv_src_layers[slot] = ks;
+            }
+            c->layer_kv_slot[(size_t) li] = slot;
+        }
+        c->attn_meta_bytes = sizeof(BatchAttnMetaHeader) + (size_t) nl_card * kMaxRows * sizeof(void*);
+        if (!c->alloc((void**) &c->freq[0], sizeof(float) * kRopePairs) ||
+            !c->alloc((void**) &c->freq[1], sizeof(float) * kRopePairs) ||
+            !c->alloc((void**) &c->d_attn_meta, c->attn_meta_bytes) ||
+            !c->host((void**) &c->h_attn_meta, c->attn_meta_bytes, cudaHostAllocPortable))
+            return false;
+        std::memset(c->h_attn_meta, 0, c->attn_meta_bytes);
+        float tab0[kRopePairs], tab1[kRopePairs];
+        rope_freq_table(RopeParams{}, tab0);
+        rope_freq_table(RopeParams{g_.comp_rope_base, 1.f / g_.yarn_factor, 1.f, g_.yarn_beta_fast, g_.yarn_beta_slow,
+                                   g_.yarn_orig_ctx},
+                        tab1);
+        if (basalt::core::device_copy(c->freq[0], tab0, sizeof(tab0), cudaMemcpyHostToDevice) != cudaSuccess ||
+            basalt::core::device_copy(c->freq[1], tab1, sizeof(tab1), cudaMemcpyHostToDevice) != cudaSuccess)
+            return false;
         cudaMemset(c->ids, 0xff, (size_t) R * kTopK * 4);
         w = c;
     }
@@ -362,6 +398,7 @@ bool KernelOps::ensure_positions(int64_t positions, std::string& err) {
         }
     }
     bool released_held = false;
+    bool released_bgraphs = false;
     for (int attempt = 0; attempt < 4; ++attempt) {
         std::string e;
         bool ok = true;
@@ -392,6 +429,15 @@ bool KernelOps::ensure_positions(int64_t positions, std::string& err) {
             cudaSetDevice(dev_);
             --attempt;
             continue;
+        }
+        if (!released_bgraphs && m_.batch_graphs(card_)) {
+            released_bgraphs = true;
+            cudaDeviceSynchronize();
+            if (m_.release_batch_graphs(card_)) {
+                cudaSetDevice(dev_);
+                --attempt;
+                continue;
+            }
         }
         if (attempt == 0 && tier_) {
             cudaDeviceSynchronize();

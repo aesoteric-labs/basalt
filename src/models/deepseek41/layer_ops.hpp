@@ -136,6 +136,43 @@ public:
                                 const int32_t* pos, const float* x, float* out, void* stream, std::string& err) = 0;
     /// Uploads a batch window's row positions (host, `rows` of them) on `stream`; the device array attention_rows reads.
     virtual const int32_t* window_positions(const int32_t* pos, int rows, void* stream) = 0;
+    /// Uploads per-segment batch attention metadata (rings, comp_kv, dpos_base, row_seg, row_local, wpos) once per card
+    /// per batch window into card-shared device memory for graph-capturable batch attention.
+    virtual bool stage_batch_attn(int n_segs, LayerOps* const* segs, const int* row0, const int* nr, const int32_t* pos,
+                                  int rows, void* stream, std::string& err) {
+        (void) n_segs; (void) segs; (void) row0; (void) nr; (void) pos; (void) rows; (void) stream;
+        err = "deepseek41: batch attention graph staging not implemented";
+        return false;
+    }
+    /// True when layer `il`'s batch attention has no host/per-segment dynamic launches (no compressor/indexer) and can
+    /// be captured inside one unified per-layer batch CUDA graph.
+    virtual bool attn_layer_capturable(int il) const { (void) il; return false; }
+    /// Graph-capturable full batch attention (non-compressing, non-indexing layers) reading staged device metadata.
+    virtual bool attention_rows_full_graph(int layer, int rows, const float* x, float* out, void* stream,
+                                           std::string& err) {
+        (void) layer; (void) rows; (void) x; (void) out; (void) stream;
+        err = "deepseek41: graphed batch attention not implemented";
+        return false;
+    }
+    /// Graph-capturable pre-attention part for indexing/compressing layers (wkv + kv_window_dev + idx_w + q_latent).
+    virtual bool attention_rows_pre_graph(int layer, int rows, const float* x, void* stream, std::string& err) {
+        (void) layer; (void) rows; (void) x; (void) stream;
+        err = "deepseek41: graphed batch pre-attention not implemented";
+        return false;
+    }
+    /// Eager middle attention part for indexing/compressing layers (compress + indexer_rank_batch || q_heads).
+    virtual bool attention_rows_mid_eager(int layer, int n_segs, LayerOps* const* segs, const int* row0, const int* nr,
+                                          int rows, const float* x, void* stream, std::string& err) {
+        (void) layer; (void) n_segs; (void) segs; (void) row0; (void) nr; (void) rows; (void) x; (void) stream;
+        err = "deepseek41: eager mid batch attention not implemented";
+        return false;
+    }
+    /// Graph-capturable post-attention part for indexing/compressing layers (sparse_mqa_dev + attn_out + proj_edit).
+    virtual bool attention_rows_post_graph(int layer, int rows, float* out, void* stream, std::string& err) {
+        (void) layer; (void) rows; (void) out; (void) stream;
+        err = "deepseek41: graphed batch post-attention not implemented";
+        return false;
+    }
     /// The session's own bytes (make_kernel_ops' `extra_fixed`) of the region on this card that lives with the conversation:
     /// one region with the rings, the compressor state and the positions, mapped from the card's KV pool with its first
     /// position and given back with its last (an idle session holds none).

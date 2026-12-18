@@ -58,6 +58,12 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             // the caches take their memory before the prompt workspaces do
             if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
             if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
+                // Before falling back or lending VRAM expert slots, free cached solo/batch CUDA graphs and retry once.
+                if (has_any_batch_graphs() || m_.solo_graph_owner().current != nullptr) {
+                    err.clear();
+                    release_any_solo_graphs();
+                    if (make_prefill_fit(plan_tokens, err)) goto prefill_ready;
+                }
                 // a long context's caches left no room: a short prompt/tail runs decode windows
                 // beside the hot VRAM tier without lending it; a longer read borrows the tier's memory
                 if (r.n_tokens < step_tail) {
@@ -83,6 +89,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                     if (!make_prefill_fit(plan_tokens, err)) return prompt_no_room(err);
                 }
             }
+            prefill_ready:
             if (split_) prefill_->open_split_shares(plan_tokens);
             prefill_->progress = r.progress;
             prefill_->live = r.live;
@@ -267,6 +274,11 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     open_prompt_path(n_rows);
     if (!ensure_positions(pos + n_rows, err)) return positions_failed(err);
     if (!prefill_ && !make_prefill_fit(n_rows, err)) {
+        if (has_any_batch_graphs() || m_.solo_graph_owner().current != nullptr) {
+            err.clear();
+            release_any_solo_graphs();
+            if (make_prefill_fit(n_rows, err)) goto emb_prefill_ready;
+        }
         err.clear();
         short_prompt_ = false;
         lend_tiers(prefill_lend_bytes(n_rows));
@@ -276,6 +288,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
             if (!make_prefill_fit(n_rows, err)) return prompt_no_room(err);
         }
     }
+    emb_prefill_ready:
     if (split_) prefill_->open_split_shares(n_rows);
     prefill_->progress = nullptr;
     prefill_->live = nullptr;
@@ -429,6 +442,7 @@ void Session::open_prompt_path(int n_tokens) {
     if (!t || prefill_) return;
     short_prompt_ = n_tokens <= prefillp::kShortPrompt;   // its workspaces fit beside the copies
     if (short_prompt_) return;
+    release_any_solo_graphs();
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e)) tc->shrink();

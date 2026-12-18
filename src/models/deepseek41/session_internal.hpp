@@ -25,6 +25,7 @@
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "models/deepseek41/attn_batch.hpp"
+#include "models/deepseek41/batch_graphs.hpp"
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dfly.hpp"
 #include "models/deepseek41/dspark.hpp"
@@ -302,8 +303,17 @@ private:
     void forget_tier_use();
     void decay_tier_use();
     void release_held_prompt();
+    bool has_any_batch_graphs() const {
+        for (int c = 0; c < nc_; ++c)
+            if (bgraphs_[(size_t) c] && bgraphs_[(size_t) c]->live_graphs() > 0) return true;
+        return false;
+    }
     void release_any_solo_graphs() {
         m_.solo_graph_owner().clear([](Session* prev) { prev->release_solo_graphs(); });
+        for (int c = 0; c < nc_; ++c)
+            if (bgraphs_[(size_t) c] && bgraphs_[(size_t) c]->live_graphs() > 0)
+                bgraphs_[(size_t) c]->clear(stream_on(c));
+        m_.release_batch_graphs();
     }
     bool any_tier_empty() const;
     void pause_between_chunks();
@@ -394,9 +404,17 @@ private:
                     [](cudaError_t e) { return e == cudaSuccess; },
                     [](cudaError_t e) { return e == cudaErrorMemoryAllocation; },
                     [&]() {
-                        if (!has_solo_graphs_) return false;
-                        release_solo_graphs();
-                        return true;
+                        bool freed = false;
+                        if (has_solo_graphs_) {
+                            release_solo_graphs();
+                            freed = true;
+                        }
+                        if (has_any_batch_graphs()) {
+                            for (int c = 0; c < nc_; ++c)
+                                if (bgraphs_[(size_t) c]) bgraphs_[(size_t) c]->clear(stream_on(c));
+                            freed = true;
+                        }
+                        return freed;
                     });
                 cudaGraphDestroy(g);
                 if (ir.outcome == GraphInstantiateOutcome::Ready) {
@@ -443,11 +461,25 @@ private:
     bool step(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, std::string& err);
     void sync_rewind(int64_t pos);
     // session_batch.cpp
+    bool compute_batch_use_vhead(const model::BatchView& v, int R) const;
+    bool run_batch_head_body(int R, bool use_vhead, void* st);
     bool run_batch_head(const model::BatchView& v, int R, void* st);
+    bool run_batch_final_head(const model::BatchView& v, int R, bool allow_external_evict);
     bool batch_prologue(const int32_t* tokens, int T, int64_t pos, bool card0_only, bool reset_drafter = true);
     bool batch_layers_range(const model::BatchView& v, int il_lo, int il_hi, bool allow_cross_stage);
     bool batch_layers(const model::BatchView& v);
     bool batch_layers_stage(int stage, const model::BatchView& v);
+    // session_batch_graphs.cpp
+    bool enqueue_batch_pre_attn(int il, int R, bool with_prev_tail, const HcArgs& hca);
+    bool enqueue_batch_post_attn_ffn(int il, int R, const HcArgs& hca, const RouterArgs& ra);
+    bool enqueue_batch_layer_full(int il, int R, bool with_prev_tail, const HcArgs& hca, const RouterArgs& ra);
+    bool enqueue_batch_layer_pre(int il, int R, bool with_prev_tail, const HcArgs& hca);
+    bool enqueue_batch_layer_post(int il, int R, const HcArgs& hca, const RouterArgs& ra);
+    bool run_batch_layer_graphed(int il, int R, const model::BatchView& v, LayerOps* const* segs, const int* r0,
+                                 const int* nr, bool with_prev_tail, const HcArgs& hca, const RouterArgs& ra,
+                                 CardBatchGraphs& bg, CardBatchGraphs::Bucket* bucket, int key, bool allow_capture,
+                                 bool allow_external_evict);
+    bool run_batch_final_head_graphed(int R, bool use_vhead, bool allow_external_evict);
     // session_step.cpp
     bool step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out);
 
@@ -555,6 +587,7 @@ private:
           *hc_ws_ = nullptr, *rlogits_ = nullptr, *rw_ = nullptr, *logits_ = nullptr;
     float* blogits_ = nullptr;  // a batch window's logits (the card's WindowRows), which each segment's take copies out
     std::shared_ptr<WindowRows> rows_[kMaxSplitCards];   // [card] the window rows every session shares there
+    std::shared_ptr<CardBatchGraphs> bgraphs_[kMaxSplitCards];   // [card] bounded per-card batch CUDA graph cache
     float* lp_buf_ = nullptr;   // row_logprobs: its scratch, kLogprobStride floats a row, then the picks
     // per Engram layer: its dequantized rows (mapped host memory) as the host and the kernels see them, the projection's
     // q8_1 scratch and result; the stream a projection one layer ahead runs on, its start and its end per layer
@@ -582,6 +615,7 @@ private:
     bool batch_head_approx_ = false;
     float* h_emb_ = nullptr;    // a window's embeddings (one stream; broadcast to four on device), pinned
     bool fused_ = false;
+    bool use_batch_graphs_ = true;
     bool pdl_force_off_ = false;
     bool has_solo_graphs_ = false;
     bool oom_graph_warned_ = false;

@@ -102,8 +102,17 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
 
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     err_.clear();
+    if (use_batch_graphs_ && m_.solo_graph_owner().current != nullptr)
+        m_.solo_graph_owner().clear([](Session* prev) { prev->release_solo_graphs(); });
     LossyWindow lossy(*this);
     if (batch_layers(v)) return true;
+    for (int c = 0; c < nc_; ++c) {
+        ToCard there(*this, c);
+        (void) cudaStreamSynchronize(stream_);
+        (void) cudaStreamSynchronize(mix_st_);
+        (void) cudaStreamSynchronize(eng_st_);
+        (void) cudaStreamSynchronize(row_st_);
+    }
     err = err_.empty() ? "deepseek41: the batch window failed" : err_;
     return false;
 }
@@ -120,6 +129,13 @@ bool Session::batch_forward_stage(int stage, const model::BatchView& v, std::str
     err_.clear();
     LossyWindow lossy(*this, stage, stage + 1);
     if (batch_layers_stage(stage, v)) return true;
+    {
+        ToCard here(*this, stage);
+        (void) cudaStreamSynchronize(stream_);
+        (void) cudaStreamSynchronize(mix_st_);
+        (void) cudaStreamSynchronize(eng_st_);
+        (void) cudaStreamSynchronize(row_st_);
+    }
     err = err_.empty() ? "deepseek41: stage " + std::to_string(stage) + " failed" : err_;
     return false;
 }
@@ -259,6 +275,35 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
     std::string err;
     if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router on this card's stream
     const int32_t* wpos[kMaxSplitCards] = {};
+    if (v.n < 1 || v.n > kMaxRows || R < 1 || R > kMaxRows)
+        return fail("deepseek41: batch geometry exceeds kMaxRows");
+    const bool graphed = use_batch_graphs_ && R >= 1 && R <= m_.batch_rows() && R <= kMaxRows;
+    const bool allow_capture = !model::batch_capture_held().load(std::memory_order_relaxed);
+    int32_t host_pos[kMaxRows];
+    int r0[kMaxRows], nr[kMaxRows];
+    for (int i = 0; i < v.n; ++i) {
+        r0[i] = (int) row0(i);
+        nr[i] = rows(i);
+        for (int t = 0; t < nr[i]; ++t) host_pos[r0[i] + t] = (int32_t) (v.reqs[i].pos + t);
+    }
+    LayerOps* card_segs[kMaxRows];
+    int staged_card = -1;
+    CardBatchGraphs* cur_bg = nullptr;
+    CardBatchGraphs::Bucket* cur_bucket = nullptr;
+    int cur_key = -1;
+    const auto enter_card = [&](int c) -> bool {
+        if (staged_card == c) return true;
+        for (int i = 0; i < v.n; ++i) card_segs[i] = seg(i)->op_[(size_t) c].get();
+        if (graphed) {
+            if (!op_[(size_t) c]->stage_batch_attn(v.n, card_segs, r0, nr, host_pos, R, st, err_)) return false;
+            cur_bg = bgraphs_[(size_t) c].get();
+            cur_key = batch_graph_key(R, lossy_ != nullptr);
+            cur_bucket = allow_capture ? &cur_bg->touch_bucket(cur_key, stream_) : cur_bg->find_bucket(cur_key);
+            kernels::pdl_state().plain = 1;
+        }
+        staged_card = c;
+        return true;
+    };
     kernels::PdlScope pdl(!pdl_force_off_, /*first_plain=*/true);
     for (int il = il_lo; il < il_hi; ++il) {
         const bool expand = il > 0 && !is_cut(il);   // the previous layer's expansion into x_, on its own card
@@ -278,7 +323,11 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
             kernels::pdl_state().plain = 1;
         }
         const size_t card = m_.card_of(il);   // the follower sessions' rows on the card that runs this layer
-        if (expand) hc_post(ffn_sum_, x2_, coef_f_[(il - 1) & 1], kHcCoef, R, (int) n, x_, st);
+        if (!enter_card((int) card)) return false;
+        const bool has_engram = engram_at(il);
+        const bool has_tap = drafter_ && (il == feat_first_on_[(size_t) card] || drafter_->feature_slot(il) >= 0);
+        const bool fuse_prev_tail = graphed && expand && !has_engram && !has_tap;
+        if (expand && !fuse_prev_tail) hc_post(ffn_sum_, x2_, coef_f_[(il - 1) & 1], kHcCoef, R, (int) n, x_, st);
         for (size_t k = 0; k < en.layers.size(); ++k) {
             if (en.layers[k] != il) continue;
             const DevTensor* gw = m_.tensor(il, "engram_gate.weight");
@@ -310,64 +359,57 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                 for (int i = 0; i < v.n; ++i)
                     dspark_hc_mean(x_ + row0(i) * kHcMult * n, rows(i), (int) n, seg(i)->dfeat_on((int) card) + (size_t) slot * n, drafter_->feature_floats(), st);
         }
-        const float* pre_prev = il > 0 ? coef_f_[(il - 1) & 1] : nullptr;
-        float* coef_f = coef_f_[il & 1];
-        DS_CUDA(cudaEventRecord(mix_ev_[0], stream_));
-        if (pre_prev) {
-            hc_pre_rms_norm(x_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), R, (int) n, g_.rms_eps, cur_, normed_, st);
+        if (graphed) {
+            if (!run_batch_layer_graphed(il, R, v, card_segs, r0, nr, fuse_prev_tail, hca, ra, *cur_bg, cur_bucket,
+                                         cur_key, allow_capture, /*allow_external_evict=*/allow_cross_stage))
+                return false;
         } else {
-            if (engram_at(0))
-                for (int t = 0; t < R; ++t) copy_rows(x_ + (size_t) t * kHcMult * n, cur_ + (size_t) t * n, (int) n, st);
-            rms_norm(cur_, wf(il, "attn_norm.weight"), R, (int) n, g_.rms_eps, normed_, st);
-        }
-        DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[0], 0));
-        if (!pre_prev && !need_x0()) broadcast_streams(cur_, x_, R, (int) n, mix_st_);
-        kernels::pdl_state().plain = 1;
-        hc_mixes(x_, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"), wf(il, "hc_attn_base.weight"), R, hca, hc_ws_,
-                 coef_a_, mix_st_);
-        DS_CUDA(cudaEventRecord(mix_ev_[1], mix_st_));
-        if (!wpos[card]) {   // the rows' positions on this card, once a window
-            int32_t p[kMaxRows];
-            for (int i = 0; i < v.n; ++i)
-                for (int t = 0; t < rows(i); ++t) p[row0(i) + (size_t) t] = (int32_t) (v.reqs[i].pos + t);
-            wpos[card] = op_[card]->window_positions(p, R, st);
-        }
-        {
-            LayerOps* segs[kMaxRows];
-            int r0[kMaxRows], nr[kMaxRows];
-            for (int i = 0; i < v.n; ++i) {
-                segs[i] = seg(i)->op_[card].get();
-                r0[i] = (int) row0(i);
-                nr[i] = rows(i);
+            const float* pre_prev = il > 0 ? coef_f_[(il - 1) & 1] : nullptr;
+            float* coef_f = coef_f_[il & 1];
+            DS_CUDA(cudaEventRecord(mix_ev_[0], stream_));
+            if (pre_prev) {
+                hc_pre_rms_norm(x_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), R, (int) n, g_.rms_eps, cur_, normed_, st);
+            } else {
+                if (engram_at(0))
+                    for (int t = 0; t < R; ++t) copy_rows(x_ + (size_t) t * kHcMult * n, cur_ + (size_t) t * n, (int) n, st);
+                rms_norm(cur_, wf(il, "attn_norm.weight"), R, (int) n, g_.rms_eps, normed_, st);
             }
-            if (!op_[card]->attention_rows(il, v.n, segs, r0, nr, R, wpos[card], normed_, attn_out_, st, err_)) return false;
+            DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[0], 0));
+            if (!pre_prev && !need_x0()) broadcast_streams(cur_, x_, R, (int) n, mix_st_);
+            kernels::pdl_state().plain = 1;
+            hc_mixes(x_, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"), wf(il, "hc_attn_base.weight"), R, hca, hc_ws_,
+                     coef_a_, mix_st_);
+            DS_CUDA(cudaEventRecord(mix_ev_[1], mix_st_));
+            if (!wpos[card]) wpos[card] = op_[card]->window_positions(host_pos, R, st);
+            if (!op_[card]->attention_rows(il, v.n, card_segs, r0, nr, R, wpos[card], normed_, attn_out_, st, err_))
+                return false;
+            DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[1], 0));
+            kernels::pdl_state().plain = 1;
+            hc_post(attn_out_, x_, coef_a_, kHcCoef, R, (int) n, x2_, st);
+            DS_CUDA(cudaEventRecord(mix_ev_[2], stream_));
+            DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[2], 0));
+            kernels::pdl_state().plain = 1;
+            hc_mixes(x2_, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"), wf(il, "hc_ffn_base.weight"), R, hca, hc_ws_, coef_f,
+                     mix_st_);
+            DS_CUDA(cudaEventRecord(mix_ev_[3], mix_st_));
+            hc_pre_rms_norm(x2_, coef_a_, kHcCoef, wf(il, "ffn_norm.weight"), R, (int) n, g_.rms_eps, cur_, normed_, st);
+            DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
+            DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
+            ops_->stage_rows(R, normed_, row_st_);
+            DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
+            if (lossy_) {   // the lossy routing flags: the experts the GPUs hold, as a solo window routes
+                ra.held = lossy_->held_tabs(il);
+                ra.prior = lossy_->route_prior();
+            }
+            router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), R, ra, rlogits_, ids_, rw_, st);
+            if (lossy_ && lossy_->route_tail_skip() > 0)
+                kernels::route_tail_skip(ids_, rw_, ra.held, R * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
+                                         lossy_->route_counts(), st);
+            DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
+            kernels::pdl_state().plain = 1;
+            ops_->stage_ids(R, ids_, st);
+            if (!ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_)) return false;
         }
-        DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[1], 0));
-        kernels::pdl_state().plain = 1;
-        hc_post(attn_out_, x_, coef_a_, kHcCoef, R, (int) n, x2_, st);
-        DS_CUDA(cudaEventRecord(mix_ev_[2], stream_));
-        DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[2], 0));
-        kernels::pdl_state().plain = 1;
-        hc_mixes(x2_, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"), wf(il, "hc_ffn_base.weight"), R, hca, hc_ws_, coef_f,
-                 mix_st_);
-        DS_CUDA(cudaEventRecord(mix_ev_[3], mix_st_));
-        hc_pre_rms_norm(x2_, coef_a_, kHcCoef, wf(il, "ffn_norm.weight"), R, (int) n, g_.rms_eps, cur_, normed_, st);
-        DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
-        DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
-        ops_->stage_rows(R, normed_, row_st_);
-        DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
-        if (lossy_) {   // the lossy routing flags: the experts the GPUs hold, as a solo window routes
-            ra.held = lossy_->held_tabs(il);
-            ra.prior = lossy_->route_prior();
-        }
-        router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), R, ra, rlogits_, ids_, rw_, st);
-        if (lossy_ && lossy_->route_tail_skip() > 0)
-            kernels::route_tail_skip(ids_, rw_, ra.held, R * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
-                                     lossy_->route_counts(), st);
-        DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
-        kernels::pdl_state().plain = 1;
-        ops_->stage_ids(R, ids_, st);
-        if (!ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_)) return false;
         if (il == 0 || is_cut(il)) ops_->begin_token(v.reqs[0].pos, R);
         if (drafter_ && il == feat_last_) {
             // every target row is in the sessions' feature rows: the drafter stages one session's beside the window (it
@@ -394,15 +436,15 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
             }
         }
         if (!ops_->routed_shared_window(il, R, rw_, ffn_sum_, sh_out_, st, err_)) return false;
-        DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
-        kernels::pdl_state().plain = 1;
+        if (!graphed) {
+            DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
+            kernels::pdl_state().plain = 1;
+        }
     }
     return true;
 }
 
-bool Session::run_batch_head(const model::BatchView& v, int R, void* st) {
-    const DevTensor* head = m_.tensor("output.weight");
-    if (!head || !head->ptr) return fail("deepseek41: missing output.weight");
+bool Session::compute_batch_use_vhead(const model::BatchView& v, int R) const {
     const int n = (int) g_.n_embd;
     VheadBatchSlot slots[kMaxRows];
     const int ns = std::min(v.n, kMaxRows);
@@ -410,35 +452,50 @@ bool Session::run_batch_head(const model::BatchView& v, int R, void* st) {
         const Session* s = static_cast<const Session*>(v.ss[i]);
         slots[i] = {v.head[i], v.head[i] > 0 && s->can_use_vhead(v.head[i], v.reqs[i].logits != nullptr)};
     }
-    const bool use_vhead =
-        v.n <= kMaxRows &&
-        vhead_batch_eligible(m_.vhead_proxy() != nullptr, m_.vhead_ws() != nullptr, q8_ != nullptr,
-                             kernels::q6k_vhead_supported(n, g_.n_vocab, R), slots, ns);
+    return v.n <= kMaxRows &&
+           vhead_batch_eligible(m_.vhead_proxy() != nullptr, m_.vhead_ws() != nullptr, q8_ != nullptr,
+                                kernels::q6k_vhead_supported(n, g_.n_vocab, R), slots, ns);
+}
+
+bool Session::run_batch_head_body(int R, bool use_vhead, void* st) {
+    const DevTensor* head = m_.tensor("output.weight");
+    if (!head || !head->ptr) return fail("deepseek41: missing output.weight");
+    const int n = (int) g_.n_embd;
     if (use_vhead) {
         kernels::native_quantize_q8_1(normed_, q8_, n, R, st);
         kernels::q6k_vhead(m_.vhead_proxy(), head->ptr, q8_, blogits_, n, g_.n_vocab, R, m_.vhead_ws(), st);
-        batch_head_approx_ = true;
     } else {
         dense_f32(*head, normed_, q8_, blogits_, n, g_.n_vocab, R, st);
-        batch_head_approx_ = false;
     }
     return true;
 }
 
-// A batch window's layers and head on this session's scratch: every row through the mixes, norms, router, experts and
-// head; each segment's attention through its own session's layer ops (its caches, ring and compressor state, the same
-// calls as its solo window of that many rows), its Engram rows and drafter rows into its own buffers.
-bool Session::batch_layers(const model::BatchView& v) {
+bool Session::run_batch_head(const model::BatchView& v, int R, void* st) {
+    const bool use_vhead = compute_batch_use_vhead(v, R);
+    batch_head_approx_ = use_vhead;
+    return run_batch_head_body(R, use_vhead, st);
+}
+
+bool Session::run_batch_final_head(const model::BatchView& v, int R, bool allow_external_evict) {
     const size_t n = (size_t) g_.n_embd;
-    const int R = v.w.rows;
-    set_card(0);
-    if (!batch_layers_range(v, 0, g_.n_layers, /*allow_cross_stage=*/true)) return false;
+    bool any_dfly = false;
+    for (int i = 0; i < v.n; ++i) {
+        const Session* s = static_cast<const Session*>(v.ss[i]);
+        if (s->dfly_ && s->dfly_hid_) {
+            any_dfly = true;
+            break;
+        }
+    }
+    const bool use_vhead = compute_batch_use_vhead(v, R);
+    batch_head_approx_ = use_vhead;
+    if (use_batch_graphs_ && !any_dfly && R >= 1 && R <= m_.batch_rows() && R <= kMaxRows)
+        return run_batch_final_head_graphed(R, use_vhead, allow_external_evict);
     void* st = stream_;
-    {
-        kernels::PdlScope pdl(!pdl_force_off_, /*first_plain=*/true);
-        hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
-        hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
-        rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
+    kernels::PdlScope pdl(!pdl_force_off_, /*first_plain=*/true);
+    hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
+    hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
+    rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
+    if (any_dfly) {
         for (int i = 0; i < v.n; ++i) {
             Session* s = static_cast<Session*>(v.ss[i]);
             if (s->dfly_ && s->dfly_hid_) {
@@ -451,8 +508,18 @@ bool Session::batch_layers(const model::BatchView& v) {
                 kernels::pdl_state().plain = 1;
             }
         }
-        if (!run_batch_head(v, R, st)) return false;
     }
+    return run_batch_head_body(R, use_vhead, st);
+}
+
+// A batch window's layers and head on this session's scratch: every row through the mixes, norms, router, experts and
+// head; each segment's attention through its own session's layer ops (its caches, ring and compressor state, the same
+// calls as its solo window of that many rows), its Engram rows and drafter rows into its own buffers.
+bool Session::batch_layers(const model::BatchView& v) {
+    const int R = v.w.rows;
+    set_card(0);
+    if (!batch_layers_range(v, 0, g_.n_layers, /*allow_cross_stage=*/true)) return false;
+    if (!run_batch_final_head(v, R, /*allow_external_evict=*/true)) return false;
     for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
     return true;   // the leader stays on the head card, where its take and draw are served from
 }
@@ -474,25 +541,7 @@ bool Session::batch_layers_stage(int stage, const model::BatchView& v) {
         op_[(size_t) stage]->end_window();
         return true;
     }
-    {
-        kernels::PdlScope pdl(!pdl_force_off_, /*first_plain=*/true);
-        hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);
-        hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, st);
-        rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
-        for (int i = 0; i < v.n; ++i) {
-            Session* s = static_cast<Session*>(v.ss[i]);
-            if (s->dfly_ && s->dfly_hid_) {
-                const int nr = v.w.segs[(size_t) i].rows;
-                const size_t r0 = (size_t) v.w.segs[(size_t) i].row0;
-                DS_CUDA(cudaMemcpyAsync(s->dfly_hid_, normed_ + r0 * n, (size_t) nr * n * sizeof(float),
-                                        cudaMemcpyDeviceToDevice, stream_));
-                s->dfly_tap_pos0_ = v.reqs[i].pos;
-                s->dfly_tap_n_ = nr;
-                kernels::pdl_state().plain = 1;
-            }
-        }
-        if (!run_batch_head(v, R, st)) return false;
-    }
+    if (!run_batch_final_head(v, R, /*allow_external_evict=*/false)) return false;
     op_[(size_t) head_]->end_window();
     return true;   // the leader stays on the head card, where its take and draw are served from
 }
