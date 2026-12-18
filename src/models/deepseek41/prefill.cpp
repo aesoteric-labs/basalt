@@ -378,6 +378,7 @@ public:
     }
 
     bool left_rows() const override { return left_rows_; }
+    bool stopped() const override { return stopped_; }
 
     // The first ratio-1 layer when it is the last to own compressed rows and no Engram sits past it, else -1.
     int skip_layer() const {
@@ -395,6 +396,7 @@ public:
 
     bool run_rows(const int32_t* tokens, const float* embd, int n, int64_t pos0, std::vector<int32_t>& hist,
                   std::string& err, const int32_t* next_tokens = nullptr, int next_n = 0) {
+        stopped_ = false;
         if (pos0 == 0) {
             cancel_ahead();
             clear_route_hist();
@@ -405,35 +407,32 @@ public:
             err = "positions must be consecutive from 0 (the session keeps one sequence)";
             return false;
         }
-        for (int off = 0; off < n; off += cap_) {
-            const int T = std::min(cap_, n - off);
-            err_.clear();
-            const int rem = n - off - T;
-            const int32_t* next_ptr = nullptr;
-            int next_T = 0;
-            if (tokens) {
-                if (rem > 0) {
-                    next_ptr = tokens + off + T;
-                    next_T = std::min(cap_, rem);
-                } else if (next_tokens && next_n > 0) {
-                    next_ptr = next_tokens;
-                    next_T = std::min(cap_, next_n);
+        const prefillp::ChunkRunResult res = prefillp::run_chunks(
+            n, cap_,
+            [&](int off, int T) -> prefillp::ChunkStatus {
+                err_.clear();
+                const int rem = n - off - T;
+                const int32_t* next_ptr = nullptr;
+                int next_T = 0;
+                if (tokens) {
+                    if (rem > 0) {
+                        next_ptr = tokens + off + T;
+                        next_T = std::min(cap_, rem);
+                    } else if (next_tokens && next_n > 0) {
+                        next_ptr = next_tokens;
+                        next_T = std::min(cap_, next_n);
+                    }
                 }
-            }
-            if (!chunk(tokens ? tokens + off : nullptr, embd ? embd + (size_t) off * g_.n_embd : nullptr, T, pos0 + off,
-                       off, hist, next_ptr, next_T)) {
-                sync_streams();   // the layer ticks queued so far still point at this object
-                err = err_.empty() ? "deepseek41: prefill failed" : err_;
-                return false;
-            }
-            if (progress) progress(off + T);
-            if (stop && stop()) {
-                finish_reads(ahead_);
-                ahead_ = EngramReads{};
-                break;
-            }
-        }
-        return true;
+                bool chunk_stopped = false;
+                if (!chunk(tokens ? tokens + off : nullptr, embd ? embd + (size_t) off * g_.n_embd : nullptr, T,
+                           pos0 + off, off, hist, next_ptr, next_T, chunk_stopped))
+                    return prefillp::ChunkStatus::Error;
+                return chunk_stopped ? prefillp::ChunkStatus::Stopped : prefillp::ChunkStatus::Done;
+            },
+            stop, progress, [&] { abort_cards(); }, [&] { cancel_ahead(); });
+        stopped_ = res.stopped;
+        if (!res.ok) err = err_.empty() ? "deepseek41: prefill failed" : err_;
+        return res.ok;
     }
 
 private:
@@ -575,6 +574,7 @@ private:
     PromptHost* host_ = nullptr;   ///< the tier's: embedding and Engram pieces, the two Engram read sets
     int64_t cut_ = 0;   ///< positions before this one stop at skip_layer()'s compressor
     bool left_rows_ = false;
+    bool stopped_ = false;
     static constexpr size_t kEngramThreads = 8;
 
     // One card's part of the run: its ops' layer state stands there already, this is the chunk's working set.
@@ -607,6 +607,14 @@ private:
     void sync_streams() {
         cudaStreamSynchronize(st_[0]);
         if (nc_ > 1) cudaStreamSynchronize(st_[1]);
+    }
+    void abort_cards() {
+        sync_streams();   // layers queued so far (and live host ticks) finish before side streams and prefetch drain
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(dev_[c]);
+            if (cd_[c].stage_st) cudaStreamSynchronize(cd_[c].stage_st);
+            if (cd_[c].ffn) cd_[c].ffn->abort_chunk();
+        }
     }
 
     // The chunk's rows and the last FFN's pre-mix cross to card 1, which runs layer `xcut_` on from here: over the
@@ -657,7 +665,8 @@ private:
     // `embd` set: the chunk is input embeddings, not tokens (picture rows).
     // `next` and `next_T`: the chunk after this one, whose Engram reads start now.
     bool chunk(const int32_t* tokens_in, const float* embd, int T, int64_t pos0, int off, std::vector<int32_t>& hist,
-               const int32_t* next, int next_T) {
+               const int32_t* next, int next_T, bool& chunk_stopped) {
+        chunk_stopped = false;
         const size_t n = (size_t) g_.n_embd;
         std::string err;
         const std::vector<int32_t> dead((size_t) (embd ? T : 0), -1);
@@ -780,6 +789,11 @@ private:
         // a host function queued after each layer reports the layers done when the GPU gets there: no synchronization
         ticks_.resize((size_t) n_run);
         for (int il = 0; il < n_run; ++il) {
+            if (stop && stop()) {
+                chunk_stopped = true;
+                basalt::log::info("basalt deepseek41", "prefill chunk of %d tokens stopped at layer %d/%d", T, il, n_run);
+                return true;
+            }
             const int card = m_.card_of(il);
             core::OnDevice here(dev_[(size_t) card]);
             Card& cd = cd_[(size_t) card];

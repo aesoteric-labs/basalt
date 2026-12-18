@@ -268,6 +268,22 @@ void PrefillFfnImpl::chunk_layers(const std::vector<int>& tokens) {
     layer_tokens_ = tokens;
 }
 
+void PrefillFfnImpl::abort_chunk() {
+    core::OnDevice here(device_);
+    stop_prefetch();
+    ahead_ = false;
+    ahead_primed_ = false;
+    if (ids_staged_layer_ >= 0) {
+        cudaEventSynchronize(ids_ev_out_);
+        ids_staged_layer_ = -1;
+    }
+    if (copy_) cudaStreamSynchronize(copy_);
+    if (dq_st_) cudaStreamSynchronize(dq_st_);
+    if (ids_st_) cudaStreamSynchronize(ids_st_);
+    for (int i = 0; i < 2; ++i)
+        if (h_done_[i]) cudaEventSynchronize(h_done_[i]);
+}
+
 void PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x) {
     core::OnDevice here(device_);
     cudaStream_t st = (cudaStream_t) stream;

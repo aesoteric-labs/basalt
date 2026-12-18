@@ -123,6 +123,117 @@ int main() {
         CHECK(plan_chunk_tokens(0, 0, 404, false) == 404);
         CHECK(plan_chunk_tokens(0, 0, 4096, true) == 4096);
         CHECK(plan_chunk_tokens(1000, 0, 4096, true) == 4096);
+        // Concurrent between-windows chunks plan strictly for this chunk's n_tokens rather than remaining total_tokens
+        CHECK(plan_chunk_tokens(0, 360000, kShortChunk, true, /*between=*/true) == kShortChunk);
+        CHECK(plan_chunk_tokens(360000, 358976, kShortChunk, true, /*between=*/true) == kShortChunk);
+        CHECK(plan_chunk_tokens(0, 360000, kGridChunk, true, /*between=*/true) == kGridChunk);
+        CHECK(plan_chunk_tokens(360000, 512, 512, false, /*between=*/true) == 512);
+        // Transitioning back to solo (between=false) restores full remaining-prompt planning
+        CHECK(plan_chunk_tokens(kShortChunk, 350000, kHomeChunk, true, /*between=*/false) == 350000);
+    }
+
+    // Partial-lend sizing and between-chunk workspace retention policy
+    {
+        Dims stq = d;
+        stq.stq_dq_bytes = 170ull << 20;
+        stq.attn_fixed_bytes = 400ull << 20;
+        stq.attn_token_bytes = 10272;
+        const uint64_t lend_short = lend_bytes(stq, kShortChunk);
+        const uint64_t lend_grid = lend_bytes(stq, kGridChunk);
+        const uint64_t lend_full = lend_bytes(stq, 360000);
+        CHECK(lend_short == chunk_bytes(stq, kShortChunk, kShortChunk) + kMargin + (256ull << 20));
+        CHECK(lend_grid == chunk_bytes(stq, kGridChunk, kGridChunk) + kMargin + (256ull << 20));
+        CHECK(lend_full == chunk_bytes(stq, kMaxChunk, 360000) + kMargin + (256ull << 20));
+        // Concurrent kShortChunk lend saves > 4 GiB/card vs erroneously planning for total_tokens=360000
+        CHECK(lend_short < lend_grid);
+        CHECK(lend_full - lend_short > (4ull << 30));
+        // Same holds for MMQ packs (where kMaxChunk also adds ahead_bytes)
+        CHECK(lend_bytes(d, kShortChunk) < lend_bytes(d, kGridChunk));
+        CHECK(lend_bytes(d, 360000) - lend_bytes(d, kShortChunk) > (4ull << 30));
+        // Between-chunk workspace retention: keep when short_prompt or partial lend left live slots; close on lend_all
+        CHECK(keep_between_workspace(/*short_prompt=*/true, /*any_tier_empty=*/false));
+        CHECK(keep_between_workspace(/*short_prompt=*/true, /*any_tier_empty=*/true));
+        CHECK(keep_between_workspace(/*short_prompt=*/false, /*any_tier_empty=*/false));
+        CHECK(!keep_between_workspace(/*short_prompt=*/false, /*any_tier_empty=*/true));
+    }
+
+    // Mid-chunk stop state machine (run_chunks): distinguishes clean abort from error and never advances progress/history past last completed chunk
+    {
+        // 1) Mid-chunk stop on chunk 0: returns ok=true, stopped=true, zero progress, rolls back hist, calls abort & cancel_ahead
+        std::vector<int32_t> hist = {1, 2, 3, 4};
+        int last_progress = -1, aborts = 0, cancels = 0, chunks_started = 0;
+        ChunkRunResult r1 = run_chunks(
+            4096, 1024,
+            [&](int off, int T) -> ChunkStatus {
+                (void) off;
+                ++chunks_started;
+                const size_t before = hist.size();
+                hist.insert(hist.end(), (size_t) T, 9);
+                hist.resize(before);   // simulates HistRollback on mid-layer stop
+                return ChunkStatus::Stopped;
+            },
+            [] { return false; },
+            [&](int done) { last_progress = done; },
+            [&] { ++aborts; },
+            [&] { ++cancels; });
+        CHECK(r1.ok && r1.stopped && chunks_started == 1 && last_progress == -1 && hist.size() == 4 && aborts == 1 &&
+              cancels == 1);
+
+        // 2) Mid-chunk stop on chunk 1 after chunk 0 committed: progress stays at 1024, hist keeps chunk 0 only
+        last_progress = -1; aborts = 0; cancels = 0; chunks_started = 0;
+        ChunkRunResult r2 = run_chunks(
+            4096, 1024,
+            [&](int off, int T) -> ChunkStatus {
+                ++chunks_started;
+                if (off == 0) {
+                    hist.insert(hist.end(), (size_t) T, 7);
+                    return ChunkStatus::Done;
+                }
+                const size_t before = hist.size();
+                hist.insert(hist.end(), (size_t) T, 8);
+                hist.resize(before);
+                return ChunkStatus::Stopped;
+            },
+            [] { return false; },
+            [&](int done) { last_progress = done; },
+            [&] { ++aborts; },
+            [&] { ++cancels; });
+        CHECK(r2.ok && r2.stopped && chunks_started == 2 && last_progress == 1024 && hist.size() == 1028 &&
+              aborts == 1 && cancels == 1);
+
+        // 3) Already stopped before chunk 0: zero chunks run, cancel_ahead runs, on_abort not needed
+        last_progress = -1; aborts = 0; cancels = 0; chunks_started = 0;
+        ChunkRunResult r3 = run_chunks(
+            2048, 1024,
+            [&](int, int) -> ChunkStatus { ++chunks_started; return ChunkStatus::Done; },
+            [] { return true; },
+            [&](int done) { last_progress = done; },
+            [&] { ++aborts; },
+            [&] { ++cancels; });
+        CHECK(r3.ok && r3.stopped && chunks_started == 0 && last_progress == -1 && aborts == 0 && cancels == 1);
+
+        // 4) Stop trips right after chunk 0 finishes: commits chunk 0, skips chunk 1, no on_abort
+        bool stop_now = false;
+        last_progress = -1; aborts = 0; cancels = 0; chunks_started = 0;
+        ChunkRunResult r4 = run_chunks(
+            2048, 1024,
+            [&](int, int) -> ChunkStatus { ++chunks_started; stop_now = true; return ChunkStatus::Done; },
+            [&] { return stop_now; },
+            [&](int done) { last_progress = done; },
+            [&] { ++aborts; },
+            [&] { ++cancels; });
+        CHECK(r4.ok && r4.stopped && chunks_started == 1 && last_progress == 1024 && aborts == 0 && cancels == 1);
+
+        // 5) Error in chunk: returns ok=false, stopped=false, drains abort & cancel_ahead, does not advance progress
+        last_progress = -1; aborts = 0; cancels = 0; chunks_started = 0;
+        ChunkRunResult r5 = run_chunks(
+            2048, 1024,
+            [&](int, int) -> ChunkStatus { ++chunks_started; return ChunkStatus::Error; },
+            [] { return false; },
+            [&](int done) { last_progress = done; },
+            [&] { ++aborts; },
+            [&] { ++cancels; });
+        CHECK(!r5.ok && !r5.stopped && chunks_started == 1 && last_progress == -1 && aborts == 1 && cancels == 1);
     }
 
     // STQ peer prefill load balancing: symmetric peer-heavy pulls largest-ne experts to main;

@@ -88,6 +88,8 @@ public:
         static const std::vector<float> empty;
         return empty;
     }
+    /// Stops any in-flight ahead-prefetch thread and drains FFN side streams on mid-chunk abort or error.
+    virtual void abort_chunk() {}
     virtual void clear_route_hist() {}
 };
 

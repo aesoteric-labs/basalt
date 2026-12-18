@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -135,12 +136,76 @@ inline std::vector<size_t> engram_layer_order(const std::vector<int>& layers, in
     return order;
 }
 
-/// Tokens to plan a chunk's workspaces and tier-loan policy for. When the caller supplies remaining `total_tokens`,
-/// plan for `max(total_tokens, n_tokens)` so trailing remainders stay on the short-prompt path instead of lending
-/// and reclaiming the VRAM tier again; fall back to `reopen_plan` only on intermediate chunks with no `total_tokens`.
-inline int plan_chunk_tokens(int reopen_plan, int total_tokens, int n_tokens, bool more) {
+/// Tokens to plan a chunk's workspaces and tier-loan policy for. When `between` is true (other slots decode between
+/// chunks), plan strictly for this chunk (`n_tokens`) rather than remaining `total_tokens` so concurrent prefills stay
+/// on the standing short-prompt path beside the warm VRAM tier (or lend only a bounded slice for `n_tokens` when tight).
+/// Otherwise, when the caller supplies remaining `total_tokens`, plan for `max(total_tokens, n_tokens)` so trailing
+/// remainders stay on the short-prompt path instead of lending and reclaiming the VRAM tier again; fall back to
+/// `reopen_plan` only on intermediate chunks with no `total_tokens`.
+inline int plan_chunk_tokens(int reopen_plan, int total_tokens, int n_tokens, bool more, bool between = false) {
+    if (between) return n_tokens;
     if (total_tokens > 0) return std::max(total_tokens, n_tokens);
     return (more && reopen_plan > 0) ? std::max(reopen_plan, n_tokens) : n_tokens;
+}
+
+/// Device bytes to lend from the expert tier to fit workspaces for a prompt planned for `tokens`.
+inline uint64_t lend_bytes(const Dims& d, int tokens) {
+    int c = kMaxChunk;
+    while (c / 2 >= tokens && c / 2 >= kMinChunk) c /= 2;
+    return chunk_bytes(d, c, tokens) + kMargin + (256ull << 20);
+}
+
+/// Whether a concurrent (`between`) chunk may keep its prompt workspace allocated across decode windows instead of
+/// tearing down and reclaiming the expert tier on every chunk. Keeps the standing short-prompt workspace (zero tier
+/// lending) and any bounded partial-lend workspace that left live hot expert slots on every card; tears down and
+/// restores lent slots whenever `lend_all()` emptied any card's tier.
+inline bool keep_between_workspace(bool short_prompt, bool any_tier_empty) {
+    return short_prompt || !any_tier_empty;
+}
+
+enum class ChunkStatus { Done, Stopped, Error };
+
+struct ChunkRunResult {
+    bool ok = true;
+    bool stopped = false;
+};
+
+/// Drives `n` tokens in chunks of `cap`, checking `stop` before and after each chunk and distinguishing clean
+/// mid-chunk stops (`ChunkStatus::Stopped`) from errors (`ChunkStatus::Error`). Reports progress only for completed
+/// chunks and runs `on_abort` + `cancel_ahead` on stop or error so streams and prefetched reads drain cleanly.
+template <class RunChunk, class AbortFn, class CancelAheadFn>
+inline ChunkRunResult run_chunks(int n, int cap, RunChunk&& run_chunk, const std::function<bool()>& stop,
+                                 const std::function<void(int)>& on_progress, AbortFn&& on_abort,
+                                 CancelAheadFn&& cancel_ahead) {
+    ChunkRunResult out;
+    for (int off = 0; off < n; off += cap) {
+        if (stop && stop()) {
+            out.stopped = true;
+            cancel_ahead();
+            break;
+        }
+        const int T = std::min(cap, n - off);
+        const ChunkStatus st = run_chunk(off, T);
+        if (st == ChunkStatus::Error) {
+            on_abort();
+            cancel_ahead();
+            out.ok = false;
+            return out;
+        }
+        if (st == ChunkStatus::Stopped) {
+            out.stopped = true;
+            on_abort();
+            cancel_ahead();
+            break;
+        }
+        if (on_progress) on_progress(off + T);
+        if (stop && stop()) {
+            out.stopped = true;
+            cancel_ahead();
+            break;
+        }
+    }
+    return out;
 }
 
 /// Active STQ/EXL3 expert descriptor for peer-prefill load balancing (free of CUDA so unit tests drive it directly).

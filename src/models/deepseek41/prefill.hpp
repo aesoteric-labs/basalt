@@ -20,7 +20,7 @@ public:
     /// Optional: called from a driver thread as each layer of a chunk finishes on the GPU, with an estimate of the
     /// tokens of the current run read so far (the chunk's start plus its length times the share of layers done).
     std::function<void(int)> live;
-    /// Optional: asked after each chunk; true ends the read there, and the state is good for nothing.
+    /// Optional: asked before each layer and after each chunk; true stops the read cleanly without advancing progress or history.
     std::function<bool()> stop;
     /// Optional: queued at the start of each layer with its streams [T][4][n_embd], on the chunk's stream.
     std::function<void(int layer, const float* x, int T, void* stream)> layer_tap;
@@ -34,6 +34,8 @@ public:
                      std::string& err, const int32_t* next_tokens = nullptr, int next_n = 0) = 0;
     /// The last run left rows short of the last layers.
     virtual bool left_rows() const = 0;
+    /// The last run stopped early via `stop` (the interrupted chunk was rolled back and not committed).
+    virtual bool stopped() const { return false; }
     /// The same for n rows of input embeddings [n][n_embd] (an encoded picture) in place of token embeddings. The
     /// rows take the image router bias and no Engram; they enter `hist` as -1 (a dead id for the n-gram hash).
     virtual bool run_embeddings(const float* rows, int n, int64_t pos0, std::vector<int32_t>& hist, std::string& err) = 0;
