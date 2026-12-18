@@ -1,6 +1,7 @@
 // src/program/serve/protocol.cpp - protocol operations for the persistent engine.
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/protocol.hpp"
+#include "prompt_window.hpp"
 #include "state.hpp"
 #include "basalt_git.h"
 #include "basalt_version.h"
@@ -244,10 +245,8 @@ int Runtime::next_line_within(std::string& out, int ms) {
 }
 
 bool Runtime::halted() {
-    if (stop_req.load() || stdin_lost.load()) return true;
-    if (basalt::platform::ram_guard_level() != basalt::platform::RamLevel::Critical) return false;
-    ram_stop.store(true);
-    return true;
+    return halt_sticky(stop_req.load(), stdin_lost.load(), ram_stop,
+                       basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Critical);
 }
 
 bool Runtime::try_next_line(std::string& out) {

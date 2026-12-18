@@ -2,6 +2,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +12,15 @@
 #include <vector>
 
 namespace basalt::program::serve {
+
+/// Sticky halt decision for a serving request: once `ram_stop` latches on a critical RAM check, later checks stay
+/// halted even if host RAM transiently recovers (e.g. after a workspace closes) until the next request clears it.
+inline bool halt_sticky(bool stop_req, bool stdin_lost, std::atomic<bool>& ram_stop, bool ram_critical) {
+    if (stop_req || stdin_lost || ram_stop.load()) return true;
+    if (!ram_critical) return false;
+    ram_stop.store(true);
+    return true;
+}
 
 /// A prompt may release control without consuming the serving loop's other commands.
 inline bool prompt_yield_queue(std::deque<std::string>& lines, int slot) {

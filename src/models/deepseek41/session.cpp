@@ -17,7 +17,7 @@ Session::~Session() {
     for (auto& reads : eread_)   // reads still out land in eraw_ before it goes
         for (ngram::PleReader::Ticket& t : reads) finish_read(t);
     vis_.reset();
-    if (m_.short_prompt_holder() == this) m_.short_prompt_holder() = nullptr;
+    m_.held_prompt().clear_if(this);
     prefill_.reset();
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);

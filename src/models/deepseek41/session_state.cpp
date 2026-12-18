@@ -6,6 +6,7 @@ namespace basalt::models::deepseek41 {
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& s) {
     if (!ops_) return {model::Status::NotImplemented, "no state yet"};
     if (save) {
+        if (!running_guard_.can_save()) return {model::Status::Error, kStoppedState};
         if (!prefillp::may_save(pos, whole_from_)) return {model::Status::Error, kSkippedRows};
         sync_rewind(pos);
     }
@@ -23,6 +24,7 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
     if (!ops_) return {model::Status::Error, "no state yet"};
     if (pos > kv_valid_) return {model::Status::Error, "deepseek41: cannot restore running state past valid KV cells"};
     for (int c = 0; c < nc_; ++c) op_[(size_t) c]->turn_restored();
+    running_guard_.on_restore();
     whole_from_ = 0;
     if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
     feat_n_ = 0;
@@ -41,7 +43,7 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
         if (t[c] == nullptr) return {model::Status::Error, e.empty() ? std::string("this session has no expert tier") : e};
     }
     for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
-    release_short_prompt();
+    m_.release_held_prompt();
     if (low) release_any_solo_graphs();
     expert_slots = 0;
     if (low) {
@@ -77,7 +79,7 @@ model::Result Session::set_vram_reserve(int64_t mib, int64_t& expert_slots) {
         if (t[c] == nullptr) return {model::Status::Error, e.empty() ? std::string("this session has no expert tier") : e};
     }
     for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
-    release_short_prompt();
+    m_.release_held_prompt();
     release_any_solo_graphs();
     expert_slots = 0;
     for (int c = 0; c < nc_; ++c) {
@@ -149,6 +151,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
         if (!op_[(size_t) head_]->restore_cache(stream_on(head_), head_kv, e)) return {model::Status::Error, e};
     }
     kv_valid_ = positions;
+    running_guard_.on_restore();
     feat_n_ = 0;
     staged_ = false;
     last_drawn_.drawn = false;
@@ -171,6 +174,7 @@ void Session::kv_trim(int64_t positions) {
         op_[(size_t) c]->trim_to(keep);
     }
     kv_valid_ = std::min(kv_valid_, keep);
+    running_guard_.on_trim(keep);
     if ((int64_t) hist_.size() > keep) {
         hist_.resize((size_t) keep);
         if (keep < whole_from_) whole_from_ = 0;
@@ -193,7 +197,10 @@ std::string Session::kv_pool_line() const {
 }
 
 // Each card's expert tier wants the slots that caches closed back (core::ExpertTier::closed_wanted).
+// While a concurrent prefill intentionally holds a bounded partial-lend workspace (`between_hold`), suppress
+// reclaiming that slice here so `pool_yield` does not evict parked conversations or fight the held prompt.
 uint64_t Session::kv_room_wanted(int64_t) {
+    if (m_.held_prompt().between_hold) return 0;
     uint64_t want = 0;
     std::string e;
     for (int c = 0; c < nc_; ++c) {
@@ -208,6 +215,7 @@ uint64_t Session::kv_room_wanted(int64_t) {
 // Caches gave room back (idle conversations left VRAM, a request's start trimmed its cells): the tiers' closed slots
 // open again.
 void Session::kv_room_take() {
+    if (m_.held_prompt().between_hold) return;
     std::string e;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);

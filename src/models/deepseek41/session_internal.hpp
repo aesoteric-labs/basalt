@@ -274,7 +274,7 @@ private:
     void settle_tier();
     void forget_tier_use();
     void decay_tier_use();
-    void release_short_prompt();
+    void release_held_prompt();
     void release_any_solo_graphs() {
         m_.solo_graph_owner().clear([](Session* prev) { prev->release_solo_graphs(); });
     }
@@ -519,7 +519,9 @@ private:
     std::string dump_dir_, err_;
     int64_t whole_from_ = 0;   ///< the first position to save at or go back to, after a read that left rows short (prefillp::whole_from)
     int64_t kv_valid_ = 0;     ///< upper bound on valid KV cells in VRAM (zeroed by kv_trim(0) so stale checkpoints cannot mount past it)
+    prefillp::RunningGuard running_guard_;
     static constexpr const char* kSkippedRows = "deepseek41: that position's rows were left short by a prompt read: state is saved or resumed only at a read's stop";
+    static constexpr const char* kStoppedState = "deepseek41: a mid-chunk stop left partial GPU state: rewind to a checkpoint or start from position 0";
     float *x_ = nullptr, *x2_ = nullptr, *cur_ = nullptr, *normed_ = nullptr, *attn_out_ = nullptr, *moe_out_ = nullptr,
           *sh_out_ = nullptr, *ffn_sum_ = nullptr, *coef_a_ = nullptr, *coef_f_[2] = {nullptr, nullptr},
           *hc_ws_ = nullptr, *rlogits_ = nullptr, *rw_ = nullptr, *logits_ = nullptr;

@@ -5,6 +5,7 @@ namespace basalt::models::deepseek41 {
 
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     invalidate_dfly_tap();
+    if (!running_guard_.begin_pos(r.pos)) return {model::Status::Error, kStoppedState};
     if (!prefillp::may_resume(r.pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
     sync_rewind(r.pos);
     settle_tier();
@@ -42,8 +43,11 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         }
         {
             if (plan_tokens > prefillp::kShortPrompt) {
-                release_short_prompt();
-                if (between_hold_) {
+                if (short_prompt_) {
+                    release_held_prompt();
+                } else if (between_hold_) {
+                    // transitioning back to solo: drop the small workspace without reclaiming and immediately re-lending
+                    m_.held_prompt().clear_if(this);
                     for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
                     prefill_.reset();
                     between_hold_ = false;
@@ -59,9 +63,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 if (r.n_tokens < step_tail) {
                     if (short_prompt_) {
                         short_prompt_ = false;
+                        m_.held_prompt().clear_if(this);
                         if (!r.more) in_prompt_ = false;
                     } else {
-                        close_prompt_path(/*reset_prompt=*/!r.more, /*warm_for_decode=*/false);
+                        close_prompt_path(/*reset_prompt=*/!r.more, /*warm_for_decode=*/false, /*restore_lent=*/true);
                     }
                     if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
                         in_prompt_ = false;
@@ -91,6 +96,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             kv_valid_ = (int64_t) hist_.size();
             if (prefill_->stopped()) {
                 tap_rows_ = 0;
+                running_guard_.mark_invalid();
                 close_prompt_path(/*reset_prompt=*/true, /*warm_for_decode=*/false, /*restore_lent=*/!short_prompt_);
                 return {};
             }
@@ -99,7 +105,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 close_prompt_path(/*reset_prompt=*/true, /*warm_for_decode=*/true);
             } else if (r.between) {   // keep the standing or partial-lend workspace intact; only reclaim if lend_all emptied a tier
                 if (prefillp::keep_between_workspace(short_prompt_, any_tier_empty())) {
-                    if (!short_prompt_) between_hold_ = true;
+                    if (!short_prompt_) {
+                        between_hold_ = true;
+                        m_.held_prompt().set(this, /*is_between_hold=*/true, [this] { release_held_prompt(); });
+                    }
                     pause_between_chunks();
                 } else {
                     reopen_plan_ = plan_tokens;
@@ -183,7 +192,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
         return true;
     };
     if (!vis_) {
-        release_short_prompt();
+        m_.release_held_prompt();
         release_any_solo_graphs();
         cudaStreamSynchronize(stream_on(0));
         vis_borrowed_ = true;
@@ -243,11 +252,12 @@ void Session::images_done() {
 }
 
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid) {
+    if (!running_guard_.begin_pos(pos)) return {model::Status::Error, kStoppedState};
     if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
     sync_rewind(pos);
     settle_tier();
     std::string err;
-    if (n_rows > prefillp::kShortPrompt) release_short_prompt();
+    if (n_rows > prefillp::kShortPrompt) release_held_prompt();
     if (!in_prompt_ || pos == 0) {
         if (pos == 0 && m_.sessions() <= 1) forget_tier_use();
         else decay_tier_use();
@@ -277,7 +287,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         return prompt_failed(err);
     }
     kv_valid_ = (int64_t) hist_.size();
-    close_prompt_path(/*reset_prompt=*/false, /*warm_for_decode=*/false);
+    close_prompt_path(/*reset_prompt=*/false, /*warm_for_decode=*/false, /*restore_lent=*/!short_prompt_);
     return {};
 }
 
@@ -295,9 +305,8 @@ model::Result Session::kv_back(int64_t positions) {
 // The prompt workspaces for the largest chunk the free memory carries (a long context's caches have taken part of
 // the card). The estimate picks the first size to try, and the free memory left after the allocation confirms it.
 bool Session::make_prefill_fit(int tokens, std::string& err) {
-    // one session at a time keeps a short read's workspaces (the tier plans for one set): the holder's go first
-    void*& holder = m_.short_prompt_holder();
-    if (holder && holder != this) static_cast<Session*>(holder)->release_short_prompt();
+    // one session at a time keeps a standing prompt workspace (`short_prompt_` or `between_hold_`): the holder's goes first
+    m_.release_held_prompt(this);
     const prefillp::Dims d = m_.prompt_dims();
     // what every card holds is what the chunk gets: a split sizes to the tighter card
     uint64_t free_b = ~0ull, total_b = 0;
@@ -344,7 +353,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         }
         if (fits) {
             cudaGetLastError();   // a larger size that did not fit left its error behind
-            if (short_prompt_) holder = this;
+            if (short_prompt_) m_.held_prompt().set(this, /*is_between_hold=*/false, [this] { release_held_prompt(); });
             return true;
         }
         prefill_.reset();
@@ -386,6 +395,7 @@ model::Result Session::prompt_failed(const std::string& err, model::Status statu
     in_prompt_ = false;
     reopen_plan_ = 0;
     for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
+    m_.held_prompt().clear_if(this);
     prefill_.reset();
     short_prompt_ = false;
     between_hold_ = false;
@@ -447,13 +457,17 @@ void Session::decay_tier_use() {
     }
 }
 
-void Session::release_short_prompt() {
-    if (m_.short_prompt_holder() == this) m_.short_prompt_holder() = nullptr;
-    if (!short_prompt_) return;
-    for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
-    prefill_.reset();
-    short_prompt_ = false;
-    between_hold_ = false;
+void Session::release_held_prompt() {
+    m_.held_prompt().clear_if(this);
+    if (short_prompt_) {
+        for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
+        prefill_.reset();
+        short_prompt_ = false;
+        return;
+    }
+    if (between_hold_) {
+        close_prompt_path(/*reset_prompt=*/false, /*warm_for_decode=*/false, /*restore_lent=*/true);
+    }
 }
 
 bool Session::any_tier_empty() const {
@@ -510,6 +524,7 @@ void Session::close_prompt_path(bool reset_prompt, bool warm_for_decode, bool re
         }
         return;
     }
+    m_.held_prompt().clear_if(this);
     for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
     prefill_.reset();
     between_hold_ = false;

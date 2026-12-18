@@ -212,6 +212,7 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
 }
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
+    if (!running_guard_.begin_pos(r.pos)) return {model::Status::Error, kStoppedState};
     LossyWindow lossy(*this);
     in_prompt_ = false;
     if (r.n_tokens < 1) return {model::Status::Error, "deepseek41: empty decode window"};

@@ -344,6 +344,7 @@ bool KernelOps::ensure_positions(int64_t positions, std::string& err) {
             return false;
         }
     }
+    bool released_held = false;
     for (int attempt = 0; attempt < 4; ++attempt) {
         std::string e;
         bool ok = true;
@@ -367,6 +368,13 @@ bool KernelOps::ensure_positions(int64_t positions, std::string& err) {
         if (!usable) {
             err = "deepseek41: the compressed caches cannot be mapped: " + e;
             return false;
+        }
+        if (!released_held && !batch_ && m_.held_prompt().owner) {
+            released_held = true;
+            m_.release_held_prompt();
+            cudaSetDevice(dev_);
+            --attempt;
+            continue;
         }
         if (attempt == 0 && tier_) {
             cudaDeviceSynchronize();

@@ -328,8 +328,17 @@ int main() {
             d.launch_experts = c.experts;
             d.launch_rows = c.rows;
             basalt::prefill::PeerShare share;
+            share.cancel_prepared();   // safe no-op before open()
             std::string err;
             if (!share.open(0, 1, d, err)) throw std::runtime_error(err);
+            // Mid-chunk abort regression: prepare() followed by cancel_prepared() must clear prepared_blobs so a
+            // subsequent run() with a different expert order succeeds cleanly instead of failing with a blob mismatch.
+            if (ex.size() >= 2) {
+                std::vector<basalt::prefill::PeerShare::Expert> alt = ex;
+                std::swap(alt[0], alt[1]);
+                share.prepare(L, alt);
+                share.cancel_prepared();
+            }
             cudaEvent_t a, b;
             cudaEventCreate(&a);
             cudaEventCreate(&b);
@@ -387,8 +396,17 @@ int main() {
             d.launch_experts = 8;
             d.launch_rows = 2048;
             basalt::prefill::PeerShare share;
+            share.cancel_prepared();   // safe no-op before open()
             std::string err;
             if (!share.open(0, 1, d, err)) throw std::runtime_error(err);
+            // Mid-chunk abort regression: prepare() followed by cancel_prepared() must clear prepared_blobs so a
+            // subsequent run() with a different expert order succeeds cleanly instead of failing with a blob mismatch.
+            if (ex.size() >= 2) {
+                std::vector<basalt::prefill::PeerShare::Expert> alt = ex;
+                std::swap(alt[0], alt[1]);
+                share.prepare(L, alt);
+                share.cancel_prepared();
+            }
             basalt::prefill::PeerShare::Layer Lz = L;
             Lz.zero_copy = (mmq::read_past_bytes(kGu, N) == 0 && mmq::read_past_bytes(kDown, FF) == 0);
             cudaEvent_t a, b;

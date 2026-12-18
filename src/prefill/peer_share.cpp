@@ -483,6 +483,17 @@ void PeerShare::prepare(const Layer& L, const std::vector<Expert>& experts) {
     }
 }
 
+void PeerShare::cancel_prepared() {
+    if (!m_) return;
+    m_->drain();
+    const core::OnDevice od(m_->peer);
+    if (m_->s_stage) cudaStreamSynchronize(m_->s_stage);
+    m_->prepared = 0;
+    m_->prepared_at = m_->group;
+    m_->prepared_blobs.clear();
+    m_->err = cudaSuccess;
+}
+
 bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vector<Expert>& experts, float* dst,
                     void* main_stream, std::string& err, Reduce* reduce) {
     Impl& m = *m_;

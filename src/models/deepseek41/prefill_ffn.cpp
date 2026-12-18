@@ -5,6 +5,7 @@ namespace basalt::models::deepseek41 {
 
 PrefillFfnImpl::~PrefillFfnImpl() {
     core::OnDevice here(device_);
+    cancel_peer_prepared();
     for (auto& p : stq_peers_)
         if (p) p->close();
     stop_prefetch();
@@ -268,8 +269,24 @@ void PrefillFfnImpl::chunk_layers(const std::vector<int>& tokens) {
     layer_tokens_ = tokens;
 }
 
+void PrefillFfnImpl::cancel_peer_prepared() {
+    if (split_share_) split_share_->cancel_prepared();
+    if (tier_ && tier_->peer_share()) {
+        std::vector<prefill::PeerShare*> seen;
+        for (int tl = 0; tl < tier_n_; ++tl) {
+            if (prefill::PeerShare* sh = tier_->share_for(tl)) {
+                if (std::find(seen.begin(), seen.end(), sh) == seen.end()) {
+                    seen.push_back(sh);
+                    sh->cancel_prepared();
+                }
+            }
+        }
+    }
+}
+
 void PrefillFfnImpl::abort_chunk() {
     core::OnDevice here(device_);
+    cancel_peer_prepared();
     stop_prefetch();
     ahead_ = false;
     ahead_primed_ = false;

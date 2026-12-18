@@ -104,6 +104,9 @@ public:
     /// Starts staging the first groups of the next `run`, whose experts (in that order) are known before its routing:
     /// their copies go on while the main card reads the layer's attention. `run` then takes the same experts, in order.
     void prepare(const Layer& L, const std::vector<Expert>& experts);
+    /// Drains any in-flight `prepare()` staging jobs on the peer device and clears prepared state so a cancelled or
+    /// errored chunk leaves no stale `prepared_blobs` or active DMA into tier buffers.
+    void cancel_prepared();
     /// Starts one layer: x [n_tokens][n_embd] (main card) is ready on `main_stream`; the experts' rows, in order, land in
     /// the consecutive rows of `dst` (main card, n_embd floats a row), or in `reduce->acc_dst` when peer reduction activates.
     /// False only on a bad argument.

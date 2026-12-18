@@ -201,6 +201,7 @@ private:
     void stop_prefetch();
     void prefetch_loop(int nl);
     // prefill_ffn.cpp
+    void cancel_peer_prepared();
     void dense(const DevTensor* w, int rows, int cols, const void* xq, int nc, float* dst, void* stream);
 
     template <class P>

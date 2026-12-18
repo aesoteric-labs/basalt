@@ -125,6 +125,75 @@ inline int64_t keep_positions(int64_t backed, const std::vector<int>& ratios, Ca
     return ctxp::cache_bytes(backed, ratios, f) - ctxp::cache_bytes(kKeepPositions, ratios, f) >= kTrimBytes ? kKeepPositions : backed;
 }
 
+/// FNV-1a hash of one chunk's Engram token window (pos0, T, preceding n_gram-1 history ids, and chunk tokens).
+inline uint64_t engram_window_hash(int n_gram, const int32_t* tokens, int T, int64_t pos0,
+                                   const std::vector<int32_t>& hist) {
+    uint64_t h = 14695981039346656037ull;
+    auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ull;
+    };
+    mix((uint64_t) pos0);
+    mix((uint64_t) T);
+    const int np = n_gram - 1;
+    for (int j = 0; j < np; ++j) {
+        const int64_t q = pos0 - np + j;
+        const int32_t p = (q >= 0 && q < (int64_t) hist.size()) ? hist[(size_t) q] : 0;
+        mix((uint32_t) p);
+    }
+    for (int t = 0; t < T; ++t) mix((uint32_t) tokens[t]);
+    return h;
+}
+
+/// Tracks the single session holding a reusable prompt workspace (`short_prompt_` or `between_hold_`) on a model so
+/// KV growth, other prompts, image encoding, or memory replans can release it on demand (restoring lent tier slots
+/// when `between_hold` is true), and `kv_room_wanted`/`kv_room_take` avoid fighting an active `between_hold` slice.
+struct HeldPrompt {
+    void* owner = nullptr;
+    bool between_hold = false;
+    std::function<void()> release;
+
+    void set(void* who, bool is_between_hold, std::function<void()> fn) {
+        owner = who;
+        between_hold = is_between_hold;
+        release = std::move(fn);
+    }
+    void clear_if(void* who) {
+        if (owner == who) {
+            owner = nullptr;
+            between_hold = false;
+            release = nullptr;
+        }
+    }
+    bool release_if(void* except = nullptr) {
+        if (!owner || owner == except) return false;
+        auto fn = std::move(release);
+        owner = nullptr;
+        between_hold = false;
+        if (fn) fn();
+        return true;
+    }
+};
+
+/// Guards against resuming or saving partial GPU layer state left behind by a mid-chunk prefill stop: rejects
+/// continuation at `pos > 0` and `running_state(save=true)` until a checkpoint restore or a `pos == 0` reset clears it.
+struct RunningGuard {
+    bool invalid = false;
+    void mark_invalid() { invalid = true; }
+    void on_restore() { invalid = false; }
+    void on_trim(int64_t keep) {
+        if (keep <= 0) invalid = false;
+    }
+    bool begin_pos(int64_t pos) {
+        if (pos == 0) {
+            invalid = false;
+            return true;
+        }
+        return !invalid;
+    }
+    bool can_save() const { return !invalid; }
+};
+
 /// Indices into `layers` of the Engram layers a chunk running layers 0..n_run-1 applies, in layer order.
 /// Picture rows (`picture_rows == true`) skip Engram completely, so none are staged or timed.
 inline std::vector<size_t> engram_layer_order(const std::vector<int>& layers, int n_run, bool picture_rows) {

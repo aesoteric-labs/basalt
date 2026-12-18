@@ -236,6 +236,60 @@ int main() {
         CHECK(!r5.ok && !r5.stopped && chunks_started == 1 && last_progress == -1 && aborts == 1 && cancels == 1);
     }
 
+    // HeldPrompt registry: supports short_prompt and between_hold release, respects `except`, clears state before callback
+    {
+        HeldPrompt hp;
+        int s1 = 1, s2 = 2;
+        int released = 0;
+        bool saw_cleared_in_cb = false;
+        CHECK(!hp.release_if());
+        hp.set(&s1, /*is_between_hold=*/true, [&] {
+            ++released;
+            saw_cleared_in_cb = (hp.owner == nullptr && !hp.between_hold);
+        });
+        CHECK(hp.owner == &s1 && hp.between_hold);
+        CHECK(!hp.release_if(&s1) && released == 0 && hp.between_hold);
+        hp.clear_if(&s2);
+        CHECK(hp.owner == &s1 && hp.between_hold);
+        CHECK(hp.release_if(&s2) && released == 1 && saw_cleared_in_cb && hp.owner == nullptr && !hp.between_hold);
+        CHECK(!hp.release_if() && released == 1);
+        hp.set(&s2, /*is_between_hold=*/false, [&] { ++released; });
+        CHECK(!hp.between_hold);
+        hp.clear_if(&s2);
+        CHECK(hp.owner == nullptr && !hp.release_if() && released == 1);
+    }
+
+    // RunningGuard: mid-chunk stop poisons pos > 0 continuation and save until pos == 0, restore, or kv_trim(0)
+    {
+        RunningGuard rg;
+        CHECK(rg.can_save() && rg.begin_pos(0) && rg.begin_pos(1024));
+        rg.mark_invalid();
+        CHECK(!rg.can_save());
+        CHECK(!rg.begin_pos(1024) && !rg.begin_pos(1));
+        rg.on_trim(512);   // partial trim keeps poisoned state
+        CHECK(!rg.can_save() && !rg.begin_pos(512));
+        rg.on_trim(0);     // full trim resets
+        CHECK(rg.can_save() && rg.begin_pos(1024));
+        rg.mark_invalid();
+        rg.on_restore();   // checkpoint restore clears poisoned state
+        CHECK(rg.can_save() && rg.begin_pos(4096));
+        rg.mark_invalid();
+        CHECK(rg.begin_pos(0) && rg.can_save() && rg.begin_pos(1024));   // pos == 0 resets
+    }
+
+    // Engram window hash: deterministic and sensitive to pos0, preceding history, and tokens
+    {
+        const std::vector<int32_t> h1 = {10, 20, 30, 40};
+        const std::vector<int32_t> h2 = {10, 20, 31, 40};
+        const int32_t tok1[3] = {5, 6, 7};
+        const int32_t tok2[3] = {5, 6, 8};
+        const uint64_t a = engram_window_hash(3, tok1, 3, 4, h1);
+        CHECK(a == engram_window_hash(3, tok1, 3, 4, h1));
+        CHECK(a != engram_window_hash(3, tok1, 3, 4, h2));
+        CHECK(a != engram_window_hash(3, tok2, 3, 4, h1));
+        CHECK(a != engram_window_hash(3, tok1, 3, 3, h1));
+    }
+
     // STQ peer prefill load balancing: symmetric peer-heavy pulls largest-ne experts to main;
     // main-heavy hands smallest-ne RAM experts to peer; zero/invalid rates safely no-op.
     {

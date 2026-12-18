@@ -137,9 +137,10 @@ public:
     /// batch window. Made by the first session on the card.
     std::shared_ptr<void>& ops_scratch(int card) const { return ops_scratch_[(size_t) card]; }
     std::shared_ptr<void>& window_rows(int card) const { return window_rows_[(size_t) card]; }
-    /// The session whose short read's workspaces stay between its reads (the tier plans room for one such set): a session
-    /// about to make prompt workspaces has the holder give its set back first.
-    void*& short_prompt_holder() const { return short_holder_; }
+    /// The session currently holding a standing prompt workspace (`short_prompt_` or `between_hold_`): any session
+    /// needing prompt room, KV growth, image encoding, or memory replans releases it first.
+    prefillp::HeldPrompt& held_prompt() const { return held_prompt_; }
+    bool release_held_prompt(void* except = nullptr) const { return held_prompt_.release_if(except); }
     /// The single session currently holding instantiated solo head/tail CUDA graphs (at most one session runs solo at
     /// a time, so handing ownership to another session releases the previous owner's solo graphs first).
     SoloGraphOwner<Session>& solo_graph_owner() const { return solo_graph_owner_; }
@@ -266,7 +267,7 @@ private:
     mutable std::array<std::shared_ptr<void>, 2> decode_iws_;
     mutable std::array<std::shared_ptr<void>, 2> ops_scratch_, window_rows_;   // before shared_tier_: peers drain before ex_rows_ is freed
     mutable std::array<SharedTier, 2> shared_tier_;
-    mutable void* short_holder_ = nullptr;
+    mutable prefillp::HeldPrompt held_prompt_;
     mutable SoloGraphOwner<Session> solo_graph_owner_;
     mutable std::shared_ptr<kernels::cpu::ExpertPool> split_pool_;   // gpu-mode split: one CPU pool both cards' tiers join
     mutable std::weak_ptr<DsparkDrafter> shared_drafter_;

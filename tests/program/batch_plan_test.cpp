@@ -147,6 +147,19 @@ void prompt_windows() {
         check(bs.grid == 4096 && bs.end == 4096 && bs.beside && !bs.between && bs.next_n == 0,
               "beside-capable model stays on window_rows with beside=true");
     }
+    {
+        // Sticky RAM halt: once ram_stop latches on Critical, transient RAM recovery stays halted until next request clears it.
+        using basalt::program::serve::halt_sticky;
+        std::atomic<bool> ram_stop{false};
+        check(!halt_sticky(false, false, ram_stop, false) && !ram_stop.load(), "halt_sticky stays false when healthy");
+        check(halt_sticky(false, false, ram_stop, true) && ram_stop.load(), "halt_sticky latches ram_stop on critical RAM");
+        check(halt_sticky(false, false, ram_stop, false) && ram_stop.load(),
+              "halt_sticky remains halted after transient RAM recovery");
+        ram_stop.store(false);
+        check(!halt_sticky(false, false, ram_stop, false), "clearing ram_stop for next request resumes normal state");
+        check(halt_sticky(true, false, ram_stop, false) && !ram_stop.load(), "stop_req halts without setting ram_stop");
+        check(halt_sticky(false, true, ram_stop, false) && !ram_stop.load(), "stdin_lost halts without setting ram_stop");
+    }
 }
 
 void prompt_yield() {
