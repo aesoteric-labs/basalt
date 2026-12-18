@@ -589,10 +589,7 @@ bool Session::flush_features(int64_t upto, std::string& err) {
         if (!err.empty()) return false;
     }
     if (!q) return true;
-    bool all_taps_on_drafter = drafter_->device() == cs_[(size_t) drafter_card_].dev;
-    for (int l : feat_layers_)
-        if (l >= 0 && m_.card_of(l) != drafter_card_) all_taps_on_drafter = false;
-    if (all_taps_on_drafter) {
+    if (all_taps_on_drafter()) {
         core::OnDevice here(cs_[(size_t) drafter_card_].dev);
         return drafter_->inject_device(dwin_, feat_pos0_, q, dfeat_on(drafter_card_), stream_on(drafter_card_), err);
     }

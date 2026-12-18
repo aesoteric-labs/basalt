@@ -209,7 +209,9 @@ struct DraftPlan {
 };
 
 // Phase A of completing a finished final-stage job (runs while the head card is idle on this thread).
-bool accept_pipe_job(Runtime& rt, SplitPipeJob& job, DraftPlan& dp) {
+// `end_lookups` is false when earlier pipeline stages are still running concurrently on other cards, so
+// non-atomic per-card lookup counters are only sampled after those workers join.
+bool accept_pipe_job(Runtime& rt, SplitPipeJob& job, DraftPlan& dp, bool end_lookups = true) {
     if (!job.res.ok()) {
         std::printf("ERR %s\n", job.res.message.c_str());
         return false;
@@ -238,13 +240,13 @@ bool accept_pipe_job(Runtime& rt, SplitPipeJob& job, DraftPlan& dp) {
         std::printf("ERR %s\n", r.message.c_str());
         return false;
     }
-    rt.stats_lookups_end();
+    if (end_lookups) rt.stats_lookups_end();
     return true;
 }
 
-// Phase B of completing a finished final-stage job: runs draft_batch with `busy_mask` naming the cards still
-// executing earlier pipeline stages concurrently, then emits tokens and finishes each slot's window.
-bool draft_and_end_pipe_job(Runtime& rt, SplitPipeJob& job, DraftPlan& dp, uint32_t busy_mask) {
+// Phase B1: emits accepted tokens and runs draft_batch with `busy_mask` naming cards executing earlier stages.
+bool draft_pipe_job(Runtime& rt, SplitPipeJob& job, DraftPlan& dp, uint32_t busy_mask) {
+    for (size_t k = 0; k < job.slots.size(); ++k) rt.slot_window_emit(job.slots[k], job.wins[k]);
     if (!dp.ds.empty()) {
         for (basalt::model::ModelSession* s : dp.ds) s->set_split_pipeline_busy_mask(busy_mask);
         const basalt::model::Result r =
@@ -256,15 +258,25 @@ bool draft_and_end_pipe_job(Runtime& rt, SplitPipeJob& job, DraftPlan& dp, uint3
         }
         for (size_t k = 0; k < job.slots.size(); ++k) job.wins[k].drafting = r.ok() && job.wins[k].want > 0;
     }
+    return true;
+}
+
+// Phase B2: reads drafts and finishes each slot (including end_slot/drop_slot/kv_trim(0) when a slot completes).
+bool end_pipe_job(Runtime& rt, SplitPipeJob& job) {
     for (size_t k = 0; k < job.slots.size(); ++k)
         if (!rt.slot_window_end(job.slots[k], job.wins[k])) return false;
     return true;
 }
 
+bool draft_and_end_pipe_job(Runtime& rt, SplitPipeJob& job, DraftPlan& dp, uint32_t busy_mask) {
+    return draft_pipe_job(rt, job, dp, busy_mask) && end_pipe_job(rt, job);
+}
+
 // One concurrent tick of an N-stage (N >= 3) split pipeline: launches `job0` on stage 0 and `waiting[1..S-2]` on
 // stages 1..S-2 across worker threads while the main thread runs `waiting[S-1]`'s final stage (head card) and — when
-// drafting lives on the final stage (e.g. 14|14|12 with DSpark on head) — immediately runs accept + decode_kept +
-// draft_batch while earlier stages finish their tail layers. Always joins all launched workers before returning.
+// drafting does not conflict with a busy stage — immediately overlaps accept + decode_kept + token emit + draft_batch
+// while earlier stages finish their tail layers. Joins all launched workers BEFORE reading per-card lookup counters
+// (`stats_lookups_end`) or running `slot_window_end` (`end_slot`/`drop_slot`/`kv_trim(0)`).
 bool run_nstage_pipe_tick(Runtime& rt, Runtime::SplitPipe& pipe, std::unique_ptr<SplitPipeJob> job0,
                           bool* finished_any = nullptr) {
     const int S = pipe.n_stages;
@@ -291,7 +303,7 @@ bool run_nstage_pipe_tick(Runtime& rt, Runtime::SplitPipe& pipe, std::unique_ptr
         defer_finish = dstage >= 0 && dstage < S - 1 && (busy_mask & (1u << dstage)) != 0;
         if (!defer_finish) {
             DraftPlan dp;
-            ok = accept_pipe_job(rt, *fin, dp) && draft_and_end_pipe_job(rt, *fin, dp, busy_mask);
+            ok = accept_pipe_job(rt, *fin, dp, /*end_lookups=*/false) && draft_pipe_job(rt, *fin, dp, busy_mask);
         }
     }
 
@@ -302,11 +314,20 @@ bool run_nstage_pipe_tick(Runtime& rt, Runtime::SplitPipe& pipe, std::unique_ptr
         pipe.clear_waiting();
         return false;
     }
-    if (fin && defer_finish) {
-        DraftPlan dp;
-        if (!accept_pipe_job(rt, *fin, dp) || !draft_and_end_pipe_job(rt, *fin, dp, /*busy_mask=*/0u)) {
-            pipe.clear_waiting();
-            return false;
+    if (fin) {
+        if (defer_finish) {
+            DraftPlan dp;
+            if (!accept_pipe_job(rt, *fin, dp, /*end_lookups=*/true) ||
+                !draft_and_end_pipe_job(rt, *fin, dp, /*busy_mask=*/0u)) {
+                pipe.clear_waiting();
+                return false;
+            }
+        } else {
+            rt.stats_lookups_end();
+            if (!end_pipe_job(rt, *fin)) {
+                pipe.clear_waiting();
+                return false;
+            }
         }
     }
     for (int s = 0; s < S - 1; ++s) {

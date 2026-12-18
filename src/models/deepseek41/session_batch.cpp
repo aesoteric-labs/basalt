@@ -376,7 +376,8 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
             // holds one staging); the others' go in when they next draft (inject), as a window that could not stage
             Session* s = seg(v.n - 1);
             // if the drafter lives on an earlier card than feat_last_, carry taps across here in serial mode.
-            // In split-pipeline mode card 1 never touches card 0's drafter; flush_features() injects on drafter_card_.
+            // In split-pipeline mode (allow_cross_stage == false), only stage inline when all feature taps live
+            // on drafter_card_ (same check as flush_features()); otherwise flush_features() host-stages them cleanly.
             const bool crossed = allow_cross_stage && split_ && (int) card != drafter_card_;
             if (crossed) {
                 drafter_->after_staging(stream_on(drafter_card_));
@@ -384,7 +385,8 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                     if (sc != drafter_card_ && !carry_feature_slots(*s, rows(v.n - 1), sc, drafter_card_)) return false;
                 kernels::pdl_state().plain = 1;
             }
-            if (card == (size_t) drafter_card_ || crossed) {
+            const bool local_stage = card == (size_t) drafter_card_ && (allow_cross_stage || all_taps_on_drafter());
+            if (local_stage || crossed) {
                 ToCard dc(*this, drafter_card_);   // stage() runs with the drafter's card current
                 kernels::PdlScope pdl_stage(false);
                 std::string se;

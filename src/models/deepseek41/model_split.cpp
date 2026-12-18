@@ -5,13 +5,12 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
-#include "basalt/kernels/cpu/exl3.hpp"
-#include "basalt/kernels/cpu/stq.hpp"
-#include "basalt/kernels/exl3_expert.hpp"
-#include "basalt/kernels/native_expert.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/pack_json.hpp"
-#include "basalt/prefill/mmq.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/peer_share.hpp"
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dfly_meta.hpp"
@@ -223,6 +222,10 @@ DsModel::SplitPlanOutcome DsModel::plan_split_layout(const model::GpuCards& comp
     const int nc = (int) devices.size();
     if (nc < 2 || nc > kMaxSplitCards) {
         out.error = "gpu-mode split: unsupported compute card count " + std::to_string(nc);
+        return out;
+    }
+    if (nc > 2 && req.draft && !req.dfly_model.empty()) {
+        out.error = "--dfly-model is not supported with 3+ split compute cards (L20..27 window rings and indexer selections are not on the head card)";
         return out;
     }
     model::SplitSpec mandatory;

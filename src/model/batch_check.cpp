@@ -391,10 +391,20 @@ Result check_batch(ModelSession* const* ss, int n, const std::vector<int32_t>& p
                         if (waiting[s] != kEmpty) return true;
                     return false;
                 };
+                const auto shares_session_with_waiting = [&](const Job& cand) {
+                    for (int s = 1; s < pstages; ++s) {
+                        if (waiting[s] == kEmpty) continue;
+                        const Job& w = *jobs[waiting[s]];
+                        for (const Part& cp : cand.parts)
+                            for (const Part& wp : w.parts)
+                                if (cp.session == wp.session) return true;
+                    }
+                    return false;
+                };
                 while (next_j < jobs.size() || any_waiting()) {
                     size_t run[8];
                     std::fill(std::begin(run), std::end(run), kEmpty);
-                    if (next_j < jobs.size()) {
+                    if (next_j < jobs.size() && !shares_session_with_waiting(*jobs[next_j])) {
                         run[0] = next_j++;
                         fill(*jobs[run[0]]);
                     }

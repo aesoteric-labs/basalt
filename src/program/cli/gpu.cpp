@@ -77,8 +77,10 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
         if ((choice.mode != bp::GpuMode::Peer && !split_peers) || max_peers == 0) {
             choice.error = "peer-reserve-mib: a per-peer list needs gpu-mode peer with two or more cards (or split with peer cards)";
         } else if (!ok_count) {
-            choice.error = "peer-reserve-mib: expected one value for every peer or one per peer (" +
-                           std::to_string(max_peers) + (max_peers == 1 ? " peer" : " peers") + "), got " +
+            const std::string want = (split_peers && min_peers > 0 && min_peers != max_peers)
+                                         ? (std::to_string(min_peers) + " or " + std::to_string(max_peers) + " peers")
+                                         : (std::to_string(max_peers) + (max_peers == 1 ? " peer" : " peers"));
+            choice.error = "peer-reserve-mib: expected one value for every peer or one per peer (" + want + "), got " +
                            std::to_string(o.peer_reserves_mib.size());
         }
     }

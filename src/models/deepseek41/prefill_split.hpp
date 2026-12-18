@@ -211,18 +211,23 @@ struct PrefillRepHost {
     uint8_t* h_ik = nullptr;
     int32_t* h_cand = nullptr;
     int32_t* h_cand_n = nullptr;
-    ~PrefillRepHost() {
-        if (h_kv) cudaFreeHost(h_kv);
-        if (h_ik) cudaFreeHost(h_ik);
-        if (h_cand) cudaFreeHost(h_cand);
-        if (h_cand_n) cudaFreeHost(h_cand_n);
+    void free_all() {
+        if (h_kv) { cudaFreeHost(h_kv); h_kv = nullptr; }
+        if (h_ik) { cudaFreeHost(h_ik); h_ik = nullptr; }
+        if (h_cand) { cudaFreeHost(h_cand); h_cand = nullptr; }
+        if (h_cand_n) { cudaFreeHost(h_cand_n); h_cand_n = nullptr; }
     }
+    ~PrefillRepHost() { free_all(); }
     bool ensure(size_t cap, uint64_t lat_b, uint64_t idx_b) {
         if (h_kv) return true;
-        return cudaMallocHost((void**) &h_kv, cap * lat_b) == cudaSuccess &&
-               cudaMallocHost((void**) &h_ik, cap * idx_b) == cudaSuccess &&
-               cudaMallocHost((void**) &h_cand, cap * kMaxCandBlocks * sizeof(int32_t)) == cudaSuccess &&
-               cudaMallocHost((void**) &h_cand_n, cap * sizeof(int32_t)) == cudaSuccess;
+        if (cudaMallocHost((void**) &h_kv, cap * lat_b) != cudaSuccess ||
+            cudaMallocHost((void**) &h_ik, cap * idx_b) != cudaSuccess ||
+            cudaMallocHost((void**) &h_cand, cap * kMaxCandBlocks * sizeof(int32_t)) != cudaSuccess ||
+            cudaMallocHost((void**) &h_cand_n, cap * sizeof(int32_t)) != cudaSuccess) {
+            free_all();
+            return false;
+        }
+        return true;
     }
 };
 

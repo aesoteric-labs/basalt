@@ -7,6 +7,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_check.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -56,6 +57,18 @@ public:
 
     // stage 0 settles state and hands value to stage 1; middle stage forwards; final stage computes the rows
     Result decode_batch_stage(int stage, ModelSession* const* sessions, const DecodeRequest* reqs, int n) override {
+        for (int i = 0; i < n; ++i) {
+            Fake* f = static_cast<Fake*>(sessions[i]);
+            if (f->inflight_.fetch_add(1, std::memory_order_acq_rel) != 0)
+                return {Status::Error, "concurrent stage execution on same session"};
+        }
+        struct Leave {
+            ModelSession* const* ss;
+            int n;
+            ~Leave() {
+                for (int i = 0; i < n; ++i) static_cast<Fake*>(ss[i])->inflight_.fetch_sub(1, std::memory_order_acq_rel);
+            }
+        } leave{sessions, n};
         if (stage == 0) {
             apply_pending();
             e_.last_batch = true;
@@ -169,6 +182,7 @@ private:
     uint64_t staged_mid_ = 0;                   // middle stage's value for 3-stage pipeline
     const DecodeRequest* s1_req_ = nullptr;     // a stage 1 whose rows are not computed yet
     int s1_index_ = 0;                          // its position in the call
+    std::atomic<int> inflight_{0};              // detects same-session concurrent stage execution
 };
 
 std::vector<int32_t> make_prompt() {
@@ -177,16 +191,20 @@ std::vector<int32_t> make_prompt() {
     return p;
 }
 
-Result run(Mode mode, BatchCheck& out, int stages = 2) {
+Result run(Mode mode, BatchCheck& out, int stages = 2, int n_sessions = 4) {
     Engine e;
     e.mode = mode;
     e.stages = stages;
-    std::vector<Fake> sessions;
-    sessions.reserve(4);
-    for (int i = 0; i < 4; ++i) sessions.emplace_back(e, i);
-    ModelSession* ss[4] = {&sessions[0], &sessions[1], &sessions[2], &sessions[3]};
+    std::vector<std::unique_ptr<Fake>> sessions;
+    std::vector<ModelSession*> ss;
+    sessions.reserve((size_t) n_sessions);
+    ss.reserve((size_t) n_sessions);
+    for (int i = 0; i < n_sessions; ++i) {
+        sessions.push_back(std::make_unique<Fake>(e, i));
+        ss.push_back(sessions.back().get());
+    }
     const std::vector<int32_t> prompt = make_prompt();
-    return check_batch(ss, 4, prompt, 3, kVocab, out);
+    return check_batch(ss.data(), n_sessions, prompt, 3, kVocab, out);
 }
 
 bool contains(const std::string& s, const char* what) { return s.find(what) != std::string::npos; }
@@ -260,6 +278,15 @@ int main() {
               "3-stage overwritten Cut-1 hand-off: non-overlapped passes agree");
         check(out.overlap_differ > 0, "3-stage overwritten Cut-1 hand-off: overlapped pass catches the race");
         check(out.failed(), "3-stage overwritten Cut-1 hand-off: the check fails");
+    }
+    {
+        BatchCheck out;
+        const Result r = run(Mode::Sound, out, 3, 2);
+        check(r.ok(), "3-stage n=2 (< pstages): bubble avoids same-session concurrent race");
+        check(contains(out.report, "overlapped pass (N stages concurrent): "), "3-stage n=2: overlapped pass ran");
+        check(out.differ == 0 && out.control_differ == 0 && out.staged_differ == 0 && out.overlap_differ == 0,
+              "3-stage n=2: all passes are bitwise identical");
+        check(!out.failed(), "3-stage n=2: the check passes");
     }
     std::printf("%s\n", failures ? "FAILED" : "PASSED");
     return failures ? 1 : 0;

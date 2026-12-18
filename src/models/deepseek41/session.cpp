@@ -340,7 +340,7 @@ bool Session::init_drafter(std::string& err) {
     if (!m_.tiers().draft) return true;
     if (!m_.tiers().dfly_model.empty()) {
         if (nc_ > 2) {
-            err = "deepseek41: --dfly-model is not supported with 3+ split compute cards (target KV layer 20 is not on the head card)";
+            err = "deepseek41: --dfly-model is not supported with 3+ split compute cards (L20..27 window rings and indexer selections are not on the head card)";
             return false;
         }
         drafter_card_ = head_;

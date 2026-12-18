@@ -500,7 +500,7 @@ private:
     // invariant so subsequent chunks and decode steps find L20 KV intact on Stage 2). When `Tf > 0`, also replicates
     // Level1 candidate blocks `cand_[0..Tf)` and `cand_n_[0..Tf)` for Level2 layers on `dst`.
     bool replicate_kv_after(int src, int il, int64_t pos0, int T, int Tf) {
-        if (nc_ < 3 || g_.compress_ratio[(size_t) il] != 1) return true;
+        if (g_.compress_ratio[(size_t) il] != 1) return true;
         bool any = false;
         for (int dst = src + 1; dst < nc_; ++dst)
             if (m_.card_replicates_kv(dst, il)) { any = true; break; }

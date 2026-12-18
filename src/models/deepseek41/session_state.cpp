@@ -12,6 +12,11 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
         if (!prefillp::may_save(pos, whole_from_)) return {model::Status::Error, kSkippedRows};
         sync_rewind(pos);
     }
+    s.regions.clear();
+    s.peer_regions.clear();
+    s.further.clear();
+    s.peer_stream = nullptr;
+    s.peer_device = -1;
     op_[(size_t) 0]->turn_regions(s.regions);
     s.stream = stream_on(0);
     if (nc_ >= 2) {   // card 1's pieces follow card 0's in the checkpoint's bytes, moved on card 1

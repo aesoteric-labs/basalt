@@ -244,6 +244,12 @@ protected:
     // and queues every session's take and draw on it, so with a split it is that card's stream, not the leader's card-0 one.
     cudaStream_t batch_stream() const override { return stream_on(head_); }
     bool batch_captured() const override { return false; }
+    bool all_taps_on_drafter() const {
+        if (!drafter_ || drafter_->device() != cs_[(size_t) drafter_card_].dev) return false;
+        for (int l : feat_layers_)
+            if (l >= 0 && m_.card_of(l) != drafter_card_) return false;
+        return true;
+    }
     bool batch_stage0_capable() const override {
         if (!split_ || dfly_) return false;
         for (int a = 0; a < nc_; ++a)
@@ -251,10 +257,7 @@ protected:
                 if (cs_[(size_t) a].dev == cs_[(size_t) b].dev) return false;
         if (!drafter_) return true;
         if (nc_ == 2) return drafter_card_ == 0;
-        if (drafter_card_ != head_ && drafter_card_ != 0) return false;
-        for (int l : feat_layers_)
-            if (l >= 0 && m_.card_of(l) != drafter_card_) return false;
-        return true;
+        return drafter_card_ == head_ || drafter_card_ == 0;
     }
     int batch_pipeline_stages() const override { return batch_stage0_capable() ? nc_ : 1; }
     cudaStream_t batch_stream_stage0() const override { return stream_on(0); }
