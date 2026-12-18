@@ -281,17 +281,22 @@ int main(int argc, char** argv) {
             ref_tiled63 = run_coef(dw, x63, 63, a);
         }
         bool fw_width_indep = true;
-        for (int Td : {16, 20, 24, 32, 40, 48, 63}) {
-            std::vector<float> xd(x_h.begin(), x_h.begin() + (size_t) Td * FLAT);
-            const auto cd = run_coef(dw, xd, Td, a);
-            for (int t = 0; t < Td; ++t) {
-                auto rc = ref_coef(&xd[(size_t) t * FLAT], w.fn, w.scale, w.base, a);
-                for (int i = 0; i < 24; ++i) {
-                    max_vs_3mix = std::max(max_vs_3mix, std::fabs((double) cd[(size_t) t * 24 + i] - coef[(size_t) t * 24 + i]));
-                    max_vs_ref = std::max(max_vs_ref, std::fabs((double) cd[(size_t) t * 24 + i] - rc[i]));
+        for (int Td : {16, 17, 20, 23, 24, 31, 32, 40, 48, 63}) {
+            for (int start : {0, 3}) {
+                if (start + Td > 63) continue;
+                std::vector<float> xd(x_h.begin() + (size_t) start * FLAT, x_h.begin() + (size_t) (start + Td) * FLAT);
+                const auto cd = run_coef(dw, xd, Td, a);
+                for (int t = 0; t < Td; ++t) {
+                    auto rc = ref_coef(&xd[(size_t) t * FLAT], w.fn, w.scale, w.base, a);
+                    for (int i = 0; i < 24; ++i) {
+                        max_vs_3mix = std::max(max_vs_3mix, std::fabs((double) cd[(size_t) t * 24 + i] -
+                                                                      coef[(size_t) (start + t) * 24 + i]));
+                        max_vs_ref = std::max(max_vs_ref, std::fabs((double) cd[(size_t) t * 24 + i] - rc[i]));
+                    }
                 }
+                fw_width_indep = fw_width_indep &&
+                                 !std::memcmp(cd.data(), &ref_tiled63[(size_t) start * 24], (size_t) Td * 24 * 4);
             }
-            fw_width_indep = fw_width_indep && !std::memcmp(cd.data(), ref_tiled63.data(), (size_t) Td * 24 * 4);
         }
         // CUDA graph capture + PDL scope at T=48
         bool fw_graph_ok = false;

@@ -31,7 +31,8 @@ int run(int argc, char** argv) {
     if (const auto code = cli::select_gpus(common, chosen_cards, adapter)) return *code;
     // ---- where every loader reads from: the sections of the .basalt file
     if (const auto code = cli::prepare_model_process(common)) return *code;
-    // Fast wide Q8_0 & Q6_K MMA in --serve mode (disabled under --reproducible / --diag* or BASALT_FAST_WIDE=0).
+    // Fast wide kernels in --serve mode (Q8_0 & Q6_K MMA, grouped Q8_0 attn_out, decode-width 2D-tiled mHC;
+    // disabled under --reproducible / --diag* or BASALT_FAST_WIDE=0).
     const bool exact_diag = common.reproducible || common.diag_batch_check || common.diag_gpu_check ||
                             common.diag_gpu_same || common.diag_teacher || !common.diag_dump.empty() ||
                             !common.diag_logits.empty() || !common.diag_gpu_trace.empty() ||

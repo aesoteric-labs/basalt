@@ -121,12 +121,12 @@ void dspark_parity_batch(std::mt19937& rng, std::normal_distribution<float>& nd,
         std::printf("%-22s %s\n", "batch moe live_stride", mok ? "bitwise" : "FAIL");
         if (!mok) ++failures;
 
-        // 3b. Grouped MXFP4 MoE: bitwise parity vs ungrouped (live_stride, skewed >8-pair experts, CUDA graph replay)
+        // 3b. Grouped MXFP4 MoE: bitwise parity vs ungrouped (live_stride, skewed >5-pair experts, CUDA graph replay)
         {
             Dev<uint8_t> gws(dspark_moe_group_workspace_bytes(48, kK, 32));
             Dev<uint8_t> gdhq(basalt::kernels::native_q8_1_bytes(kMS * kT * kK * kFF, 1));
             Dev<float> gdout((size_t) kMS * kT * kK * kOut);
-            // Skew half of the pairs onto expert 0 to force multi-tile splitting (> kMoeGroupTileM = 8)
+            // Skew half of the pairs onto expert 0 to force multi-tile splitting (> kMoeGroupTileM = 5)
             std::vector<int32_t> skew_ids = bids;
             for (size_t p = 0; p < skew_ids.size(); p += 2) skew_ids[p] = 0;
             Dev<int32_t> dskew(skew_ids);
