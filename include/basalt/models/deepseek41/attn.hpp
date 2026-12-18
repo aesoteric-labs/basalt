@@ -2,8 +2,9 @@
 // the window and the selected compressed latents with an attention sink, the inverse RoPE, and the grouped low-rank
 // output projection.
 //
-// All activations are fp32 device pointers; a call takes T tokens (1..8; the projections up to kAttnMaxRows) and the
-// result for a token does not depend on T or on the token's place in the call. Dense projections run
+// All activations are fp32 device pointers; a call takes T tokens (1..8; the projections up to kAttnMaxRows). The
+// exact FP32 path is bitwise independent of T and the token's place in the call; the packed/FP16 TC MQA path matches
+// within FP16 tensor-core tolerance across T/row count because split-K adapts to batch size. Dense projections run
 // basalt::kernels::native_mmvq on the GGUF blocks.
 // Every launch enqueues on `stream`, which must be non-null (native_mmvq's rule).
 //
