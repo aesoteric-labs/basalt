@@ -10,7 +10,7 @@
 //     keep their approximate scores; with every column discarded nothing is written, and the next call is exact again;
 //   - CUDA Graph capture and replay (R = 1, 6, 32, 64) matches eager q80_vhead bitwise;
 // for two sets of columns (spread and flat), then a cold microbench vs native_mmvq(8) exact and fast-wide.
-//   q80_vhead_parity [rows] [iters] [n_in] [spread|flat]     (iters 0: no microbench, e.g. under compute-sanitizer)
+//   q80_vproxy_parity [rows] [iters] [n_in] [spread|flat]    (iters 0: no microbench, e.g. under compute-sanitizer)
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/q80_vhead.hpp"
 
@@ -404,6 +404,6 @@ int main(int argc, char** argv) {
     if (only.empty() || only == "spread") run_set("spread", spread);
     if (only.empty() || only == "flat") run_set("flat", flat);
     k::native_mmvq_set_fast_wide(prev_fw);
-    std::printf("%s\n", fail ? "q80_vhead_parity: FAIL" : "q80_vhead_parity: OK");
+    std::printf("%s\n", fail ? "q80_vproxy_parity: FAIL" : "q80_vproxy_parity: OK");
     return fail;
 }

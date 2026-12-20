@@ -69,6 +69,39 @@ constexpr float kLayerSlotWeights[40] = {
 // The drafter's MXFP4 tensor type (its block geometry: dspark_kernels.hpp).
 constexpr int kMxfp4 = 39;
 
+struct VheadHeadInfo {
+    const DevTensor* head = nullptr;
+    size_t proxy_bytes = 0;
+    size_t ws_bytes = 0;
+    bool ok() const { return head && proxy_bytes > 0 && ws_bytes > 0; }
+};
+
+VheadHeadInfo inspect_vhead_head(const DsModel& m) {
+    const DevTensor* head = m.tensor("output.weight");
+    const int n_embd = (int) m.geo().n_embd;
+    const int64_t n_vocab = m.geo().n_vocab;
+    if (!head || !head->ptr || !vhead_type_supported(head->type)) return {};
+    const bool ok_shape = head->type == 14 ? kernels::q6k_vhead_supported(n_embd, n_vocab, 1)
+                                           : kernels::q80_vhead_supported(n_embd, n_vocab, 1);
+    if (!ok_shape) return {};
+    return {head,
+            head->type == 14 ? kernels::q6k_vproxy_bytes(n_embd, n_vocab)
+                             : kernels::q80_vproxy_bytes(n_embd, n_vocab),
+            head->type == 14 ? kernels::q6k_vhead_scratch_bytes()
+                             : kernels::q80_vhead_scratch_bytes()};
+}
+
+bool alloc_vhead_buffers(int dev, size_t pb, size_t wsb, void*& proxy, void*& ws) {
+    core::OnDevice here(dev);
+    if (cudaMalloc(&proxy, pb) == cudaSuccess && cudaMalloc(&ws, wsb) == cudaSuccess &&
+        cudaMemset(ws, 0, wsb) == cudaSuccess)
+        return true;
+    if (ws) { cudaFree(ws); ws = nullptr; }
+    if (proxy) { cudaFree(proxy); proxy = nullptr; }
+    cudaGetLastError();
+    return false;
+}
+
 }  // namespace
 
 uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
@@ -737,9 +770,6 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         if (!s) r = {model::Status::Error, err};
         else sessions.push_back(std::move(s));
     }
-    // the KV pool: what the weights and the session leave each card above the reserve and one long chunk's prompt
-    // workspaces, which holds a whole-context conversation (resolve_context); the tier, sized next, gives its copies
-    // way to the caches as they grow
     const auto card_free = [&](int c, uint64_t& free_b) {
         core::OnDevice here(card_device(c));
         uint64_t total_b = 0;
@@ -748,6 +778,30 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         r = {model::Status::Error, "deepseek41: cannot query the free device memory: " + why};
         return false;
     };
+    // Pre-allocate the optional 2-bit verify-head proxy on the head card before kv_pool_.set_budget() and
+    // ExpertTier::open() when the head card has ample expert VRAM headroom (>= 50x proxy size, <= 2% of expert VRAM),
+    // so kv_pool_, homes, copies, and fetch scratch see exact remaining VRAM with zero drift.
+    if (r.ok()) {
+        const VheadHeadInfo vh = inspect_vhead_head(*this);
+        uint64_t free_b = 0;
+        if (vh.ok() && card_free(head_card(), free_b)) {
+            const uint64_t q8b = session_vhead_bytes((int) pack_.geo.n_embd);
+            const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
+            const uint64_t dspark_wsb = (!shared_drafter_.expired() && drafter_card() == head_card()) ? vh.ws_bytes : 0;
+            VheadPreallocBudget pb;
+            pb.has_vhead_head = true;
+            pb.explicit_tier_cap = tiers_.expert_cache > 0 || diag_tier_vram_ >= 0;
+            pb.free_bytes = free_b;
+            pb.free_floor = (uint64_t) tiers_.vram_reserve_mib << 20;
+            pb.homes_reserve = tier_reserve(head_card()).homes;
+            pb.need_bytes = (uint64_t) vh.proxy_bytes + (uint64_t) vh.ws_bytes + dspark_wsb + n_sess * q8b;
+            if (vhead_prealloc_fits(pb))
+                alloc_vhead_buffers(vh.head->device, vh.proxy_bytes, vh.ws_bytes, vhead_proxy_, vhead_ws_);
+        }
+    }
+    // the KV pool: what the weights and the session leave each card above the reserve and one long chunk's prompt
+    // workspaces, which holds a whole-context conversation (resolve_context); the tier, sized next, gives its copies
+    // way to the caches as they grow
     for (int c = 0; r.ok() && c < cards(); ++c) {
         uint64_t free_b = 0;
         if (!card_free(c, free_b)) break;
@@ -800,6 +854,11 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     if (r.ok() && sessions.size() > 1) check_floors();
     batch_.set_slots((int) sessions.size());
     planning_ = nullptr;
+    if (!r.ok() && (vhead_proxy_ || vhead_ws_)) {
+        core::OnDevice here(card_device(head_card()));
+        if (vhead_ws_) { cudaFree(vhead_ws_); vhead_ws_ = nullptr; }
+        if (vhead_proxy_) { cudaFree(vhead_proxy_); vhead_proxy_ = nullptr; }
+    }
     return r;
 }
 
@@ -810,24 +869,13 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
         core::OnDevice here(card_device((int) c));
         if (!shared_tier_[c].tier->attach(err)) return {model::Status::Error, err};
     }
-    // Allocate and pack the optional 2-bit Q6_K/Q8_0 verify-head proxy strictly after expert-tier attachment so zero
-    // expert slots are ever displaced and tight or partially GPU-resident cards pay 0 bytes.
-    const DevTensor* head = tensor("output.weight");
-    const char* no_q80_vhead = std::getenv("BASALT_NO_Q80_VHEAD");
-    const bool allow_q80_vhead = !(no_q80_vhead && no_q80_vhead[0] && no_q80_vhead[0] != '0');
-    const bool vhead_head =
-        head && head->ptr && vhead_type_enabled(head->type, allow_q80_vhead) &&
-        (head->type == 14 ? kernels::q6k_vhead_supported((int) pack_.geo.n_embd, pack_.geo.n_vocab, 1)
-                          : kernels::q80_vhead_supported((int) pack_.geo.n_embd, pack_.geo.n_vocab, 1));
-    const size_t pb = !vhead_head ? 0
-                      : head->type == 14 ? kernels::q6k_vproxy_bytes((int) pack_.geo.n_embd, pack_.geo.n_vocab)
-                                         : kernels::q80_vproxy_bytes((int) pack_.geo.n_embd, pack_.geo.n_vocab);
-    const size_t wsb = !vhead_head ? 0
-                       : head->type == 14 ? kernels::q6k_vhead_scratch_bytes()
-                                          : kernels::q80_vhead_scratch_bytes();
+    // Pack the pre-allocated 2-bit Q6_K/Q8_0 verify-head proxy (when plan() reserved it on a head card with >= 50x
+    // expert VRAM headroom), or fall back to post-tier zero-slot-loss allocation when all experts fit or the tier is
+    // explicitly capped. Tight cards stay at 0 bytes and 0 displaced slots.
+    const VheadHeadInfo vh = inspect_vhead_head(*this);
     const bool explicit_cap = tiers_.expert_cache > 0 || diag_tier_vram_ >= 0;
     const auto can_fit_vhead = [&](int card, uint64_t need_bytes) -> bool {
-        if (!vhead_head || card < 0 || card >= cards()) return false;
+        if (!vh.ok() || card < 0 || card >= cards()) return false;
         core::OnDevice here(card_device(card));
         uint64_t free_b = 0, total_b = 0;
         std::string why;
@@ -849,46 +897,38 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
         b.proxy_bytes = need_bytes;
         return vhead_proxy_fits(b);
     };
-    if (vhead_head) {
+    if (vh.ok()) {
         const size_t q8b = session_vhead_bytes((int) pack_.geo.n_embd);
-        const uint64_t need = (uint64_t) pb + (uint64_t) wsb + (uint64_t) sessions.size() * (uint64_t) q8b;
-        if (can_fit_vhead(head_card(), need)) {
-            core::OnDevice here(head->device);
-            if (cudaMalloc(&vhead_proxy_, pb) == cudaSuccess && cudaMalloc(&vhead_ws_, wsb) == cudaSuccess &&
-                cudaMemset(vhead_ws_, 0, wsb) == cudaSuccess) {
-                if (head->type == 14)
-                    kernels::q6k_vproxy_pack(head->ptr, (int) pack_.geo.n_embd, pack_.geo.n_vocab, vhead_proxy_, nullptr);
-                else
-                    kernels::q80_vproxy_pack(head->ptr, (int) pack_.geo.n_embd, pack_.geo.n_vocab, vhead_proxy_, nullptr);
-                if (cudaDeviceSynchronize() == cudaSuccess) {
-                    basalt::log::info("basalt deepseek41", "%s proxy: %.0f MiB on GPU %d",
-                                      head->type == 14 ? "q6k_vhead" : "q80_vhead",
-                                      (double) pb / (1024.0 * 1024.0), head->device);
-                    for (auto& s : sessions)
-                        if (s) attach_session_vhead(*s);
-                } else {
-                    cudaFree(vhead_ws_);
-                    cudaFree(vhead_proxy_);
-                    vhead_ws_ = nullptr;
-                    vhead_proxy_ = nullptr;
-                    cudaGetLastError();
-                }
+        const uint64_t dspark_wsb = (!shared_drafter_.expired() && drafter_card() == head_card()) ? vh.ws_bytes : 0;
+        const uint64_t need = (uint64_t) vh.proxy_bytes + (uint64_t) vh.ws_bytes + dspark_wsb +
+                              (uint64_t) sessions.size() * (uint64_t) q8b;
+        const bool have_bufs = (vhead_proxy_ && vhead_ws_) ||
+                               (can_fit_vhead(head_card(), need) &&
+                                alloc_vhead_buffers(vh.head->device, vh.proxy_bytes, vh.ws_bytes, vhead_proxy_, vhead_ws_));
+        if (have_bufs) {
+            core::OnDevice here(vh.head->device);
+            if (vh.head->type == 14)
+                kernels::q6k_vproxy_pack(vh.head->ptr, (int) pack_.geo.n_embd, pack_.geo.n_vocab, vhead_proxy_, nullptr);
+            else
+                kernels::q80_vproxy_pack(vh.head->ptr, (int) pack_.geo.n_embd, pack_.geo.n_vocab, vhead_proxy_, nullptr);
+            if (cudaDeviceSynchronize() == cudaSuccess) {
+                basalt::log::info("basalt deepseek41", "%s proxy: %.0f MiB on GPU %d",
+                                  vh.head->type == 14 ? "q6k_vhead" : "q80_vhead",
+                                  (double) vh.proxy_bytes / (1024.0 * 1024.0), vh.head->device);
+                for (auto& s : sessions)
+                    if (s) attach_session_vhead(*s);
             } else {
-                if (vhead_ws_) {
-                    cudaFree(vhead_ws_);
-                    vhead_ws_ = nullptr;
-                }
-                if (vhead_proxy_) {
-                    cudaFree(vhead_proxy_);
-                    vhead_proxy_ = nullptr;
-                }
+                cudaFree(vhead_ws_);
+                cudaFree(vhead_proxy_);
+                vhead_ws_ = nullptr;
+                vhead_proxy_ = nullptr;
                 cudaGetLastError();
             }
         }
     }
     if (std::shared_ptr<DsparkDrafter> d = shared_drafter_.lock()) {
-        const bool allow_owned = vhead_head && drafter_card_ != head_card() &&
-                                 can_fit_vhead(drafter_card_, (uint64_t) pb + (uint64_t) wsb);
+        const bool allow_owned = vh.ok() && drafter_card() != head_card() &&
+                                 can_fit_vhead(drafter_card(), (uint64_t) vh.proxy_bytes + (uint64_t) vh.ws_bytes);
         d->attach_vhead_proxy(allow_owned);
     }
     return {};

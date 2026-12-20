@@ -11,20 +11,6 @@ namespace basalt::models::deepseek41 {
 /// True for output.weight GGML types backed by a 2-bit proxy two-stage verify head (Q6_K=14, Q8_0=8).
 inline bool vhead_type_supported(int head_type) { return head_type == 14 || head_type == 8; }
 
-/// True when `head_type` may use the two-stage verify head under the Q8_0 enable flag (`BASALT_NO_Q80_VHEAD`).
-inline bool vhead_type_enabled(int head_type, bool allow_q80) {
-    return head_type == 14 || (head_type == 8 && allow_q80);
-}
-
-/// Exact device bytes of the 2-bit proxy table (`q6k_vproxy_bytes` / `q80_vproxy_bytes`) for supported shapes
-/// (`n_in` in {2560, 5120}, `n_out > 0` divisible by 16), or 0 for unsupported shapes.
-inline size_t vhead_proxy_bytes_estimate(int n_in, int64_t n_out) {
-    if ((n_in != 2560 && n_in != 5120) || n_out <= 0 || (n_out % 16) != 0) return 0;
-    const size_t tiles = (size_t) (n_out / 16);
-    const size_t quads = (size_t) (n_in / 128);
-    return tiles * quads * (32 + 8) * 16;
-}
-
 struct VheadEligibility {
     bool want_logits = false;
     bool has_proxy = false;
@@ -86,6 +72,29 @@ struct VheadLazyState {
         return true;
     }
 };
+
+struct VheadPreallocBudget {
+    bool has_vhead_head = false;     ///< output.weight is supported Q6_K/Q8_0 and shape_supported
+    bool explicit_tier_cap = false;  ///< caller capped VRAM tier (--expert-cache or --diag-tier-vram)
+    uint64_t free_bytes = 0;         ///< free device memory on head card right after make_session_impl()
+    uint64_t free_floor = 0;         ///< --vram-reserve-mib in bytes
+    uint64_t homes_reserve = 0;      ///< tier_reserve(head_card).homes (prompt + KV + modules + vision)
+    uint64_t need_bytes = 0;         ///< proxy + main ws + optional DSpark ws + sessions * q8 scratch
+};
+
+/// True when pre-allocating the 2-bit verify-head proxy on the head card during DsModel::plan() (before
+/// kv_pool_.set_budget() and ExpertTier::open()) costs <= 2% of head-card expert VRAM headroom
+/// (`avail_expert_bytes >= 50 * need_bytes`) while staying strictly above `free_floor + homes_reserve + need_bytes`.
+/// Returns false when `explicit_tier_cap` is set (defers to the post-tier `vhead_proxy_fits()` check).
+inline bool vhead_prealloc_fits(const VheadPreallocBudget& b) {
+    if (!b.has_vhead_head || b.explicit_tier_cap || b.need_bytes == 0) return false;
+    if (b.free_bytes <= b.free_floor) return false;
+    const uint64_t above_floor = b.free_bytes - b.free_floor;
+    if (above_floor <= b.homes_reserve) return false;
+    const uint64_t avail_expert_bytes = above_floor - b.homes_reserve;
+    if (avail_expert_bytes <= b.need_bytes) return false;
+    return (avail_expert_bytes / 50u) >= b.need_bytes;
+}
 
 struct VheadProxyBudget {
     bool has_vhead_head = false;     ///< output.weight is supported Q6_K/Q8_0 and shape_supported

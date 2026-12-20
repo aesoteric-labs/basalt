@@ -156,7 +156,8 @@ __global__ void __launch_bounds__(VRESCORE) q80_vrescore_kernel(const Q80Block* 
                 r4 = i - col * n4;
                 const float4 v = __ldcg(reinterpret_cast<const float4*>(y + (size_t) (c0 + col) * n_out) + r4);
                 const float th = thr[col];
-                m = (v.x >= th ? 1u : 0u) | (v.y >= th ? 2u : 0u) | (v.z >= th ? 4u : 0u) | (v.w >= th ? 8u : 0u);
+                m = (!(v.x < th) ? 1u : 0u) | (!(v.y < th) ? 2u : 0u) | (!(v.z < th) ? 4u : 0u) |
+                    (!(v.w < th) ? 8u : 0u);
             }
             const int cnt = __popc(m);
             int pre = cnt;
