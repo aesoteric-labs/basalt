@@ -58,14 +58,9 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             // the caches take their memory before the prompt workspaces do
             if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
             if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
-                // Before falling back or lending VRAM expert slots, free cached solo/batch CUDA graphs and retry once.
-                if (has_any_batch_graphs() || m_.solo_graph_owner().current != nullptr) {
-                    err.clear();
-                    release_any_solo_graphs();
-                    if (make_prefill_fit(plan_tokens, err)) goto prefill_ready;
-                }
                 // a long context's caches left no room: a short prompt/tail runs decode windows
-                // beside the hot VRAM tier without lending it; a longer read borrows the tier's memory
+                // beside the hot VRAM tier without lending it or wiping cached batch CUDA graphs;
+                // a longer read borrows a bounded slice of the tier's memory first.
                 if (r.n_tokens < step_tail) {
                     if (short_prompt_) {
                         short_prompt_ = false;
@@ -84,6 +79,12 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 short_prompt_ = false;
                 lend_tiers(prefill_lend_bytes(plan_tokens));
                 if (!make_prefill_fit(plan_tokens, err)) {
+                    // Only drop cached CUDA graphs on genuine VRAM emergency after partial tier lending failed.
+                    if (has_any_batch_graphs() || m_.solo_graph_owner().current != nullptr) {
+                        err.clear();
+                        release_any_solo_graphs();
+                        if (make_prefill_fit(plan_tokens, err)) goto prefill_ready;
+                    }
                     err.clear();
                     lend_tiers();
                     if (!make_prefill_fit(plan_tokens, err)) return prompt_no_room(err);
@@ -126,8 +127,12 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         return {};
     }
     // a short tail of a read in chunks takes the decode path on the whole tier, as after a read that closed for the windows
-    if (prefill_ && !short_prompt_)
-        close_prompt_path(/*reset_prompt=*/false, /*warm_for_decode=*/!r.more, /*restore_lent=*/true);
+    if (prefill_) {
+        if (!short_prompt_)
+            close_prompt_path(/*reset_prompt=*/false, /*warm_for_decode=*/!r.more, /*restore_lent=*/true);
+        else if (!r.more)
+            close_prompt_path(/*reset_prompt=*/true, /*warm_for_decode=*/true);
+    }
     {
         std::string err;
         if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
@@ -274,15 +279,15 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     open_prompt_path(n_rows);
     if (!ensure_positions(pos + n_rows, err)) return positions_failed(err);
     if (!prefill_ && !make_prefill_fit(n_rows, err)) {
-        if (has_any_batch_graphs() || m_.solo_graph_owner().current != nullptr) {
-            err.clear();
-            release_any_solo_graphs();
-            if (make_prefill_fit(n_rows, err)) goto emb_prefill_ready;
-        }
         err.clear();
         short_prompt_ = false;
         lend_tiers(prefill_lend_bytes(n_rows));
         if (!make_prefill_fit(n_rows, err)) {
+            if (has_any_batch_graphs() || m_.solo_graph_owner().current != nullptr) {
+                err.clear();
+                release_any_solo_graphs();
+                if (make_prefill_fit(n_rows, err)) goto emb_prefill_ready;
+            }
             err.clear();
             lend_tiers();
             if (!make_prefill_fit(n_rows, err)) return prompt_no_room(err);
@@ -339,10 +344,10 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         if (const core::ExpertTier* tier = op_[(size_t) c]->expert_tier(te)) floor_b = std::max(floor_b, tier->free_floor());
     const bool beside = short_prompt_;
     const uint64_t margin = std::max(beside ? prefillp::kShortMargin : prefillp::kMargin, floor_b);
-    // a short read keeps its reusable 1024-token workspace when the tiers leave room for it; when they do not,
+    // a short read keeps its reusable short_chunk workspace when the tiers leave room for it; when they do not,
     // plan for its own size: the chunk this prompt needs may be smaller and still fit beside them, so the run
     // reads it without lending the VRAM expert tier
-    int plan_t = beside ? prefillp::kShortChunk : tokens;   // the token count the standing plan was made for
+    int plan_t = beside ? prefillp::short_chunk(d) : tokens;   // the token count the standing plan was made for
     prefillp::Fit fit = prefillp::plan_chunk(d, free_b, margin, plan_t);
     if (beside && !fit.chunk && tokens < plan_t) {
         plan_t = tokens;
@@ -442,7 +447,6 @@ void Session::open_prompt_path(int n_tokens) {
     if (!t || prefill_) return;
     short_prompt_ = n_tokens <= prefillp::kShortPrompt;   // its workspaces fit beside the copies
     if (short_prompt_) return;
-    release_any_solo_graphs();
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e)) tc->shrink();
@@ -498,7 +502,9 @@ bool Session::any_tier_empty() const {
 }
 
 void Session::pause_between_chunks() {
-    if (prefill_) prefill_->close_split_shares();
+    // Keep split_shares_ (StqPeerPrefill / PeerShare) open across chunks of an in-progress prompt to avoid
+    // per-chunk CUDA alloc, cuBLAS handle, and worker-thread teardown/recreation; close_prompt_path, end_prompt,
+    // prompt_failed, release_held_prompt, and ~Prefill clean them up on prompt finish, cancel, error, or VRAM pressure.
     std::string e;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);

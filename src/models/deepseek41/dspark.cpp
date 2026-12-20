@@ -400,6 +400,14 @@ bool DsparkDrafter::draft_batch(const DsparkBatchItem* items, int count, DsparkD
                     return false;
                 }
             }
+            for (int l = 0; l < kStages; ++l)
+                for (int s = 0; s < S; ++s)
+                    d.h_mqa_win[(size_t) l * (size_t) d.batch_cap + (size_t) s] = d.ring_of(items[base + s].window, l);
+            if (cudaMemcpyAsync(d.d_mqa_win, d.h_mqa_win, (size_t) kStages * (size_t) d.batch_cap * sizeof(void*),
+                                cudaMemcpyHostToDevice, d.st) != cudaSuccess) {
+                err = "dspark draft_batch: cannot upload MQA ring pointers";
+                return false;
+            }
             d.touch_batch_size(S);
             struct BatchLruGuard {
                 Impl& impl;
@@ -409,13 +417,7 @@ bool DsparkDrafter::draft_batch(const DsparkBatchItem* items, int count, DsparkD
                 }
             } lru_guard{d, S};
             cudaEventRecord(d.ev0, d.st);
-            if (!d.launch(d.g_body_b[S][0], [&] { d.run_body_batch_seg(S, 0); }, err, S)) return false;
-            d.run_mqa_batch(S, 0, items + base);
-            if (!d.launch(d.g_body_b[S][1], [&] { d.run_body_batch_seg(S, 1); }, err, S)) return false;
-            d.run_mqa_batch(S, 1, items + base);
-            if (!d.launch(d.g_body_b[S][2], [&] { d.run_body_batch_seg(S, 2); }, err, S)) return false;
-            d.run_mqa_batch(S, 2, items + base);
-            if (!d.launch(d.g_body_b[S][3], [&] { d.run_body_batch_seg(S, 3); }, err, S)) return false;
+            if (!d.launch(d.g_body_b[S], [&] { d.run_body_batch(S); }, err, S)) return false;
             cudaEventRecord(d.ev_body, d.st);
             cudaGraphExec_t& head_g = any_stochastic ? d.g_head_draw_b[S][max_n] : d.g_head_b[S][max_n];
             if (!d.launch(head_g, [&] { d.run_head_batch(S, max_n, any_stochastic); }, err, S)) return false;

@@ -14,8 +14,8 @@ namespace basalt::models::deepseek41 {
 /// Maximum number of distinct DSpark batch sizes (S >= 2) kept instantiated simultaneously.
 constexpr int kDsparkMaxCachedBatchSizes = 4;
 
-/// Maximum number of distinct main-model batch (R, lossy) buckets kept instantiated per card (~100 MiB on 1 GPU, ~40 MiB/card on 3-stage split).
-constexpr int kBatchMaxCachedBuckets = 6;
+/// Maximum number of distinct main-model batch (R, lossy) buckets kept instantiated per card.
+constexpr int kBatchMaxCachedBuckets = 16;
 
 /// Packs a batch decode row count `rows` (>= 1) and lossy-routing flag into a positive LRU key.
 constexpr int batch_graph_key(int rows, bool lossy) { return rows * 2 + (lossy ? 1 : 0); }

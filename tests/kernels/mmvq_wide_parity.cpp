@@ -331,7 +331,7 @@ bool test_q80_fast_wide(cudaStream_t s) {
         {32, 1}, {32, 15}, {64, 17}, {512, 33}, {992, 63},
         {1056, 521}, {1280, 32768}, {5120, 2304}, {8192, 5120},
     };
-    const int widths[] = {9, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 72};
+    const int widths[] = {4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 72};
     bool all_ok = true;
     int checked = 0;
     const bool prev = K::native_mmvq_fast_wide();
@@ -362,7 +362,7 @@ bool test_q80_fast_wide(cudaStream_t s) {
         }
         K::native_quantize_q8_1(b.x, b.xq, sh.n_in, maxT, s);
         for (int T : widths) {
-            if (sh.n_out >= 2304 && T != 16 && T != 32 && T != 48 && T != 64) continue;
+            if (sh.n_out >= 2304 && T != 4 && T != 6 && T != 8 && T != 16 && T != 32 && T != 48 && T != 64) continue;
             const std::size_t n = std::size_t(T) * std::size_t(sh.n_out);
             K::native_mmvq_set_fast_wide(false);
             K::native_mmvq(fmt.type, b.w, b.xq, b.y_ref, sh.n_in, sh.n_out, T, s);

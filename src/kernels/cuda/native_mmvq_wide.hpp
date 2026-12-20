@@ -14,6 +14,9 @@ namespace detail {
 bool launch_q80_wide(const void* weights, const void* x_q8_1, float* y,
                      int n_in, int n_out, int ncols, void* stream);
 
+bool launch_q80_fast_wide(const void* weights, const void* x_q8_1, float* y,
+                          int n_in, int n_out, int ncols, void* stream);
+
 bool launch_q6k_fast_wide(const void* weights, const void* x_q8_1, float* y,
                           int n_in, int n_out, int ncols, void* stream);
 

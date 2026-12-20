@@ -102,6 +102,11 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
 
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     err_.clear();
+    for (int i = 0; i < v.n; ++i) {
+        auto* s = static_cast<Session*>(v.ss[i]);
+        s->window_cold_ = false;
+        s->window_capture_ms_ = 0.0;
+    }
     if (use_batch_graphs_ && m_.solo_graph_owner().current != nullptr)
         m_.solo_graph_owner().clear([](Session* prev) { prev->release_solo_graphs(); });
     LossyWindow lossy(*this);
@@ -127,6 +132,13 @@ bool Session::batch_forward_stage1(const model::BatchView& v, std::string& err) 
 
 bool Session::batch_forward_stage(int stage, const model::BatchView& v, std::string& err) {
     err_.clear();
+    if (stage == 0) {
+        for (int i = 0; i < v.n; ++i) {
+            auto* s = static_cast<Session*>(v.ss[i]);
+            s->window_cold_ = false;
+            s->window_capture_ms_ = 0.0;
+        }
+    }
     LossyWindow lossy(*this, stage, stage + 1);
     if (batch_layers_stage(stage, v)) return true;
     {
@@ -291,12 +303,36 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
     CardBatchGraphs* cur_bg = nullptr;
     CardBatchGraphs::Bucket* cur_bucket = nullptr;
     int cur_key = -1;
+    int card_cap_att0 = 0;
+    double card_cap_ms0 = 0.0;
+    const auto flush_card_capture = [&]() {
+        if (!cur_bg) return;
+        if (cur_bg->capture_attempts > card_cap_att0) {
+            const double dms = std::max(0.0, cur_bg->capture_ms_total - card_cap_ms0);
+            for (int i = 0; i < v.n; ++i) {
+                Session* s = seg(i);
+                s->window_cold_ = true;
+                s->window_capture_ms_ += dms;
+            }
+        }
+        card_cap_att0 = cur_bg->capture_attempts;
+        card_cap_ms0 = cur_bg->capture_ms_total;
+    };
+    struct CaptureFlushGuard {
+        const std::function<void()>& fn;
+        ~CaptureFlushGuard() { fn(); }
+    };
+    const std::function<void()> flush_cb = flush_card_capture;
+    const CaptureFlushGuard cap_guard{flush_cb};
     const auto enter_card = [&](int c) -> bool {
         if (staged_card == c) return true;
+        flush_card_capture();
         for (int i = 0; i < v.n; ++i) card_segs[i] = seg(i)->op_[(size_t) c].get();
         if (graphed) {
             if (!op_[(size_t) c]->stage_batch_attn(v.n, card_segs, r0, nr, host_pos, R, st, err_)) return false;
             cur_bg = bgraphs_[(size_t) c].get();
+            card_cap_att0 = cur_bg->capture_attempts;
+            card_cap_ms0 = cur_bg->capture_ms_total;
             cur_key = batch_graph_key(R, lossy_ != nullptr);
             cur_bucket = allow_capture ? &cur_bg->touch_bucket(cur_key, stream_) : cur_bg->find_bucket(cur_key);
             kernels::pdl_state().plain = 1;
@@ -488,8 +524,21 @@ bool Session::run_batch_final_head(const model::BatchView& v, int R, bool allow_
     }
     const bool use_vhead = compute_batch_use_vhead(v, R);
     batch_head_approx_ = use_vhead;
-    if (use_batch_graphs_ && !any_dfly && R >= 1 && R <= m_.batch_rows() && R <= kMaxRows)
-        return run_batch_final_head_graphed(R, use_vhead, allow_external_evict);
+    if (use_batch_graphs_ && !any_dfly && R >= 1 && R <= m_.batch_rows() && R <= kMaxRows) {
+        CardBatchGraphs& bg = *bgraphs_[(size_t) head_];
+        const int att0 = bg.capture_attempts;
+        const double ms0 = bg.capture_ms_total;
+        const bool ok = run_batch_final_head_graphed(R, use_vhead, allow_external_evict);
+        if (bg.capture_attempts > att0) {
+            const double dms = std::max(0.0, bg.capture_ms_total - ms0);
+            for (int i = 0; i < v.n; ++i) {
+                auto* s = static_cast<Session*>(v.ss[i]);
+                s->window_cold_ = true;
+                s->window_capture_ms_ += dms;
+            }
+        }
+        return ok;
+    }
     void* st = stream_;
     kernels::PdlScope pdl(!pdl_force_off_, /*first_plain=*/true);
     hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, st);

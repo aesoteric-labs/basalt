@@ -5,6 +5,7 @@
 #include "batch_plan.hpp"
 #include "logprobs.hpp"
 #include "prompt_parts.hpp"
+#include "split_pipe.hpp"
 #include "state.hpp"
 
 #include "basalt/core/diag.hpp"
@@ -26,335 +27,6 @@ static bool draft_cost_on() {
         return v != nullptr && v[0] == '1';
     }();
     return on;
-}
-
-namespace {
-
-// One microbatch in flight across a 2-card split pipeline: card 0 has finished decode_batch_stage0, and the
-// background worker runs decode_batch_stage1 on card 1 concurrently with the other microbatch's card-0 work.
-struct SplitPipeJob {
-    std::vector<int> slots;
-    std::vector<SlotWin> wins;
-    std::vector<basalt::model::ModelSession*> ss;
-    std::vector<basalt::model::DecodeRequest> rq;
-    Clock::time_point t0{};
-    int spec_cap = 0;
-    int per_slot_cap = 0;
-    int n_act = 0;
-    int share = 0;   // the slots that share the job's rows (pipeline_share_slots): its drafts' cap, not n_act
-    bool confident = false;
-    basalt::model::Result res{};
-};
-
-void rebind_win_ptrs(SlotWin& w) {
-    w.d.tokens = w.win.data();
-    if (w.reading) {
-        w.d.row_tokens = nullptr;
-        w.d.next_token = &w.out[(size_t) w.T - 1];
-    } else if (w.T > 1) {
-        w.d.row_tokens = w.out.data();
-        w.d.next_token = nullptr;
-    } else {
-        w.d.row_tokens = nullptr;
-        w.d.next_token = w.out.data();
-    }
-    w.d.history = w.history.empty() ? nullptr : w.history.data();
-}
-
-}  // namespace
-
-struct Runtime::SplitPipe {
-    static constexpr int kMaxStages = 4;
-
-    struct StageWorker {
-        std::mutex mu;
-        std::condition_variable cv;
-        std::thread th;
-        bool stop = false;
-        bool pending = false;
-        bool done = false;
-        int stage = 0;
-        SplitPipeJob* job = nullptr;
-
-        void ensure() {
-            if (th.joinable()) return;
-            stop = false;
-            th = std::thread([this] {
-                for (;;) {
-                    SplitPipeJob* j = nullptr;
-                    int st = 0;
-                    {
-                        std::unique_lock<std::mutex> lk(mu);
-                        cv.wait(lk, [this] { return pending || stop; });
-                        if (stop && !pending) return;
-                        pending = false;
-                        j = job;
-                        st = stage;
-                    }
-                    j->res = j->ss[0]->decode_batch_stage(st, j->ss.data(), j->rq.data(), (int) j->ss.size());
-                    {
-                        std::lock_guard<std::mutex> lk(mu);
-                        done = true;
-                    }
-                    cv.notify_one();
-                }
-            });
-        }
-
-        void launch(int st, SplitPipeJob* j) {
-            ensure();
-            {
-                std::lock_guard<std::mutex> lk(mu);
-                stage = st;
-                job = j;
-                done = false;
-                pending = true;
-            }
-            cv.notify_one();
-        }
-
-        void wait() {
-            std::unique_lock<std::mutex> lk(mu);
-            if (!job) return;
-            cv.wait(lk, [this] { return done; });
-            job = nullptr;
-            done = false;
-        }
-
-        void shutdown() {
-            if (!th.joinable()) return;
-            {
-                std::lock_guard<std::mutex> lk(mu);
-                stop = true;
-            }
-            cv.notify_one();
-            th.join();
-        }
-    };
-
-    int n_stages = 2;
-    StageWorker workers[kMaxStages];
-    std::unique_ptr<SplitPipeJob> cur;                  // 2-stage: in-flight stage-1 job
-    std::unique_ptr<SplitPipeJob> waiting[kMaxStages];  // N-stage (N >= 3): job queued for stage s (1 <= s < n_stages)
-    int last_nonbatch_slot = -1;
-
-    ~SplitPipe() { shutdown(); }
-
-    void configure(int stages) { n_stages = std::clamp(stages, 2, kMaxStages); }
-
-    bool has_inflight() const {
-        if (cur) return true;
-        for (int s = 1; s < n_stages; ++s)
-            if (waiting[s]) return true;
-        return false;
-    }
-
-    int inflight_slot_count() const {
-        int n = cur ? (int) cur->slots.size() : 0;
-        for (int s = 1; s < n_stages; ++s)
-            if (waiting[s]) n += (int) waiting[s]->slots.size();
-        return n;
-    }
-
-    bool slot_inflight(int b) const {
-        const auto has = [b](const std::unique_ptr<SplitPipeJob>& j) {
-            return j && std::find(j->slots.begin(), j->slots.end(), b) != j->slots.end();
-        };
-        if (has(cur)) return true;
-        for (int s = 1; s < n_stages; ++s)
-            if (has(waiting[s])) return true;
-        return false;
-    }
-
-    void clear_waiting() {
-        for (int s = 0; s < kMaxStages; ++s) waiting[s].reset();
-    }
-
-    void launch(std::unique_ptr<SplitPipeJob> job) {
-        cur = std::move(job);
-        workers[1].launch(1, cur.get());
-    }
-
-    std::unique_ptr<SplitPipeJob> wait_stage1() {
-        if (!cur) return nullptr;
-        workers[1].wait();
-        return std::move(cur);
-    }
-
-    void shutdown() {
-        for (int s = 0; s < kMaxStages; ++s) workers[s].shutdown();
-    }
-};
-
-void Runtime::SplitPipeDeleter::operator()(SplitPipe* p) const { delete p; }
-
-bool Runtime::pipeline_slot_inflight(int b) const {
-    return split_pipe_ && split_pipe_->slot_inflight(b);
-}
-
-void Runtime::stop_split_pipeline() {
-    if (split_pipe_) {
-        split_pipe_->shutdown();
-        split_pipe_.reset();
-    }
-}
-
-namespace {
-
-struct DraftPlan {
-    std::vector<basalt::model::ModelSession*> ds;
-    std::vector<int32_t> anchors;
-    std::vector<int64_t> dpos;
-    std::vector<int> dn;
-};
-
-// Phase A of completing a finished final-stage job (runs while the head card is idle on this thread).
-// `end_lookups` is false when earlier pipeline stages are still running concurrently on other cards, so
-// non-atomic per-card lookup counters are only sampled after those workers join.
-bool accept_pipe_job(Runtime& rt, SplitPipeJob& job, DraftPlan& dp, bool end_lookups = true) {
-    if (!job.res.ok()) {
-        std::printf("ERR %s\n", job.res.message.c_str());
-        return false;
-    }
-    std::vector<int> kept;
-    kept.reserve(job.slots.size());
-    for (size_t k = 0; k < job.slots.size(); ++k) {
-        const int b = job.slots[k];
-        job.wins[k].round0 = job.t0;
-        job.wins[k].solo = job.n_act == 1;
-        if (!rt.slot_window_accept(b, job.wins[k])) return false;
-        kept.push_back(job.wins[k].kept);
-        if (job.confident && job.wins[k].want > 0) job.wins[k].want = kSpecMax;
-        else
-            job.wins[k].want =
-                std::min(job.wins[k].want, std::min(job.per_slot_cap - 1, std::max(0, (job.spec_cap + job.share - 1) / job.share - 1)));
-        if (job.wins[k].want > 0) {
-            const Runtime::BSlot& sl = rt.bs[(size_t) b];
-            dp.ds.push_back(&rt.slot_session(b));
-            dp.anchors.push_back(sl.x);
-            dp.dpos.push_back(sl.p);
-            dp.dn.push_back(job.wins[k].want);
-        }
-    }
-    if (const basalt::model::Result r = job.ss[0]->decode_kept(job.ss.data(), kept.data(), (int) job.ss.size()); !r.ok()) {
-        std::printf("ERR %s\n", r.message.c_str());
-        return false;
-    }
-    if (end_lookups) rt.stats_lookups_end();
-    return true;
-}
-
-// Phase B1: emits accepted tokens and runs draft_batch with `busy_mask` naming cards executing earlier stages.
-bool draft_pipe_job(Runtime& rt, SplitPipeJob& job, DraftPlan& dp, uint32_t busy_mask) {
-    for (size_t k = 0; k < job.slots.size(); ++k) rt.slot_window_emit(job.slots[k], job.wins[k]);
-    if (!dp.ds.empty()) {
-        for (basalt::model::ModelSession* s : dp.ds) s->set_split_pipeline_busy_mask(busy_mask);
-        const basalt::model::Result r =
-            dp.ds[0]->draft_batch(dp.ds.data(), dp.anchors.data(), dp.dpos.data(), dp.dn.data(), (int) dp.ds.size());
-        for (basalt::model::ModelSession* s : dp.ds) s->set_split_pipeline_busy_mask(0u);
-        if (!r.ok() && r.status != basalt::model::Status::NotImplemented) {
-            std::printf("ERR %s\n", r.message.c_str());
-            return false;
-        }
-        for (size_t k = 0; k < job.slots.size(); ++k) job.wins[k].drafting = r.ok() && job.wins[k].want > 0;
-    }
-    return true;
-}
-
-// Phase B2: reads drafts and finishes each slot (including end_slot/drop_slot/kv_trim(0) when a slot completes).
-bool end_pipe_job(Runtime& rt, SplitPipeJob& job) {
-    for (size_t k = 0; k < job.slots.size(); ++k)
-        if (!rt.slot_window_end(job.slots[k], job.wins[k])) return false;
-    return true;
-}
-
-bool draft_and_end_pipe_job(Runtime& rt, SplitPipeJob& job, DraftPlan& dp, uint32_t busy_mask) {
-    return draft_pipe_job(rt, job, dp, busy_mask) && end_pipe_job(rt, job);
-}
-
-// One concurrent tick of an N-stage (N >= 3) split pipeline: launches `job0` on stage 0 and `waiting[1..S-2]` on
-// stages 1..S-2 across worker threads while the main thread runs `waiting[S-1]`'s final stage (head card) and — when
-// drafting does not conflict with a busy stage — immediately overlaps accept + decode_kept + token emit + draft_batch
-// while earlier stages finish their tail layers. Joins all launched workers BEFORE reading per-card lookup counters
-// (`stats_lookups_end`) or running `slot_window_end` (`end_slot`/`drop_slot`/`kv_trim(0)`).
-bool run_nstage_pipe_tick(Runtime& rt, Runtime::SplitPipe& pipe, std::unique_ptr<SplitPipeJob> job0,
-                          bool* finished_any = nullptr) {
-    const int S = pipe.n_stages;
-    std::unique_ptr<SplitPipeJob> launched[Runtime::SplitPipe::kMaxStages];
-    std::unique_ptr<SplitPipeJob> fin = std::move(pipe.waiting[S - 1]);
-    if (finished_any) *finished_any = (fin != nullptr);
-    launched[0] = std::move(job0);
-    for (int s = 1; s < S - 1; ++s) launched[s] = std::move(pipe.waiting[s]);
-
-    if (fin) rt.stats_lookups_begin();
-    uint32_t busy_mask = 0;
-    for (int s = 0; s < S - 1; ++s) {
-        if (launched[s]) {
-            busy_mask |= (1u << s);
-            pipe.workers[s].launch(s, launched[s].get());
-        }
-    }
-
-    bool ok = true;
-    bool defer_finish = false;
-    if (fin) {
-        fin->res = fin->ss[0]->decode_batch_stage(S - 1, fin->ss.data(), fin->rq.data(), (int) fin->ss.size());
-        const int dstage = fin->ss[0]->split_pipeline_draft_stage();
-        defer_finish = dstage >= 0 && dstage < S - 1 && (busy_mask & (1u << dstage)) != 0;
-        if (!defer_finish) {
-            DraftPlan dp;
-            ok = accept_pipe_job(rt, *fin, dp, /*end_lookups=*/false) && draft_pipe_job(rt, *fin, dp, busy_mask);
-        }
-    }
-
-    for (int s = 0; s < S - 1; ++s) {
-        if (launched[s]) pipe.workers[s].wait();
-    }
-    if (!ok) {
-        pipe.clear_waiting();
-        return false;
-    }
-    if (fin) {
-        if (defer_finish) {
-            DraftPlan dp;
-            if (!accept_pipe_job(rt, *fin, dp, /*end_lookups=*/true) ||
-                !draft_and_end_pipe_job(rt, *fin, dp, /*busy_mask=*/0u)) {
-                pipe.clear_waiting();
-                return false;
-            }
-        } else {
-            rt.stats_lookups_end();
-            if (!end_pipe_job(rt, *fin)) {
-                pipe.clear_waiting();
-                return false;
-            }
-        }
-    }
-    for (int s = 0; s < S - 1; ++s) {
-        if (launched[s] && !launched[s]->res.ok()) {
-            std::printf("ERR %s\n", launched[s]->res.message.c_str());
-            pipe.clear_waiting();
-            return false;
-        }
-    }
-    for (int s = S - 2; s >= 0; --s) pipe.waiting[s + 1] = std::move(launched[s]);
-    return true;
-}
-
-}  // namespace
-
-bool Runtime::drain_split_pipeline() {
-    if (!split_pipe_ || !split_pipe_->has_inflight()) return true;
-    if (split_pipe_->n_stages >= 3) {
-        while (split_pipe_->has_inflight()) {
-            if (!run_nstage_pipe_tick(*this, *split_pipe_, nullptr)) return false;
-        }
-        return true;
-    }
-    std::unique_ptr<SplitPipeJob> job = split_pipe_->wait_stage1();
-    if (!job) return true;
-    DraftPlan dp;
-    return accept_pipe_job(*this, *job, dp) && draft_and_end_pipe_job(*this, *job, dp, /*busy_mask=*/0u);
 }
 
 // One window of every ready active slot.  A model that does not batch decodes them one session at a time: the slot's drafts
@@ -579,21 +251,7 @@ bool Runtime::batch_round() {
                     std::vector<SlotWin> one_win(1);
                     slot_window_begin(next_b, one_win[0], 1 << 20);
                     auto next_job = make_job(one_slot, one_win, {0}, 1 << 20, 1 << 20, 1, false);
-                    const basalt::model::Result r0 =
-                        next_job->ss[0]->decode_batch_stage0(next_job->ss.data(), next_job->rq.data(), 1);
-                    std::unique_ptr<SplitPipeJob> prev = split_pipe_->wait_stage1();
-                    if (!r0.ok()) return failed(r0.message);
-                    DraftPlan dp;
-                    if (!accept_pipe_job(*this, *prev, dp)) return false;
-                    if (prev->ss[0]->split_pipeline_draft_on_stage1()) {
-                        if (!draft_and_end_pipe_job(*this, *prev, dp, /*busy_mask=*/0u)) return false;
-                        stats_lookups_begin();
-                        split_pipe_->launch(std::move(next_job));
-                        return true;
-                    }
-                    stats_lookups_begin();
-                    split_pipe_->launch(std::move(next_job));
-                    return draft_and_end_pipe_job(*this, *prev, dp, /*busy_mask=*/1u << 1);
+                    return step_2stage_pipe(*this, *split_pipe_, std::move(next_job));
                 }
                 const int total_act = (int) avail.size() + (int) split_pipe_->cur->slots.size();
                 std::vector<SlotWin> wins;
@@ -608,22 +266,7 @@ bool Runtime::batch_round() {
                 if (groups.size() == 1) {
                     auto next_job = make_job(avail, wins, groups[0], spec_cap, per_slot_cap, total_act, confident);
                     next_job->share = share;
-                    // Run stage 0 of `avail` on card 0 concurrently with the in-flight stage 1 on card 1.
-                    const basalt::model::Result r0 =
-                        next_job->ss[0]->decode_batch_stage0(next_job->ss.data(), next_job->rq.data(), (int) next_job->ss.size());
-                    std::unique_ptr<SplitPipeJob> prev = split_pipe_->wait_stage1();
-                    if (!r0.ok()) return failed(r0.message);
-                    DraftPlan dp;
-                    if (!accept_pipe_job(*this, *prev, dp)) return false;
-                    if (prev->ss[0]->split_pipeline_draft_on_stage1()) {
-                        if (!draft_and_end_pipe_job(*this, *prev, dp, /*busy_mask=*/0u)) return false;
-                        stats_lookups_begin();
-                        split_pipe_->launch(std::move(next_job));
-                        return true;
-                    }
-                    stats_lookups_begin();
-                    split_pipe_->launch(std::move(next_job));
-                    return draft_and_end_pipe_job(*this, *prev, dp, /*busy_mask=*/1u << 1);
+                    return step_2stage_pipe(*this, *split_pipe_, std::move(next_job));
                 }
             }
             // Fallback / drain: finish the in-flight microbatch cleanly, then handle remaining slots normally below.
@@ -687,23 +330,12 @@ bool Runtime::batch_round() {
             auto job_a = make_job(sa, wa, {0}, 1 << 20, 1 << 20, 1, false);
             auto job_b = make_job(sb, wb, {0}, 1 << 20, 1 << 20, 1, false);
             stats_lookups_begin();
-            if (const basalt::model::Result r0 = job_a->ss[0]->decode_batch_stage0(job_a->ss.data(), job_a->rq.data(), 1); !r0.ok())
-                return failed(r0.message);
+            run_pipe_stage(*job_a, 0, /*trace_scope=*/true);
+            record_pipe_tick(*this, split_pipe_tick_metrics(job_a->last_stage_ms, job_a->last_stage_ms, job_a->last_stage_offload_ms),
+                             job_has_decoding(*job_a));
+            if (!job_a->res.ok()) return failed(job_a->res.message);
             split_pipe_->launch(std::move(job_a));
-            const basalt::model::Result r0b = job_b->ss[0]->decode_batch_stage0(job_b->ss.data(), job_b->rq.data(), 1);
-            std::unique_ptr<SplitPipeJob> done_a = split_pipe_->wait_stage1();
-            if (!r0b.ok()) return failed(r0b.message);
-            DraftPlan dp;
-            if (!accept_pipe_job(*this, *done_a, dp)) return false;
-            if (done_a->ss[0]->split_pipeline_draft_on_stage1()) {
-                if (!draft_and_end_pipe_job(*this, *done_a, dp, /*busy_mask=*/0u)) return false;
-                stats_lookups_begin();
-                split_pipe_->launch(std::move(job_b));
-                return true;
-            }
-            stats_lookups_begin();
-            split_pipe_->launch(std::move(job_b));
-            return draft_and_end_pipe_job(*this, *done_a, dp, /*busy_mask=*/1u << 1);
+            return step_2stage_pipe(*this, *split_pipe_, std::move(job_b));
         }
         // the model's work between rounds (an adaptive tier follows what the slots route), as before a batch round's windows
         if (const basalt::model::Result r = slot_session(act[0]).round_begin((int) act.size()); !r.ok()) {
@@ -791,26 +423,12 @@ bool Runtime::batch_round() {
             auto job_a = make_job(act, wins, pgroups[0], spec_cap, per_slot_cap, n_act, confident);
             auto job_b = make_job(act, wins, pgroups[1], spec_cap, per_slot_cap, n_act, confident);
             stats_lookups_begin();
-            if (const basalt::model::Result r0 =
-                    job_a->ss[0]->decode_batch_stage0(job_a->ss.data(), job_a->rq.data(), (int) job_a->ss.size());
-                !r0.ok())
-                return failed(r0.message);
+            run_pipe_stage(*job_a, 0, /*trace_scope=*/true);
+            record_pipe_tick(*this, split_pipe_tick_metrics(job_a->last_stage_ms, job_a->last_stage_ms, job_a->last_stage_offload_ms),
+                             job_has_decoding(*job_a));
+            if (!job_a->res.ok()) return failed(job_a->res.message);
             split_pipe_->launch(std::move(job_a));
-            const basalt::model::Result r0b =
-                job_b->ss[0]->decode_batch_stage0(job_b->ss.data(), job_b->rq.data(), (int) job_b->ss.size());
-            std::unique_ptr<SplitPipeJob> done_a = split_pipe_->wait_stage1();
-            if (!r0b.ok()) return failed(r0b.message);
-            DraftPlan dp;
-            if (!accept_pipe_job(*this, *done_a, dp)) return false;
-            if (done_a->ss[0]->split_pipeline_draft_on_stage1()) {
-                if (!draft_and_end_pipe_job(*this, *done_a, dp, /*busy_mask=*/0u)) return false;
-                stats_lookups_begin();
-                split_pipe_->launch(std::move(job_b));
-                return true;
-            }
-            stats_lookups_begin();
-            split_pipe_->launch(std::move(job_b));
-            return draft_and_end_pipe_job(*this, *done_a, dp, /*busy_mask=*/1u << 1);
+            return step_2stage_pipe(*this, *split_pipe_, std::move(job_b));
         }
     }
 

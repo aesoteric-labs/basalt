@@ -67,6 +67,7 @@ DsparkDrafter::Impl::~Impl() {
     if (h_draw_b) cudaFreeHost(h_draw_b);
     if (h_q_ids_b) cudaFreeHost(h_q_ids_b);
     if (h_q_p_b) cudaFreeHost(h_q_p_b);
+    if (h_mqa_win) cudaFreeHost(h_mqa_win);
     if (ev0) cudaEventDestroy(ev0);
     if (ev_body) cudaEventDestroy(ev_body);
     if (ev1) cudaEventDestroy(ev1);
@@ -78,8 +79,7 @@ DsparkDrafter::Impl::~Impl() {
     for (cudaGraphExec_t e : g_head_draw)
         if (e) cudaGraphExecDestroy(e);
     for (int s = 0; s <= kDsparkMaxBatchSlots; ++s) {
-        for (cudaGraphExec_t& e : g_body_b[s])
-            if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+        if (g_body_b[s]) { cudaGraphExecDestroy(g_body_b[s]); g_body_b[s] = nullptr; }
         for (cudaGraphExec_t& e : g_head_b[s])
             if (e) { cudaGraphExecDestroy(e); e = nullptr; }
         for (cudaGraphExec_t& e : g_head_draw_b[s])
@@ -338,7 +338,10 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         ok = ok && alloc(&am_ws_batch, dspark_argmax_batch_workspace_bytes(batch_cap)) &&
              buf(dmeta_b, (size_t) batch_cap * kMetaUpload) && buf(dpos_b, (size_t) cap_rows) &&
              buf(dsel_b, (size_t) cap_rows * kT) && buf(dlive_b, (size_t) batch_cap) &&
-             buf(dtok_b, (size_t) batch_cap * (kT + 1));
+             buf(dtok_b, (size_t) batch_cap * (kT + 1)) &&
+             buf(d_mqa_win, (size_t) kStages * (size_t) batch_cap) && buf(d_mqa_comp, (size_t) batch_cap) &&
+             buf(d_mqa_dpos, (size_t) batch_cap) && buf(d_mqa_row_seg, (size_t) cap_rows) &&
+             buf(d_mqa_row_local, (size_t) cap_rows);
     }
     if (!ok) {
         err = "dspark: out of device memory (scratch)";
@@ -388,8 +391,32 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
             cudaHostAlloc((void**) &h_q_ids_b, (size_t) cap_rows * kDsparkQMax * sizeof(int32_t),
                           cudaHostAllocPortable) != cudaSuccess ||
             cudaHostAlloc((void**) &h_q_p_b, (size_t) cap_rows * kDsparkQMax * sizeof(float),
+                          cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostAlloc((void**) &h_mqa_win, (size_t) kStages * (size_t) batch_cap * sizeof(void*),
                           cudaHostAllocPortable) != cudaSuccess) {
             err = "dspark: cannot allocate batched pinned staging";
+            return false;
+        }
+        std::vector<const void*> comp_ptrs((size_t) batch_cap);
+        std::vector<const int32_t*> dpos_ptrs((size_t) batch_cap);
+        std::vector<uint8_t> row_seg((size_t) cap_rows), row_local((size_t) cap_rows);
+        for (int s = 0; s < batch_cap; ++s) {
+            comp_ptrs[(size_t) s] = blockkv + (size_t) s * kT * kLatent;
+            dpos_ptrs[(size_t) s] = dmeta_b + (size_t) s * kMetaUpload;
+            for (int t = 0; t < kT; ++t) {
+                row_seg[(size_t) (s * kT + t)] = (uint8_t) s;
+                row_local[(size_t) (s * kT + t)] = (uint8_t) t;
+            }
+        }
+        if (basalt::core::device_copy(d_mqa_comp, comp_ptrs.data(), comp_ptrs.size() * sizeof(void*),
+                                      cudaMemcpyHostToDevice) != cudaSuccess ||
+            basalt::core::device_copy(d_mqa_dpos, dpos_ptrs.data(), dpos_ptrs.size() * sizeof(int32_t*),
+                                      cudaMemcpyHostToDevice) != cudaSuccess ||
+            basalt::core::device_copy(d_mqa_row_seg, row_seg.data(), row_seg.size(), cudaMemcpyHostToDevice) !=
+                cudaSuccess ||
+            basalt::core::device_copy(d_mqa_row_local, row_local.data(), row_local.size(), cudaMemcpyHostToDevice) !=
+                cudaSuccess) {
+            err = "dspark: cannot upload static MQA batch tables";
             return false;
         }
     }
@@ -459,8 +486,7 @@ void DsparkDrafter::Impl::after(cudaStream_t from, cudaStream_t to, cudaEvent_t 
 
 bool DsparkDrafter::Impl::has_batch_graphs(int s) const {
     if (s < 2 || s > kDsparkMaxBatchSlots) return false;
-    for (cudaGraphExec_t e : g_body_b[s])
-        if (e) return true;
+    if (g_body_b[s]) return true;
     for (cudaGraphExec_t e : g_head_b[s])
         if (e) return true;
     for (cudaGraphExec_t e : g_head_draw_b[s])
@@ -478,11 +504,9 @@ bool DsparkDrafter::Impl::destroy_batch_graphs(int s, bool sync) {
     if (s < 2 || s > kDsparkMaxBatchSlots || !has_batch_graphs(s)) return false;
     core::OnDevice g(device);
     if (sync) sync_graph_streams();
-    for (cudaGraphExec_t& e : g_body_b[s]) {
-        if (e) {
-            (void) cudaGraphExecDestroy(e);
-            e = nullptr;
-        }
+    if (g_body_b[s]) {
+        (void) cudaGraphExecDestroy(g_body_b[s]);
+        g_body_b[s] = nullptr;
     }
     for (cudaGraphExec_t& e : g_head_b[s]) {
         if (e) {

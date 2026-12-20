@@ -44,6 +44,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -141,6 +142,8 @@ public:
 
     int max_window() const override { return std::clamp(m_.tiers().spec, 1, kMaxWindow); }
     bool copy_drafts() const override { return max_window() > 1; }
+    bool window_cold() const override { return window_cold_; }
+    double window_capture_ms() const override { return window_capture_ms_; }
     // session_decode.cpp
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count) override;
@@ -212,11 +215,11 @@ public:
     void kv_room_take() override;
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
-    // While other slots decode, read in kShortChunk (1024) chunks so prefill fits in the standing short-prompt
-    // workspace reserved beside the full VRAM expert tier (zero tier lend/reclaim thrashing and bounded decode stalls).
+    // While other slots decode, read in short_chunk chunks (2048 for STQ/EXL3, 1024 for MMQ) so prefill fits in the
+    // standing workspace reserved beside the full VRAM expert tier (zero tier lend/reclaim thrashing).
     // While no other slot is decoding, keep the wider kHomeChunk grid (8192) so solo reads on slots >= 1 do not stream
     // RAM experts twice as often while still honouring BYIELD boundaries.
-    int prefill_window_rows() const override { return prefillp::kShortChunk; }
+    int prefill_window_rows() const override { return prefillp::short_chunk(m_.prompt_dims()); }
     int prefill_alone_rows() const override { return prefillp::kHomeChunk; }
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
 
@@ -355,6 +358,16 @@ private:
     template <class F>
     bool run_graph(cudaGraphExec_t& exec, F&& body) {
         if (!exec) {
+            const auto cap_t0 = std::chrono::steady_clock::now();
+            struct SoloCapTimer {
+                bool& cold;
+                double& ms;
+                std::chrono::steady_clock::time_point t0;
+                ~SoloCapTimer() {
+                    cold = true;
+                    ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                }
+            } cap_timer{window_cold_, window_capture_ms_, cap_t0};
             m_.solo_graph_owner().acquire(this, [](Session* prev) { prev->release_solo_graphs(); });
             for (;;) {
                 const bool pdl_try = !pdl_force_off_ && kernels::pdl_requested();
@@ -619,6 +632,8 @@ private:
     bool pdl_force_off_ = false;
     bool has_solo_graphs_ = false;
     bool oom_graph_warned_ = false;
+    bool window_cold_ = false;
+    double window_capture_ms_ = 0.0;
     void* q8_ = nullptr;
     void invalidate_dfly_tap() {
         dfly_tap_pos0_ = -1;

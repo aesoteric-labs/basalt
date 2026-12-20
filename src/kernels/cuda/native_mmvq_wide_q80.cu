@@ -345,7 +345,7 @@ bool launch_q80_fast_wide(const void* weights, const void* x_q8_1, float* y,
         return try_nt(std::integral_constant<int, 6>{});
     if (ncols > 16 && gy32 <= 65535u && std::size_t(gx) * gy32 >= min_ctas)
         return try_nt(std::integral_constant<int, 4>{});
-    if (gy16 <= 65535u && std::size_t(gx) * gy16 >= min_ctas)
+    if (ncols > 8 && gy16 <= 65535u && std::size_t(gx) * gy16 >= min_ctas)
         return try_nt(std::integral_constant<int, 2>{});
     return try_nt(std::integral_constant<int, 1>{});
 }

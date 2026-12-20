@@ -360,9 +360,9 @@ int main() {
         }
     }
 
-    // 4. Main-model batch CUDA graph LRU policy (kBatchMaxCachedBuckets = 6) & (R, lossy) key packing
+    // 4. Main-model batch CUDA graph LRU policy (kBatchMaxCachedBuckets = 16) & (R, lossy) key packing
     {
-        CHECK(kBatchMaxCachedBuckets == 6);
+        CHECK(kBatchMaxCachedBuckets == 16);
         CHECK(batch_graph_key(1, false) != batch_graph_key(1, true));
         CHECK(batch_graph_key(8, false) == 16 && batch_graph_key(8, true) == 17);
         BatchGraphLru<kBatchMaxCachedBuckets> lru;
@@ -374,8 +374,8 @@ int main() {
         CHECK(lru.size() == kBatchMaxCachedBuckets);
         CHECK(lru.contains(batch_graph_key(1, false)) && lru.contains(batch_graph_key(1, true)));
         CHECK(!lru.contains(batch_graph_key(2, false)));
-        // Sweep R=7..20: size never exceeds kBatchMaxCachedBuckets
-        for (int r = kBatchMaxCachedBuckets + 1; r <= 20; ++r) {
+        // Sweep past kBatchMaxCachedBuckets: size never exceeds kBatchMaxCachedBuckets
+        for (int r = kBatchMaxCachedBuckets + 1; r <= kBatchMaxCachedBuckets + 16; ++r) {
             const int v = lru.touch(batch_graph_key(r, (r & 1) != 0));
             CHECK(v >= 0);
             CHECK(lru.size() == kBatchMaxCachedBuckets);

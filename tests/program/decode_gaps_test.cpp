@@ -360,6 +360,57 @@ void due_rule() {
     CHECK(!h.xgap_due(tp(5600)));              // a second since the last line, but nothing judged since it
 }
 
+void split_pipe_telemetry() {
+    basalt::core::WindowParts total{};
+    basalt::core::WindowParts s0{};
+    s0.gpu_wait_ms = 8;
+    s0.cpu_offload_ms = 12;
+    s0.launch_ms = 1;
+    basalt::core::WindowParts s1{};
+    s1.gpu_wait_ms = 6;
+    s1.cpu_offload_ms = 10;
+    s1.launch_ms = 1.5;
+    basalt::core::WindowParts s2{};
+    s2.gpu_wait_ms = 9;
+    s2.cpu_offload_ms = 15;
+    s2.launch_ms = 2;
+    parts_add(total, s0);
+    parts_add(total, s1);
+    parts_add(total, s2);
+    CHECK(total.gpu_wait_ms == 23 && total.cpu_offload_ms == 37 && total.launch_ms == 4.5);
+
+    // Concurrent tick: wall time counted once (not summed across concurrent stages/slots).
+    const SplitPipeTickMetrics m1 = split_pipe_tick_metrics(25.0, 25.0, 16.0, 0.0);
+    CHECK(m1.decode_busy_ms == 25.0 && m1.gap_work_ms == 25.0 && m1.gap_offload_ms == 16.0);
+
+    // Overlapped accept+draft tail past worker completion: decode_busy_ms stays stage wall, emit excluded from work,
+    // and offload clamped to decode_busy_ms.
+    const SplitPipeTickMetrics m2 = split_pipe_tick_metrics(15.0, 20.5, 18.0, 0.5);
+    CHECK(m2.decode_busy_ms == 15.0 && m2.gap_work_ms == 20.0 && m2.gap_offload_ms == 15.0);
+
+    // 3-stage SplitPipe gap classification: 3 ticks of 25 ms -> 75 ms work, 45 ms offload, job own 63 ms / 37 ms off.
+    WindowRecord r = rec(0, 76.0, tp(1000));
+    r.site = "batch_window";
+    r.window_ms = 63.0;
+    r.round_ms = 75.0 - 63.0;
+    r.have_parts = true;
+    r.parts = total;   // cpu_offload_ms = 37
+    r.round_offload_ms = 45.0 - 37.0;
+    CHECK(pick_cause(r) == GapCause::cpu_offload);
+
+    // GPU-dominated 3-stage SplitPipe window classifies as window_gpu (not other).
+    r.parts.cpu_offload_ms = 5.0;
+    r.round_offload_ms = 3.0;
+    CHECK(pick_cause(r) == GapCause::window_gpu);
+
+    // Cold graph capture tick is excluded from gap alerts.
+    GapWarnings gw;
+    gw.configure(true, 50.0);
+    r.excluded = true;
+    CHECK(!gw.on_window(r));
+    CHECK(gw.counts(GapCause::window_gpu) == 0 && gw.counts(GapCause::other) == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -372,6 +423,7 @@ int main() {
     parts_difference();
     xgap_text();
     due_rule();
+    split_pipe_telemetry();
     if (g_fail) return 1;
     std::printf("decode_gaps_test: all passed\n");
     return 0;

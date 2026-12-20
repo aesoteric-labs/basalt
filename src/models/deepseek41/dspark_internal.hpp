@@ -110,6 +110,11 @@ struct DsparkDrafter::Impl {
     int32_t *ids = nullptr, *dmeta = nullptr, *dpos = nullptr, *dstart = nullptr, *dn = nullptr, *dlim = nullptr,
             *dsel = nullptr, *dlive = nullptr, *dtok = nullptr, *dpos1 = nullptr, *d_q_ids = nullptr;
     int32_t *dmeta_b = nullptr, *dpos_b = nullptr, *dsel_b = nullptr, *dlive_b = nullptr, *dtok_b = nullptr;
+    const void** d_mqa_win = nullptr;       // [kStages][batch_cap] per-stage ring pointers (uploaded per batch call)
+    const void** d_mqa_comp = nullptr;      // [batch_cap] fixed blockkv slice pointers
+    const int32_t** d_mqa_dpos = nullptr;   // [batch_cap] fixed dmeta_b slice pointers
+    uint8_t* d_mqa_row_seg = nullptr;       // [cap_rows] fixed segment index per row
+    uint8_t* d_mqa_row_local = nullptr;     // [cap_rows] fixed local row index per row
     float *d_q_p = nullptr;
     DsparkDrawMeta* d_draw_meta = nullptr;
     float* x_mask = nullptr;   // the mask rows of the block's input, four streams each
@@ -118,9 +123,9 @@ struct DsparkDrafter::Impl {
     cudaGraphExec_t g_body = nullptr;
     cudaGraphExec_t g_head[kT + 1] = {};
     cudaGraphExec_t g_head_draw[kT + 1] = {};
-    // batched graphs (indexed by S in 2..kDsparkMaxBatchSlots): 4 segments around the 3 sparse_mqa_batch calls, plus head.
+    // batched graphs (indexed by S in 2..kDsparkMaxBatchSlots): single full-body graph (with device-indirect MQA) + head.
     // Bounded to at most kDsparkMaxCachedBatchSizes distinct batch sizes instantiated at a time via `batch_lru`.
-    cudaGraphExec_t g_body_b[kDsparkMaxBatchSlots + 1][kStages + 1] = {};
+    cudaGraphExec_t g_body_b[kDsparkMaxBatchSlots + 1] = {};
     cudaGraphExec_t g_head_b[kDsparkMaxBatchSlots + 1][kT + 1] = {};
     cudaGraphExec_t g_head_draw_b[kDsparkMaxBatchSlots + 1][kT + 1] = {};
     BatchGraphLru<kDsparkMaxCachedBatchSizes> batch_lru;
@@ -148,6 +153,7 @@ struct DsparkDrafter::Impl {
     DsparkDrawMeta* h_draw_b = nullptr;
     int32_t* h_q_ids_b = nullptr;
     float* h_q_p_b = nullptr;
+    const void** h_mqa_win = nullptr;   // [kStages][batch_cap] pinned host staging for per-stage ring pointers
 
     // per window: which position each ring slot holds; the window the stages' rings hold, and the windows handed out
     std::vector<std::vector<int64_t>> ring_pos;
@@ -191,8 +197,8 @@ struct DsparkDrafter::Impl {
     void run_head(int n, bool draw_stochastic);
     void run_stage_pre_attn_batch(int S, int l);
     void run_stage_post_ffn_batch(int S, int l);
-    void run_body_batch_seg(int S, int seg);
-    void run_mqa_batch(int S, int l, const DsparkBatchItem* items);
+    void run_mqa_batch_dev(int S, int l);
+    void run_body_batch(int S);
     void run_head_batch(int S, int n, bool draw_stochastic);
 
     // Captures `body` into `exec` once, then launches the instance.

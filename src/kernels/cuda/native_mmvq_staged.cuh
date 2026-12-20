@@ -201,6 +201,9 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
         }
     }
     if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>> && NCOLS >= 4) {
+        if (native_mmvq_fast_wide() &&
+            detail::launch_q80_fast_wide(weights, x_q8_1, y, n_in, n_out, NCOLS, s))
+            return;
         if (n_in / F::DIV >= F::BPI && launch_q80_mma(weights, x_q8_1, y, n_in, n_out, NCOLS, s)) return;
     }
     if (n_in / F::DIV < F::BPI) {

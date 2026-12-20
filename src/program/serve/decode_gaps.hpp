@@ -79,6 +79,33 @@ inline basalt::core::WindowParts parts_diff(const basalt::core::WindowParts& now
     return p;
 }
 
+/// Accumulates one pipeline stage's WindowParts delta into a job's running per-window totals.
+inline void parts_add(basalt::core::WindowParts& dst, const basalt::core::WindowParts& src) {
+    dst.gpu_wait_ms += src.gpu_wait_ms;
+    dst.cpu_offload_ms += src.cpu_offload_ms;
+    dst.host_ms += src.host_ms;
+    dst.launch_ms += src.launch_ms;
+    dst.side_gpu_wait_ms += src.side_gpu_wait_ms;
+    dst.side_cpu_ms += src.side_cpu_ms;
+}
+
+/// Per-tick wall-clock decode telemetry for SplitPipe: counts concurrent stages once per tick (never once per slot
+/// or once per concurrent stage) and excludes any overlapped emit time already recorded in `gap_emit_ms`.
+struct SplitPipeTickMetrics {
+    double decode_busy_ms = 0;
+    double gap_work_ms = 0;
+    double gap_offload_ms = 0;
+};
+
+inline SplitPipeTickMetrics split_pipe_tick_metrics(double stage_wall_ms, double tick_wall_ms,
+                                                    double max_stage_offload_ms, double overlap_emit_ms = 0.0) {
+    SplitPipeTickMetrics m;
+    m.decode_busy_ms = std::max(0.0, stage_wall_ms);
+    m.gap_work_ms = std::max(m.decode_busy_ms, std::max(0.0, tick_wall_ms - std::max(0.0, overlap_emit_ms)));
+    m.gap_offload_ms = std::min(m.decode_busy_ms, std::max(0.0, max_stage_offload_ms));
+    return m;
+}
+
 /// The cause: the largest of window_gpu (window_ms + round_ms minus the window's own offload and the other decode work's
 /// offload when have_parts: a batch round's other decode work is GPU time too, but work that computed CPU experts inside
 /// it is not), cpu_offload (parts.cpu_offload_ms clamped to [0, window_ms] plus round_offload_ms

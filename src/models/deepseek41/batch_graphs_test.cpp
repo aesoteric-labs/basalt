@@ -412,7 +412,7 @@ void test_lru_multistream_and_bench(int dev, cudaStream_t st) {
         {
             CardBatchGraphs bg_held(dev, 0, 1);
             for (int idx = 0; idx < kBatchMaxCachedBuckets; ++idx) {
-                const int r_i = 2 + idx * 2;
+                const int r_i = 1 + idx;
                 const int k_i = batch_graph_key(r_i, false);
                 CardBatchGraphs::Bucket& b_i = bg_held.touch_bucket(k_i, st);
                 CHECK(bg_held.run_slot(b_i.layers[0].part[0], b_i.layers[0].oom_skip[0], k_i, st, true, err,
@@ -425,13 +425,13 @@ void test_lru_multistream_and_bench(int dev, cudaStream_t st) {
             const int captures_before = bg_held.capture_attempts;
 
             // Cold key while capture is held: find_bucket misses without evicting any warm bucket.
-            const int cold_key = batch_graph_key(20, false);
+            const int cold_key = batch_graph_key(kBatchMaxCachedBuckets + 2, false);
             CHECK(bg_held.find_bucket(cold_key) == nullptr);
             CHECK(bg_held.cached_buckets() == kBatchMaxCachedBuckets);
             CHECK(bg_held.live_graphs() == kBatchMaxCachedBuckets);
             CHECK(bg_held.eviction_count == 0);
             for (int idx = 0; idx < kBatchMaxCachedBuckets; ++idx) {
-                CHECK(bg_held.find_bucket(batch_graph_key(2 + idx * 2, false)) != nullptr);
+                CHECK(bg_held.find_bucket(batch_graph_key(1 + idx, false)) != nullptr);
             }
 
             // Warm key while capture is held: replays existing graph with 0 new captures and 0 evictions.
@@ -451,15 +451,16 @@ void test_lru_multistream_and_bench(int dev, cudaStream_t st) {
         }
     }
 
-    // (b) Bounded LRU eviction across 12 distinct R values (> kBatchMaxCachedBuckets = 6) + VRAM measurement
+    // (b) Bounded LRU eviction across distinct R values (> kBatchMaxCachedBuckets) + VRAM measurement
     {
         size_t free_before = 0, total_b = 0;
         CHECK(cudaMemGetInfo(&free_before, &total_b) == cudaSuccess);
 
+        constexpr int kSweep = kBatchMaxCachedBuckets + 4;
         CardBatchGraphs bg(dev, 0, kLayers);
         std::string err;
-        for (int idx = 0; idx < 12; ++idx) {
-            const int R = 2 + idx * 2;   // 2, 4, ..., 24
+        for (int idx = 0; idx < kSweep; ++idx) {
+            const int R = 1 + idx;   // 1..kSweep (keeps R=16 warm in LRU and stays <= kMaxR)
             const int key = batch_graph_key(R, false);
             CardBatchGraphs::Bucket& bk = bg.touch_bucket(key, st);
             for (int il = 0; il < kLayers; ++il) {
@@ -472,7 +473,7 @@ void test_lru_multistream_and_bench(int dev, cudaStream_t st) {
         }
         CHECK(bg.cached_buckets() == kBatchMaxCachedBuckets);
         CHECK(bg.live_graphs() == kBatchMaxCachedBuckets * kLayers);
-        CHECK(bg.eviction_count == 12 - kBatchMaxCachedBuckets);
+        CHECK(bg.eviction_count == kSweep - kBatchMaxCachedBuckets);
 
         size_t free_peak = 0;
         CHECK(cudaMemGetInfo(&free_peak, &total_b) == cudaSuccess);

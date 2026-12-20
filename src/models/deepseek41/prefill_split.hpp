@@ -68,7 +68,15 @@ struct PrefillSplitShares {
     void open(DsModel& m, int nc, int cap, int total_tokens, const int dev[kMaxSplitCards],
               const bool peer_mat[kMaxSplitCards][kMaxSplitCards], LayerOps* const op[kMaxSplitCards],
               const std::array<PrefillFfn*, kMaxSplitCards>& ffns) {
-        if (nc < 2 || total_tokens < kMinSplitShareTokens || any_open(nc)) return;
+        if (nc < 2 || total_tokens < kMinSplitShareTokens) return;
+        if (any_open(nc)) {
+            const int want_t = std::min(cap, total_tokens);
+            bool need_reopen = false;
+            for (int c = 0; c < nc; ++c)
+                if (stq[(size_t) c] && stq[(size_t) c]->max_tokens() < want_t) need_reopen = true;
+            if (!need_reopen) return;
+            close(nc, ffns);
+        }
         const size_t slot = m.prompt_host().slot;
         if (slot == 0) return;
         const Geometry& g = m.geo();

@@ -417,6 +417,36 @@ int main() {
         CHECK(stq_peer_pick_config(bad, 1024ull << 20, true, true).chunk_rows == 0);
     }
 
+    // short_chunk and stq_peer_prefer_f16_x (split offload starvation guard)
+    {
+        Dims mmq = d;
+        mmq.stq_dq_bytes = 0;
+        Dims stq = d;
+        stq.stq_dq_bytes = 167ull << 20;
+        CHECK(short_chunk(mmq) == kShortChunk);
+        CHECK(short_chunk(stq) == kShortPrompt);
+
+        const uint64_t x_f16_1024 = 1024ull * 5120ull * 2ull;   // 10 MiB
+        // Split mode (peer_list empty, fused_peer_bytes == 0) with small RAM experts must NOT set peer_f16_ok
+        // so small RAM experts (<= kStqPeerFusedRows) offload to the idle partner GPU.
+        CHECK(!stq_peer_prefer_f16_x(/*fp16_x_only=*/false, 0, 100ull << 20, x_f16_1024));
+        // Split mode with no small RAM experts (e.g. long chunk T=8192) still unlocks half-size FP16 x_copy.
+        CHECK(stq_peer_prefer_f16_x(/*fp16_x_only=*/false, 0, 0, x_f16_1024));
+        // Peer mode with tiny fused peer experts and no small RAM experts unlocks FP16 x_copy.
+        CHECK(stq_peer_prefer_f16_x(/*fp16_x_only=*/false, 4ull << 20, 0, x_f16_1024));
+        // Peer mode with large fused peer bytes keeps FP32 x_copy.
+        CHECK(!stq_peer_prefer_f16_x(/*fp16_x_only=*/false, 8ull << 20, 0, x_f16_1024));
+        // Tight peer VRAM (fp16_x_only=true) always requires FP16 x_copy.
+        CHECK(stq_peer_prefer_f16_x(/*fp16_x_only=*/true, 0, 100ull << 20, x_f16_1024));
+
+        // Verify plan_stq_peer_split offloads ~half of small RAM experts when peer_f16_ok == false.
+        std::vector<StqPeerItem> small_ram(100, StqPeerItem{16, 14ull << 20, true});
+        const StqPeerSplit split = plan_stq_peer_split(25e9, 25e9, 4e5, 4e5, 1024, 5120, kStqPeerFusedRows,
+                                                       /*peer_f16_ok=*/false, 0.0, 0.0, {}, small_ram,
+                                                       /*peer_reduce=*/true);
+        CHECK(split.give_from_ram >= 40 && split.give_from_ram <= 60);
+    }
+
     if (g_fail) return 1;
     std::printf("prefill_plan_test: ok\n");
     return 0;

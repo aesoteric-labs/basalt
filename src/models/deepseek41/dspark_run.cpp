@@ -188,29 +188,12 @@ void DsparkDrafter::Impl::run_stage_post_ffn_batch(int S, int l) {
     hc_post(ffn_sum, x2, coef_f[l & 1], kHcCoef, rows, kN, x, st);
 }
 
-// One of the four graph-captured body segments around the three per-stage ragged sparse_mqa_batch launches.
-void DsparkDrafter::Impl::run_body_batch_seg(int S, int seg) {
-    const int rows = S * kT;
-    if (seg == 0) {
-        dspark_block_inputs_batch(h_meta_b_dev, kMetaUpload, S, h_emb_b_dev, x_mask, kN, kT, dmeta_b, dpos_b,
-                                  dsel_b, dlive_b, dtok_b, x, cur, st);
-        run_stage_pre_attn_batch(S, 0);
-    } else if (seg < kStages) {
-        run_stage_post_ffn_batch(S, seg - 1);
-        run_stage_pre_attn_batch(S, seg);
-    } else {
-        run_stage_post_ffn_batch(S, kStages - 1);
-        hc_pre(x, coef_f[(kStages - 1) & 1], kHcCoef, rows, kN, hcout, st);
-        rms_norm_rows(hcout, out_norm, rows, kN, kEps, normed, st);
-    }
-}
-
-// Ragged multi-window sparse MQA for stage `l` over `S` active windows without moving rings.
-void DsparkDrafter::Impl::run_mqa_batch(int S, int l, const DsparkBatchItem* items) {
-    MqaBatchArgs a;
+// Graph-capturable device-indirect ragged sparse MQA for stage `l` over `S` active windows.
+void DsparkDrafter::Impl::run_mqa_batch_dev(int S, int l) {
+    MqaBatchDevArgs a;
     a.n_rows = S * kT;
-    a.n_segs = S;
     a.pos_stride = kT;
+    a.dpos_layer_offset = 0;
     a.win_cap = kWindowSlots;
     a.win_type = LatentType::F16;
     a.comp_type = LatentType::F32;
@@ -221,16 +204,26 @@ void DsparkDrafter::Impl::run_mqa_batch(int S, int l, const DsparkBatchItem* ite
     a.qpos = dpos_b;
     a.rope = rope;
     a.out = attn;
-    for (int s = 0; s < S; ++s) {
-        a.seg[s].win = ring_of(items[s].window, l);
-        a.seg[s].comp = blockkv + (size_t) s * kT * kLatent;
-        a.seg[s].dpos = dmeta_b + (size_t) s * kMetaUpload;
-        for (int t = 0; t < kT; ++t) {
-            a.row_seg[s * kT + t] = (uint8_t) s;
-            a.row_local[s * kT + t] = (uint8_t) t;
-        }
+    a.seg_win = d_mqa_win + (size_t) l * (size_t) batch_cap;
+    a.seg_comp = d_mqa_comp;
+    a.seg_dpos = d_mqa_dpos;
+    a.row_seg = d_mqa_row_seg;
+    a.row_local = d_mqa_row_local;
+    sparse_mqa_batch_dev(a, mws_rows, mws, st);
+}
+
+// Single graph-captured body covering all `kStages` stages (including device-indirect sparse MQA) and final norm.
+void DsparkDrafter::Impl::run_body_batch(int S) {
+    const int rows = S * kT;
+    dspark_block_inputs_batch(h_meta_b_dev, kMetaUpload, S, h_emb_b_dev, x_mask, kN, kT, dmeta_b, dpos_b,
+                              dsel_b, dlive_b, dtok_b, x, cur, st);
+    for (int l = 0; l < kStages; ++l) {
+        run_stage_pre_attn_batch(S, l);
+        run_mqa_batch_dev(S, l);
+        run_stage_post_ffn_batch(S, l);
     }
-    sparse_mqa_batch(a, mws_rows, mws, st);
+    hc_pre(x, coef_f[(kStages - 1) & 1], kHcCoef, rows, kN, hcout, st);
+    rms_norm_rows(hcout, out_norm, rows, kN, kEps, normed, st);
 }
 
 // Batched LM head + Markov chain + confidence + argmax/sample over `S` slots and `n` draft steps.

@@ -114,27 +114,30 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
     int64_t peer_pos = 0;
     const bool use_reduce = (sp != nullptr && can_reduce && unique_tok && peer_list.empty());
     if (sp && (!ram_list.empty() || !peer_list.empty())) {
-        // Pull tiny fused experts (ne <= kStqFusedRows) out of peer_list to unlock half-size FP16 x_copy
-        // only when the FP16 x_copy byte savings strictly outweigh the extra peer blob copies.
+        // Pull tiny fused experts (ne <= kStqFusedRows) out of peer_list to unlock half-size FP16 x_copy only when
+        // the FP16 x_copy byte savings outweigh both pulled peer blobs and any small RAM experts that should offload.
         bool peer_f16_ok = false;
         if (x_f16_ != nullptr) {
             uint64_t fused_peer_bytes = 0;
             for (const ActiveExp& ae : peer_list)
                 if (ae.ne <= kStqFusedRows) fused_peer_bytes += ae.ebytes;
+            uint64_t fused_ram_bytes = 0;
+            for (const ActiveExp& ae : ram_list)
+                if (ae.from_ram && ae.ne <= kStqFusedRows) fused_ram_bytes += ae.ebytes;
             const uint64_t x_f16_bytes = (uint64_t) T * (uint64_t) n * sizeof(uint16_t);
-            if (fused_peer_bytes == 0) {
-                peer_f16_ok = true;
-            } else if (sp->fp16_x_only() || fused_peer_bytes * 2 < x_f16_bytes) {
-                size_t w = 0;
-                for (size_t i = 0; i < peer_list.size(); ++i) {
-                    if (peer_list[i].ne <= kStqFusedRows) {
-                        main_bytes += (double) peer_list[i].ebytes;
-                        other.push_back(peer_list[i]);
-                    } else {
-                        peer_list[w++] = peer_list[i];
+            if (prefillp::stq_peer_prefer_f16_x(sp->fp16_x_only(), fused_peer_bytes, fused_ram_bytes, x_f16_bytes)) {
+                if (fused_peer_bytes > 0) {
+                    size_t w = 0;
+                    for (size_t i = 0; i < peer_list.size(); ++i) {
+                        if (peer_list[i].ne <= kStqFusedRows) {
+                            main_bytes += (double) peer_list[i].ebytes;
+                            other.push_back(peer_list[i]);
+                        } else {
+                            peer_list[w++] = peer_list[i];
+                        }
                     }
+                    peer_list.resize(w);
                 }
-                peer_list.resize(w);
                 peer_f16_ok = true;
             }
         }

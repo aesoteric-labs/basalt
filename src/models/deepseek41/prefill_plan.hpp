@@ -57,6 +57,21 @@ struct Dims {
     uint64_t stq_dq_bytes = 0;        // double-buffered FP16 dequant weights + cuBLAS room for STQ/EXL3 packs (0 otherwise)
 };
 
+/// Standing short/concurrent chunk size: STQ/EXL3 packs use kShortPrompt (2048) because their staging ring holds
+/// one expert instead of 32, doubling concurrent prefill throughput at bounded VRAM headroom; MMQ keeps kShortChunk.
+inline int short_chunk(const Dims& d) { return d.stq_dq_bytes > 0 ? kShortPrompt : kShortChunk; }
+
+/// Whether restricting STQ peer execution to large experts (> kStqPeerFusedRows) to unlock half-size FP16 x_copy
+/// pays for itself. Always true when peer only allocated FP16 d_x_. Otherwise true only when pulling small peer
+/// experts costs less than half the FP16 x_copy savings AND small RAM experts do not exceed the FP16 x_copy savings
+/// (preventing split/peer offload starvation when most active experts have <= kStqPeerFusedRows).
+inline bool stq_peer_prefer_f16_x(bool fp16_x_only, uint64_t fused_peer_bytes, uint64_t fused_ram_bytes,
+                                  uint64_t x_f16_bytes) {
+    if (fp16_x_only) return true;
+    if (fused_ram_bytes > x_f16_bytes) return false;
+    return fused_peer_bytes == 0 || fused_peer_bytes * 2 < x_f16_bytes;
+}
+
 /// Device bytes that grow with the chunk: streams and scratch rows, router outputs, the expert inputs, the experts' rows
 /// with their row map, the chunk's q8 input buffer, and the attention's positions and selected rows.
 inline uint64_t per_token_bytes(const Dims& d) {
