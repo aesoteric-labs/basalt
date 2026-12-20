@@ -508,7 +508,8 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         if (!head || !head->ptr) return fail("deepseek41: missing output.weight");
         if (can_use_vhead(T, logits_out != nullptr)) {
             kernels::native_quantize_q8_1(normed_, head_q8_, (int) n, T, st);
-            kernels::q6k_vhead(m_.vhead_proxy(), head->ptr, head_q8_, logits_, (int) n, g_.n_vocab, T, m_.vhead_ws(), st);
+            vhead_run(head->type, m_.vhead_proxy(), head->ptr, head_q8_, logits_, (int) n, g_.n_vocab, T, m_.vhead_ws(),
+                      st);
             head_vstate_.record(true, T);
         } else {
             dense_f32(*head, normed_, q8_, logits_, (int) n, g_.n_vocab, T, st);

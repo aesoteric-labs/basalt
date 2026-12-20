@@ -1,4 +1,5 @@
-// src/models/deepseek41/vhead_policy_test.cpp - CPU unit test for Q6_K verify-head dispatch guards and lazy fallback.
+// src/models/deepseek41/vhead_policy_test.cpp - CPU unit test for Q6_K/Q8_0 verify-head dispatch guards, proxy
+// sizing, VRAM gating, and lazy exact fallback.
 #include "models/deepseek41/vhead_policy.hpp"
 
 #include <algorithm>
@@ -236,22 +237,40 @@ int main() {
         CHECK(!bad.ensure_exact([](int, std::string&) { return true; }, err) && !err.empty());
     }
 
-    // 4. Post-tier zero-slot-loss VRAM gating (vhead_proxy_fits)
+    // 4. Post-tier zero-slot-loss VRAM gating (vhead_proxy_fits) and Q6_K/Q8_0 type + proxy-sizing checks
     {
+        // Type support & BASALT_NO_Q80_VHEAD kill-switch gating
+        CHECK(vhead_type_supported(14));   // Q6_K
+        CHECK(vhead_type_supported(8));    // Q8_0
+        CHECK(!vhead_type_supported(30));  // BF16
+        CHECK(!vhead_type_supported(13));  // Q5_K
+        CHECK(vhead_type_enabled(14, true));
+        CHECK(vhead_type_enabled(14, false));
+        CHECK(vhead_type_enabled(8, true));
+        CHECK(!vhead_type_enabled(8, false));
+        CHECK(!vhead_type_enabled(30, true));
+
+        // Exact 2-bit proxy byte sizing: 10 bytes per 32-weight group (8 B levels + 2 B fp16 scales)
+        CHECK(vhead_proxy_bytes_estimate(5120, 129280) == 206848000ull);   // 197.27 MiB vs 703.28 MB Q8_0
+        CHECK(vhead_proxy_bytes_estimate(2560, 65536) == 52428800ull);     // 50.00 MiB
+        CHECK(vhead_proxy_bytes_estimate(4096, 129280) == 0ull);           // unsupported n_in
+        CHECK(vhead_proxy_bytes_estimate(5120, 129281) == 0ull);           // n_out not divisible by 16
+        CHECK(vhead_proxy_bytes_estimate(5120, 0) == 0ull);
+
         constexpr uint64_t kMiB = 1ull << 20;
         VheadProxyBudget b;
-        b.has_q6k_head = true;
+        b.has_vhead_head = true;
         b.all_experts_on_gpu = true;
         b.free_bytes = 670 * kMiB;
         b.free_floor = 0;
         b.headroom_bytes = 256 * kMiB;
-        b.proxy_bytes = 198 * kMiB;
+        b.proxy_bytes = vhead_proxy_bytes_estimate(5120, 129280);
         CHECK(vhead_proxy_fits(b));
 
-        // Non-Q6_K head or zero proxy bytes -> off
+        // Non-Q6_K/Q8_0 head or zero proxy bytes -> off
         {
             VheadProxyBudget t = b;
-            t.has_q6k_head = false;
+            t.has_vhead_head = false;
             CHECK(!vhead_proxy_fits(t));
             t = b;
             t.proxy_bytes = 0;
@@ -268,6 +287,7 @@ int main() {
         // Full-resident card with insufficient headroom above free_floor -> off
         {
             VheadProxyBudget t = b;
+            t.proxy_bytes = 198 * kMiB;
             t.free_bytes = 450 * kMiB;   // < 256 + 198 = 454 MiB
             CHECK(!vhead_proxy_fits(t));
             t.free_bytes = 454 * kMiB;   // exact boundary -> fits
@@ -283,6 +303,7 @@ int main() {
         // Explicit tier cap (--expert-cache / --diag-tier-vram) enables only when full headroom + proxy fit
         {
             VheadProxyBudget t = b;
+            t.proxy_bytes = 198 * kMiB;
             t.all_experts_on_gpu = false;
             t.explicit_tier_cap = true;
             t.headroom_bytes = 512 * kMiB;

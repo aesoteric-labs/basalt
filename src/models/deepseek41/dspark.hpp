@@ -77,7 +77,7 @@ public:
 
     /// The next of the `windows` the drafter was made for; -1 when all are taken.
     int open_window();
-    /// Allocates and packs the drafter's Q6_K verify-head buffers after ExpertTier::attach(). When `!head_on_main`,
+    /// Allocates and packs the drafter's Q6_K/Q8_0 verify-head buffers after ExpertTier::attach(). When `!head_on_main`,
     /// allocates `owned_vproxy` only if `allow_owned` is true (zero expert slots displaced on the drafter card).
     void attach_vhead_proxy(bool allow_owned);
 

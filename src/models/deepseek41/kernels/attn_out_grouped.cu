@@ -316,7 +316,7 @@ constexpr size_t wo_a_q80_mma_smem_bytes() {
     return size_t(8) * size_t(128 * NTILES) * sizeof(float);
 }
 
-// Single-pass grouped Q8_0 Tensor Core MMA for n_tokens >= 4 (fast-wide mode).
+// Single-pass grouped Q8_0 Tensor Core MMA for n_tokens > 8 (fast-wide mode).
 // grid = (kAttnOutRank / 16, ceil(n_tokens / (8 * NTILES)), kAttnGroups), block = 256 (8 warps).
 template <int NTILES>
 __global__ void __launch_bounds__(256, 2)
@@ -416,15 +416,14 @@ bool wo_a_q80_mma_ready() {
         v = state[dev].load(std::memory_order_relaxed);
         if (v == 0) {
             int major = 0;
-            cudaFuncAttributes f1{}, f2{}, f4{}, f6{}, f8{};
+            cudaFuncAttributes f2{}, f4{}, f6{}, f8{};
             const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                            cudaFuncGetAttributes(&f1, wo_a_grouped_q80_mma_kernel<1>) == cudaSuccess &&
                             cudaFuncGetAttributes(&f2, wo_a_grouped_q80_mma_kernel<2>) == cudaSuccess &&
                             cudaFuncGetAttributes(&f4, wo_a_grouped_q80_mma_kernel<4>) == cudaSuccess &&
                             cudaFuncGetAttributes(&f6, wo_a_grouped_q80_mma_kernel<6>) == cudaSuccess &&
                             cudaFuncGetAttributes(&f8, wo_a_grouped_q80_mma_kernel<8>) == cudaSuccess &&
                             major >= 8 &&
-                            f1.ptxVersion >= 80 && f2.ptxVersion >= 80 && f4.ptxVersion >= 80 &&
+                            f2.ptxVersion >= 80 && f4.ptxVersion >= 80 &&
                             f6.ptxVersion >= 80 && f8.ptxVersion >= 80;
             if (!ok) {
                 (void) cudaGetLastError();
@@ -453,8 +452,7 @@ bool launch_wo_a_q80_mma(const void* wo_a, const void* xq, float* oa, int n_toke
         return true;
     };
     bool launched = false;
-    if (n_tokens <= 8) launched = go(std::integral_constant<int, 1>{});
-    else if (n_tokens <= 16) launched = go(std::integral_constant<int, 2>{});
+    if (n_tokens <= 16) launched = go(std::integral_constant<int, 2>{});
     else if (n_tokens <= 32) launched = go(std::integral_constant<int, 4>{});
     else if (n_tokens <= 48) launched = go(std::integral_constant<int, 6>{});
     else launched = go(std::integral_constant<int, 8>{});
@@ -474,18 +472,16 @@ bool wo_a_grouped(int type, const void* wo_a, const void* xq, float* oa, int n_t
     }
     const auto s = static_cast<cudaStream_t>(stream);
     if (type != 14 && type != 13 && type != 8) return false;
-    if (type == 8 && n_tokens >= 4 && kernels::native_mmvq_fast_wide()) {
+    if (type == 8 && n_tokens > 8 && kernels::native_mmvq_fast_wide()) {
         if (launch_wo_a_q80_mma(wo_a, xq, oa, n_tokens, s)) return true;
-        if (n_tokens > 8) {
-            // Pre-Ampere fallback: chunk in steps of kAttnMaxTokens (8).
-            const size_t tile_q8 = kernels::native_q8_1_bytes(kAttnHeads * kAttnHeadDim, 1);
-            for (int t0 = 0; t0 < n_tokens; t0 += kAttnMaxTokens) {
-                launch<Q8Fmt>(wo_a, static_cast<const char*>(xq) + size_t(t0) * tile_q8,
-                              oa + size_t(t0) * (kAttnGroups * kAttnOutRank), std::min(kAttnMaxTokens, n_tokens - t0), s);
-            }
-            if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("wo_a_grouped: launch failed");
-            return true;
+        // Pre-Ampere fallback: chunk in steps of kAttnMaxTokens (8).
+        const size_t tile_q8 = kernels::native_q8_1_bytes(kAttnHeads * kAttnHeadDim, 1);
+        for (int t0 = 0; t0 < n_tokens; t0 += kAttnMaxTokens) {
+            launch<Q8Fmt>(wo_a, static_cast<const char*>(xq) + size_t(t0) * tile_q8,
+                          oa + size_t(t0) * (kAttnGroups * kAttnOutRank), std::min(kAttnMaxTokens, n_tokens - t0), s);
         }
+        if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("wo_a_grouped: launch failed");
+        return true;
     }
     if (n_tokens < 1 || n_tokens > 8) throw std::invalid_argument("wo_a_grouped: tokens");
     if (type == 14) launch<Q6Fmt>(wo_a, xq, oa, n_tokens, s);

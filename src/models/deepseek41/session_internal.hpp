@@ -20,6 +20,7 @@
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q6k_vhead.hpp"
+#include "basalt/kernels/q80_vhead.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
@@ -69,6 +70,18 @@ constexpr int kStepTailTokens = 48;     // a short prompt/tail below this runs d
 constexpr int kStqStepTailTokens = 128; // STQ/EXL3 packs use a wider decode-window tail threshold to avoid lending the VRAM tier
 
 constexpr int kMaxWindow = kMaxT;   // rows one session's decode window verifies
+
+inline bool vhead_supported(int head_type, int n_in, int n_out, int ncols) {
+    if (head_type == 14) return kernels::q6k_vhead_supported(n_in, n_out, ncols);
+    if (head_type == 8) return kernels::q80_vhead_supported(n_in, n_out, ncols);
+    return false;
+}
+
+inline void vhead_run(int head_type, const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_in,
+                      int n_out, int ncols, void* scratch, void* stream) {
+    if (head_type == 14) kernels::q6k_vhead(proxy, weights, x_q8_1, y, n_in, n_out, ncols, scratch, stream);
+    else kernels::q80_vhead(proxy, weights, x_q8_1, y, n_in, n_out, ncols, scratch, stream);
+}
 
 // The window rows every session's windows share on one card (DsModel::window_rows): windows run one at a time, each to
 // its end, so the layers' rows, the router's and the head's live once a card, sized for a batch window, and a session

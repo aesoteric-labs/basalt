@@ -1,0 +1,293 @@
+// src/kernels/cuda/q80_vhead.cu - see include/basalt/kernels/q80_vhead.hpp.
+//
+// Built with --use_fast_math like native_mmvq.cu, whose Q8_0 x q8_1 dot this repeats on rescored rows.
+#include "basalt/kernels/q80_vhead.hpp"
+#include "basalt/kernels/dp4a.hpp"
+#include "basalt/kernels/head_proxy.cuh"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/log.hpp"
+#include "vhead_score.hpp"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <atomic>
+#include <cstdint>
+#include <cstdlib>
+#include <mutex>
+
+namespace basalt::kernels {
+namespace {
+
+using namespace vhead_detail;
+
+struct Q80Block {
+    half d;
+    int8_t qs[32];
+};
+static_assert(sizeof(Q80Block) == 34);
+
+__device__ __forceinline__ float warp_sum(float x) {
+#pragma unroll
+    for (int offset = WARP / 2; offset > 0; offset >>= 1) x += __shfl_xor_sync(0xffffffff, x, offset, WARP);
+    return x;
+}
+
+// 16-bit loads matching native_mmvq's load_int_b2: Q8_0 blocks are 34 bytes (2-byte aligned).
+__device__ __forceinline__ int load_b2(const void* ptr, int i32) {
+    const uint16_t* x = static_cast<const uint16_t*>(ptr);
+    return (int) x[2 * i32] | ((int) x[2 * i32 + 1] << 16);
+}
+
+// One Q8_0 row's logit by one warp in native_small_q80_kernel<false>'s exact 4-warp order:
+// virtual warp v in 0..3 owns kbx = 8 * v + (lane >> 2) + 32 * pi at words kqs = 2 * (lane & 3), +1,
+// folded in ascending v order before warp_sum, matching native_mmvq type 8 exact layout bitwise.
+template <int BPR>
+__device__ __forceinline__ float q80_row_one(const Q80Block* __restrict__ w, const int2* __restrict__ xq,
+                                             const float* __restrict__ xd, int lane) {
+    constexpr int XBLK = v_xblk(BPR);
+    constexpr int NP = (XBLK + 31) / 32;
+    const int kqs = 2 * (lane & 3);
+    const int lblk = lane >> 2;
+    const int lpos = lane & 3;
+    float p[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int v = 0; v < 4; ++v) {
+#pragma unroll
+        for (int pi = 0; pi < NP; ++pi) {
+            const int kbx = 8 * v + lblk + 32 * pi;
+            if (kbx < XBLK) {
+                const Q80Block* b = w + kbx;
+                const int2 u = xq[kbx * 4 + lpos];
+                int sumi = 0;
+                sumi = DP4A(load_b2(b->qs, kqs), u.x, sumi);
+                sumi = DP4A(load_b2(b->qs, kqs + 1), u.y, sumi);
+                p[v] += (__half2float(b->d) * xd[kbx]) * (float) sumi;
+            }
+        }
+    }
+    float t = p[0];
+#pragma unroll
+    for (int v = 1; v < 4; ++v) t += p[v];
+    return warp_sum(t);
+}
+
+// Copy layout matching vhead_score.cu: per tile of 16 rows and quad q of 32-weight groups (groups 4q..4q+3),
+// one uint4 of 2-bit levels per lane of an m16n8k32 A fragment, then per row pair (g, g + 8) a uint4 of four
+// half2 scales.
+template <int BPR>
+__global__ void q80_vproxy_pack_kernel(const Q80Block* __restrict__ q80, int64_t n, uint32_t* __restrict__ wq,
+                                       __half* __restrict__ sc) {
+    constexpr int XBLK = v_xblk(BPR);
+    constexpr int VQ = v_quads(BPR);
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * XBLK) return;
+    const int64_t row = i / XBLK;
+    const int g = (int) (i % XBLK);
+    const Q80Block* b = q80 + (size_t) row * XBLK + g;
+    const float d = __half2float(b->d);
+    float w[32];
+#pragma unroll
+    for (int l = 0; l < 32; ++l) w[l] = d * (float) b->qs[l];
+    float sh;
+    const __half hs = px::fit_group<true>(w, sh);
+    const size_t tile = (size_t) (row >> 4);
+    const int rr = (int) (row & 15), gg = rr & 7, hi8 = rr >> 3, q = g / 4, k = g % 4;
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        uint32_t word = 0u;
+#pragma unroll
+        for (int half = 0; half < 2; ++half)
+#pragma unroll
+            for (int bb = 0; bb < 4; ++bb)
+                word |= (uint32_t) px::level(w[16 * half + 4 * t + bb], sh) << (8 * bb + 2 * (2 * half + hi8));
+        atomicOr(wq + ((tile * VQ + q) * 32 + gg * 4 + t) * 4 + k, word);
+    }
+    sc[(((tile * VQ + q) * 8 + gg) * 4 + k) * 2 + hi8] = hs;
+}
+
+// The rows at or above their column's threshold, rescored exactly (native_mmvq type 8 exact bits). Each block scans
+// its slots of 4 rows and lists its rows in shared memory in slabs of up to 8 columns (61 KiB dynamic smem max at
+// BPR=20); whenever another scan step could overflow the list, and at the end of each slab, the block's warps rescore
+// the list, a warp per (row, column). Every listed row is rescored whatever the count, so a column's rows are the
+// same bits at every window width.
+template <int BPR>
+__global__ void __launch_bounds__(VRESCORE) q80_vrescore_kernel(const Q80Block* __restrict__ w,
+                                                                const Q81Block* __restrict__ x, float* __restrict__ y,
+                                                                int n_out, int ncols, const VScratch* __restrict__ vs,
+                                                                const int* __restrict__ col_from) {
+    constexpr int XBLK = v_xblk(BPR);
+    const int slab_max = ncols < 8 ? ncols : 8;
+    extern __shared__ __align__(16) int2 xq[];   // [slab_max][XBLK * 4] int2 qs, then [slab_max][XBLK] float d, then list
+    float* xd = reinterpret_cast<float*>(xq + (size_t) slab_max * XBLK * 4);
+    uint32_t* list = reinterpret_cast<uint32_t*>(xd + (size_t) slab_max * XBLK);
+    __shared__ float thr[8];
+    __shared__ unsigned count;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    pdl_wait();
+    // the columns below `cf` keep their approximate logits: their picks are discarded
+    const int cf = col_from != nullptr ? max(0, *(volatile const int*) col_from) : 0;
+    if (cf >= ncols) return;
+    const int n4 = n_out / 4;
+    constexpr int step = VRESCORE;
+    for (int c0 = (cf / 8) * 8; c0 < ncols; c0 += 8) {
+        const int sc = min(8, ncols - c0);
+        const int sc_from = max(0, cf - c0);
+        for (int i = tid; i < sc * XBLK * 4; i += blockDim.x) {
+            const int blk_local = i >> 2, pos = i & 3;
+            const Q81Block* blk = x + c0 * XBLK + blk_local;
+            const int* q8 = reinterpret_cast<const int*>(blk->qs) + 2 * pos;
+            xq[i] = make_int2(__ldg(q8), __ldg(q8 + 1));
+            if (pos == 0) {
+                const unsigned dsb = __ldg(reinterpret_cast<const unsigned*>(&blk->ds));
+                xd[blk_local] = __low2float(*reinterpret_cast<const half2*>(&dsb));
+            }
+        }
+        if (tid < sc) thr[tid] = __ldcg(&vs->thr[c0 + tid]);
+        if (tid == 0) count = 0u;
+        __syncthreads();
+        const int total = sc * n4;
+        for (int i0 = sc_from * n4 + blockIdx.x * step; i0 < total; i0 += gridDim.x * step) {
+            const int i = i0 + tid;
+            unsigned m = 0u;
+            int col = 0, r4 = 0;
+            if (i < total) {
+                col = i / n4;
+                r4 = i - col * n4;
+                const float4 v = __ldcg(reinterpret_cast<const float4*>(y + (size_t) (c0 + col) * n_out) + r4);
+                const float th = thr[col];
+                m = (v.x >= th ? 1u : 0u) | (v.y >= th ? 2u : 0u) | (v.z >= th ? 4u : 0u) | (v.w >= th ? 8u : 0u);
+            }
+            const int cnt = __popc(m);
+            int pre = cnt;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int u = __shfl_up_sync(0xffffffffu, pre, o);
+                if (lane >= o) pre += u;
+            }
+            const int wtot = __shfl_sync(0xffffffffu, pre, 31);
+            bool full = false;   // the list cannot take another step
+            if (wtot > 0) {
+                unsigned base = 0;
+                if (lane == 31) base = atomicAdd(&count, (unsigned) wtot);
+                base = __shfl_sync(0xffffffffu, base, 31);
+                full = base + (unsigned) wtot > (unsigned) (VLIST - 4 * step);
+                base += (unsigned) (pre - cnt);
+                for (int b = 0; b < 4; ++b)
+                    if (m & (1u << b)) list[base++] = ((uint32_t) col << 18) | (uint32_t) (4 * r4 + b);
+            }
+            // one decision per block, taken after every write of the step; the count is read only inside, where
+            // nothing writes it before the reset's barrier
+            if (__syncthreads_or(full) || i0 + gridDim.x * step >= total) {
+                const unsigned n = count;
+                for (unsigned c = (unsigned) warp; c < n; c += VRESCORE / 32) {
+                    const uint32_t e = list[c];
+                    const int row = (int) (e & 0x3ffffu), cc = (int) (e >> 18);
+                    const float v = q80_row_one<BPR>(w + (size_t) row * XBLK, xq + (size_t) cc * XBLK * 4,
+                                                     xd + (size_t) cc * XBLK, lane);
+                    if (lane == 0) y[(size_t) (c0 + cc) * n_out + row] = v;
+                }
+                __syncthreads();
+                if (tid == 0) count = 0u;
+                __syncthreads();
+            }
+        }
+    }
+}
+
+template <int BPR>
+constexpr size_t q80_vrescore_smem(int ncols) {
+    return (size_t) ncols * (size_t) v_xblk(BPR) * (4 * sizeof(int2) + sizeof(float)) + VLIST * sizeof(uint32_t);
+}
+static_assert(q80_vrescore_smem<20>(8) <= 99u * 1024u,
+              "max Q8_0 rescore dynamic smem must fit within the 99 KiB opt-in limit");
+
+template <int BPR>
+int q80_vrescore_prepare() {
+    static int sms[64] = {};
+    static std::atomic<bool> ready[64];
+    const int dev = cur_device("q80_vhead");
+    if (!ready[dev].load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(vhead_mutex());
+        if (!ready[dev].load(std::memory_order_relaxed)) {
+            cudaDeviceGetAttribute(&sms[dev], cudaDevAttrMultiProcessorCount, dev);
+            const cudaError_t ae = cudaFuncSetAttribute(
+                q80_vrescore_kernel<BPR>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) q80_vrescore_smem<BPR>(8));
+            if (ae != cudaSuccess) {
+                basalt::log::error("basalt", "q80_vhead: shared-memory opt-in failed: %s", cudaGetErrorString(ae));
+                std::abort();
+            }
+            if (sms[dev] <= 0) sms[dev] = 1;
+            ready[dev].store(true, std::memory_order_release);
+        }
+    }
+    return sms[dev];
+}
+
+template <int BPR>
+void q80_vhead_dispatch(const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_out, int ncols,
+                        VScratch* vs, const int* col_from, cudaStream_t s) {
+    const int n_sms = q80_vrescore_prepare<BPR>();
+    vhead_score_run(BPR, proxy, x_q8_1, y, n_out, ncols, vs, col_from, s);
+    const int slab_max = ncols < 8 ? ncols : 8;
+    launch_pdl(q80_vrescore_kernel<BPR>, dim3((unsigned) n_sms), dim3(VRESCORE), q80_vrescore_smem<BPR>(slab_max), s,
+               (const Q80Block*) weights, (const Q81Block*) x_q8_1, y, n_out, ncols, (const VScratch*) vs, col_from);
+}
+
+template <int BPR>
+void q80_vproxy_pack_dispatch(const void* q80_rows, int64_t n, void* proxy, cudaStream_t s) {
+    vhead_score_prepare(BPR);
+    (void) q80_vrescore_prepare<BPR>();
+    cudaMemsetAsync(proxy, 0, vlevels_bytes(BPR, n), s);
+    const int64_t total = n * v_xblk(BPR);
+    q80_vproxy_pack_kernel<BPR><<<(unsigned) ((total + 127) / 128), 128, 0, s>>>(
+        (const Q80Block*) q80_rows, n, (uint32_t*) proxy, (__half*) ((char*) proxy + vlevels_bytes(BPR, n)));
+}
+
+}  // namespace
+
+size_t q80_vproxy_bytes(int n_in, int64_t n) {
+    const int bpr = vhead_bpr(n_in);
+    if (!bpr || n <= 0 || n % 16 != 0) return 0;
+    return vproxy_bytes_bpr(bpr, n);
+}
+
+void q80_vproxy_pack(const void* q80_rows, int n_in, int64_t n, void* proxy, void* stream) {
+    const int bpr = vhead_bpr(n_in);
+    if (!bpr || n <= 0 || n % 16 != 0 || !q80_rows || !proxy) {
+        basalt::log::error("basalt", "q80_vproxy_pack: unsupported shape (n_in %d, rows %lld)", n_in, (long long) n);
+        std::exit(1);
+    }
+    const auto s = (cudaStream_t) stream;
+    if (bpr == 10) q80_vproxy_pack_dispatch<10>(q80_rows, n, proxy, s);
+    else q80_vproxy_pack_dispatch<20>(q80_rows, n, proxy, s);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "q80_vproxy_pack: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+size_t q80_vhead_scratch_bytes() { return sizeof(VScratch); }
+
+bool q80_vhead_supported(int n_in, int n_out, int ncols) { return vhead_shape_supported(n_in, n_out, ncols); }
+
+void q80_vhead(const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
+               void* scratch, void* stream, const int* col_from) {
+    const int bpr = vhead_bpr(n_in);
+    if (!q80_vhead_supported(n_in, n_out, ncols) || !proxy || !weights || !x_q8_1 || !y || !scratch) {
+        basalt::log::error("basalt", "q80_vhead: unsupported shape (n_in %d, n_out %d, ncols %d)", n_in, n_out, ncols);
+        std::exit(1);
+    }
+    const auto s = (cudaStream_t) stream;
+    VScratch* vs = (VScratch*) scratch;
+    if (bpr == 10) q80_vhead_dispatch<10>(proxy, weights, x_q8_1, y, n_out, ncols, vs, col_from, s);
+    else q80_vhead_dispatch<20>(proxy, weights, x_q8_1, y, n_out, ncols, vs, col_from, s);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "q80_vhead: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+}  // namespace basalt::kernels

@@ -136,7 +136,26 @@ void run_q80_fast_wide(dstest::Verdict& v) {
     const size_t tile_q8 = K::native_q8_1_bytes(kAttnHeads * kAttnHeadDim, 1);
     const bool prev_fw = K::native_mmvq_fast_wide();
 
-    for (int T : {4, 5, 6, 7, 8, 9, 16, 32, 48, 64}) {
+    // T <= 8 stays on the exact grouped kernel even with fast-wide enabled (bitwise equal).
+    for (int T : {4, 8}) {
+        const std::vector<float> attn = dstest::randn((size_t) T * kAttnHeads * kAttnHeadDim, 300 + T);
+        Dev<float> da(attn);
+        Dev<uint8_t> xq(attn_out_scratch_bytes(T));
+        Dev<float> oa_fast((size_t) T * kRows), oa_ref((size_t) T * kRows);
+        K::native_quantize_q8_1(da.p, xq.p, kAttnHeads * kAttnHeadDim, T, g_stream);
+        K::native_mmvq_set_fast_wide(false);
+        v.expect(wo_a_grouped(type, dw.p, xq.p, oa_ref.p, T, g_stream), "exact wo_a_grouped T<=8");
+        K::native_mmvq_set_fast_wide(true);
+        v.expect(wo_a_grouped(type, dw.p, xq.p, oa_fast.p, T, g_stream), "fast-wide wo_a_grouped T<=8 stays exact");
+        K::native_mmvq_set_fast_wide(prev_fw);
+        dstest::check(cudaStreamSynchronize(g_stream), "sync T<=8");
+        const auto got = oa_fast.down(), ref = oa_ref.down();
+        const bool same = std::memcmp(got.data(), ref.data(), got.size() * sizeof(float)) == 0;
+        std::printf("wo_a_grouped q8_0 fast-wide T=%2d (exact path): bitwise %s\n", T, same ? "yes" : "NO");
+        v.expect(same, "wo_a_grouped T<=8 stays bitwise exact under fast-wide");
+    }
+
+    for (int T : {9, 16, 32, 48, 64}) {
         const std::vector<float> attn = dstest::randn((size_t) T * kAttnHeads * kAttnHeadDim, 300 + T);
         Dev<float> da(attn);
         Dev<uint8_t> xq(attn_out_scratch_bytes(T));
@@ -171,7 +190,7 @@ void run_q80_fast_wide(dstest::Verdict& v) {
                     T, max_abs, max_rel, rms_rel, nonfinite);
         v.expect(nonfinite == 0 && max_abs < 1e-3 && max_rel < 1e-4 && rms_rel < 1e-4, "wo_a_grouped fast-wide accuracy");
 
-        if (T == 4 || T == 8 || T == 16 || T == 32 || T == 48) {
+        if (T == 16 || T == 32 || T == 48) {
             K::native_mmvq_set_fast_wide(false);
             const double us_exact = dstest::bench_stream_us([&](void* s) {
                 for (int t0 = 0; t0 < T; t0 += kAttnMaxTokens)

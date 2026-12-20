@@ -242,7 +242,8 @@ bool Session::can_use_vhead(int ncols, bool want_logits) const {
     e.has_proxy = m_.vhead_proxy() != nullptr;
     e.has_ws = m_.vhead_ws() != nullptr;
     e.has_q8 = head_q8_ != nullptr;
-    e.shape_supported = kernels::q6k_vhead_supported((int) g_.n_embd, g_.n_vocab, ncols);
+    const DevTensor* head = m_.tensor("output.weight");
+    e.shape_supported = head && vhead_supported(head->type, (int) g_.n_embd, g_.n_vocab, ncols);
     e.draw_kernel = draw_kernel_;
     e.bias_on = draws_.bias_on();
     e.has_penalties = history_len_ > 0 && (sampling_.penalty_repeat != 1.0f || sampling_.penalty_freq != 0.0f ||
