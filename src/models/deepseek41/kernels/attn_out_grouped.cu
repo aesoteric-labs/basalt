@@ -316,7 +316,7 @@ constexpr size_t wo_a_q80_mma_smem_bytes() {
     return size_t(8) * size_t(128 * NTILES) * sizeof(float);
 }
 
-// Single-pass grouped Q8_0 Tensor Core MMA for n_tokens > 8 (fast-wide mode).
+// Single-pass grouped Q8_0 Tensor Core MMA for n_tokens >= 4 (fast-wide mode).
 // grid = (kAttnOutRank / 16, ceil(n_tokens / (8 * NTILES)), kAttnGroups), block = 256 (8 warps).
 template <int NTILES>
 __global__ void __launch_bounds__(256, 2)

@@ -1,4 +1,4 @@
-// Wide-column (ncols > 8) Q8_0 MMVQ on int8 tensor cores (mma.sync.aligned.m16n8k32.s8).
+// Wide-column (ncols >= 4 in fast-wide mode, ncols > 8 in exact mode) Q8_0 MMVQ on int8 tensor cores (mma.sync.aligned.m16n8k32.s8).
 //
 // Exact mode (native_mmvq_fast_wide() == false, default):
 // Each CTA computes 16 output rows x (8 * NTILES) columns (NTILES in {1, 2, 4}).

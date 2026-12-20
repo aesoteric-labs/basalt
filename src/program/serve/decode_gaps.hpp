@@ -106,6 +106,24 @@ inline SplitPipeTickMetrics split_pipe_tick_metrics(double stage_wall_ms, double
     return m;
 }
 
+/// Per-tick metrics for 2-stage SplitPipe (steady-state step and drain), preserving stage-1 execution that started
+/// before the current tick (e.g. overlapping card-0 draft+end) without double-counting already-recorded work/emit.
+inline SplitPipeTickMetrics split_pipe_2stage_metrics(double tick_wall_ms, double pre_stage1_ms,
+                                                      double overlap_work_ms, double overlap_emit_ms,
+                                                      double stage0_offload_ms, double stage1_offload_ms) {
+    const double tick_w = std::max(0.0, tick_wall_ms);
+    const double pre_s1 = std::max(0.0, pre_stage1_ms);
+    const double accounted_pre = std::max(0.0, overlap_work_ms) + std::max(0.0, overlap_emit_ms);
+    const double extra_pre = std::max(0.0, pre_s1 - accounted_pre);
+    const double stage_wall = tick_w + pre_s1;
+    const double max_off = std::max(std::max(0.0, stage0_offload_ms), std::max(0.0, stage1_offload_ms));
+    SplitPipeTickMetrics m;
+    m.decode_busy_ms = stage_wall;
+    m.gap_work_ms = tick_w + extra_pre;
+    m.gap_offload_ms = std::min(stage_wall, max_off);
+    return m;
+}
+
 /// The cause: the largest of window_gpu (window_ms + round_ms minus the window's own offload and the other decode work's
 /// offload when have_parts: a batch round's other decode work is GPU time too, but work that computed CPU experts inside
 /// it is not), cpu_offload (parts.cpu_offload_ms clamped to [0, window_ms] plus round_offload_ms

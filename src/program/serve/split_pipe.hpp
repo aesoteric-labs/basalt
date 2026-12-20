@@ -63,6 +63,9 @@ struct Runtime::SplitPipe {
     int n_stages = 2;
     StageWorker workers[kMaxStages];
     std::unique_ptr<SplitPipeJob> cur;                  // 2-stage: in-flight stage-1 job
+    Clock::time_point stage1_t0{};                      // 2-stage: launch timestamp of `cur`
+    double stage1_work0 = 0;                            // 2-stage: gap_work_ms at `stage1_t0`
+    double stage1_emit0 = 0;                            // 2-stage: gap_emit_ms at `stage1_t0`
     std::unique_ptr<SplitPipeJob> waiting[kMaxStages];  // N-stage (N >= 3): job queued for stage s (1 <= s < n_stages)
     int last_nonbatch_slot = -1;
 
@@ -98,7 +101,10 @@ struct Runtime::SplitPipe {
         for (int s = 0; s < kMaxStages; ++s) waiting[s].reset();
     }
 
-    void launch(std::unique_ptr<SplitPipeJob> job) {
+    void launch(std::unique_ptr<SplitPipeJob> job, double work0 = 0, double emit0 = 0) {
+        stage1_t0 = Clock::now();
+        stage1_work0 = work0;
+        stage1_emit0 = emit0;
         cur = std::move(job);
         workers[1].launch(1, cur.get());
     }

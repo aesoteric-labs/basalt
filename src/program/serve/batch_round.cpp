@@ -334,7 +334,7 @@ bool Runtime::batch_round() {
             record_pipe_tick(*this, split_pipe_tick_metrics(job_a->last_stage_ms, job_a->last_stage_ms, job_a->last_stage_offload_ms),
                              job_has_decoding(*job_a));
             if (!job_a->res.ok()) return failed(job_a->res.message);
-            split_pipe_->launch(std::move(job_a));
+            split_pipe_->launch(std::move(job_a), gap_work_ms, gap_emit_ms);
             return step_2stage_pipe(*this, *split_pipe_, std::move(job_b));
         }
         // the model's work between rounds (an adaptive tier follows what the slots route), as before a batch round's windows
@@ -427,7 +427,7 @@ bool Runtime::batch_round() {
             record_pipe_tick(*this, split_pipe_tick_metrics(job_a->last_stage_ms, job_a->last_stage_ms, job_a->last_stage_offload_ms),
                              job_has_decoding(*job_a));
             if (!job_a->res.ok()) return failed(job_a->res.message);
-            split_pipe_->launch(std::move(job_a));
+            split_pipe_->launch(std::move(job_a), gap_work_ms, gap_emit_ms);
             return step_2stage_pipe(*this, *split_pipe_, std::move(job_b));
         }
     }

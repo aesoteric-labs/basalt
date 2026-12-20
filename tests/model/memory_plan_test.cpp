@@ -520,21 +520,28 @@ int main() {
         CHECK(f.main == 38 && f.ram + f.file == 26 && f.file > 0);
         t.host_total = 1ull << 40;   // a machine with room for every expert twice over: the card holds copies
         t.host_available = 1ull << 40;
-        t.free = 2048 * kMiB;
+        t.free = 2560 * kMiB;
+        // Normal copies-only path reserves copies + beside_homes when at least top_k slots still fit.
         f = plan_tier(t);
-        CHECK(f.main == 0 && f.ram == 64 && f.base == (2048 - 512) / 40 && f.start == f.base);
+        CHECK(f.main == 0 && f.ram == 64 && f.base == (2560 - 512 - 1024) / 40 && f.start == f.base);
         t.cap = 16;   // --expert-cache: 16 a layer at most
         f = plan_tier(t);
         CHECK(f.base == 16 && f.start == 16);
         t.cap = -1;
+        // Tight-VRAM fallback: when copies + beside_homes leaves room for fewer than top_k copies, fall back to
+        // reserving copies alone so the card still opens instead of refusing.
+        t.free = (512 + 1024 + 7 * 40) * kMiB;
+        f = plan_tier(t);
+        CHECK(f.main == 0 && f.ram == 64 && f.base == (512 + 1024 + 7 * 40 - 512) / 40 && f.start == f.base);
         // a KV floor held before the tier counts free up to the caches' room beside the copies, never the modules' part
+        t.free = 2048 * kMiB;
         t.caches = 256 * kMiB;
         t.kv_floor = 1024 * kMiB;
         t.kv_floor_one_conv = 1024 * kMiB;
         f = plan_tier(t);
-        CHECK(f.base == (2048 - 512) / 40);
+        CHECK(f.base == (2048 - 512 - 1024) / 40);
         t.copies = 1024 * kMiB;
-        f = plan_tier(t);
+        f = plan_tier(t);   // 2048 + 256 - 2048 = 256 MiB (6 < top_k) -> falls back to copies alone
         CHECK(f.base == (2048 + 256 - 1024) / 40);
         t.free = 1024 * kMiB + 7 * 40 * kMiB - 256 * kMiB;   // 7 copies a layer, fewer than a token's 8: the tier refuses
         CardMemory c;

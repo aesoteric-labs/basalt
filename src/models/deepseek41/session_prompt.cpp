@@ -502,14 +502,26 @@ bool Session::any_tier_empty() const {
 }
 
 void Session::pause_between_chunks() {
-    // Keep split_shares_ (StqPeerPrefill / PeerShare) open across chunks of an in-progress prompt to avoid
-    // per-chunk CUDA alloc, cuBLAS handle, and worker-thread teardown/recreation; close_prompt_path, end_prompt,
-    // prompt_failed, release_held_prompt, and ~Prefill clean them up on prompt finish, cancel, error, or VRAM pressure.
+    // Keep split_shares_ (StqPeerPrefill / PeerShare) open across chunks of an in-progress prompt when every card
+    // retains healthy VRAM headroom, avoiding per-chunk CUDA alloc, cuBLAS handle, and worker-thread churn; close them
+    // immediately if any card falls below its free floor plus split-share headroom, and on prompt finish, cancel,
+    // error, or VRAM pressure.
     std::string e;
+    bool tight_vram = false;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
-        if (core::ExpertTier* tc = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr) tc->release_peer_reduce();
+        core::ExpertTier* tc = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
+        if (tc) tc->release_peer_reduce();
+        if (split_ && prefill_) {
+            uint64_t free_b = 0, total_b = 0;
+            std::string why;
+            const uint64_t floor_b = tc ? tc->free_floor() : 0;
+            if (!core::device_memory(cs_[(size_t) c].dev, free_b, total_b, why) ||
+                free_b < floor_b + prefillp::kSplitShareHeadroom)
+                tight_vram = true;
+        }
     }
+    if (tight_vram && prefill_) prefill_->close_split_shares();
 }
 
 // A short read's workspaces stay for the next one: the tier planned for them.

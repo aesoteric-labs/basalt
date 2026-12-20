@@ -18,6 +18,7 @@ constexpr int kMinChunk = 256;
 constexpr int kGridChunk = 4096;                   // the canonical grid of a slot's prompt reads: its chunks end at multiples of it
 constexpr uint64_t kMargin = 1ull << 30;           // left free after a long prompt's workspaces
 constexpr uint64_t kShortMargin = 1ull << 28;      // ... and after a short one's, whose memory the tier plans for
+constexpr uint64_t kSplitShareHeadroom = 384ull << 20;   // partner VRAM headroom kept beside free_floor for split prefill shares
 constexpr int64_t kKeepPositions = 32768;          // a new sequence keeps the caches of this many positions
 constexpr uint64_t kTrimBytes = 256ull << 20;      // ... and gives back the rest only when it is at least this much
 constexpr int64_t kStageRows = 16384;              // (token, slot) rows one expert launch handles

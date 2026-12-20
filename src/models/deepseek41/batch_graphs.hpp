@@ -135,14 +135,6 @@ struct CardBatchGraphs {
 
     bool evict_other_buckets(int keep_key, cudaStream_t sync_stream) {
         bool freed = false;
-        const auto cap_t0 = std::chrono::steady_clock::now();
-        struct CapTimer {
-            double& total;
-            std::chrono::steady_clock::time_point t0;
-            ~CapTimer() {
-                total += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            }
-        } cap_timer{capture_ms_total, cap_t0};
         for (;;) {
             const int victim = lru.pop_lru_other(keep_key);
             if (victim < 0) break;

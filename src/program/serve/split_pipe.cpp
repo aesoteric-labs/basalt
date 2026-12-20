@@ -217,13 +217,20 @@ bool draft_and_end_pipe_job(Runtime& rt, SplitPipeJob& job, DraftPlan& dp, uint3
 
 bool step_2stage_pipe(Runtime& rt, Runtime::SplitPipe& pipe, std::unique_ptr<SplitPipeJob> next_job) {
     const Clock::time_point tick0 = Clock::now();
+    const double overlap_work = std::max(0.0, rt.gap_work_ms - pipe.stage1_work0);
+    const double overlap_emit = std::max(0.0, rt.gap_emit_ms - pipe.stage1_emit0);
     run_pipe_stage(*next_job, 0, /*trace_scope=*/true);
     std::unique_ptr<SplitPipeJob> prev = pipe.wait_stage1();
     const Clock::time_point tick1 = Clock::now();
     const double tick_ms = std::chrono::duration<double, std::milli>(tick1 - tick0).count();
-    const double max_off = std::max(next_job->last_stage_offload_ms, prev ? prev->last_stage_offload_ms : 0.0);
+    const double pre_s1_ms =
+        prev ? std::max(0.0, std::chrono::duration<double, std::milli>(std::min(prev->stage_end, tick0) - pipe.stage1_t0).count())
+             : 0.0;
     const bool busy = job_has_decoding(*next_job) || (prev && job_has_decoding(*prev));
-    record_pipe_tick(rt, split_pipe_tick_metrics(tick_ms, tick_ms, max_off), busy);
+    record_pipe_tick(rt,
+                     split_pipe_2stage_metrics(tick_ms, pre_s1_ms, overlap_work, overlap_emit,
+                                               next_job->last_stage_offload_ms, prev ? prev->last_stage_offload_ms : 0.0),
+                     busy);
     if (!next_job->res.ok()) {
         std::printf("ERR %s\n", next_job->res.message.c_str());
         return false;
@@ -233,11 +240,11 @@ bool step_2stage_pipe(Runtime& rt, Runtime::SplitPipe& pipe, std::unique_ptr<Spl
     if (prev->ss[0]->split_pipeline_draft_on_stage1()) {
         if (!draft_and_end_pipe_job(rt, *prev, dp, /*busy_mask=*/0u)) return false;
         rt.stats_lookups_begin();
-        pipe.launch(std::move(next_job));
+        pipe.launch(std::move(next_job), rt.gap_work_ms, rt.gap_emit_ms);
         return true;
     }
     rt.stats_lookups_begin();
-    pipe.launch(std::move(next_job));
+    pipe.launch(std::move(next_job), rt.gap_work_ms, rt.gap_emit_ms);
     return draft_and_end_pipe_job(rt, *prev, dp, /*busy_mask=*/1u << 1);
 }
 
@@ -330,10 +337,17 @@ bool Runtime::drain_split_pipeline() {
         return true;
     }
     const Clock::time_point w0 = Clock::now();
+    const double overlap_work = std::max(0.0, gap_work_ms - split_pipe_->stage1_work0);
+    const double overlap_emit = std::max(0.0, gap_emit_ms - split_pipe_->stage1_emit0);
     std::unique_ptr<SplitPipeJob> job = split_pipe_->wait_stage1();
     if (!job) return true;
     const double wait_ms = std::chrono::duration<double, std::milli>(Clock::now() - w0).count();
-    record_pipe_tick(*this, split_pipe_tick_metrics(wait_ms, wait_ms, job->last_stage_offload_ms), job_has_decoding(*job));
+    const double pre_s1_ms =
+        std::max(0.0, std::chrono::duration<double, std::milli>(std::min(job->stage_end, w0) - split_pipe_->stage1_t0).count());
+    record_pipe_tick(*this,
+                     split_pipe_2stage_metrics(wait_ms, pre_s1_ms, overlap_work, overlap_emit, 0.0,
+                                               job->last_stage_offload_ms),
+                     job_has_decoding(*job));
     DraftPlan dp;
     return accept_pipe_job(*this, *job, dp) && draft_and_end_pipe_job(*this, *job, dp, /*busy_mask=*/0u);
 }

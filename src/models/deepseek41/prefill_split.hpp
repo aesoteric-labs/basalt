@@ -14,6 +14,7 @@
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"
+#include "models/deepseek41/prefill_plan.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
 
 #include <cuda_runtime.h>
@@ -30,7 +31,7 @@ namespace basalt::models::deepseek41 {
 /// stage's FFN runs sequentially during prefill.
 struct PrefillSplitShares {
     static constexpr int kMinSplitShareTokens = 128;
-    static constexpr uint64_t kSplitShareHeadroom = 128ull << 20;
+    static constexpr uint64_t kSplitShareHeadroom = prefillp::kSplitShareHeadroom;
 
     std::array<std::unique_ptr<prefill::PeerShare>, kMaxSplitCards> mmq;
     std::array<std::unique_ptr<StqPeerPrefill>, kMaxSplitCards> stq;
@@ -134,7 +135,7 @@ struct PrefillSplitShares {
                 d.max_tokens = max_t;
                 d.max_rows = (int64_t) max_t * g.n_used;
                 d.max_blob_bytes = (size_t) max_stq_blob[c];
-                d.peer_reserve_bytes = std::max(kSplitShareHeadroom, floor_c[p]);
+                d.peer_reserve_bytes = floor_c[p] + kSplitShareHeadroom;
                 d.enable_reduce = true;
                 d.allow_fp16_x = true;
                 auto sp = std::make_unique<StqPeerPrefill>();
@@ -180,9 +181,9 @@ struct PrefillSplitShares {
             if (p < 0) return false;
             const prefill::PeerShare::Dims d = make_dims(lrows, bufs);
             const uint64_t need_peer =
-                prefill::PeerShare::peer_bytes(d) + ahead_need[p] + std::max(kSplitShareHeadroom, floor_c[p]);
+                prefill::PeerShare::peer_bytes(d) + ahead_need[p] + floor_c[p] + kSplitShareHeadroom;
             const uint64_t need_main = basalt::prefill::mmq::q8_bytes(2048, g.n_embd) + ahead_need[c] +
-                                       std::max(kSplitShareHeadroom, floor_c[c]);
+                                       floor_c[c] + kSplitShareHeadroom;
             uint64_t free_p = 0, free_m = 0, tot = 0;
             std::string why;
             if (!core::device_memory(dev[p], free_p, tot, why) || free_p < need_peer) return false;

@@ -388,6 +388,15 @@ void split_pipe_telemetry() {
     const SplitPipeTickMetrics m2 = split_pipe_tick_metrics(15.0, 20.5, 18.0, 0.5);
     CHECK(m2.decode_busy_ms == 15.0 && m2.gap_work_ms == 20.0 && m2.gap_offload_ms == 15.0);
 
+    // 2-stage SplitPipe step with stage-1 overlap during card-0 draft+emit: full stage wall kept for decode_busy_ms
+    // and offload (not clamped down to tick_wall_ms), while gap_work_ms avoids double-counting overlap work/emit.
+    const SplitPipeTickMetrics m3 = split_pipe_2stage_metrics(15.0, 10.0, 8.0, 1.0, 10.0, 18.0);
+    CHECK(m3.decode_busy_ms == 25.0 && m3.gap_work_ms == 16.0 && m3.gap_offload_ms == 18.0);
+
+    // 2-stage SplitPipe drain after overlap: stage-1 offload is preserved instead of clamped to small wait_ms.
+    const SplitPipeTickMetrics m4 = split_pipe_2stage_metrics(2.0, 10.0, 9.0, 1.0, 0.0, 11.0);
+    CHECK(m4.decode_busy_ms == 12.0 && m4.gap_work_ms == 2.0 && m4.gap_offload_ms == 11.0);
+
     // 3-stage SplitPipe gap classification: 3 ticks of 25 ms -> 75 ms work, 45 ms offload, job own 63 ms / 37 ms off.
     WindowRecord r = rec(0, 76.0, tp(1000));
     r.site = "batch_window";

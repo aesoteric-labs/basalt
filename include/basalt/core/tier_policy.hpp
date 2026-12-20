@@ -503,6 +503,17 @@ inline int64_t slots_beside(uint64_t free_bytes, uint64_t keep, uint64_t one_eac
     return n < (uint64_t) most ? (int64_t) n : most;
 }
 
+/// Copies-only slots per layer that fit in `free_bytes` with `keep + soft_beside` left free when at least `top_k`
+/// slots still fit; otherwise falls back to leaving `keep` free so tight cards still open in copies-only mode.
+inline int64_t copies_slots_beside(uint64_t free_bytes, uint64_t keep, uint64_t soft_beside, uint64_t one_each,
+                                   int64_t most, int top_k) {
+    if (soft_beside > 0) {
+        const int64_t soft = slots_beside(free_bytes, keep + soft_beside, one_each, most);
+        if (soft >= std::max(top_k, 1)) return soft;
+    }
+    return slots_beside(free_bytes, keep, one_each, most);
+}
+
 /// Homes per layer that fit in `free_bytes` with `keep` left free and `per_off` more for each of the `most` experts a layer
 /// leaves off the card (a prompt's staging of it): h one_each + (most - h) per_off + keep <= free_bytes. A home that
 /// takes no more than the staging it spares fits none, as with no room.

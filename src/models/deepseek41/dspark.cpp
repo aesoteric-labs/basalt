@@ -420,7 +420,10 @@ bool DsparkDrafter::draft_batch(const DsparkBatchItem* items, int count, DsparkD
             if (!d.launch(d.g_body_b[S], [&] { d.run_body_batch(S); }, err, S)) return false;
             cudaEventRecord(d.ev_body, d.st);
             cudaGraphExec_t& head_g = any_stochastic ? d.g_head_draw_b[S][max_n] : d.g_head_b[S][max_n];
-            if (!d.launch(head_g, [&] { d.run_head_batch(S, max_n, any_stochastic); }, err, S)) return false;
+            if (!d.launch(head_g, [&] { d.run_head_batch(S, max_n, any_stochastic); }, err, S)) {
+                (void) cudaStreamSynchronize(d.st);
+                return false;
+            }
             cudaEventRecord(d.ev1, d.st);
             const cudaError_t se = cudaStreamSynchronize(d.st);
             if (se != cudaSuccess) {

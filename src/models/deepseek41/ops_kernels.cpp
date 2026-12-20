@@ -583,10 +583,10 @@ core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
     const uint64_t mod_room = d.stq_dq_bytes > 0 ? kStqModuleRoom : kModuleRoom;
     const uint64_t caches = context_bytes(card);
     core::ExpertTier::Reserve r;
-    // Keep the standing short/concurrent prefill workspace beside copies so short and concurrent prompts fit without
-    // wiping batch CUDA graphs or lending and reclaiming expert tier slots on every prompt.
+    // Keep `r.copies` as the hard copies-only floor (used by `least_free` and KV-floor sizing) while `r.beside_homes`
+    // reserves the standing short/concurrent prefill workspace softly when VRAM allows.
     r.beside_homes = prefillp::workspace_bytes(d, prefillp::short_chunk(d)) + prefillp::kShortMargin;
-    r.copies = caches + r.beside_homes + mod_room;
+    r.copies = caches + mod_room;
     r.caches = caches;
     // beside the homes a prompt keeps the full context's caches and a kHomeChunk chunk, and a shorter prompt (whose
     // caches are small) the largest chunk the context allows

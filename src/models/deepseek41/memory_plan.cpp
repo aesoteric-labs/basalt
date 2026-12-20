@@ -241,9 +241,10 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             const int ram_cap_c =
                 t.resident_budget > 0 ? -1 : (int) std::min<uint64_t>(cap_pl > 0 ? cap_pl - 1 : 0, 1u << 20);
             const int copies_c = (int) std::min<int64_t>(
-                core::policy::slots_beside(t.free + core::policy::kv_floor_credit(t.kv_floor, t.kv_floor_one_conv, t.caches,
-                                                                                  t.copies, t.modules),
-                                           t.copies + t.vram_floor, base_f.one_each, t.n_expert),
+                core::policy::copies_slots_beside(t.free + core::policy::kv_floor_credit(t.kv_floor, t.kv_floor_one_conv,
+                                                                                         t.caches, t.copies, t.modules),
+                                                  t.copies + t.vram_floor, t.beside_homes, base_f.one_each, t.n_expert,
+                                                  t.top_k),
                 t.cap >= 0 ? t.cap : (int64_t) t.n_expert);
             return core::policy::cap_peer_to_overflow(t.n_expert, base_f.room, copies_c, peer_homes, ram_slots_c, ram_cap_c);
         };
@@ -466,9 +467,10 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                 const int ram_cap_c =
                     t.resident_budget > 0 ? -1 : (int) std::min<uint64_t>(cap_pl > 0 ? cap_pl - 1 : 0, 1u << 20);
                 const int copies_c = (int) std::min<int64_t>(
-                    core::policy::slots_beside(t.free + core::policy::kv_floor_credit(t.kv_floor, t.kv_floor_one_conv,
-                                                                                      t.caches, t.copies, t.modules),
-                                               t.copies + t.vram_floor, base_f.one_each, t.n_expert),
+                    core::policy::copies_slots_beside(t.free + core::policy::kv_floor_credit(t.kv_floor, t.kv_floor_one_conv,
+                                                                                             t.caches, t.copies, t.modules),
+                                                      t.copies + t.vram_floor, t.beside_homes, base_f.one_each, t.n_expert,
+                                                      t.top_k),
                     t.cap >= 0 ? t.cap : (int64_t) t.n_expert);
                 t.peer_slots =
                     core::policy::cap_peer_to_overflow(t.n_expert, base_f.room, copies_c, d.homes, ram_slots_c, ram_cap_c);

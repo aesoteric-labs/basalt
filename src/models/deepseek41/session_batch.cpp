@@ -3,6 +3,18 @@
 
 namespace basalt::models::deepseek41 {
 
+namespace {
+
+template <class F>
+struct CaptureFlushGuard {
+    F fn;
+    ~CaptureFlushGuard() { fn(); }
+};
+template <class F>
+CaptureFlushGuard(F) -> CaptureFlushGuard<F>;
+
+}  // namespace
+
 // a decode window with tensor dumps runs in turn
 bool Session::batch_ready() const {
     std::string e;
@@ -318,12 +330,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
         card_cap_att0 = cur_bg->capture_attempts;
         card_cap_ms0 = cur_bg->capture_ms_total;
     };
-    struct CaptureFlushGuard {
-        const std::function<void()>& fn;
-        ~CaptureFlushGuard() { fn(); }
-    };
-    const std::function<void()> flush_cb = flush_card_capture;
-    const CaptureFlushGuard cap_guard{flush_cb};
+    const CaptureFlushGuard cap_guard{flush_card_capture};
     const auto enter_card = [&](int c) -> bool {
         if (staged_card == c) return true;
         flush_card_capture();
