@@ -316,8 +316,12 @@ Flow SessionRequest::read_to(int64_t to) {
                 if (r.ok() && grid > 0 && at < text_end &&
                     (batch_running || rt_.session().prefill_alone_rows() > 0) && yield_admission()) return Flow::quit;
                 if (r.ok() && at < text_end && !beside) {
+                    int active_decoders = 0;
+                    for (const BSlot& sl : rt_.bs)
+                        if (sl.active) ++active_decoders;
                     if (!prompt_decode_windows(start, [&] { return rt_.read_window_ready(); },
-                                               [&] { return rt_.next_batch_window(); })) return Flow::error;
+                                               [&] { return rt_.next_batch_window(); }, active_decoders))
+                        return Flow::error;
                     if (!rt_.drain_split_pipeline()) return Flow::error;
                     if (runtime_.halted()) { cancelled = true; return Flow::quit; }
                     continue;   // the synchronized chunk already reported its progress

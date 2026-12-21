@@ -415,6 +415,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         # count of its changes: what a prompt's held prefix said of the slot is stale once the slot changed
         self.slot_held: list[int] = [0] * self.batch
         self.slot_scope: list[str | None] = [None] * self.batch
+        self.slot_prompt: list = [None] * self.batch
         self.slot_used = [0.0] * self.batch
         self.slot_epoch = [0] * self.batch
         self.slot_cancelled = [False] * self.batch

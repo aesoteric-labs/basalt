@@ -546,6 +546,8 @@ class EngineControl:
                         yield None
                     continue
                 if line is _WAKE:
+                    if idle is not None:
+                        idle()
                     continue
                 beat = time.monotonic()
                 pump.note_line()

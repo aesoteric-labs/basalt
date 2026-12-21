@@ -1,11 +1,13 @@
 """The engine's slots: releasing one when its request is done, the batch's bookkeeping, holds, and picking a slot."""
 from __future__ import annotations
 
+from array import array
 import queue
 import threading
 import time
 
 from serve.engine.errors import EngineDied, EngineError
+from serve.engine.process_control import _WAKE
 from serve.prompt import PromptText
 from serve.engine.process_lines import check_cache_scope, request_err
 
@@ -16,11 +18,41 @@ SHARED_HEAD_MIN = 1024
 _UNSET = object()
 
 
+def _prompt_key(ids, extra=()):
+    """Compact prefix-match key for a prompt: raw text for PromptText, or an int32 array for token ids."""
+    if isinstance(ids, PromptText):
+        return ids.text
+    if extra:
+        return array("i", (int(t) for t in ids)) + array("i", (int(t) for t in extra))
+    return array("i", (int(t) for t in ids))
+
+
+def _common_prefix_len(a, b, step: int = 4096) -> int:
+    """Common prefix length of two sequences of the same type (str or array('i'))."""
+    limit = min(len(a), len(b))
+    if limit == 0 or a[0] != b[0]:
+        return 0
+    if isinstance(a, str) and isinstance(b, str) and len(b) <= len(a) and a.startswith(b):
+        return len(b)
+    pos = 0
+    while pos + step <= limit and a[pos:pos + step] == b[pos:pos + step]:
+        pos += step
+    lo, hi = pos, min(limit, pos + step)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if a[pos:mid] == b[pos:mid]:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
 class EngineSlots:
     """ProcessEngine's slot bookkeeping around a batched run."""
 
     def _release_slot_when_done(self, slot: int, prompt_size: int | None = None, wait_s: float = 0.0, cancel=None,
-                                born: int | None = None, *, scope: str | None = None, no_store: bool = False):
+                                born: int | None = None, *, scope: str | None = None, no_store: bool = False,
+                                prompt=_UNSET):
         """BSTOP a slot whose consumer left and free it at BDONE. Waits up to `wait_s` (or, while `cancel` is unset, until the
         slot finishes or `cancel` fires) and returns its fields (None when it has not come: the rest is freed in the
         background)."""
@@ -75,7 +107,8 @@ class EngineSlots:
                 # BDONE counts the whole slot run even when the consumer closed partway through a BT line.
                 generated = int(fields[2]) if fields and len(fields) > 2 and fields[2].isdigit() else 0
                 held = 0 if no_store else (prompt_size + generated - 1 if prompt_size is not None and generated else 0)
-                self._hold(slot, held, cancelled=cancelled, scope=None if no_store else scope)
+                self._hold(slot, held, cancelled=cancelled, scope=None if no_store else scope,
+                           prompt=None if no_store else prompt)
                 self.slot_busy[slot] = False
                 self.slot_cv.notify_all()
                 return fields
@@ -179,21 +212,35 @@ class EngineSlots:
 
     BDONE_WAIT_S = 2.0   # a leaving consumer waits this long for its slot's BDONE (the request's draft counts)
 
-    YIELDS_MAX = 2   # times one prompt read may give way to a shorter waiting one
+    YIELDS_MAX = 2                # times one prompt read may give way before making progress
+    YIELD_PROGRESS_TOKENS = 16384 # prefill tokens of forward progress that earn another yield
 
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None):
         """Wait for the control lines, yielding None heartbeats; False when cancelled. `after_epoch`: this read gave
-        way. Requests under half its length pass it; longer ones wait for it, so long reads do not take turns."""
-        entry = [plen, int(after_epoch is not None)]
+        way. Requests under half its remaining work pass it (up to a per-yield cap so continuous short arrivals cannot
+        starve it); longer ones wait for it, so long reads do not take turns."""
+        entry = [plen, after_epoch]
+        pass_limit = max(2, int(getattr(self, "batch", 0) or 0))
 
-        def shorter() -> bool:      # a much shorter request waits (slot_cv held)
-            return any(e is not entry and e[0] * 2 <= plen for e in self.wait_lens)
+        def urgent(e) -> bool:      # a read that gave way and already let pass_limit admissions pass (slot_cv held)
+            return e[1] is not None and self.ctl_epoch - e[1] >= pass_limit
 
-        def gave_way() -> bool:     # a read this request may not pass waits (slot_cv held)
-            return not entry[1] and any(e[1] and e[0] < plen * 2 for e in self.wait_lens)
+        def precedes(other, me) -> bool:    # `other` goes before `me` (slot_cv held)
+            u_other, u_me = urgent(other), urgent(me)
+            if u_other != u_me:
+                return u_other
+            if other[0] * 2 <= me[0]:
+                return True
+            return not u_me and me[1] is None and other[1] is not None and other[0] < me[0] * 2
+
+        def behind_any() -> bool:   # another waiter goes first (slot_cv held)
+            return any(e is not entry and precedes(e, entry) for e in self.wait_lens)
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
+            lines = getattr(self, "lines", None)
+            if lines is not None:
+                lines.put(_WAKE)
         beat = time.monotonic()
         acquired = False
         try:
@@ -202,15 +249,18 @@ class EngineSlots:
                     # engine gone and not restarting: end now rather than wait for lines nobody will answer
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
-                    turn = after_epoch is None or self.ctl_epoch > after_epoch or not shorter()
+                    turn = after_epoch is None or self.ctl_epoch > after_epoch or not behind_any()
                 if turn and self.ctl.acquire(timeout=0.5):
                     # a much shorter waiting request goes first: a decoder asking again is not held behind long reads
                     with self.slot_cv:
-                        behind = shorter() or gave_way()
+                        behind = behind_any()
                     if self.alive() and not behind:
                         acquired = True
                         break
                     self.ctl.release()                  # died or restarting while acquiring, or another goes first
+                    if behind:
+                        with self.slot_cv:
+                            self.slot_cv.notify_all()
                     turn = False
                 if not turn:
                     with self.slot_cv:
@@ -253,13 +303,63 @@ class EngineSlots:
                     and not getattr(self.admission, "room", None))
 
     def _shorter_waiting(self, plen: int, free: int = 1) -> bool:
-        """A waiting prompt under half this length is worth giving way to, when `free` slots are free (the one it
-        will run in, and the one the read waits in if it holds none yet)."""
+        """A waiting prompt whose uncached work is under half this remaining read is worth giving way to, when `free`
+        slots are free (the one it will run in, and the one the read waits in if it holds none yet)."""
         with self.slot_cv:
             return (sum(1 for b in self.slot_busy if not b) >= free and
                     any(e[0] * 2 <= plen for e in self.wait_lens))
 
-    def _hold(self, slot: int, count: int, *, cancelled: bool = False, scope=_UNSET) -> None:
+    def _estimate_cached_prefix(self, key, size: int, session: str | None = None, pin_session: bool = False,
+                                *, scope: str | None = None, no_store: bool = False) -> int:
+        """Estimate tokens of an arriving prompt already warm in an eligible idle slot before PMATCH runs."""
+        if no_store or size <= 1 or key is None or (self.info or {}).get("slot_cache") == 0:
+            return 0
+        sp = getattr(self, "slot_prompt", None)
+        if not sp:
+            return 0
+        slot_scope = getattr(self, "slot_scope", None)
+        cancelled = getattr(self, "slot_cancelled", None)
+        candidates = []
+        with self.slot_cv:
+            def scope_ok(b: int) -> bool:
+                if slot_scope is not None and b < len(slot_scope):
+                    return slot_scope[b] == scope
+                return scope is None
+
+            order = getattr(self, "slot_order", range(self.batch))
+            if pin_session and session is not None:
+                if any(self.slot_busy[b] and self.slot_owner.get(b) == session and scope_ok(b) for b in order):
+                    return 0
+            for b in order:
+                if self.slot_busy[b] or b >= len(sp) or sp[b] is None or not scope_ok(b):
+                    continue
+                held = self.slot_held[b]
+                if held <= 0:
+                    continue
+                owner = self.slot_owner.get(b)
+                if owner is not None and owner != session:
+                    continue
+                is_canc = bool(cancelled and b < len(cancelled) and cancelled[b])
+                candidates.append((held, sp[b], is_canc))
+        best = 0
+        for held, (cached_key, cached_tokens), is_canc in candidates:
+            if type(key) is not type(cached_key) or not cached_key or cached_tokens <= 0:
+                continue
+            common = _common_prefix_len(key, cached_key)
+            if common <= 0:
+                continue
+            if isinstance(key, str):
+                full_prompt = common == len(cached_key)
+                est = cached_tokens if full_prompt else int(cached_tokens * (common / len(cached_key)))
+            else:
+                full_prompt = common >= cached_tokens
+                est = common
+            est = min(est, held, size - 1)
+            if est > best and (full_prompt or is_canc or est >= SHARED_HEAD_MIN):
+                best = est
+        return best
+
+    def _hold(self, slot: int, count: int, *, cancelled: bool = False, scope=_UNSET, prompt=_UNSET) -> None:
         """`slot` now holds `count` tokens (the epoch moves: what a prompt's held prefix said of it is stale)."""
         held = max(0, int(count))
         self.slot_held[slot] = held
@@ -270,18 +370,25 @@ class EngineSlots:
                 ss[slot] = None
             elif scope is not _UNSET:
                 ss[slot] = scope
+        sp = getattr(self, "slot_prompt", None)
+        if sp is not None and slot < len(sp):
+            if held == 0:
+                sp[slot] = None
+            elif prompt is not _UNSET:
+                sp[slot] = prompt
         sc = getattr(self, "slot_cancelled", None)
         if sc is not None and slot < len(sc):
             sc[slot] = bool(cancelled)
 
     def _solo_kept(self, slot, run_size: int, gen: list[int], *, cancelled: bool = False,
-                   scope: str | None = None, no_store: bool = False) -> None:
+                   scope: str | None = None, no_store: bool = False, prompt=_UNSET) -> None:
         """A solo run in `slot` ended: the engine keeps its prompt (`run_size` tokens) and every token it fed (all but
         the last) there."""
         if slot is None:
             return
         held = 0 if no_store else (run_size + len(gen) - 1 if gen else 0)
-        self._hold(slot, held, cancelled=cancelled, scope=None if no_store else scope)
+        self._hold(slot, held, cancelled=cancelled, scope=None if no_store else scope,
+                   prompt=None if no_store else prompt)
         self.slot_used[slot] = time.time()
 
     def _hold_prompt(self, ids, embeddings):
@@ -346,8 +453,11 @@ class EngineSlots:
                 meet[b] = match
                 if not self.slot_busy[b]:
                     self.slot_held[b] = held
-                    if held == 0 and hasattr(self, "slot_scope") and b < len(self.slot_scope):
-                        self.slot_scope[b] = None
+                    if held == 0:
+                        if hasattr(self, "slot_scope") and b < len(self.slot_scope):
+                            self.slot_scope[b] = None
+                        if hasattr(self, "slot_prompt") and b < len(self.slot_prompt):
+                            self.slot_prompt[b] = None
         except ValueError:
             raise EngineError(f"the engine's reply to a prompt was not understood: {line}") from None
         return meet, turns

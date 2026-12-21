@@ -40,9 +40,10 @@ ready = int(args[args.index("--ready") + 1]) if "--ready" in args else 4096
 MULTI = int(args[args.index("--multi") + 1]) if "--multi" in args else 3
 nopp = "--nopp" in args               # no PP lines while a prompt is read: a read beside the windows reports none
 bwait = int(args[args.index("--bwait") + 1]) if "--bwait" in args else 0   # admissions beside a running slot answered BWAIT
-STEP = 0.02
+STEP = float(args[args.index("--step") + 1]) if "--step" in args else 0.02
 s0 = "--slot0solo" in args           # slot 0 is the solo session: GEN copies the best slot's conversation over slot 0
-CH = 4096 if s0 else 32
+chunk_arg = int(args[args.index("--chunk") + 1]) if "--chunk" in args else 0
+CH = chunk_arg or (4096 if s0 else 32)
 sstore = {}                           # slot -> the stream its storage holds (s0 only)
 pms = "--pms" in args                 # a run that extends an earlier prompt re-reads next to nothing (0.4 ms), else 500 ms
 seen = []                             # prompts (as id lists) of earlier runs
@@ -191,8 +192,7 @@ while True:
         if f[-1].startswith("#"):                 # a held prompt, then the ids this run adds after it
             hh, _, more = f[-1][1:].partition("+")
             ids = [str(x) for x in prompts[int(hh)]] + [x for x in more.split(",") if x]
-        if slot is not None:
-            held_slot.pop(slot, None)             # the run overwrites what the slot held
+        prev_slot = held_slot.pop(slot, None) if slot is not None else None   # the run overwrites what the slot held
         lp = next((int(x[9:]) for x in f if x.startswith("logprobs=")), None)
         lp_top[None] = lp
         if bslot is not None:
@@ -213,13 +213,17 @@ while True:
             log.write(f"{f[0]} {slot} {len(ids)} {max(len(active), 0)}\n"); log.flush()
         toks = reply(ids)
         reused = min(max([lcp([int(x) for x in ids], h) for h in held], default=0), len(ids) - 1) if keep else 0
+        if chunk_arg and prev_slot:
+            reused = max(reused, min(lcp([int(x) for x in ids], prev_slot), len(ids) - 1))
         if s0:
             src = [sstore.get(slot, [])] if slot is not None else list(sstore.values())
             reused = min(max([lcp([int(x) for x in ids], h) for h in src], default=0), len(ids) - 1)
+        if reused and chunk_arg:
+            print(f"RESUME {reused}", flush=True)
         stop.clear()
         # the prompt read: CH tokens a chunk, a PP line each; a BYIELD <s> gives way at a chunk boundary
         given = None
-        for q in range(CH * (reused // CH + 1) if s0 else CH, len(ids) - 1, CH):
+        for q in range(CH * (reused // CH + 1) if (s0 or chunk_arg) else CH, len(ids) - 1, CH):
             time.sleep(STEP / 2)
             if not nopp:
                 print(f"PP {q} {len(ids)} 1 1", flush=True)
@@ -379,7 +383,7 @@ class ParallelCase(unittest.TestCase):
 
     def start(self, slots, fit=None, slot_cache=False, fail=False, ready=None, multi=None, drafts=False, counts=False,
               nopp=False, reuse=False, slot0_solo=False, solo_any=False, pms=False, windows=False, bwait=0,
-              continuous=False, share_head=False):
+              continuous=False, share_head=False, chunk=None, step=None):
         self.tmp = tempfile.TemporaryDirectory()
         script = Path(self.tmp.name) / "fake_engine.py"
         script.write_text(FAKE_BATCH, encoding="utf-8")
@@ -401,6 +405,8 @@ class ParallelCase(unittest.TestCase):
         extra += ["--bwait", str(bwait)] if bwait else []
         extra += ["--continuous"] if continuous else []
         extra += ["--share-head"] if share_head else []
+        extra += ["--chunk", str(chunk)] if chunk else []
+        extra += ["--step", str(step)] if step is not None else []
         with mock.patch.object(subprocess, "Popen",
                                lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
             self.engine = ProcessEngine("basalt", extra)
@@ -418,8 +424,9 @@ class ParallelCase(unittest.TestCase):
         if getattr(self, "tmp", None):
             self.tmp.cleanup()
 
-    def chat(self, text, max_tokens=64):
-        body = {"model": "basalt", "messages": [{"role": "user", "content": text}], "max_tokens": max_tokens, "reasoning_effort": "none"}
+    def chat(self, text, max_tokens=64, messages=None):
+        msgs = [{"role": "user", "content": text}] if messages is None else messages
+        body = {"model": "basalt", "messages": msgs, "max_tokens": max_tokens, "reasoning_effort": "none"}
         req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=60) as r:
@@ -774,6 +781,57 @@ class ParallelService(ParallelCase):
         res = self.race("long " * 600, "lung " * 600)
         self.assertEqual(sorted(r[0] for r in res.values()), ["ok, done."] * 2)
         self.assertFalse(any(x.startswith("YIELD ") for x in self.log.read_text().splitlines()))
+
+    def test_a_very_long_read_yields_again_after_progress(self):
+        """A 154K prompt yields past YIELDS_MAX once it advances by YIELD_PROGRESS_TOKENS, without starving."""
+        self.start(3, ready=262144, continuous=True, slot_cache=True, chunk=4096, step=0.01)
+        long_q, out, errors = "a" * 154000, {}, []
+        def go(k, text):
+            try:
+                out[k] = self.chat(text, max_tokens=16)["choices"][0]["message"]["content"]
+            except Exception as e:   # noqa: BLE001
+                errors.append(e)
+        a = threading.Thread(target=go, args=("long", long_q))
+        a.start()
+        shorts = []
+        for i in range(10):
+            time.sleep(0.06)
+            t = threading.Thread(target=go, args=(f"s{i}", f"short {i}"))
+            t.start()
+            shorts.append(t)
+        for t in shorts + [a]:
+            t.join(30)
+        self.assertEqual(errors, [])
+        self.assertEqual(out["long"], "ok, done.")
+        self.assertEqual([out[f"s{i}"] for i in range(10)], ["ok, done."] * 10)
+        ys = [int(x.split()[2]) for x in self.log.read_text().splitlines() if x.startswith("YIELD ")]
+        self.assertGreater(len(ys), ProcessEngine.YIELDS_MAX, ys)
+        for prev, cur in zip(ys[ProcessEngine.YIELDS_MAX - 1:], ys[ProcessEngine.YIELDS_MAX:]):
+            self.assertGreaterEqual(cur - prev, ProcessEngine.YIELD_PROGRESS_TOKENS, ys)
+        self.assertFalse(any(self.engine.slot_busy))
+
+    def test_a_warm_cached_prompt_interrupts_a_cold_prefill(self):
+        """A 40K prompt with 38K warm-cached triggers BYIELD on a 60K cold prefill even though 40K * 2 > 60K."""
+        self.start(2, ready=131072, continuous=True, slot_cache=True, chunk=4096, step=0.02)
+        base = "x" * 38000
+        self.assertEqual(self.chat(base, max_tokens=16)["choices"][0]["message"]["content"], "ok, done.")
+        warm_msgs = [{"role": "user", "content": base}, {"role": "assistant", "content": "ok, done."},
+                     {"role": "user", "content": "y" * 2000}]
+        cold_60k, res = "z" * 60000, {}
+        def run_cold():
+            t0 = time.monotonic()
+            res["cold"] = (self.chat(cold_60k, max_tokens=16)["choices"][0]["message"]["content"], time.monotonic() - t0)
+        th = threading.Thread(target=run_cold)
+        th.start()
+        time.sleep(0.03)
+        t0 = time.monotonic()
+        warm = self.chat("", max_tokens=16, messages=warm_msgs)["choices"][0]["message"]["content"]
+        warm_dt = time.monotonic() - t0
+        th.join(30)
+        self.assertEqual((warm, res["cold"][0]), ("ok, done.", "ok, done."))
+        self.assertLess(warm_dt, res["cold"][1], (warm_dt, res["cold"][1]))
+        self.assertTrue(any(x.startswith("YIELD ") for x in self.log.read_text().splitlines()))
+        self.assertFalse(any(self.engine.slot_busy))
 
     def test_left_alone_it_goes_back_to_the_solo_path(self):
         """A request left alone in a slot returns to the solo path (needs INFO slot_cache=1)."""

@@ -82,11 +82,14 @@ bool prompt_read_queue(std::deque<std::string>& lines, std::vector<Slot>& slots)
     return false;
 }
 
-/// Between two prompt chunks, run at least one ready window. Start another while less than half the chunk time has elapsed.
+/// Between two prompt chunks, run at least one ready window. Start another while elapsed time stays under the decode
+/// budget, scaled with active decoding slots (`0.5 * active_decoders`, clamped to `[0.5, 2.5]` of chunk time).
 template <class Clock, class Ready, class Next>
-bool prompt_decode_windows(std::chrono::time_point<Clock> chunk_start, Ready ready, Next next) {
+bool prompt_decode_windows(std::chrono::time_point<Clock> chunk_start, Ready ready, Next next,
+                           int active_decoders = 1) {
     const auto start = Clock::now();
-    const auto budget = (start - chunk_start) / 2;
+    const int scale_halves = std::clamp(active_decoders, 1, 5);
+    const auto budget = ((start - chunk_start) * scale_halves) / 2;
     do {
         if (!ready()) break;
         if (!next()) return false;

@@ -78,6 +78,22 @@ void prompt_windows() {
     check(prompt_decode_windows(start, [&] { return windows < 5; }, next) && windows == 5,
           "a slot that stopped during the first window takes no more");
     check(!prompt_decode_windows(start, ready, [] { return false; }), "a failed batch window ends the read");
+    // Decode budget scales with active decoding slots: clamp(0.5 * active_decoders, 0.5, 2.5) of chunk time.
+    {
+        auto run_scaled = [&](int active) {
+            int w = 0;
+            const auto t0 = TestClock::now();
+            TestClock::time += 12ms;
+            const bool ok = prompt_decode_windows(t0, ready, [&] { ++w; TestClock::time += 2ms; return true; }, active);
+            return ok ? w : -1;
+        };
+        check(run_scaled(0) == 3, "zero active decoders clamps to 0.5x chunk budget (3 windows)");
+        check(run_scaled(1) == 3, "one active decoder keeps 0.5x chunk budget (3 windows)");
+        check(run_scaled(2) == 6, "two active decoders get 1.0x chunk budget (6 windows)");
+        check(run_scaled(3) == 9, "three active decoders get 1.5x chunk budget (9 windows)");
+        check(run_scaled(4) == 12, "four active decoders get 2.0x chunk budget (12 windows)");
+        check(run_scaled(6) == 15, "six active decoders clamp to 2.5x chunk budget (15 windows)");
+    }
 
     using basalt::program::serve::plan_prompt_grid;
     using basalt::program::serve::PromptGridSlice;
