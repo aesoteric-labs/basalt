@@ -640,7 +640,10 @@ bool Session::flush_features(int64_t upto, std::string& err) {
         clear_ready();
         return true;
     }
-    if (can_p2p_all_taps()) {
+    TapSpan spans[16];
+    const size_t n_spans = coalesce_tap_spans(
+        feat_layers_.data(), feat_layers_.size(), [this](int il) { return m_.card_of(il); }, spans, 16);
+    if (can_p2p_all_taps() && n_spans <= 16) {
         const int dst_card = drafter_card_;
         const int dst_dev = cs_[(size_t) dst_card].dev;
         const auto dst_st = static_cast<cudaStream_t>(drafter_->stream());
@@ -664,10 +667,7 @@ bool Session::flush_features(int64_t upto, std::string& err) {
         core::OnDevice here(dst_dev);
         const size_t ff = (size_t) drafter_->feature_floats(), n = (size_t) g_.n_embd;
         float* dst_base = dfeat_on(dst_card);
-        TapSpan spans[16];
-        const size_t n_spans = coalesce_tap_spans(
-            feat_layers_.data(), feat_layers_.size(), [this](int il) { return m_.card_of(il); }, spans, 16);
-        for (size_t sp = 0; sp < std::min<size_t>(n_spans, 16); ++sp) {
+        for (size_t sp = 0; sp < n_spans; ++sp) {
             const TapSpan& ts = spans[sp];
             if (ts.card == dst_card) continue;
             const int src_dev = cs_[(size_t) ts.card].dev;

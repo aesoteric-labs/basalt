@@ -146,7 +146,7 @@ k_argmax_cands_batch(const int32_t* __restrict__ cand_ids, const float* __restri
             const int oi = __shfl_down_sync(0xffffffffu, bi, o);
             if (argmax_better(ov, oi, bv, bi)) bv = ov, bi = oi;
         }
-        if (lane == 0) dtok_batch[(size_t) s * tok_stride + dst_offset] = bi;
+        if (lane == 0) dtok_batch[(size_t) s * tok_stride + dst_offset] = (bi == 0x7fffffff ? 0 : bi);
     }
 }
 

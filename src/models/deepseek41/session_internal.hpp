@@ -290,6 +290,7 @@ protected:
     cudaStream_t batch_stream_stage1() const override { return stream_on(head_); }
     cudaStream_t batch_stream_stage(int stage) const override { return stream_on(stage); }
     cudaEvent_t batch_reserve_event(int stage) const override { return stage_ev_on(stage < 0 ? head_ : stage); }
+    int batch_stream_device(int stage) const override { return cs_[(size_t) (stage < 0 ? head_ : stage)].dev; }
     // session_batch.cpp
     bool batch_ready() const override;
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override;

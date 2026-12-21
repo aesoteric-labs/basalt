@@ -88,6 +88,10 @@ bool Session::batch_reserve_stage(int stage, const model::DecodeRequest& r, std:
         err = se.empty() ? "deepseek41: stage " + std::to_string(stage) + " token staging failed" : se;
         return false;
     }
+    if (cudaEventRecord(stage_ev_on(stage), stream_on(stage)) != cudaSuccess) {
+        err = "deepseek41: stage " + std::to_string(stage) + " reserve event record failed";
+        return false;
+    }
     return true;
 }
 
@@ -259,15 +263,13 @@ bool Session::batch_prologue(const int32_t* tokens, int T, int64_t pos, bool car
         invalidate_dfly_tap();
     }
     {
-        // Record per-card stage events for non-pipelined split batches (enter_card waits on them on the leader
-        // stream); pipelined stages order follower streams via batch_driver's batch_reserve_event(stage).
+        // Record each card's stage event with that card's device active so both batch_driver (batch_reserve_event)
+        // and enter_card (non-pipelined split) can order the leader stream via cudaStreamWaitEvent with no host sync.
         std::string se;
         for (int c = 0; c < c_end; ++c) {
             if (!op_[(size_t) c]->stage_token(pos, T, stream_on(c), se)) return fail(se);
-            if (split_ && !card0_only) {
-                core::OnDevice here(cs_[(size_t) c].dev);
-                DS_CUDA(cudaEventRecord(stage_ev_on(c), stream_on(c)));
-            }
+            core::OnDevice here(cs_[(size_t) c].dev);
+            DS_CUDA(cudaEventRecord(stage_ev_on(c), stream_on(c)));
         }
     }
     fused_ = true;
@@ -410,9 +412,10 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                 if (card == (size_t) drafter_card_) {
                     drafter_->after_staging(stream_);
                     kernels::pdl_state().plain = 1;
-                } else if (split_ && allow_cross_stage) {
-                    drafter_->after_staging(stream_);
-                    DS_CUDA(cudaStreamWaitEvent(stream_, feat_xfer_ev_on(drafter_card_), 0));
+                } else if (split_) {
+                    if (allow_cross_stage) drafter_->after_staging(stream_);
+                    for (int i = 0; i < v.n; ++i)
+                        DS_CUDA(cudaStreamWaitEvent(stream_, seg(i)->feat_xfer_ev_on(drafter_card_), 0));
                     kernels::pdl_state().plain = 1;
                 }
             }
