@@ -32,7 +32,6 @@ constexpr int kShareRows = 2048;                   // rows a layer of a short re
 constexpr int kStepPrompt = 12;                    // a prompt this short reads one decode step at a time, faster than a chunk's bus copies
 constexpr int kShortPrompt = 2048;                 // a prompt this short takes no staged groups and reads beside a tier's copies
 constexpr int kShortChunk = 1024;                  // ... in chunks of this many tokens
-constexpr int kConcurrentChunk = 512;              // concurrent (between-window) prefill slice for bounded decode jitter
 constexpr double kPreRouteCycles = 4.3e6;           // main card SM-cycles a token takes in a layer before its routing (MMQ dense)
 constexpr double kPreRouteCyclesMxfp8 = 1.5e6;      // main card SM-cycles a token takes before routing (MXFP8 dense, measured)
 constexpr int64_t kAheadPairs = 50000;              // (token, slot) pairs from which a chunk stages its groups ahead: past a short chunk
@@ -60,8 +59,8 @@ struct Dims {
     bool all_stq = false;             // true when every routed layer is STQ/EXL3 (xq1_/xq2_ drop MMQ stage_rows sizing)
 };
 
-/// Standing short chunk size: STQ/EXL3 packs use kShortPrompt (2048) because their staging ring holds
-/// one expert instead of 32, doubling short-prompt throughput at bounded VRAM headroom; MMQ keeps kShortChunk.
+/// Standing short/concurrent chunk size: STQ/EXL3 packs use kShortPrompt (2048) because their staging ring holds
+/// one expert instead of 32, doubling concurrent prefill throughput at bounded VRAM headroom; MMQ keeps kShortChunk.
 inline int short_chunk(const Dims& d) { return d.stq_dq_bytes > 0 ? kShortPrompt : kShortChunk; }
 
 /// Whether restricting STQ peer execution to large experts (> kStqPeerFusedRows) to unlock half-size FP16 x_copy

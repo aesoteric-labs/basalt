@@ -337,6 +337,306 @@ class YieldFairnessUnit(unittest.TestCase):
         # Immediate _WAKE wakeup sends BYIELD well under the 0.5 s idle poll interval.
         self.assertLess(byield_at[0] - t0, 0.25, byield_at[0] - t0)
 
+    def test_first_time_long_waiter_cannot_starve_under_continuous_short_arrivals(self):
+        e = _stub_engine(8)   # pass_limit = min(4, max(2, 8 // 2)) = 4
+        order = []
+
+        def take_long():
+            for _ in e._take_control(threading.Event(), 68000):
+                pass
+            order.append(("long", e._ctl_promoted))
+            e._release_control()
+
+        def take_short(i):
+            for _ in e._take_control(threading.Event(), 3000):
+                pass
+            order.append((f"s{i}", e._ctl_promoted))
+            e._release_control()
+
+        with e.ctl:
+            long_th = threading.Thread(target=take_long)
+            long_th.start()
+            deadline = time.time() + 5
+            while len(e.wait_lens) < 1 and time.time() < deadline:
+                time.sleep(0.005)
+            shorts = [threading.Thread(target=take_short, args=(i,)) for i in range(8)]
+            for th in shorts:
+                th.start()
+            while len(e.wait_lens) < 9 and time.time() < deadline:
+                time.sleep(0.005)
+        for th in [long_th, *shorts]:
+            th.join(10)
+        self.assertFalse(any(th.is_alive() for th in [long_th, *shorts]))
+        names = [name for name, _ in order]
+        # Exactly pass_limit (4) short arrivals pass the first-time 68K waiter, then 68K is promoted ahead of the rest.
+        self.assertEqual(names.index("long"), 4, order)
+        self.assertTrue(dict(order)["long"])
+        self.assertEqual((e.waiting, e.wait_lens), (0, []))
+
+    def test_wait_urgent_s_aging_promotes_first_time_waiter_with_zero_epoch_advance(self):
+        e = _stub_engine(8)
+        e.WAIT_URGENT_S = 0.08
+        order = []
+
+        def take(name, plen):
+            for _ in e._take_control(threading.Event(), plen):
+                pass
+            order.append((name, e._ctl_promoted))
+            e._release_control()
+
+        with e.ctl:
+            long_th = threading.Thread(target=take, args=("long68k", 68000))
+            long_th.start()
+            deadline = time.time() + 5
+            while len(e.wait_lens) < 1 and time.time() < deadline:
+                time.sleep(0.005)
+            # Let the first-time waiter age past WAIT_URGENT_S with zero admissions (ctl_epoch unchanged).
+            time.sleep(0.12)
+            short_th = threading.Thread(target=take, args=("short3k", 3000))
+            short_th.start()
+            while len(e.wait_lens) < 2 and time.time() < deadline:
+                time.sleep(0.005)
+        long_th.join(5)
+        short_th.join(5)
+        self.assertFalse(long_th.is_alive() or short_th.is_alive())
+        self.assertEqual([n for n, _ in order], ["long68k", "short3k"], order)
+        self.assertTrue(order[0][1])
+
+    def test_multiple_urgent_waiters_drain_strictly_fifo(self):
+        e = _stub_engine(8)
+        e.WAIT_URGENT_S = 0.08
+        order = []
+
+        def take(name, plen):
+            for _ in e._take_control(threading.Event(), plen):
+                pass
+            order.append(name)
+            e._release_control()
+
+        with e.ctl:
+            threads = []
+            for name, plen in (("long68k", 68000), ("mid30k", 30000), ("short3k", 3000)):
+                th = threading.Thread(target=take, args=(name, plen))
+                th.start()
+                threads.append(th)
+                target = len(threads)
+                deadline = time.time() + 5
+                while len(e.wait_lens) < target and time.time() < deadline:
+                    time.sleep(0.002)
+                time.sleep(0.015)   # distinct arrival timestamps
+            # Age all three past WAIT_URGENT_S so all are urgent simultaneously.
+            time.sleep(0.10)
+        for th in threads:
+            th.join(5)
+        self.assertFalse(any(th.is_alive() for th in threads))
+        self.assertEqual(order, ["long68k", "mid30k", "short3k"])
+
+    def test_shorter_waiting_respects_front_urgent_waiter_and_promoted_progress_gate(self):
+        e = _stub_engine(8)
+        e.WAIT_URGENT_S = 0.05
+        now = time.monotonic()
+        # Old urgent 45K waiter ahead of a fresh 3K waiter: running 68K must NOT yield (would hand ctl to 45K).
+        with e.slot_cv:
+            e.wait_lens = [
+                [45000, None, 0, now - 1.0, 1],
+                [3000, None, 0, now, 2],
+            ]
+        self.assertFalse(e._shorter_waiting(68000))
+        # If the front urgent waiter itself is short (3K), yielding DOES help it and is allowed.
+        with e.slot_cv:
+            e.wait_lens = [
+                [3000, None, 0, now - 2.0, 1],
+                [45000, None, 0, now - 1.0, 2],
+            ]
+        self.assertTrue(e._shorter_waiting(68000))
+        with e.slot_cv:
+            e.wait_lens.clear()
+
+        # Promoted waiter with a warm RESUME prefix must prefill YIELD_PROGRESS_TOKENS beyond RESUME before yielding.
+        sent = []
+
+        def fake_send(cmd):
+            sent.append(cmd)
+            if cmd.startswith("PMATCH "):
+                e.lines.put("PMATCH 1 0:0 0:0 0:0 0:0 0:0 0:0 0:0 0:0")
+            elif cmd.startswith("BGEN "):
+                with e.slot_cv:
+                    e.wait_lens.append([1000, None, e.ctl_epoch, time.monotonic(), 99])
+                # 50K restored from conversation-cache, only 4K newly prefilled (< YIELD_PROGRESS_TOKENS = 16384).
+                e.lines.put("RESUME 50000")
+                e.lines.put("PP 54096 68000 10 1000")
+                e.lines.put("T 69")
+                e.lines.put("DONE 1 68000 10.0 1.0 stop 0 0 50000")
+                e.lines.put("BADM 0 0")
+
+        e._send = fake_send
+        orig_take = e._take_control
+
+        def promoted_take(cancel, plen, after_epoch=None):
+            gen = orig_take(cancel, plen, after_epoch=after_epoch)
+            try:
+                while True:
+                    yield next(gen)
+            except StopIteration as stop:
+                e._ctl_promoted = True
+                return stop.value
+
+        e._take_control = promoted_take
+        out = [t for t in e._generate_batched(list(range(68000)), {"handle": 1, "gen": 1}, 68000, 16, {},
+                                              threading.Event(), None, None, None) if t is not None]
+        self.assertEqual(out, [69])
+        self.assertFalse(any(c.startswith("BYIELD ") for c in sent), sent)
+        with e.slot_cv:
+            e.wait_lens.clear()
+
+    def test_parked_conversation_cache_prefix_estimation_isolation_ttl_clear_and_bounds(self):
+        e = ProcessEngine(
+            "missing-executable",
+            ["--conversation-cache-mib", "4096", "--conversation-cache-slots", "64", "--conversation-cache-ttl-s", "60"],
+            lazy=True,
+        )
+        e.ended = False
+        e.proc = type("P", (), {"poll": staticmethod(lambda: None), "stdin": None})()
+        e.info = {"batch_slots": 2, "slot_cache": 1, "continuous": 1}
+        e.batch = 2
+        e.slot_order = [0, 1]
+        e.slot_busy = [False, False]
+        e.slot_held = [0, 0]
+        e.slot_scope = [None, None]
+        e.slot_prompt = [None, None]
+        e.slot_cancelled = [False, False]
+        e.slot_used = [0.0, 0.0]
+        e.slot_epoch = [0, 0]
+        e.slot_owner = {}
+        e.slot_thread = [None, None]
+        self.assertTrue(e.conv_cache_enabled)
+        self.assertEqual(e.parked_prompts_cap, 64)
+        self.assertEqual(e.conv_cache_ttl_s, 60)
+
+        tok = ByteTokenizer()
+        prefix_a = "tenant-a-coding-session " * 2800   # ~67K chars
+        pt_a1 = PromptText(tok, prefix_a)
+        pt_a2 = PromptText(tok, prefix_a + "delta" * 150)
+
+        # Populate slot 0 with Tenant A's 67K conversation, then displace it with Tenant B's 3K prompt.
+        with e.slot_cv:
+            e.claim_slot(0, "sess-a", scope="tenant-a")
+        e._hold(0, 67784, scope="tenant-a", prompt=(_prompt_key(pt_a1), 67784))
+        with e.slot_cv:
+            e.claim_slot(0, "sess-b", scope="tenant-b")
+        e._hold(0, 0)
+        self.assertIsNone(e.slot_prompt[0])
+        # Mark all live slots busy to prove estimation comes from parked conversation cache.
+        e.slot_busy = [True, True]
+        self.assertEqual(
+            e._estimate_cached_prefix(_prompt_key(pt_a2), 68538, session="sess-a", scope="tenant-a"),
+            67784,
+        )
+        # Tenant B and unscoped requests must never match Tenant A's parked prompt.
+        self.assertEqual(
+            e._estimate_cached_prefix(_prompt_key(pt_a2), 68538, session="sess-b", scope="tenant-b"),
+            0,
+        )
+        self.assertEqual(
+            e._estimate_cached_prefix(_prompt_key(pt_a2), 68538, session="sess-b", scope=None),
+            0,
+        )
+        # no_store disables estimation and never parks.
+        self.assertEqual(
+            e._estimate_cached_prefix(_prompt_key(pt_a2), 68538, session="sess-a", scope="tenant-a", no_store=True),
+            0,
+        )
+        e.slot_busy = [False, False]
+        secret_ns = PromptText(tok, "no-store-secret " * 1000)
+        with e.slot_cv:
+            e.claim_slot(1, "sess-ns", scope="tenant-ns", no_store=True)
+        e._hold(1, 0, scope=None, prompt=None)
+        self.assertEqual(
+            e._estimate_cached_prefix(_prompt_key(secret_ns), 16000, scope="tenant-ns"),
+            0,
+        )
+
+        # TTL expiration prunes stale parked entries.
+        e.conv_cache_ttl_s = 1
+        with e.slot_cv:
+            for k, v in list(e.parked_prompts.items()):
+                e.parked_prompts[k] = (v[0], v[1], v[2], v[3], time.monotonic() - 5.0, v[5], v[6])
+        self.assertEqual(
+            e._estimate_cached_prefix(_prompt_key(pt_a2), 68538, session="sess-a", scope="tenant-a"),
+            0,
+        )
+        self.assertEqual(len(e.parked_prompts), 0)
+        self.assertEqual(e.parked_prompts_bytes, 0)
+
+        # Re-park and verify _clear_parked_prompts() (called on CACHE CLEAR) empties parked state.
+        e.conv_cache_ttl_s = 0
+        e._hold(0, 67784, scope="tenant-a", prompt=(_prompt_key(pt_a1), 67784))
+        e._hold(0, 0)
+        self.assertEqual(e._estimate_cached_prefix(_prompt_key(pt_a2), 68538, scope="tenant-a"), 67784)
+        e._clear_parked_prompts()
+        self.assertEqual(e._estimate_cached_prefix(_prompt_key(pt_a2), 68538, scope="tenant-a"), 0)
+        self.assertEqual(e.parked_prompts_bytes, 0)
+
+        # Entry-count and byte-budget LRU eviction bounds hold strictly.
+        e.parked_prompts_cap = 3
+        e.PARKED_PROMPTS_MAX_BYTES = 10000
+        for idx in range(5):
+            key = f"conv-{idx}-" + ("x" * 2000)
+            e._hold(0, 2000, scope="t", prompt=(key, 2000))
+            e._hold(0, 0)
+        self.assertLessEqual(len(e.parked_prompts), 3)
+        self.assertLessEqual(e.parked_prompts_bytes, 10000)
+        # Oldest entry (conv-0) was evicted; newest entry (conv-4) remains warm.
+        self.assertEqual(e._estimate_cached_prefix("conv-0-" + ("x" * 2000) + "z", 2050, scope="t"), 0)
+        self.assertEqual(e._estimate_cached_prefix("conv-4-" + ("x" * 2000) + "z", 2050, scope="t"), 2000)
+        # Oversized single entry (> PARKED_PROMPTS_MAX_BYTES) is skipped rather than exceeding the budget.
+        huge = "huge-" + ("y" * 12000)
+        e._hold(0, 12000, scope="t", prompt=(huge, 12000))
+        e._hold(0, 0)
+        self.assertLessEqual(e.parked_prompts_bytes, 10000)
+        self.assertEqual(e._estimate_cached_prefix(huge + "z", 12050, scope="t"), 0)
+
+        # Continuing a conversation in place (`park=False`) does NOT self-park its superseded prefix.
+        e._clear_parked_prompts()
+        e.PARKED_PROMPTS_MAX_BYTES = 1024 * 1024
+        e._hold(0, 2000, scope="t", prompt=("turn1-" + ("m" * 2000), 2000))
+        e._hold(0, 0, park=False)
+        self.assertEqual(len(e.parked_prompts), 0)
+        self.assertEqual(e._estimate_cached_prefix("turn1-" + ("m" * 2000) + "z", 2050, scope="t"), 0)
+
+        # Distinct prompts with identical head, tail, and length do not overwrite each other in parked_prompts.
+        e.parked_prompts_cap = 8
+        p_mid1 = ("H" * 100) + ("A" * 2000) + ("T" * 100)
+        p_mid2 = ("H" * 100) + ("B" * 2000) + ("T" * 100)
+        e._hold(0, 2200, scope="t", prompt=(p_mid1, 2200))
+        e._hold(0, 0)
+        e._hold(0, 2200, scope="t", prompt=(p_mid2, 2200))
+        e._hold(0, 0)
+        self.assertEqual(len(e.parked_prompts), 2)
+        self.assertEqual(e._estimate_cached_prefix(p_mid1 + "z", 2250, scope="t"), 2200)
+        self.assertEqual(e._estimate_cached_prefix(p_mid2 + "z", 2250, scope="t"), 2200)
+
+        # Expired idle slot is not re-parked with a refreshed TTL clock on displacement.
+        e._clear_parked_prompts()
+        e.slot_held_at = [0.0, 0.0]
+        e.conv_cache_ttl_s = 1
+        e._hold(0, 2200, scope="t", prompt=(p_mid1, 2200))
+        e.slot_held_at[0] = time.monotonic() - 5.0
+        e._hold(0, 0)
+        self.assertEqual(len(e.parked_prompts), 0)
+
+        # RAM-only flag sizing respects --conversation-cache-slots 0 (disabled) and C++ default 4 slots.
+        e_zero = ProcessEngine("missing-executable", ["--conversation-cache-mib", "4096", "--conversation-cache-slots", "0"], lazy=True)
+        self.assertFalse(e_zero.conv_cache_enabled)
+        e_def = ProcessEngine("missing-executable", ["--conversation-cache-mib", "4096"], lazy=True)
+        self.assertTrue(e_def.conv_cache_enabled)
+        self.assertEqual(e_def.parked_prompts_cap, 4)
+        e_neg = ProcessEngine("missing-executable", ["--conversation-cache-mib", "-10"], lazy=True)
+        self.assertFalse(e_neg.conv_cache_enabled)
+        e_disk = ProcessEngine("missing-executable", ["--conversation-cache-disk-mib", "32768"], lazy=True)
+        self.assertTrue(e_disk.conv_cache_enabled)
+        self.assertEqual(e_disk.parked_prompts_cap, 64)
+
 
 if __name__ == "__main__":
     unittest.main()

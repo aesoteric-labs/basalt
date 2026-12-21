@@ -417,7 +417,7 @@ int main() {
         CHECK(stq_peer_pick_config(bad, 1024ull << 20, true, true).chunk_rows == 0);
     }
 
-    // short_chunk, kConcurrentChunk, and stq_peer_prefer_f16_x (split offload starvation guard)
+    // short_chunk and stq_peer_prefer_f16_x (split offload starvation guard)
     {
         Dims mmq = d;
         mmq.stq_dq_bytes = 0;
@@ -425,7 +425,6 @@ int main() {
         stq.stq_dq_bytes = 167ull << 20;
         CHECK(short_chunk(mmq) == kShortChunk);
         CHECK(short_chunk(stq) == kShortPrompt);
-        CHECK(kConcurrentChunk == 512 && kConcurrentChunk <= kShortChunk && kConcurrentChunk >= kMinChunk);
 
         const uint64_t x_f16_1024 = 1024ull * 5120ull * 2ull;   // 10 MiB
         // Split mode (peer_list empty, fused_peer_bytes == 0) with small RAM experts must NOT set peer_f16_ok

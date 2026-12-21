@@ -235,10 +235,10 @@ public:
     void kv_room_take() override;
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
-    // While other slots decode, read in kConcurrentChunk slices (512 tokens) so active decoders keep low inter-token
-    // latency and prefill stays in the standing workspace reserved beside the full VRAM expert tier (zero tier
+    // While other slots decode, read in short_chunk slices (2048 for STQ/EXL3, 1024 for MMQ) so concurrent prefill
+    // keeps high throughput in the standing workspace reserved beside the full VRAM expert tier (zero tier
     // lend/reclaim thrashing). While no other slot is decoding, keep the wider kHomeChunk grid (8192).
-    int prefill_window_rows() const override { return prefillp::kConcurrentChunk; }
+    int prefill_window_rows() const override { return prefillp::short_chunk(m_.prompt_dims()); }
     int prefill_alone_rows() const override { return prefillp::kHomeChunk; }
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
 

@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 from array import array
+from collections import OrderedDict
+import hashlib
 import queue
+import sys
 import threading
 import time
 
@@ -222,28 +225,57 @@ class EngineSlots:
 
     YIELDS_MAX = 2                # times one prompt read may give way before making progress
     YIELD_PROGRESS_TOKENS = 16384 # prefill tokens of forward progress that earn another yield
+    WAIT_URGENT_S = 15.0          # wait duration after which any queued request becomes urgent (FIFO)
+    PARKED_PROMPTS_MAX_BYTES = 32 * 1024 * 1024   # RAM budget for parked prefix keys
+
+    def _wait_pass_limit(self) -> int:
+        return min(4, max(2, int(getattr(self, "batch", 0) or 0) // 2))
+
+    def _wait_base_epoch(self, entry) -> int:
+        if entry[1] is not None:
+            return entry[1]
+        return entry[2] if len(entry) > 2 else self.ctl_epoch
+
+    def _wait_enqueued_at(self, entry, now: float) -> float:
+        return entry[3] if len(entry) > 3 else now
+
+    def _wait_fifo_key(self, entry, now: float) -> tuple[float, int, int]:
+        seq = entry[4] if len(entry) > 4 else 0
+        return (self._wait_enqueued_at(entry, now), self._wait_base_epoch(entry), seq)
+
+    def _is_urgent_waiter(self, entry, now: float, pass_limit: int | None = None) -> bool:
+        limit = self._wait_pass_limit() if pass_limit is None else pass_limit
+        return (self.ctl_epoch - self._wait_base_epoch(entry) >= limit or
+                now - self._wait_enqueued_at(entry, now) >= self.WAIT_URGENT_S)
 
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None):
         """Wait for the control lines, yielding None heartbeats; False when cancelled. `after_epoch`: this read gave
-        way. Requests under half its remaining work pass it (up to a per-yield cap so continuous short arrivals cannot
-        starve it); longer ones wait for it, so long reads do not take turns."""
-        entry = [plen, after_epoch]
-        pass_limit = max(2, int(getattr(self, "batch", 0) or 0))
+        way. Shorter requests may pass a waiter up to `pass_limit` admissions or `WAIT_URGENT_S` seconds, after which
+        any waiter (first-time or yielded) becomes urgent and drains strictly FIFO so continuous short arrivals cannot
+        starve longer prompts."""
+        plen = max(1, int(plen))
+        pass_limit = self._wait_pass_limit()
 
-        def urgent(e) -> bool:      # a read that gave way and already let pass_limit admissions pass (slot_cv held)
-            return e[1] is not None and self.ctl_epoch - e[1] >= pass_limit
-
-        def precedes(other, me) -> bool:    # `other` goes before `me` (slot_cv held)
-            u_other, u_me = urgent(other), urgent(me)
-            if u_other != u_me:
-                return u_other
-            if other[0] * 2 <= me[0]:
+        def precedes(other, me, now: float) -> bool:    # `other` goes before `me` (slot_cv held)
+            u_other = self._is_urgent_waiter(other, now, pass_limit)
+            u_me = self._is_urgent_waiter(me, now, pass_limit)
+            if u_other or u_me:
+                if u_other != u_me:
+                    return u_other
+                return self._wait_fifo_key(other, now) < self._wait_fifo_key(me, now)
+            if other[0] < me[0] and other[0] * 2 <= me[0]:
                 return True
-            return not u_me and me[1] is None and other[1] is not None and other[0] < me[0] * 2
+            return me[1] is None and other[1] is not None and other[0] < me[0] * 2
 
-        def behind_any() -> bool:   # another waiter goes first (slot_cv held)
-            return any(e is not entry and precedes(e, entry) for e in self.wait_lens)
+        def behind_any(now: float | None = None) -> bool:   # another waiter goes first (slot_cv held)
+            t = time.monotonic() if now is None else now
+            return any(e is not entry and precedes(e, entry, t) for e in self.wait_lens)
+
         with self.slot_cv:
+            enq_at = time.monotonic()
+            seq = getattr(self, "_wait_seq", 0) + 1
+            self._wait_seq = seq
+            entry = [plen, after_epoch, self.ctl_epoch, enq_at, seq]
             self.waiting += 1
             self.wait_lens.append(entry)
             if getattr(self, "admitting", 0) > 0:
@@ -252,6 +284,7 @@ class EngineSlots:
                     lines.put(_WAKE)
         beat = time.monotonic()
         acquired = False
+        promoted = False
         try:
             while True:
                 if not self.alive() and not getattr(self, "starting", False):
@@ -262,15 +295,21 @@ class EngineSlots:
                 if turn and self.ctl.acquire(timeout=0.5):
                     # a much shorter waiting request goes first: a decoder asking again is not held behind long reads
                     with self.slot_cv:
-                        behind = behind_any()
+                        now = time.monotonic()
+                        behind = behind_any(now)
+                        was_urgent = self._is_urgent_waiter(entry, now, pass_limit)
                     if self.alive() and not behind:
                         acquired = True
+                        promoted = was_urgent
                         break
                     self.ctl.release()                  # died or restarting while acquiring, or another goes first
+                    if behind:
+                        with self.slot_cv:
+                            self.slot_cv.notify_all()
                     turn = False
                 if not turn:
                     with self.slot_cv:
-                        if not cancel.is_set() and behind_any():
+                        if not cancel.is_set() and (behind_any() or not self.alive()):
                             self.slot_cv.wait(timeout=0.5)
                 if cancel.is_set():
                     return False
@@ -285,6 +324,7 @@ class EngineSlots:
                 if acquired:
                     self.admitting = getattr(self, "admitting", 0) + 1
                     self.ctl_epoch += 1
+                    self._ctl_promoted = promoted
                 self.slot_cv.notify_all()
         return True
 
@@ -311,18 +351,112 @@ class EngineSlots:
 
     def _shorter_waiting(self, plen: int, free: int = 1) -> bool:
         """A waiting prompt whose uncached work is under half this remaining read is worth giving way to, when `free`
-        slots are free (the one it will run in, and the one the read waits in if it holds none yet)."""
+        slots are free (the one it will run in, and the one the read waits in if it holds none yet). When an urgent
+        waiter is already queued ahead of fresh arrivals, yield only if that front urgent waiter is itself shorter."""
         with self.slot_cv:
-            return (sum(1 for b in self.slot_busy if not b) >= free and
-                    any(e[0] * 2 <= plen for e in self.wait_lens))
+            if sum(1 for b in self.slot_busy if not b) < free:
+                return False
+            now = time.monotonic()
+            pass_limit = self._wait_pass_limit()
+            urg = [e for e in self.wait_lens if self._is_urgent_waiter(e, now, pass_limit)]
+            if urg:
+                front = min(urg, key=lambda e: self._wait_fifo_key(e, now))
+                return front[0] * 2 <= plen
+            return any(e[0] * 2 <= plen for e in self.wait_lens)
+
+    def _conv_cache_enabled(self) -> bool:
+        if getattr(self, "conv_cache_enabled", False):
+            return True
+        conv = getattr(self, "conversation", None) or {}
+        return int(conv.get("parked") or 0) > 0 or int(conv.get("disk_files") or 0) > 0
+
+    def _clear_parked_prompts(self) -> None:
+        cv = getattr(self, "slot_cv", None)
+        if cv is not None:
+            with cv:
+                parked = getattr(self, "parked_prompts", None)
+                if parked is not None:
+                    parked.clear()
+                self.parked_prompts_bytes = 0
+        else:
+            parked = getattr(self, "parked_prompts", None)
+            if parked is not None:
+                parked.clear()
+            self.parked_prompts_bytes = 0
+
+    def _prune_parked_locked(self, now: float) -> None:
+        ttl = float(getattr(self, "conv_cache_ttl_s", 0) or 0)
+        if ttl <= 0:
+            return
+        parked = getattr(self, "parked_prompts", None)
+        if not parked:
+            return
+        expired = [k for k, v in parked.items() if now - v[4] > ttl]
+        if expired:
+            total = int(getattr(self, "parked_prompts_bytes", 0) or 0)
+            for k in expired:
+                item = parked.pop(k, None)
+                if item is not None:
+                    total -= item[6]
+            self.parked_prompts_bytes = max(0, total)
+
+    def _park_slot_prompt_locked(self, slot: int) -> None:
+        """Record a displaced idle slot's prompt in the bounded parked LRU when conversation-cache is active."""
+        if not self._conv_cache_enabled():
+            return
+        sp = getattr(self, "slot_prompt", None)
+        if not sp or slot >= len(sp):
+            return
+        entry = sp[slot]
+        if entry is None:
+            return
+        stored_scope, cached_key, cached_tokens = entry
+        held = self.slot_held[slot] if slot < len(self.slot_held) else 0
+        if held <= 0 or not cached_key or cached_tokens <= 0:
+            return
+        nbytes = sys.getsizeof(cached_key)
+        max_bytes = int(getattr(self, "PARKED_PROMPTS_MAX_BYTES", 32 * 1024 * 1024))
+        if nbytes > max_bytes:
+            return
+        cap = max(1, int(getattr(self, "parked_prompts_cap", 64) or 64))
+        parked = getattr(self, "parked_prompts", None)
+        if parked is None:
+            parked = OrderedDict()
+            self.parked_prompts = parked
+            self.parked_prompts_bytes = 0
+        now = time.monotonic()
+        sha = getattr(self, "slot_held_at", None)
+        held_at = sha[slot] if (sha is not None and slot < len(sha) and sha[slot] > 0.0) else now
+        ttl = float(getattr(self, "conv_cache_ttl_s", 0) or 0)
+        if ttl > 0 and now - held_at > ttl:
+            return
+        self._prune_parked_locked(now)
+        sc = getattr(self, "slot_cancelled", None)
+        is_canc = bool(sc and slot < len(sc) and sc[slot])
+        if isinstance(cached_key, str):
+            fp = (stored_scope, str, len(cached_key), hash(cached_key), cached_key[:64], cached_key[-64:])
+        else:
+            digest = hashlib.blake2b(memoryview(cached_key), digest_size=16).digest()
+            fp = (stored_scope, type(cached_key), len(cached_key), digest)
+        old = parked.pop(fp, None)
+        total = int(getattr(self, "parked_prompts_bytes", 0) or 0)
+        if old is not None:
+            total = max(0, total - old[6])
+        while parked and (len(parked) >= cap or total + nbytes > max_bytes):
+            _, evicted = parked.popitem(last=False)
+            total = max(0, total - evicted[6])
+        parked[fp] = (stored_scope, cached_key, cached_tokens, held, held_at, is_canc, nbytes)
+        self.parked_prompts_bytes = total + nbytes
 
     def _estimate_cached_prefix(self, key, size: int, session: str | None = None, pin_session: bool = False,
                                 *, scope: str | None = None, no_store: bool = False) -> int:
-        """Estimate tokens of an arriving prompt already warm in an eligible idle slot before PMATCH runs."""
+        """Estimate tokens of an arriving prompt already warm in an eligible idle slot or parked conversation cache
+        before PMATCH runs."""
         if no_store or size <= 1 or key is None or (self.info or {}).get("slot_cache") == 0:
             return 0
         sp = getattr(self, "slot_prompt", None)
-        if not sp:
+        parked = getattr(self, "parked_prompts", None) if self._conv_cache_enabled() else None
+        if not sp and not parked:
             return 0
         slot_scope = getattr(self, "slot_scope", None)
         cancelled = getattr(self, "slot_cancelled", None)
@@ -337,22 +471,31 @@ class EngineSlots:
             if pin_session and session is not None:
                 if any(self.slot_busy[b] and self.slot_owner.get(b) == session and scope_ok(b) for b in order):
                     return 0
-            for b in order:
-                if self.slot_busy[b] or b >= len(sp) or not scope_ok(b):
-                    continue
-                entry = sp[b]
-                if entry is None:
-                    continue
-                held = self.slot_held[b]
-                if held <= 0:
-                    continue
-                owner = self.slot_owner.get(b)
-                if owner is not None and owner != session:
-                    continue
-                is_canc = bool(cancelled and b < len(cancelled) and cancelled[b])
-                candidates.append((held, entry, is_canc))
+            if sp:
+                for b in order:
+                    if self.slot_busy[b] or b >= len(sp) or not scope_ok(b):
+                        continue
+                    entry = sp[b]
+                    if entry is None:
+                        continue
+                    held = self.slot_held[b]
+                    if held <= 0:
+                        continue
+                    owner = self.slot_owner.get(b)
+                    if owner is not None and owner != session:
+                        continue
+                    is_canc = bool(cancelled and b < len(cancelled) and cancelled[b])
+                    candidates.append((held, entry, is_canc))
+            if parked:
+                now = time.monotonic()
+                self._prune_parked_locked(now)
+                for stored_scope, cached_key, cached_tokens, held, _at, is_canc, _nb in reversed(parked.values()):
+                    if stored_scope == scope and held > 0:
+                        candidates.append((held, (stored_scope, cached_key, cached_tokens), is_canc))
         best = 0
         for held, (stored_scope, cached_key, cached_tokens), is_canc in candidates:
+            if min(held, size - 1) <= best:
+                continue
             if stored_scope != scope or type(key) is not type(cached_key) or not cached_key or cached_tokens <= 0:
                 continue
             common = _common_prefix_len(key, cached_key)
@@ -369,29 +512,36 @@ class EngineSlots:
                 best = est
         return best
 
-    def _hold(self, slot: int, count: int, *, cancelled: bool = False, scope=_UNSET, prompt=_UNSET) -> None:
+    def _hold(self, slot: int, count: int, *, cancelled: bool = False, scope=_UNSET, prompt=_UNSET,
+              park: bool = True) -> None:
         """`slot` now holds `count` tokens (the epoch moves: what a prompt's held prefix said of it is stale)."""
         held = max(0, int(count))
-        self.slot_held[slot] = held
-        self.slot_epoch[slot] += 1
-        ss = getattr(self, "slot_scope", None)
-        if ss is not None and slot < len(ss):
-            if held == 0:
-                ss[slot] = None
-            elif scope is not _UNSET:
-                ss[slot] = scope
-            eff_scope = ss[slot]
-        else:
-            eff_scope = None if (held == 0 or scope is _UNSET) else scope
-        sp = getattr(self, "slot_prompt", None)
-        if sp is not None and slot < len(sp):
-            if held == 0 or prompt is None:
-                sp[slot] = None
-            elif prompt is not _UNSET:
-                sp[slot] = (eff_scope, prompt[0], prompt[1])
-        sc = getattr(self, "slot_cancelled", None)
-        if sc is not None and slot < len(sc):
-            sc[slot] = bool(cancelled)
+        with self.slot_cv:
+            sp = getattr(self, "slot_prompt", None)
+            if park and sp is not None and slot < len(sp) and sp[slot] is not None and (held == 0 or prompt is not _UNSET):
+                self._park_slot_prompt_locked(slot)
+            self.slot_held[slot] = held
+            sha = getattr(self, "slot_held_at", None)
+            if sha is not None and slot < len(sha):
+                sha[slot] = time.monotonic() if held > 0 else 0.0
+            self.slot_epoch[slot] += 1
+            ss = getattr(self, "slot_scope", None)
+            if ss is not None and slot < len(ss):
+                if held == 0:
+                    ss[slot] = None
+                elif scope is not _UNSET:
+                    ss[slot] = scope
+                eff_scope = ss[slot]
+            else:
+                eff_scope = None if (held == 0 or scope is _UNSET) else scope
+            if sp is not None and slot < len(sp):
+                if held == 0 or prompt is None:
+                    sp[slot] = None
+                elif prompt is not _UNSET:
+                    sp[slot] = (eff_scope, prompt[0], prompt[1])
+            sc = getattr(self, "slot_cancelled", None)
+            if sc is not None and slot < len(sc):
+                sc[slot] = bool(cancelled)
 
     def _solo_kept(self, slot, run_size: int, gen: list[int], *, cancelled: bool = False,
                    scope: str | None = None, no_store: bool = False, prompt=_UNSET) -> None:
@@ -466,12 +616,15 @@ class EngineSlots:
                 meet[b] = match
                 with self.slot_cv:
                     if not self.slot_busy[b]:
-                        self.slot_held[b] = held
                         if held == 0:
+                            self._park_slot_prompt_locked(b)
                             if hasattr(self, "slot_scope") and b < len(self.slot_scope):
                                 self.slot_scope[b] = None
                             if hasattr(self, "slot_prompt") and b < len(self.slot_prompt):
                                 self.slot_prompt[b] = None
+                            if hasattr(self, "slot_held_at") and b < len(self.slot_held_at):
+                                self.slot_held_at[b] = 0.0
+                        self.slot_held[b] = held
         except ValueError:
             raise EngineError(f"the engine's reply to a prompt was not understood: {line}") from None
         return meet, turns
@@ -588,6 +741,7 @@ class EngineSlots:
         if ss is not None and slot < len(ss):
             ss[slot] = new_scope
         if sp is not None and slot < len(sp) and (no_store or old_scope != new_scope):
+            self._park_slot_prompt_locked(slot)
             sp[slot] = None
         if no_store:
             self.slot_owner.pop(slot, None)

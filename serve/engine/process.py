@@ -55,6 +55,7 @@ Protocol (one line each):
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
 import os
 import queue
@@ -102,6 +103,15 @@ REQUEST_LINES = False    # --request-lines: echo each request's DONE figures on 
 # Engine lines for an unrecoverable verifier: the process may stay alive and print DONE, but must take no more requests.
 FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed out at layer ",
                   "ERR verify: an earlier window never finished", "ERR verify batch: an earlier window never finished")
+
+
+def _flag_nonzero(args: list[str], flag: str) -> bool:
+    """Whether a numeric or size-suffixed flag (e.g. 65536, 64g) was configured to a positive value."""
+    raw = (flag_value(args, flag) or "").strip().lower()
+    if not raw or raw.startswith("-") or raw in ("0", "0m", "0g", "0k", "0mb", "0gb", "off", "false"):
+        return False
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    return bool(digits) and int(digits) > 0
 
 
 class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
@@ -256,6 +266,19 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         self.video = None                # the in-engine encoder's VIDEO line: "on ..." or "off <reason>"
         self.conversation = {}           # the cache's figures from the engine's CONV lines; this process's only
         self.conversation_totals = None  # cumulative restore counts/tokens/ms from CONV restore lines; this process's only
+        conv_slots = flag_int(args, "--conversation-cache-slots")
+        ram_enabled = _flag_nonzero(args, "--conversation-cache-mib") and (conv_slots is None or conv_slots > 0)
+        disk_enabled = _flag_nonzero(args, "--conversation-cache-disk-mib")
+        self.conv_cache_enabled = ram_enabled or disk_enabled
+        if disk_enabled:
+            cap_base = conv_slots if conv_slots and conv_slots > 0 else 64
+            self.parked_prompts_cap = min(128, max(32, cap_base))
+        else:
+            cap_base = conv_slots if conv_slots is not None else 4
+            self.parked_prompts_cap = min(128, max(1, cap_base))
+        self.conv_cache_ttl_s = max(0, flag_int(args, "--conversation-cache-ttl-s") or 0)
+        self.parked_prompts: OrderedDict = OrderedDict()
+        self.parked_prompts_bytes = 0
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total) prompt tokens, from PP lines
         self.silent_note = None
@@ -414,6 +437,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         # tokens each slot holds (the engine's count, kept up to date as requests end), when it was last used, and a
         # count of its changes: what a prompt's held prefix said of the slot is stale once the slot changed
         self.slot_held: list[int] = [0] * self.batch
+        self.slot_held_at: list[float] = [0.0] * self.batch
         self.slot_scope: list[str | None] = [None] * self.batch
         self.slot_prompt: list = [None] * self.batch
         self.slot_used = [0.0] * self.batch
@@ -432,8 +456,10 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         if "ctl" not in self.__dict__:
             self.waiting = 0                            # requests waiting for ctl
             self.admitting = 0
-            self.wait_lens: list[list[int]] = []        # their prompt lengths
+            self.wait_lens: list[list] = []             # their prompt lengths and arrival metadata
             self.ctl_epoch = 0                          # times ctl was taken
+            self._wait_seq = 0
+            self._ctl_promoted = False
             self.ctl = threading.Lock()                 # one admission or solo request at a time
             self.admission = AdmissionQueue()           # requests waiting for a free slot
             self.prompt_lock = threading.Lock()         # one held prompt asked at a time: its answers come in order
@@ -887,6 +913,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                     if self.proc is proc:
                         self.proc = None
                         self.ended = True
+                self._clear_parked_prompts()
                 self.progress, self.last, self.conversation, self.conversation_totals = None, {}, {}, None
         if not exited and self.proc is proc:
             raise EngineStuck("the engine is still releasing GPU/RAM; retry unloading after it exits")

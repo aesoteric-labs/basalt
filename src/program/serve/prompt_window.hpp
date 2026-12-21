@@ -83,12 +83,13 @@ bool prompt_read_queue(std::deque<std::string>& lines, std::vector<Slot>& slots)
 }
 
 /// Between two prompt chunks, run at least one ready window. Start another while elapsed time stays under the decode
-/// budget, scaled with active decoding slots (`0.5 * active_decoders`, clamped to `[0.5, 2.5]` of chunk time).
+/// budget: 0.5x chunk time for 1-2 active decoders (67% prefill share), and 1.0x for 3+ active decoders (50% prefill
+/// floor so concurrent prompt admission never stalls behind decode).
 template <class Clock, class Ready, class Next>
 bool prompt_decode_windows(std::chrono::time_point<Clock> chunk_start, Ready ready, Next next,
                            int active_decoders = 1) {
     const auto start = Clock::now();
-    const int scale_halves = std::clamp(active_decoders, 1, 5);
+    const int scale_halves = active_decoders >= 3 ? 2 : 1;
     const auto budget = ((start - chunk_start) * scale_halves) / 2;
     do {
         if (!ready()) break;

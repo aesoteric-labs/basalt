@@ -185,7 +185,10 @@ class EngineBatch:
         def may_yield(base_cached: int) -> bool:
             if yields < self.YIELDS_MAX:
                 return True
-            return read_pos(base_cached) - last_yield_at >= self.YIELD_PROGRESS_TOKENS
+            pp = self.prompt_progress()
+            cached = max(base_cached, int(pp.get("cache") or 0))
+            pos = max(cached, int(pp.get("read") or 0))
+            return pos - max(last_yield_at, cached) >= self.YIELD_PROGRESS_TOKENS
 
         ok = yield from self._take_control(cancel, wait_work())
         if not ok:
@@ -196,7 +199,8 @@ class EngineBatch:
         phase = "none"            # solo -> admit -> slot; "none" once the engine is done with it
         stop_sent = False
         place = self.admission.arrive()   # this request's place in the line for KV room
-        yields, last_yield_at, solo_again = 0, 0, 0
+        yields = self.YIELDS_MAX if getattr(self, "_ctl_promoted", False) else 0
+        last_yield_at, solo_again = 0, 0
         carry = [0, 0, 0]         # draft counts (accepted, offered) and windows of the runs before the current one
         first, last0 = [], self.last   # reused prefix of the first run; `last` before this request's first DONE
         self.read_ms = 0.0             # the prompt-read time of every run this request makes
@@ -208,6 +212,8 @@ class EngineBatch:
                     ok = yield from self._take_control(cancel, wait_work())
                     if not ok:
                         return
+                    if getattr(self, "_ctl_promoted", False):
+                        yields = max(yields, self.YIELDS_MAX)
                     holding, born = True, self.gen
                     attach()
                 solo_slot, solo_cached = None, 0
@@ -244,7 +250,9 @@ class EngineBatch:
                         stamps.setdefault("admitted", time.time())
                     run0, run_size, yield_sent = len(out), size(), False
                     if solo_slot is not None:
-                        self._hold(solo_slot, 0)                # the run overwrites what the slot held
+                        prev_held = self.slot_held[solo_slot]
+                        continuing = solo_cached > 0 and (solo_cached >= prev_held or solo_slot in turns)
+                        self._hold(solo_slot, 0, park=not continuing)  # the run overwrites what the slot held
                     phase = "solo"
                     self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
                     self._ctl_erred = False
@@ -360,6 +368,8 @@ class EngineBatch:
                                     ok = yield from self._take_control(cancel, wait_work())
                                     if not ok:
                                         return
+                                    if getattr(self, "_ctl_promoted", False):
+                                        yields = max(yields, self.YIELDS_MAX)
                                     holding, born = True, self.gen
                                 attach()
                                 continue
@@ -367,6 +377,8 @@ class EngineBatch:
                             ok = yield from self._take_control(cancel, wait_work(slot))
                             if not ok:
                                 return
+                            if getattr(self, "_ctl_promoted", False):
+                                yields = max(yields, self.YIELDS_MAX)
                             holding, born = True, self.gen
                             attach(match=slot_gen != born)
                             if slot_gen != born:                # engine restarted while waiting: re-pick on new gen
@@ -388,6 +400,8 @@ class EngineBatch:
                             ok = yield from self._take_control(cancel, wait_work(slot), after_epoch=ctl_epoch)
                             if not ok:
                                 return
+                            if getattr(self, "_ctl_promoted", False):
+                                yields = max(yields, self.YIELDS_MAX)
                             holding, born = True, self.gen
                             attach(match=slot_gen != born)
                             if slot_gen != born:                # engine restarted while waiting: re-pick on new gen
@@ -420,7 +434,9 @@ class EngineBatch:
                         stamped = stamps is not None and "admitted" not in stamps
                         if stamped:
                             stamps["admitted"] = time.time()
-                        self._hold(slot, 0)                     # admission overwrites the slot
+                        prev_held = self.slot_held[slot]
+                        continuing = admit_cached > 0 and (admit_cached >= prev_held or slot in turns)
+                        self._hold(slot, 0, park=not continuing)  # admission overwrites the slot
                         phase = "admit"
                         self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
                         self._ctl_erred = False
@@ -621,7 +637,7 @@ class EngineBatch:
             if slot is not None and self.gen == slot_gen:
                 self.slot_used[slot] = time.time()
                 if phase == "slot":
-                    self._hold(slot, 0)
+                    self._hold(slot, 0, park=False)
                     f = self._release_slot_when_done(slot, size(), wait_s=self.BDONE_WAIT_S, cancel=cancel,
                                                      born=slot_gen, scope=req_scope, no_store=req_no_store,
                                                      prompt=kept_prompt())

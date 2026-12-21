@@ -78,7 +78,7 @@ void prompt_windows() {
     check(prompt_decode_windows(start, [&] { return windows < 5; }, next) && windows == 5,
           "a slot that stopped during the first window takes no more");
     check(!prompt_decode_windows(start, ready, [] { return false; }), "a failed batch window ends the read");
-    // Decode budget scales with active decoding slots: clamp(0.5 * active_decoders, 0.5, 2.5) of chunk time.
+    // Decode budget stays bounded: 0.5x chunk time for 0-2 active decoders, capped at 1.0x for 3+ active decoders.
     {
         auto run_scaled = [&](int active) {
             int w = 0;
@@ -87,12 +87,12 @@ void prompt_windows() {
             const bool ok = prompt_decode_windows(t0, ready, [&] { ++w; TestClock::time += 2ms; return true; }, active);
             return ok ? w : -1;
         };
-        check(run_scaled(0) == 3, "zero active decoders clamps to 0.5x chunk budget (3 windows)");
+        check(run_scaled(0) == 3, "zero active decoders keeps 0.5x chunk budget (3 windows)");
         check(run_scaled(1) == 3, "one active decoder keeps 0.5x chunk budget (3 windows)");
-        check(run_scaled(2) == 6, "two active decoders get 1.0x chunk budget (6 windows)");
-        check(run_scaled(3) == 9, "three active decoders get 1.5x chunk budget (9 windows)");
-        check(run_scaled(4) == 12, "four active decoders get 2.0x chunk budget (12 windows)");
-        check(run_scaled(6) == 15, "six active decoders clamp to 2.5x chunk budget (15 windows)");
+        check(run_scaled(2) == 3, "two active decoders keep 0.5x chunk budget (3 windows)");
+        check(run_scaled(3) == 6, "three active decoders cap at 1.0x chunk budget (6 windows)");
+        check(run_scaled(4) == 6, "four active decoders stay capped at 1.0x chunk budget (6 windows)");
+        check(run_scaled(6) == 6, "six active decoders stay capped at 1.0x chunk budget (6 windows)");
     }
 
     using basalt::program::serve::plan_prompt_grid;

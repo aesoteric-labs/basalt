@@ -415,6 +415,8 @@ class EngineControl:
                 for kv in line.split()[1:]:
                     k, _, v = kv.partition("=")
                     out[k] = int(v) if v.isdigit() else v
+                if hasattr(self, "_clear_parked_prompts"):
+                    self._clear_parked_prompts()
                 return out
 
     ENC_TIMEOUT_S = 300.0
