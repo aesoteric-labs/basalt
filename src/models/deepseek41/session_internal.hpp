@@ -517,12 +517,12 @@ private:
     bool batch_layers_stage(int stage, const model::BatchView& v);
     // session_batch_graphs.cpp
     bool enqueue_batch_pre_attn(int il, int R, bool with_prev_tail, const HcArgs& hca);
-    bool enqueue_batch_post_attn_ffn(int il, int R, const HcArgs& hca, const RouterArgs& ra);
-    bool enqueue_batch_layer_full(int il, int R, bool with_prev_tail, const HcArgs& hca, const RouterArgs& ra);
+    bool enqueue_batch_post_attn_ffn(int il, int R, bool dev_moe, const HcArgs& hca, const RouterArgs& ra);
+    bool enqueue_batch_layer_full(int il, int R, bool with_prev_tail, bool dev_moe, const HcArgs& hca, const RouterArgs& ra);
     bool enqueue_batch_layer_pre(int il, int R, bool with_prev_tail, const HcArgs& hca);
-    bool enqueue_batch_layer_post(int il, int R, const HcArgs& hca, const RouterArgs& ra);
+    bool enqueue_batch_layer_post(int il, int R, bool dev_moe, const HcArgs& hca, const RouterArgs& ra);
     bool run_batch_layer_graphed(int il, int R, const model::BatchView& v, LayerOps* const* segs, const int* r0,
-                                 const int* nr, bool with_prev_tail, const HcArgs& hca, const RouterArgs& ra,
+                                 const int* nr, bool with_prev_tail, bool dev_moe, const HcArgs& hca, const RouterArgs& ra,
                                  CardBatchGraphs& bg, CardBatchGraphs::Bucket* bucket, int key, bool allow_capture,
                                  bool allow_external_evict);
     bool run_batch_final_head_graphed(int R, bool use_vhead, bool allow_external_evict);

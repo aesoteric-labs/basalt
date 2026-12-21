@@ -25,7 +25,7 @@ bool Session::enqueue_batch_pre_attn(int il, int R, bool with_prev_tail, const H
     return true;
 }
 
-bool Session::enqueue_batch_post_attn_ffn(int il, int R, const HcArgs& hca, const RouterArgs& ra_in) {
+bool Session::enqueue_batch_post_attn_ffn(int il, int R, bool dev_moe, const HcArgs& hca, const RouterArgs& ra_in) {
     const size_t n = (size_t) g_.n_embd;
     void* st = stream_;
     float* coef_f = coef_f_[il & 1];
@@ -53,20 +53,25 @@ bool Session::enqueue_batch_post_attn_ffn(int il, int R, const HcArgs& hca, cons
                                  lossy_->route_counts(), st);
     DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
     kernels::pdl_state().plain = 1;
-    ops_->stage_ids(R, ids_, st);
-    if (!ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_)) return false;
-    // Join mix_st_ after shared_expert_window so hc_mixes(ffn) overlaps router, stage_ids, and shared_expert_window
+    if (dev_moe) {
+        if (!ops_->enqueue_dev_moe_graph(il, R, normed_, ids_, rw_, sh_out_, ffn_sum_, st, err_)) return false;
+    } else {
+        ops_->stage_ids(R, ids_, st);
+        if (!ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_)) return false;
+    }
+    // Join mix_st_ after FFN kernels so hc_mixes(ffn) overlaps router, shared expert, and device-side routed MoE
     // while keeping every forked child stream cleanly rejoined before cudaStreamEndCapture.
     DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
     return true;
 }
 
-bool Session::enqueue_batch_layer_full(int il, int R, bool with_prev_tail, const HcArgs& hca, const RouterArgs& ra) {
+bool Session::enqueue_batch_layer_full(int il, int R, bool with_prev_tail, bool dev_moe, const HcArgs& hca,
+                                       const RouterArgs& ra) {
     if (!enqueue_batch_pre_attn(il, R, with_prev_tail, hca)) return false;
     if (!ops_->attention_rows_full_graph(il, R, normed_, attn_out_, stream_, err_)) return false;
     DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[1], 0));
     kernels::pdl_state().plain = 1;
-    return enqueue_batch_post_attn_ffn(il, R, hca, ra);
+    return enqueue_batch_post_attn_ffn(il, R, dev_moe, hca, ra);
 }
 
 bool Session::enqueue_batch_layer_pre(int il, int R, bool with_prev_tail, const HcArgs& hca) {
@@ -76,15 +81,15 @@ bool Session::enqueue_batch_layer_pre(int il, int R, bool with_prev_tail, const 
     return true;
 }
 
-bool Session::enqueue_batch_layer_post(int il, int R, const HcArgs& hca, const RouterArgs& ra) {
+bool Session::enqueue_batch_layer_post(int il, int R, bool dev_moe, const HcArgs& hca, const RouterArgs& ra) {
     if (!ops_->attention_rows_post_graph(il, R, attn_out_, stream_, err_)) return false;
-    return enqueue_batch_post_attn_ffn(il, R, hca, ra);
+    return enqueue_batch_post_attn_ffn(il, R, dev_moe, hca, ra);
 }
 
 bool Session::run_batch_layer_graphed(int il, int R, const model::BatchView& v, LayerOps* const* segs, const int* r0,
-                                      const int* nr, bool with_prev_tail, const HcArgs& hca, const RouterArgs& ra,
-                                      CardBatchGraphs& bg, CardBatchGraphs::Bucket* bucket, int key,
-                                      bool allow_capture, bool allow_external_evict) {
+                                      const int* nr, bool with_prev_tail, bool dev_moe, const HcArgs& hca,
+                                      const RouterArgs& ra, CardBatchGraphs& bg, CardBatchGraphs::Bucket* bucket,
+                                      int key, bool allow_capture, bool allow_external_evict) {
     const int li = il - bg.il_lo;
     if (li < 0 || li >= bg.nl_card) {
         return fail("deepseek41: batch graph layer " + std::to_string(il) + " out of card range");
@@ -94,14 +99,14 @@ bool Session::run_batch_layer_graphed(int il, int R, const model::BatchView& v, 
         // !allow_capture cache miss: run eagerly without touching or evicting warm LRU buckets.
         kernels::PdlScope pdl(!bg.pdl_force_off && kernels::pdl_requested(), /*first_plain=*/true);
         if (capturable) {
-            if (!enqueue_batch_layer_full(il, R, with_prev_tail, hca, ra)) return false;
+            if (!enqueue_batch_layer_full(il, R, with_prev_tail, dev_moe, hca, ra)) return false;
             kernels::pdl_state().plain = 1;
             return true;
         }
         if (!enqueue_batch_layer_pre(il, R, with_prev_tail, hca)) return false;
         kernels::pdl_state().plain = 1;
         if (!ops_->attention_rows_mid_eager(il, v.n, segs, r0, nr, R, normed_, stream_, err_)) return false;
-        if (!enqueue_batch_layer_post(il, R, hca, ra)) return false;
+        if (!enqueue_batch_layer_post(il, R, dev_moe, hca, ra)) return false;
         kernels::pdl_state().plain = 1;
         return true;
     }
@@ -116,7 +121,7 @@ bool Session::run_batch_layer_graphed(int il, int R, const model::BatchView& v, 
     if (capturable) {
         const bool ok = bg.run_slot(
             ls.part[0], ls.oom_skip[0], key, stream_, allow_capture, err_,
-            [&]() { return enqueue_batch_layer_full(il, R, with_prev_tail, hca, ra); }, evict_external);
+            [&]() { return enqueue_batch_layer_full(il, R, with_prev_tail, dev_moe, hca, ra); }, evict_external);
         kernels::pdl_state().plain = 1;
         return ok;
     }
@@ -128,7 +133,7 @@ bool Session::run_batch_layer_graphed(int il, int R, const model::BatchView& v, 
     if (!ops_->attention_rows_mid_eager(il, v.n, segs, r0, nr, R, normed_, stream_, err_)) return false;
     const bool ok = bg.run_slot(
         ls.part[1], ls.oom_skip[1], key, stream_, allow_capture, err_,
-        [&]() { return enqueue_batch_layer_post(il, R, hca, ra); }, evict_external);
+        [&]() { return enqueue_batch_layer_post(il, R, dev_moe, hca, ra); }, evict_external);
     kernels::pdl_state().plain = 1;
     return ok;
 }

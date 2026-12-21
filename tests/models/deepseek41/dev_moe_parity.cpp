@@ -1,0 +1,531 @@
+// tests/models/deepseek41/dev_moe_parity.cpp - GPU parity, CUDA-graph capture/replay coherency, batch-width/position
+// invariance, and microbench for DeepSeek-V4.1 device-side routed STQ PAIR1 MoE (`ds41_dev_moe_plan`,
+// `exl3_expert_grouped_v8_dev` band-pair cp.async, `ds41_wsum_dev_all_hits`) against:
+//   (a) eager host-planned `exl3_expert_grouped_v8` + `weighted_sum_window`, and
+//   (b) double-precision CPU STQ PAIR1 reference (`stq_dequant_inner` + Hadamard + clamped SwiGLU).
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/kernels/f16_bits.hpp"
+#include "basalt/kernels/pdl.hpp"
+#include "models/deepseek41/dev_moe.hpp"
+#include "models/deepseek41/ops.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <vector>
+
+namespace ds = basalt::models::deepseek41;
+namespace k = basalt::kernels;
+namespace cpu = basalt::kernels::cpu;
+
+namespace {
+
+constexpr int kNEmbd = 5120;
+constexpr int kNFf = 2304;
+constexpr int kNExpert = 384;
+constexpr int kTopK = 6;
+constexpr float kSwigluClamp = 7.0f;
+
+// Representative mix of PAIR1 rates covering both N<=42 (KIND=1), N>=44 (KIND=2), static-specialized and dynamic rates.
+constexpr int kPoolRates[] = {24, 26, 30, 32, 38, 40, 42, 44, 48, 50, 56, 60, 64};
+constexpr int kPoolExperts = 16;   // unique random blobs allocated in VRAM; mapped across 384 logical expert IDs
+
+int g_fail = 0;
+
+#define CHECK(cond)                                                                                \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                   \
+            ++g_fail;                                                                              \
+        }                                                                                          \
+    } while (0)
+
+#define CUDA_OK(call)                                                                              \
+    do {                                                                                           \
+        const cudaError_t e_ = (call);                                                             \
+        if (e_ != cudaSuccess) {                                                                   \
+            std::fprintf(stderr, "CUDA FAIL %s:%d: %s -> %s\n", __FILE__, __LINE__, #call,         \
+                         cudaGetErrorString(e_));                                                  \
+            std::exit(1);                                                                          \
+        }                                                                                          \
+    } while (0)
+
+void put_f16(uint8_t* p, float v) {
+    const uint16_t b = k::f16_from_f32(v);
+    std::memcpy(p, &b, 2);
+}
+
+double get_f16(const uint8_t* p, int i) {
+    uint16_t b = 0;
+    std::memcpy(&b, p + 2 * i, 2);
+    return (double) k::f32_from_f16(b);
+}
+
+void hadamard_d(double* v, int n) {
+    for (int b0 = 0; b0 < n; b0 += 128) {
+        for (int len = 1; len < 128; len <<= 1)
+            for (int i = 0; i < 128; i += len << 1)
+                for (int j = i; j < i + len; ++j) {
+                    const double a = v[b0 + j], c = v[b0 + j + len];
+                    v[b0 + j] = a + c;
+                    v[b0 + j + len] = a - c;
+                }
+        for (int i = 0; i < 128; ++i) v[b0 + i] /= std::sqrt(128.0);
+    }
+}
+
+void matrix_d(const std::vector<float>& inner, const uint8_t* suh, const uint8_t* svh, int n_in, int n_out,
+              const double* x, double* y) {
+    std::vector<double> xr((size_t) n_in);
+    for (int i = 0; i < n_in; ++i) xr[(size_t) i] = x[i] * get_f16(suh, i);
+    hadamard_d(xr.data(), n_in);
+    for (int r = 0; r < n_out; ++r) {
+        double s = 0.0;
+        const float* w = inner.data() + (size_t) r * (size_t) n_in;
+        for (int i = 0; i < n_in; ++i) s += (double) w[i] * xr[(size_t) i];
+        y[r] = s;
+    }
+    hadamard_d(y, n_out);
+    for (int r = 0; r < n_out; ++r) y[r] *= get_f16(svh, r);
+}
+
+struct PoolExpert {
+    int gu_type = 0;
+    int d_type = 0;
+    k::NativeExpertLayout lay{};
+    std::vector<uint8_t> host_blob;
+    uint8_t* dev_blob = nullptr;
+};
+
+void build_pool_expert(PoolExpert& pe, int gu_n, int d_n, std::mt19937& rng) {
+    pe.gu_type = cpu::kStqPairTypeBase + (gu_n - 24) / 2;
+    pe.d_type = cpu::kStqPairTypeBase + (d_n - 24) / 2;
+    pe.lay = k::exl3_expert_layout(pe.gu_type, pe.d_type, kNEmbd, kNFf);
+    pe.host_blob.resize(pe.lay.bytes);
+    const size_t vec_bytes = cpu::exl3_vec_bytes(kNEmbd, kNFf);
+    const size_t tr = pe.lay.bytes - vec_bytes;
+    for (size_t i = 0; i < tr; ++i) pe.host_blob[i] = (uint8_t) rng();
+    std::uniform_real_distribution<float> su(0.004f, 0.02f), sv(0.6f, 1.5f);
+    uint8_t* v = pe.host_blob.data() + tr;
+    const int dims[6] = {kNEmbd, kNFf, kNEmbd, kNFf, kNFf, kNEmbd};
+    for (int m = 0; m < 6; ++m)
+        for (int i = 0; i < dims[m]; ++i, v += 2)
+            put_f16(v, ((rng() & 1u) ? -1.f : 1.f) * ((m & 1) ? sv(rng) : su(rng)));
+    CUDA_OK(cudaMalloc(&pe.dev_blob, pe.lay.bytes));
+    CUDA_OK(cudaMemcpy(pe.dev_blob, pe.host_blob.data(), pe.lay.bytes, cudaMemcpyHostToDevice));
+}
+
+void cpu_ref_expert(const PoolExpert& pe, const float* x, float clamp, double* y) {
+    std::vector<float> g((size_t) kNEmbd * kNFf), u((size_t) kNEmbd * kNFf), d((size_t) kNEmbd * kNFf);
+    cpu::stq_dequant_inner(pe.gu_type, pe.host_blob.data(), kNEmbd, kNFf, g.data());
+    cpu::stq_dequant_inner(pe.gu_type, pe.host_blob.data() + pe.lay.up_off, kNEmbd, kNFf, u.data());
+    cpu::stq_dequant_inner(pe.d_type, pe.host_blob.data() + pe.lay.down_off, kNFf, kNEmbd, d.data());
+    const uint8_t* v = pe.host_blob.data() + pe.lay.bytes - cpu::exl3_vec_bytes(kNEmbd, kNFf);
+    std::vector<double> xd(x, x + kNEmbd), gg((size_t) kNFf), uu((size_t) kNFf), hh((size_t) kNFf);
+    matrix_d(g, v, v + 2 * kNEmbd, kNEmbd, kNFf, xd.data(), gg.data());
+    matrix_d(u, v + 2 * (kNEmbd + kNFf), v + 2 * (2 * kNEmbd + kNFf), kNEmbd, kNFf, xd.data(), uu.data());
+    for (int r = 0; r < kNFf; ++r) {
+        double gv = gg[(size_t) r];
+        double uv = uu[(size_t) r];
+        if (clamp > 0.f) {
+            gv = std::min(gv, (double) clamp);
+            uv = std::clamp(uv, -(double) clamp, (double) clamp);
+        }
+        hh[(size_t) r] = (gv / (1.0 + std::exp(-gv))) * uv;
+    }
+    matrix_d(d, v + 4 * (kNEmbd + kNFf), v + 4 * (kNEmbd + kNFf) + 2 * kNFf, kNFf, kNEmbd, hh.data(), y);
+}
+
+// Host-planned eager v8 reference (mirrors ops_kernels_routed.cpp::dispatch_v8_exl3).
+void run_eager_v8_host_planned(int R, const int32_t* h_ids, const float* d_w, const uint64_t* h_ptab,
+                               const std::vector<int>& exp_pool, const std::vector<PoolExpert>& pool,
+                               const float* d_x, void* d_scr, float* d_rows, const float* d_sh, float* d_out,
+                               uint32_t* d_plan_words, cudaStream_t st) {
+    const int n_entries = R * kTopK;
+    ds::DevMoeRefPlan ref;
+    ds::dev_moe_build_ref_plan(h_ids, n_entries, kTopK, h_ptab, kNExpert, ref);
+    const int ng = ref.n_groups;
+    if (ng > 0) {
+        std::vector<uint32_t> vec_off((size_t) ng), dn_off((size_t) ng);
+        std::vector<int> gu_t((size_t) ng), d_t((size_t) ng);
+        std::vector<size_t> up_off((size_t) ng);
+        const size_t vec_bytes = cpu::exl3_vec_bytes(kNEmbd, kNFf);
+        for (int g = 0; g < ng; ++g) {
+            const int eid = h_ids[ref.ent_dst[ref.grp_start[g]]];
+            const PoolExpert& pe = pool[(size_t) exp_pool[(size_t) eid]];
+            vec_off[(size_t) g] = (uint32_t) (pe.lay.bytes - vec_bytes);
+            dn_off[(size_t) g] = (uint32_t) pe.lay.down_off;
+            gu_t[(size_t) g] = pe.gu_type;
+            d_t[(size_t) g] = pe.d_type;
+            up_off[(size_t) g] = pe.lay.up_off;
+        }
+        std::vector<int32_t> gu_idx((size_t) ng), d_idx((size_t) ng);
+        k::Exl3RateBucket gu_b[32], d_b[32];
+        int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
+        std::vector<uint8_t> gdone((size_t) ng, 0), ddone((size_t) ng, 0);
+        for (int g0 = 0; g0 < ng; ++g0) {
+            if (!gdone[(size_t) g0]) {
+                const int t = gu_t[(size_t) g0], off = gpos;
+                for (int g = g0; g < ng; ++g)
+                    if (!gdone[(size_t) g] && gu_t[(size_t) g] == t) { gdone[(size_t) g] = 1; gu_idx[(size_t) gpos++] = g; }
+                gu_b[n_gu++] = {t, off, gpos - off, up_off[(size_t) g0]};
+            }
+            if (!ddone[(size_t) g0]) {
+                const int t = d_t[(size_t) g0], off = dpos;
+                for (int g = g0; g < ng; ++g)
+                    if (!ddone[(size_t) g] && d_t[(size_t) g] == t) { ddone[(size_t) g] = 1; d_idx[(size_t) dpos++] = g; }
+                d_b[n_d++] = {t, off, dpos - off, 0};
+            }
+        }
+        const int ne = ref.n_hits;
+        const int off_start = 2 * ng;
+        const int off_ng = off_start + ng + 1;
+        const int off_dst = off_ng + 1;
+        const int off_tok = off_dst + ne;
+        const int off_vec = off_tok + ne;
+        const int off_dn = off_vec + ng;
+        const int off_gui = off_dn + ng;
+        const int off_di = off_gui + ng;
+        const int total_words = off_di + ng;
+        std::vector<uint32_t> words((size_t) total_words);
+        std::memcpy(words.data(), ref.grp_ptr, (size_t) ng * sizeof(uint64_t));
+        std::memcpy(words.data() + off_start, ref.grp_start, (size_t) (ng + 1) * 4);
+        words[(size_t) off_ng] = (uint32_t) ng;
+        std::memcpy(words.data() + off_dst, ref.ent_dst, (size_t) ne * 4);
+        std::memcpy(words.data() + off_tok, ref.ent_tok, (size_t) ne * 4);
+        std::memcpy(words.data() + off_vec, vec_off.data(), (size_t) ng * 4);
+        std::memcpy(words.data() + off_dn, dn_off.data(), (size_t) ng * 4);
+        std::memcpy(words.data() + off_gui, gu_idx.data(), (size_t) ng * 4);
+        std::memcpy(words.data() + off_di, d_idx.data(), (size_t) ng * 4);
+        ds::put_words(words.data(), d_plan_words, total_words, st);
+        k::exl3_expert_grouped_v8(kNEmbd, kNFf, (const unsigned long long*) d_plan_words,
+                                  (const int32_t*) (d_plan_words + off_start), (const int32_t*) (d_plan_words + off_ng),
+                                  (const int32_t*) (d_plan_words + off_dst), (const int32_t*) (d_plan_words + off_tok),
+                                  d_plan_words + off_vec, d_plan_words + off_dn,
+                                  (const int32_t*) (d_plan_words + off_gui), gu_b, n_gu,
+                                  (const int32_t*) (d_plan_words + off_di), d_b, n_d, ne, d_x, d_scr, d_rows, st,
+                                  kSwigluClamp, ref.max_group_rows);
+    }
+    if (ref.n_misses == 0 && d_out != nullptr) {
+        static float* d_zero_row = nullptr;
+        if (!d_zero_row) {
+            CUDA_OK(cudaMalloc(&d_zero_row, (size_t) kNEmbd * sizeof(float)));
+            CUDA_OK(cudaMemset(d_zero_row, 0, (size_t) kNEmbd * sizeof(float)));
+        }
+        ds::WindowRowPtrs rp{};
+        for (int r = 0; r < n_entries; ++r)
+            rp.p[r] = h_ids[r] >= 0 ? (d_rows + (size_t) r * kNEmbd) : d_zero_row;
+        ds::weighted_sum_window(rp, d_w, R, kTopK, kNEmbd, d_out, st, d_sh);
+    }
+}
+
+}  // namespace
+
+int main() {
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+        std::printf("ds41_dev_moe_parity: skipped (no CUDA device)\n");
+        return 77;
+    }
+    CUDA_OK(cudaSetDevice(0));
+    cudaStream_t st = nullptr;
+    CUDA_OK(cudaStreamCreate(&st));
+
+    std::mt19937 rng(0x41D52026u);
+    const int n_rates = (int) (sizeof(kPoolRates) / sizeof(kPoolRates[0]));
+    std::vector<PoolExpert> pool(kPoolExperts);
+    for (int i = 0; i < kPoolExperts; ++i) {
+        const int gn = kPoolRates[i % n_rates];
+        const int dn = kPoolRates[(i * 3 + 5) % n_rates];
+        build_pool_expert(pool[(size_t) i], gn, dn, rng);
+    }
+
+    // Map 384 logical experts onto the 16 distinct VRAM blobs and build Exl3ExpertDesc[384].
+    std::vector<int> exp_pool(kNExpert);
+    std::vector<k::Exl3ExpertDesc> h_descs(kNExpert);
+    std::vector<uint64_t> h_ptab_all(kNExpert);
+    for (int e = 0; e < kNExpert; ++e) {
+        const int pi = e % kPoolExperts;
+        exp_pool[(size_t) e] = pi;
+        h_descs[(size_t) e] = k::exl3_expert_desc_pair1(pool[(size_t) pi].gu_type, pool[(size_t) pi].d_type, kNEmbd, kNFf);
+        h_ptab_all[(size_t) e] = (uint64_t) (uintptr_t) pool[(size_t) pi].dev_blob;
+    }
+
+    constexpr int kMaxR = 64;
+    constexpr int kMaxEnt = kMaxR * kTopK;
+    k::Exl3ExpertDesc* d_descs = nullptr;
+    uint64_t* d_ptab = nullptr;
+    ds::Ds41DevMoePlan* d_plan = nullptr;
+    uint32_t *d_gen = nullptr, *d_eager_plan = nullptr;
+    int32_t* d_ids = nullptr;
+    float *d_x = nullptr, *d_w = nullptr, *d_sh = nullptr;
+    float *d_rows_dev = nullptr, *d_rows_ref = nullptr, *d_out_dev = nullptr, *d_out_ref = nullptr;
+    void* d_scr = nullptr;
+    int32_t *h_ids_map = nullptr, *d_ids_map = nullptr;
+    uint64_t *h_status_map = nullptr, *d_status_map = nullptr;
+
+    const size_t scr_bytes = k::exl3_expert_scratch_bytes(kMaxEnt, kNEmbd, kNFf);
+    CUDA_OK(cudaMalloc(&d_descs, (size_t) kNExpert * sizeof(k::Exl3ExpertDesc)));
+    CUDA_OK(cudaMalloc(&d_ptab, (size_t) kNExpert * sizeof(uint64_t)));
+    CUDA_OK(cudaMalloc(&d_plan, sizeof(ds::Ds41DevMoePlan)));
+    CUDA_OK(cudaMalloc(&d_gen, sizeof(uint32_t)));
+    CUDA_OK(cudaMalloc(&d_eager_plan, 16384 * sizeof(uint32_t)));
+    CUDA_OK(cudaMalloc(&d_ids, (size_t) kMaxEnt * sizeof(int32_t)));
+    CUDA_OK(cudaMalloc(&d_x, (size_t) kMaxR * kNEmbd * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_w, (size_t) kMaxEnt * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_sh, (size_t) kMaxR * kNEmbd * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_rows_dev, (size_t) kMaxEnt * kNEmbd * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_rows_ref, (size_t) kMaxEnt * kNEmbd * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_out_dev, (size_t) kMaxR * kNEmbd * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_out_ref, (size_t) kMaxR * kNEmbd * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_scr, scr_bytes));
+    CUDA_OK(cudaHostAlloc(&h_ids_map, (size_t) kMaxEnt * sizeof(int32_t), cudaHostAllocPortable | cudaHostAllocMapped));
+    CUDA_OK(cudaHostAlloc(&h_status_map, 64, cudaHostAllocPortable | cudaHostAllocMapped));
+    CUDA_OK(cudaHostGetDevicePointer(&d_ids_map, h_ids_map, 0));
+    CUDA_OK(cudaHostGetDevicePointer(&d_status_map, h_status_map, 0));
+    CUDA_OK(cudaMemcpy(d_descs, h_descs.data(), (size_t) kNExpert * sizeof(k::Exl3ExpertDesc), cudaMemcpyHostToDevice));
+
+    // Random inputs x[64][5120], weights w[64][6], shared_out[64][5120].
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::uniform_real_distribution<float> wd(0.05f, 0.35f);
+    std::vector<float> h_x((size_t) kMaxR * kNEmbd), h_w((size_t) kMaxEnt), h_sh((size_t) kMaxR * kNEmbd);
+    for (float& v : h_x) v = nd(rng);
+    for (int t = 0; t < kMaxR; ++t) h_x[(size_t) t * kNEmbd + 700] = 55.f + (float) t;
+    for (float& v : h_w) v = wd(rng);
+    for (float& v : h_sh) v = nd(rng) * 0.25f;
+    CUDA_OK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_sh, h_sh.data(), h_sh.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    uint32_t gen = 0;
+    double max_abs_vs_eager = 0.0;
+
+    // 1. Parity across R = {1, 2, 4, 8, 16, 32, 64} for:
+    //    (a) 100% resident all-hits inside a CAPTURED CUDA GRAPH (including dropped -1),
+    //    (b) dynamic residency mutation between graph replays without recapturing (partial ~50% + all-miss 0%)!
+    for (int R : {1, 2, 4, 8, 16, 32, 64}) {
+        const int n_entries = R * kTopK;
+        const int cap_groups = std::min(n_entries, kNExpert);
+        const int grid_groups = ds::dev_moe_grid_groups(n_entries, kNExpert);
+
+        // Capture one CUDA graph for width R (mirrors Session::enqueue_batch_post_attn_ffn!).
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        CUDA_OK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
+        {
+            k::PdlScope pdl(true, /*first_plain=*/true);
+            ds::launch_ds41_dev_moe_plan(d_ids, n_entries, kTopK, d_ptab, kNExpert, d_plan, d_ids_map, d_gen,
+                                         d_status_map, st);
+            k::exl3_expert_grouped_v8_dev(kNEmbd, kNFf, d_descs, d_ids, d_plan->grp_ptr, d_plan->grp_start,
+                                          &d_plan->n_groups, d_plan->ent_dst, d_plan->ent_tok, cap_groups, n_entries,
+                                          d_x, d_scr, d_rows_dev, st, grid_groups, kSwigluClamp, R);
+            ds::launch_ds41_wsum_dev_all_hits(d_rows_dev, d_w, d_ids, d_plan, d_sh, R, kTopK, kNEmbd, d_out_dev, st);
+        }
+        CUDA_OK(cudaStreamEndCapture(st, &graph));
+        CUDA_OK(cudaGraphInstantiateWithFlags(&exec, graph, 0));
+        CUDA_OK(cudaGraphDestroy(graph));
+
+        // Three residency scenarios replayed through the SAME captured graph without recapturing:
+        //   mode 0: 100% resident all-hits (with occasional -1 dropped entries)
+        //   mode 1: ~50% resident partial hits (miss fallback verifies hit rows match & wsum skipped!)
+        //   mode 2: 0% resident all-misses (n_groups == 0, wsum skipped!)
+        for (int mode = 0; mode < 3; ++mode) {
+            std::vector<uint64_t> cur_ptab(kNExpert, 0ull);
+            if (mode == 0) cur_ptab = h_ptab_all;
+            else if (mode == 1) {
+                for (int e = 0; e < kNExpert; ++e)
+                    if ((e & 1) == 0) cur_ptab[(size_t) e] = h_ptab_all[(size_t) e];
+            }
+            CUDA_OK(cudaMemcpyAsync(d_ptab, cur_ptab.data(), (size_t) kNExpert * sizeof(uint64_t),
+                                    cudaMemcpyHostToDevice, st));
+
+            // Generate routed IDs: distinct per token, with hot experts 0..11 so wide groups (> 4 and > 8) trigger.
+            std::vector<int32_t> h_ids((size_t) n_entries);
+            for (int t = 0; t < R; ++t) {
+                int used[kTopK];
+                for (int j = 0; j < kTopK; ++j) {
+                    int32_t eid = -1;
+                    if (mode == 0 && R >= 4 && t == R - 1 && j == kTopK - 1) {
+                        eid = -1;   // exercise dropped entry in all-hit wsum
+                    } else {
+                        for (;;) {
+                            eid = (j < 2) ? (int32_t) (rng() % 12u) : (int32_t) (rng() % (unsigned) kNExpert);
+                            bool dup = false;
+                            for (int u = 0; u < j; ++u)
+                                if (used[u] == eid) dup = true;
+                            if (!dup) break;
+                        }
+                    }
+                    used[j] = eid;
+                    h_ids[(size_t) (t * kTopK + j)] = eid;
+                }
+            }
+            CUDA_OK(cudaMemcpyAsync(d_ids, h_ids.data(), (size_t) n_entries * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+
+            // Poison outputs to detect unwritten rows or spurious wsum writes on miss modes.
+            constexpr float kSentinel = -12345.5f;
+            std::vector<float> sentinel((size_t) R * kNEmbd, kSentinel);
+            CUDA_OK(cudaMemcpyAsync(d_out_dev, sentinel.data(), sentinel.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+            CUDA_OK(cudaMemsetAsync(d_rows_dev, 0, (size_t) n_entries * kNEmbd * sizeof(float), st));
+            CUDA_OK(cudaMemsetAsync(d_rows_ref, 0, (size_t) n_entries * kNEmbd * sizeof(float), st));
+
+            gen = ds::dev_moe_next_gen(gen);
+            CUDA_OK(cudaMemcpyAsync(d_gen, &gen, sizeof(uint32_t), cudaMemcpyHostToDevice, st));
+            CUDA_OK(cudaGraphLaunch(exec, st));
+            CUDA_OK(cudaStreamSynchronize(st));
+
+            // Verify mapped host status & mirrored ids & device plan against CPU reference planner.
+            ds::DevMoeRefPlan ref;
+            ds::dev_moe_build_ref_plan(h_ids.data(), n_entries, kTopK, cur_ptab.data(), kNExpert, ref);
+            const uint64_t status = *h_status_map;
+            CHECK(ds::dev_moe_status_gen(status) == gen);
+            CHECK(ds::dev_moe_status_misses(status) == (uint32_t) ref.n_misses);
+            CHECK(ds::dev_moe_status_groups(status) == (uint32_t) ref.n_groups);
+            for (int j = 0; j < n_entries; ++j) CHECK(h_ids_map[j] == h_ids[(size_t) j]);
+
+            ds::Ds41DevMoePlan h_plan{};
+            CUDA_OK(cudaMemcpy(&h_plan, d_plan, sizeof(h_plan), cudaMemcpyDeviceToHost));
+            CHECK(h_plan.n_groups == ref.n_groups);
+            CHECK(h_plan.n_hits == ref.n_hits);
+            CHECK(h_plan.n_misses == ref.n_misses);
+            CHECK(h_plan.n_dropped == ref.n_dropped);
+            for (int g = 0; g < ref.n_groups; ++g) {
+                CHECK(h_plan.grp_ptr[g] == ref.grp_ptr[g]);
+                CHECK(h_plan.grp_start[g] == ref.grp_start[g]);
+            }
+            CHECK(h_plan.grp_start[ref.n_groups] == ref.n_hits);
+            for (int e = 0; e < ref.n_hits; ++e) {
+                CHECK(h_plan.ent_dst[e] == ref.ent_dst[e]);
+                CHECK(h_plan.ent_tok[e] == ref.ent_tok[e]);
+            }
+
+            // Run eager host-planned v8 reference on the exact same inputs.
+            run_eager_v8_host_planned(R, h_ids.data(), d_w, cur_ptab.data(), exp_pool, pool, d_x, d_scr, d_rows_ref,
+                                      d_sh, d_out_ref, d_eager_plan, st);
+            CUDA_OK(cudaStreamSynchronize(st));
+
+            // Compare all hit rows (bitwise/float exact against eager v8!).
+            std::vector<float> rows_dev((size_t) n_entries * kNEmbd), rows_ref((size_t) n_entries * kNEmbd);
+            CUDA_OK(cudaMemcpy(rows_dev.data(), d_rows_dev, rows_dev.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            CUDA_OK(cudaMemcpy(rows_ref.data(), d_rows_ref, rows_ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            for (int r = 0; r < n_entries; ++r) {
+                for (int i = 0; i < kNEmbd; ++i) {
+                    const double diff = std::abs((double) rows_dev[(size_t) r * kNEmbd + i] -
+                                                 (double) rows_ref[(size_t) r * kNEmbd + i]);
+                    if (diff > max_abs_vs_eager) max_abs_vs_eager = diff;
+                }
+            }
+            std::vector<float> out_dev((size_t) R * kNEmbd), out_ref((size_t) R * kNEmbd);
+            CUDA_OK(cudaMemcpy(out_dev.data(), d_out_dev, out_dev.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            if (ref.n_misses == 0) {
+                CUDA_OK(cudaMemcpy(out_ref.data(), d_out_ref, out_ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                for (size_t i = 0; i < out_dev.size(); ++i) {
+                    const double diff = std::abs((double) out_dev[i] - (double) out_ref[i]);
+                    if (diff > max_abs_vs_eager) max_abs_vs_eager = diff;
+                }
+            } else {
+                // Verify conditional wsum did NOT overwrite out_dev when misses > 0.
+                for (size_t i = 0; i < out_dev.size(); ++i) CHECK(out_dev[i] == kSentinel);
+            }
+        }
+        CUDA_OK(cudaGraphExecDestroy(exec));
+    }
+    CHECK(max_abs_vs_eager <= 1e-5);
+
+    // 2. Double-precision CPU reference parity + batch-width & token-position invariance (R = 1 vs R = 16 at pos 7).
+    {
+        const int32_t tok_ids[kTopK] = {0, 3, 7, 11, 13, 15};
+        const float tok_w[kTopK] = {0.25f, 0.20f, 0.18f, 0.15f, 0.12f, 0.10f};
+        std::vector<double> cpu_sum(kNEmbd, 0.0), y_e(kNEmbd, 0.0);
+        for (int i = 0; i < kNEmbd; ++i) cpu_sum[(size_t) i] = (double) h_sh[i];
+        for (int j = 0; j < kTopK; ++j) {
+            cpu_ref_expert(pool[(size_t) exp_pool[(size_t) tok_ids[j]]], h_x.data(), kSwigluClamp, y_e.data());
+            for (int i = 0; i < kNEmbd; ++i) cpu_sum[(size_t) i] += (double) tok_w[j] * y_e[(size_t) i];
+        }
+
+        // Run R = 1 (position 0) and R = 16 (same token placed at position 7 among 15 unrelated tokens).
+        CUDA_OK(cudaMemcpy(d_ptab, h_ptab_all.data(), (size_t) kNExpert * sizeof(uint64_t), cudaMemcpyHostToDevice));
+        auto run_pos = [&](int R, int target_pos) -> std::vector<float> {
+            const int n_entries = R * kTopK;
+            std::vector<float> bx((size_t) R * kNEmbd), bw((size_t) n_entries), bsh((size_t) R * kNEmbd);
+            std::vector<int32_t> bids((size_t) n_entries);
+            for (int t = 0; t < R; ++t) {
+                std::memcpy(bx.data() + (size_t) t * kNEmbd, h_x.data() + (size_t) ((t == target_pos) ? 0 : (t + 1)) * kNEmbd,
+                            kNEmbd * sizeof(float));
+                std::memcpy(bsh.data() + (size_t) t * kNEmbd, h_sh.data() + (size_t) ((t == target_pos) ? 0 : (t + 1)) * kNEmbd,
+                            kNEmbd * sizeof(float));
+                for (int j = 0; j < kTopK; ++j) {
+                    bids[(size_t) (t * kTopK + j)] = (t == target_pos) ? tok_ids[j] : (int32_t) ((t * 7 + j * 13) % kNExpert);
+                    bw[(size_t) (t * kTopK + j)] = (t == target_pos) ? tok_w[j] : 0.16f;
+                }
+            }
+            CUDA_OK(cudaMemcpy(d_x, bx.data(), bx.size() * sizeof(float), cudaMemcpyHostToDevice));
+            CUDA_OK(cudaMemcpy(d_w, bw.data(), bw.size() * sizeof(float), cudaMemcpyHostToDevice));
+            CUDA_OK(cudaMemcpy(d_sh, bsh.data(), bsh.size() * sizeof(float), cudaMemcpyHostToDevice));
+            CUDA_OK(cudaMemcpy(d_ids, bids.data(), bids.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+            gen = ds::dev_moe_next_gen(gen);
+            CUDA_OK(cudaMemcpy(d_gen, &gen, sizeof(uint32_t), cudaMemcpyHostToDevice));
+            {
+                k::PdlScope pdl(true, /*first_plain=*/true);
+                ds::launch_ds41_dev_moe_plan(d_ids, n_entries, kTopK, d_ptab, kNExpert, d_plan, d_ids_map, d_gen,
+                                             d_status_map, st);
+                k::exl3_expert_grouped_v8_dev(kNEmbd, kNFf, d_descs, d_ids, d_plan->grp_ptr, d_plan->grp_start,
+                                              &d_plan->n_groups, d_plan->ent_dst, d_plan->ent_tok,
+                                              std::min(n_entries, kNExpert), n_entries, d_x, d_scr, d_rows_dev, st,
+                                              ds::dev_moe_grid_groups(n_entries, kNExpert), kSwigluClamp, R);
+                ds::launch_ds41_wsum_dev_all_hits(d_rows_dev, d_w, d_ids, d_plan, d_sh, R, kTopK, kNEmbd, d_out_dev, st);
+            }
+            CUDA_OK(cudaStreamSynchronize(st));
+            std::vector<float> out(kNEmbd);
+            CUDA_OK(cudaMemcpy(out.data(), d_out_dev + (size_t) target_pos * kNEmbd, kNEmbd * sizeof(float),
+                               cudaMemcpyDeviceToHost));
+            return out;
+        };
+        const std::vector<float> y_solo = run_pos(1, 0);
+        const std::vector<float> y_batch = run_pos(16, 7);
+        double max_pos_diff = 0.0, max_cpu_abs = 0.0, max_cpu_ref = 0.0;
+        for (int i = 0; i < kNEmbd; ++i) {
+            max_pos_diff = std::max(max_pos_diff, std::abs((double) y_solo[(size_t) i] - (double) y_batch[(size_t) i]));
+            max_cpu_abs = std::max(max_cpu_abs, std::abs((double) y_solo[(size_t) i] - cpu_sum[(size_t) i]));
+            max_cpu_ref = std::max(max_cpu_ref, std::abs(cpu_sum[(size_t) i]));
+        }
+        const double max_cpu_rel = max_cpu_ref > 0.0 ? max_cpu_abs / max_cpu_ref : 0.0;
+        std::printf("ds41_dev_moe_parity: max_abs_vs_eager=%.3e max_pos_invariance=%.3e max_abs_vs_cpu=%.3e max_rel_vs_cpu=%.3e\n",
+                    max_abs_vs_eager, max_pos_diff, max_cpu_abs, max_cpu_rel);
+        CHECK(max_pos_diff == 0.0);
+        CHECK(max_cpu_rel < 2e-3);
+    }
+
+    for (PoolExpert& pe : pool) cudaFree(pe.dev_blob);
+    cudaFreeHost(h_ids_map);
+    cudaFreeHost(h_status_map);
+    cudaFree(d_descs);
+    cudaFree(d_ptab);
+    cudaFree(d_plan);
+    cudaFree(d_gen);
+    cudaFree(d_eager_plan);
+    cudaFree(d_ids);
+    cudaFree(d_x);
+    cudaFree(d_w);
+    cudaFree(d_sh);
+    cudaFree(d_rows_dev);
+    cudaFree(d_rows_ref);
+    cudaFree(d_out_dev);
+    cudaFree(d_out_ref);
+    cudaFree(d_scr);
+    cudaStreamDestroy(st);
+
+    if (g_fail != 0) {
+        std::fprintf(stderr, "ds41_dev_moe_parity: %d failure(s)\n", g_fail);
+        return 1;
+    }
+    std::printf("ds41_dev_moe_parity: ok\n");
+    return 0;
+}

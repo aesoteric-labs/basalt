@@ -1,0 +1,197 @@
+// src/models/deepseek41/dev_moe_policy_test.cpp - CPU unit tests for DeepSeek-V4.1 device-side routed STQ MoE policy,
+// status encoding, eligibility guards, and reference grouping planner.
+#include "models/deepseek41/dev_moe_policy.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <random>
+#include <vector>
+
+namespace ds = basalt::models::deepseek41;
+
+namespace {
+
+int g_fail = 0;
+
+#define CHECK(cond)                                                                               \
+    do {                                                                                          \
+        if (!(cond)) {                                                                            \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                  \
+            ++g_fail;                                                                             \
+        }                                                                                         \
+    } while (0)
+
+void test_status_encoding_and_gen() {
+    CHECK(ds::dev_moe_next_gen(0u) == 1u);
+    CHECK(ds::dev_moe_next_gen(1u) == 2u);
+    CHECK(ds::dev_moe_next_gen(0xfffffffeu) == 0xffffffffu);
+    CHECK(ds::dev_moe_next_gen(0xffffffffu) == 1u);   // wraps skipping 0
+
+    const uint64_t w0 = ds::dev_moe_pack_status(42u, 0u, 384u);
+    CHECK(ds::dev_moe_status_gen(w0) == 42u);
+    CHECK(ds::dev_moe_status_misses(w0) == 0u);
+    CHECK(ds::dev_moe_status_groups(w0) == 384u);
+
+    const uint64_t w1 = ds::dev_moe_pack_status(0xffffffffu, 512u, 0u);
+    CHECK(ds::dev_moe_status_gen(w1) == 0xffffffffu);
+    CHECK(ds::dev_moe_status_misses(w1) == 512u);
+    CHECK(ds::dev_moe_status_groups(w1) == 0u);
+
+    const uint64_t w2 = ds::dev_moe_pack_status(7u, 19u, 123u);
+    CHECK(ds::dev_moe_status_gen(w2) == 7u);
+    CHECK(ds::dev_moe_status_misses(w2) == 19u);
+    CHECK(ds::dev_moe_status_groups(w2) == 123u);
+}
+
+void test_eligibility_and_grid() {
+    // DeepSeek-V4.1 real geometry: 5120 x 2304, 384 experts, top-6, R = 1..64.
+    CHECK(ds::dev_moe_layer_eligible(true, 5120, 2304, 384, 6, 1, 64, true, true));
+    CHECK(ds::dev_moe_layer_eligible(true, 5120, 2304, 384, 6, 32, 64, true, true));
+    CHECK(ds::dev_moe_layer_eligible(true, 5120, 2304, 384, 6, 64, 64, true, true));
+    // Guard rejections
+    CHECK(!ds::dev_moe_layer_eligible(false, 5120, 2304, 384, 6, 1, 64, true, true));
+    CHECK(!ds::dev_moe_layer_eligible(true, 5120, 2304, 384, 6, 1, 64, false, true));
+    CHECK(!ds::dev_moe_layer_eligible(true, 5120, 2304, 384, 6, 1, 64, true, false));
+    CHECK(!ds::dev_moe_layer_eligible(true, 5120, 2304, 384, 6, 0, 64, true, true));
+    CHECK(!ds::dev_moe_layer_eligible(true, 5120, 2304, 384, 6, 65, 64, true, true));
+    CHECK(!ds::dev_moe_layer_eligible(true, 5120, 2304, 513, 6, 1, 64, true, true));
+    CHECK(!ds::dev_moe_layer_eligible(true, 5100, 2304, 384, 6, 1, 64, true, true));
+    CHECK(!ds::dev_moe_layer_eligible(true, 5120, 2300, 384, 6, 1, 64, true, true));
+    CHECK(!ds::dev_moe_layer_eligible(true, 5120, 2304, 384, 9, 1, 64, true, true));
+    CHECK(!ds::dev_moe_layer_eligible(true, 5120, 2304, 384, 8, 65, 65, true, true));   // 65 * 8 > 512
+    CHECK(ds::dev_moe_layer_eligible(true, 5120, 2304, 384, 8, 64, 64, true, true));    // 64 * 8 == 512
+
+    // Grid Y sizing
+    CHECK(ds::dev_moe_grid_groups(0, 384) == 0);
+    CHECK(ds::dev_moe_grid_groups(6, 384) == 6);
+    CHECK(ds::dev_moe_grid_groups(48, 384) == 48);
+    CHECK(ds::dev_moe_grid_groups(192, 384) == 128);
+    CHECK(ds::dev_moe_grid_groups(384, 384) == 128);
+    CHECK(ds::dev_moe_grid_groups(200, 64) == 64);
+}
+
+void test_ref_plan_cases() {
+    constexpr int n_exp = 384;
+    constexpr int K = 6;
+    std::vector<uint64_t> ptab(n_exp, 0ull);
+    for (int e = 0; e < n_exp; ++e) ptab[(size_t) e] = 0x100000ull + (uint64_t) e * 4096ull;
+
+    // 1. All-hits with duplicate experts across tokens, checking first-occurrence order & ascending entries.
+    {
+        const int32_t ids[12] = {10, 5, 383, 0, 42, 7, 5, 100, 10, 7, 200, 10};
+        ds::DevMoeRefPlan p;
+        ds::dev_moe_build_ref_plan(ids, 12, K, ptab.data(), n_exp, p);
+        CHECK(p.n_hits == 12);
+        CHECK(p.n_misses == 0);
+        CHECK(p.n_dropped == 0);
+        CHECK(p.n_groups == 8);
+        CHECK(p.max_group_rows == 3);   // expert 10 appears at indices 0, 8, 11
+        CHECK(p.grp_ptr[0] == ptab[10]);
+        CHECK(p.grp_start[0] == 0 && p.grp_start[1] == 3);
+        CHECK(p.ent_dst[0] == 0 && p.ent_dst[1] == 8 && p.ent_dst[2] == 11);
+        CHECK(p.ent_tok[0] == 0 && p.ent_tok[1] == 1 && p.ent_tok[2] == 1);
+        CHECK(p.grp_ptr[1] == ptab[5]);
+        CHECK(p.grp_start[1] == 3 && p.grp_start[2] == 5);
+        CHECK(p.ent_dst[3] == 1 && p.ent_dst[4] == 6);
+        CHECK(p.ent_tok[3] == 0 && p.ent_tok[4] == 1);
+        CHECK(p.grp_start[p.n_groups] == 12);
+    }
+
+    // 2. Partial residency + dropped (-1) + invalid OOB expert id (treated as miss so host reports error).
+    {
+        std::vector<uint64_t> partial = ptab;
+        partial[5] = 0ull;
+        partial[100] = 0ull;
+        const int32_t ids[12] = {10, 5, -1, 0, 42, 999, 5, 100, 10, -1, 200, -5};
+        ds::DevMoeRefPlan p;
+        ds::dev_moe_build_ref_plan(ids, 12, K, partial.data(), n_exp, p);
+        CHECK(p.n_dropped == 2);
+        CHECK(p.n_misses == 5);   // 5 (x2), 100 (x1), 999 (OOB), -5 (invalid < -1)
+        CHECK(p.n_hits == 5);     // 10 (x2), 0, 42, 200
+        CHECK(p.n_groups == 4);
+        CHECK(p.grp_start[p.n_groups] == 5);
+        CHECK(p.grp_ptr[0] == partial[10]);
+        CHECK(p.ent_dst[0] == 0 && p.ent_dst[1] == 8);
+    }
+
+    // 3. All misses -> n_groups == 0, n_hits == 0, grp_start[0] == 0.
+    {
+        std::vector<uint64_t> empty(n_exp, 0ull);
+        const int32_t ids[6] = {1, 2, 3, 4, 5, 6};
+        ds::DevMoeRefPlan p;
+        ds::dev_moe_build_ref_plan(ids, 6, K, empty.data(), n_exp, p);
+        CHECK(p.n_groups == 0);
+        CHECK(p.n_hits == 0);
+        CHECK(p.n_misses == 6);
+        CHECK(p.n_dropped == 0);
+        CHECK(p.grp_start[0] == 0);
+    }
+
+    // 4. All dropped (-1) -> n_misses == 0, n_hits == 0, n_dropped == 6.
+    {
+        const int32_t ids[6] = {-1, -1, -1, -1, -1, -1};
+        ds::DevMoeRefPlan p;
+        ds::dev_moe_build_ref_plan(ids, 6, K, ptab.data(), n_exp, p);
+        CHECK(p.n_groups == 0);
+        CHECK(p.n_hits == 0);
+        CHECK(p.n_misses == 0);
+        CHECK(p.n_dropped == 6);
+        CHECK(p.grp_start[0] == 0);
+    }
+
+    // 5. Randomized stress across R = 1, 4, 8, 32, 64 at K = 6, n_expert = 384 (including wide groups > 8 entries).
+    std::mt19937 rng(0xD541u);
+    for (int R : {1, 4, 8, 32, 64}) {
+        const int n_entries = R * K;
+        std::vector<uint64_t> mix(n_exp, 0ull);
+        for (int e = 0; e < n_exp; ++e)
+            if ((rng() & 3u) != 0u) mix[(size_t) e] = 0x200000ull + (uint64_t) e * 1024ull;   // 75% resident
+        std::vector<int32_t> ids((size_t) n_entries);
+        for (int t = 0; t < R; ++t) {
+            // Mix hot experts (0..15 -> forces wide groups > 8 at R=64) and uniform experts.
+            for (int k = 0; k < K; ++k) {
+                if (k == K - 1 && (rng() % 11u) == 0u) ids[(size_t) (t * K + k)] = -1;
+                else if (k < 2) ids[(size_t) (t * K + k)] = (int32_t) (rng() % 16u);
+                else ids[(size_t) (t * K + k)] = (int32_t) (rng() % (unsigned) n_exp);
+            }
+        }
+        ds::DevMoeRefPlan p;
+        ds::dev_moe_build_ref_plan(ids.data(), n_entries, K, mix.data(), n_exp, p);
+        CHECK(p.n_hits + p.n_misses + p.n_dropped == n_entries);
+        CHECK(p.grp_start[0] == 0);
+        CHECK(p.grp_start[p.n_groups] == p.n_hits);
+        std::vector<int> seen((size_t) n_entries, 0);
+        for (int g = 0; g < p.n_groups; ++g) {
+            CHECK(p.grp_start[g] < p.grp_start[g + 1]);
+            const int exp0 = ids[(size_t) p.ent_dst[p.grp_start[g]]];
+            CHECK(exp0 >= 0 && exp0 < n_exp && mix[(size_t) exp0] == p.grp_ptr[g]);
+            for (int e = p.grp_start[g]; e < p.grp_start[g + 1]; ++e) {
+                const int d = p.ent_dst[e];
+                CHECK(d >= 0 && d < n_entries);
+                CHECK(ids[(size_t) d] == exp0);
+                CHECK(p.ent_tok[e] == d / K);
+                if (e > p.grp_start[g]) CHECK(p.ent_dst[e - 1] < d);
+                ++seen[(size_t) d];
+            }
+        }
+        for (int j = 0; j < n_entries; ++j) {
+            const int32_t eid = ids[(size_t) j];
+            const bool expect_hit = eid >= 0 && eid < n_exp && mix[(size_t) eid] != 0ull;
+            CHECK(seen[(size_t) j] == (expect_hit ? 1 : 0));
+        }
+    }
+}
+
+}  // namespace
+
+int main() {
+    test_status_encoding_and_gen();
+    test_eligibility_and_grid();
+    test_ref_plan_cases();
+    if (g_fail != 0) {
+        std::fprintf(stderr, "ds41_dev_moe_policy_test: %d failure(s)\n", g_fail);
+        return 1;
+    }
+    std::printf("ds41_dev_moe_policy_test: ok\n");
+    return 0;
+}

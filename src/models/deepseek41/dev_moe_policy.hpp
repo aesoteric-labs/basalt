@@ -1,0 +1,127 @@
+// src/models/deepseek41/dev_moe_policy.hpp - pure CPU policy, status encoding, and reference planner for
+// DeepSeek-V4.1 device-side routed STQ MoE inside CUDA graphs. Free of CUDA so CPU unit tests cover every edge case.
+#pragma once
+
+#include <algorithm>
+#include <cstdint>
+
+namespace basalt::models::deepseek41 {
+
+inline constexpr int kDevMoeMaxEntries = 512;   ///< max R * K routed entries per window (64 * 8)
+inline constexpr int kDevMoeMaxExperts = 512;   ///< max experts per layer (DeepSeek-V4.1 = 384)
+inline constexpr int kDevMoeMaxGridGroups = 128;
+inline constexpr int kDevStatusStride = 8;      ///< uint64_t stride per card-local layer (64 B cache line)
+
+inline constexpr uint32_t dev_moe_next_gen(uint32_t cur) noexcept {
+    const uint32_t next = cur + 1u;
+    return next == 0u ? 1u : next;
+}
+
+inline constexpr uint64_t dev_moe_pack_status(uint32_t gen, uint32_t n_misses, uint32_t n_groups) noexcept {
+    return (static_cast<uint64_t>(gen) << 32) |
+           (static_cast<uint64_t>(n_misses & 0xffffu) << 16) |
+           static_cast<uint64_t>(n_groups & 0xffffu);
+}
+
+inline constexpr uint32_t dev_moe_status_gen(uint64_t word) noexcept {
+    return static_cast<uint32_t>(word >> 32);
+}
+
+inline constexpr uint32_t dev_moe_status_misses(uint64_t word) noexcept {
+    return static_cast<uint32_t>((word >> 16) & 0xffffu);
+}
+
+inline constexpr uint32_t dev_moe_status_groups(uint64_t word) noexcept {
+    return static_cast<uint32_t>(word & 0xffffu);
+}
+
+/// Grid Y width for `exl3_expert_grouped_v8_dev`: keeps 1:1 group mapping for small/medium windows and caps
+/// grid launch width at `kDevMoeMaxGridGroups` on wide batches (blocks stride cleanly when n_groups exceeds grid Y).
+inline constexpr int dev_moe_grid_groups(int n_entries, int n_expert) noexcept {
+    if (n_entries <= 0 || n_expert <= 0) return 0;
+    const int cap = n_entries < n_expert ? n_entries : n_expert;
+    return cap < kDevMoeMaxGridGroups ? cap : kDevMoeMaxGridGroups;
+}
+
+/// True when a DeepSeek-V4.1 layer and window width can run device-planned STQ PAIR1 MoE inside the CUDA graph.
+inline constexpr bool dev_moe_layer_eligible(bool all_pair1, int n_embd, int n_ff_exp, int n_expert, int n_used,
+                                             int n_rows, int batch_rows, bool dev_ready, bool ptab_ready) noexcept {
+    if (!all_pair1 || !dev_ready || !ptab_ready) return false;
+    if (n_embd <= 0 || n_ff_exp <= 0 || (n_embd % 128) != 0 || (n_ff_exp % 128) != 0) return false;
+    if (n_expert <= 0 || n_expert > kDevMoeMaxExperts) return false;
+    if (n_used <= 0 || n_used > 8) return false;
+    if (n_rows <= 0 || n_rows > batch_rows) return false;
+    return n_rows * n_used <= kDevMoeMaxEntries;
+}
+
+/// CPU reference output of `ds41_dev_moe_plan`: identical first-occurrence group ordering and ascending entry order.
+struct DevMoeRefPlan {
+    uint64_t grp_ptr[kDevMoeMaxEntries] = {};
+    int32_t grp_start[kDevMoeMaxEntries + 1] = {};
+    int32_t ent_dst[kDevMoeMaxEntries] = {};
+    int32_t ent_tok[kDevMoeMaxEntries] = {};
+    int32_t n_groups = 0;
+    int32_t n_hits = 0;
+    int32_t n_misses = 0;
+    int32_t n_dropped = 0;
+    int32_t max_group_rows = 0;
+};
+
+/// Pure CPU reference implementation of `ds41_dev_moe_plan_stage`: groups resident hit entries (`ptab[eid] != 0`)
+/// in first-occurrence expert order with ascending entry indices, counts misses (`eid >= 0 && ptab[eid] == 0` or
+/// out-of-range invalid IDs) and dropped entries (`eid == -1`).
+inline void dev_moe_build_ref_plan(const int32_t* ids, int n_entries, int k, const uint64_t* ptab, int n_expert,
+                                   DevMoeRefPlan& out) noexcept {
+    out = DevMoeRefPlan{};
+    if (!ids || !ptab || n_entries <= 0 || n_entries > kDevMoeMaxEntries || k <= 0 ||
+        n_expert <= 0 || n_expert > kDevMoeMaxExperts) {
+        out.grp_start[0] = 0;
+        return;
+    }
+    int32_t exp_to_grp[kDevMoeMaxExperts];
+    int32_t grp_exp[kDevMoeMaxEntries];
+    int32_t grp_cnt[kDevMoeMaxEntries];
+    for (int e = 0; e < n_expert; ++e) exp_to_grp[e] = -1;
+    int ng = 0;
+    for (int j = 0; j < n_entries; ++j) {
+        const int32_t eid = ids[j];
+        if (eid == -1) {
+            ++out.n_dropped;
+            continue;
+        }
+        if (eid < 0 || eid >= n_expert || ptab[eid] == 0ull) {
+            ++out.n_misses;
+            continue;
+        }
+        ++out.n_hits;
+        int g = exp_to_grp[eid];
+        if (g < 0) {
+            g = ng++;
+            exp_to_grp[eid] = g;
+            grp_exp[g] = eid;
+            grp_cnt[g] = 0;
+        }
+        ++grp_cnt[g];
+    }
+    int off = 0;
+    int32_t fill[kDevMoeMaxEntries];
+    for (int g = 0; g < ng; ++g) {
+        out.grp_ptr[g] = ptab[grp_exp[g]];
+        out.grp_start[g] = off;
+        fill[g] = off;
+        if (grp_cnt[g] > out.max_group_rows) out.max_group_rows = grp_cnt[g];
+        off += grp_cnt[g];
+    }
+    out.grp_start[ng] = off;
+    out.n_groups = ng;
+    for (int j = 0; j < n_entries; ++j) {
+        const int32_t eid = ids[j];
+        if (eid < 0 || eid >= n_expert || ptab[eid] == 0ull) continue;
+        const int g = exp_to_grp[eid];
+        const int at = fill[g]++;
+        out.ent_dst[at] = j;
+        out.ent_tok[at] = j / k;
+    }
+}
+
+}  // namespace basalt::models::deepseek41

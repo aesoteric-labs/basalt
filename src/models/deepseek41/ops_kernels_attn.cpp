@@ -580,6 +580,74 @@ bool KernelOps::ensure_tier(std::string& err) {
         }
         for (int k = 0; k < kLookupK; ++k) c.h_ids[k] = kIdPending;
         *c.h_join = 0;
+        // Build device-side STQ PAIR1 descriptors and plan/status staging once per card.
+        c.layer_dev_stq.assign((size_t) c.nl_card, 0);
+        bool any_dev_stq = false;
+        bool all_dev_stq = c.nl_card > 0;
+        if (g_.n_expert > 0 && g_.n_expert <= kDevMoeMaxExperts) {
+            for (int li = 0; li < c.nl_card; ++li) {
+                const ExpertLayer& el = m_.pack().experts[(size_t) (c.il_lo + li)];
+                bool ok_layer = true;
+                if (el.has_per_expert()) {
+                    for (int e = 0; e < g_.n_expert; ++e) {
+                        const int gt = el.gu_type_of(e), dt = el.d_type_of(e);
+                        if (!kernels::cpu::stq_pair_supported(gt) || !kernels::cpu::stq_pair_supported(dt) ||
+                            !kernels::exl3_expert_supported(gt, dt, g_.n_embd, g_.n_ff_exp)) {
+                            ok_layer = false;
+                            break;
+                        }
+                    }
+                } else {
+                    ok_layer = kernels::cpu::stq_pair_supported(el.gu_type) &&
+                               kernels::cpu::stq_pair_supported(el.d_type) &&
+                               kernels::exl3_expert_supported(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);
+                }
+                c.layer_dev_stq[(size_t) li] = ok_layer ? 1 : 0;
+                any_dev_stq = any_dev_stq || ok_layer;
+                all_dev_stq = all_dev_stq && ok_layer;
+            }
+        } else {
+            all_dev_stq = false;
+        }
+        c.all_layers_dev_stq = all_dev_stq;
+        if (any_dev_stq) {
+            const auto al256 = [](size_t b) { return (b + 255u) & ~size_t(255u); };
+            const size_t desc_bytes = (size_t) c.nl_card * (size_t) g_.n_expert * sizeof(kernels::Exl3ExpertDesc);
+            const size_t off_plan = al256(desc_bytes);
+            const size_t off_gen = off_plan + al256(sizeof(Ds41DevMoePlan));
+            const size_t dev_blob_bytes = off_gen + 256u;
+            const size_t status_bytes = (size_t) c.nl_card * (size_t) kDevStatusStride * sizeof(uint64_t);
+            void* dev_blob = nullptr;
+            if (c.alloc(&dev_blob, dev_blob_bytes) && c.host((void**) &c.h_dev_status, status_bytes, kMapped) &&
+                cudaHostGetDevicePointer((void**) &c.d_dev_status, c.h_dev_status, 0) == cudaSuccess) {
+                std::memset(c.h_dev_status, 0, status_bytes);
+                c.dev_v8_descs = (kernels::Exl3ExpertDesc*) dev_blob;
+                c.d_dev_plan = (Ds41DevMoePlan*) ((uint8_t*) dev_blob + off_plan);
+                c.d_dev_gen = (uint32_t*) ((uint8_t*) dev_blob + off_gen);
+                std::vector<kernels::Exl3ExpertDesc> hd((size_t) c.nl_card * (size_t) g_.n_expert);
+                for (int li = 0; li < c.nl_card; ++li) {
+                    if (!c.layer_dev_stq[(size_t) li]) continue;
+                    const ExpertLayer& el = m_.pack().experts[(size_t) (c.il_lo + li)];
+                    for (int e = 0; e < g_.n_expert; ++e) {
+                        const int gt = el.has_per_expert() ? el.gu_type_of(e) : el.gu_type;
+                        const int dt = el.has_per_expert() ? el.d_type_of(e) : el.d_type;
+                        hd[(size_t) li * (size_t) g_.n_expert + (size_t) e] =
+                            kernels::exl3_expert_desc_pair1(gt, dt, g_.n_embd, g_.n_ff_exp);
+                    }
+                }
+                if (core::device_copy(c.dev_v8_descs, hd.data(), desc_bytes, cudaMemcpyHostToDevice) == cudaSuccess) {
+                    c.dev_moe_ready = true;
+                } else {
+                    (void) cudaGetLastError();
+                    basalt::log::warn("basalt deepseek41",
+                                      "device MoE descriptor upload failed: falling back to host-planned MoE");
+                }
+            } else {
+                (void) cudaGetLastError();
+                basalt::log::warn("basalt deepseek41",
+                                  "device MoE staging allocation failed: falling back to host-planned MoE");
+            }
+        }
         c.experts = true;
     }
     ex_xq_ = sc_->ex_xq;
@@ -640,6 +708,11 @@ bool KernelOps::ensure_tier(std::string& err) {
     if (p2p_peers > 0)
         basalt::log::info("basalt deepseek41", "peer P2P direct scatter: enabled on %d of %zu peer(s) -> GPU %d",
                           p2p_peers, t->peers().size(), dev_);
+    if (sc_->dev_moe_ready && !t->ensure_dev_ptab()) {
+        // Latch off for the card's lifetime so later sessions cannot flip dev_moe_eligible() underneath cached graphs.
+        sc_->dev_moe_ready = false;
+        basalt::log::warn("basalt deepseek41", "device residency table allocation failed: falling back to host-planned MoE");
+    }
     tier_ = t;
     shared = {std::move(t), h_x_, h_rows_};
     stage_guard.active = false;

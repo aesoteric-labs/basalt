@@ -188,6 +188,28 @@ public:
     /// routed_and_shared_staged for the rows of a window: each distinct expert runs once over the rows that routed to it.
     virtual bool routed_shared_window(int layer, int n_tokens, const float* weights, float* out, float* shared_out, void* stream,
                                       std::string& err) = 0;
+    /// True when `layer` and window width `n_tokens` can execute routed STQ PAIR1 experts inside the per-layer CUDA graph.
+    virtual bool dev_moe_eligible(int layer, int n_tokens) const {
+        (void) layer; (void) n_tokens;
+        return false;
+    }
+    /// Prepares this card's device residency table and per-window generation word before the card's first layer runs.
+    virtual void prepare_dev_moe_window(void* stream) { (void) stream; }
+    /// Enqueues the graph-capturable device-side STQ MoE chain (plan + shared expert + exl3_v8_dev + conditional all-hit sum).
+    virtual bool enqueue_dev_moe_graph(int layer, int n_tokens, const float* x, const int32_t* ids, const float* weights,
+                                       float* sh_out, float* ffn_sum, void* stream, std::string& err) {
+        (void) layer; (void) n_tokens; (void) x; (void) ids; (void) weights; (void) sh_out; (void) ffn_sum; (void) stream;
+        err = "deepseek41: device-side routed MoE not implemented";
+        return false;
+    }
+    /// Completes a device-planned MoE layer on the host: zero-sync on all-on-main layers, lightweight accounting on
+    /// partial-tier all-hit layers, and miss-only fallback (without recomputing GPU hits) when any expert missed.
+    virtual bool finish_dev_moe_layer(int layer, int n_tokens, const float* weights, float* out, float* shared_out,
+                                      void* stream, std::string& err) {
+        return routed_shared_window(layer, n_tokens, weights, out, shared_out, stream, err);
+    }
+    /// Non-blockingly harvests hit counts from completed zero-sync all-on-main device-planned layers.
+    virtual void harvest_dev_moe_hits() {}
     /// Registers a one-shot host callback fired inside the next routed_shared_window / routed_and_shared_staged once
     /// the GPU, peer, and CPU expert work is in flight and before waiting on peer/CPU joins.
     virtual void set_routed_overlap(bool (*fn)(void*), void* ctx) { (void) fn; (void) ctx; }

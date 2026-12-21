@@ -1,0 +1,237 @@
+// src/models/deepseek41/dev_moe.cu - device-side routed STQ MoE planner and conditional all-hit weighted sum.
+#include "models/deepseek41/dev_moe.hpp"
+
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/log.hpp"
+
+#include <cuda_runtime.h>
+
+#include <cstdlib>
+
+namespace basalt::models::deepseek41 {
+namespace {
+
+constexpr int kDevPlanThreads = 512;
+static_assert(kDevMoeMaxEntries <= kDevPlanThreads, "one thread per routed entry");
+static_assert(kDevMoeMaxExperts <= kDevPlanThreads, "one thread per expert");
+static_assert(kDevMoeMaxExperts <= 512, "9 ballot bits cover 0..511");
+
+__device__ __forceinline__ void ds41_dev_moe_plan_stage(int tid, const int32_t* ids, int n_entries, int k,
+                                                        const uint64_t* ptab, int n_expert, Ds41DevMoePlan* plan,
+                                                        int32_t* d_ids_host, const uint32_t* d_gen,
+                                                        uint64_t* d_status) {
+    __shared__ int32_t s_ids[kDevMoeMaxEntries];
+    __shared__ uint8_t s_hit[kDevMoeMaxEntries];
+    __shared__ uint16_t s_rank[kDevMoeMaxEntries];
+    __shared__ int32_t s_cnt[kDevMoeMaxExperts];
+    __shared__ int32_t s_first[kDevMoeMaxExperts];
+    __shared__ int32_t s_grp[kDevMoeMaxExperts];
+    __shared__ int32_t s_ent[kDevMoeMaxExperts];
+    __shared__ int32_t s_wg[16];
+    __shared__ int32_t s_we[16];
+    __shared__ int32_t s_n_groups;
+    __shared__ int32_t s_n_hits;
+    __shared__ int32_t s_n_misses;
+    __shared__ int32_t s_n_dropped;
+    __shared__ int32_t s_max_rows;
+
+    s_cnt[tid] = 0;
+    s_first[tid] = -1;
+    if (tid == 0) {
+        s_n_groups = 0;
+        s_n_hits = 0;
+        s_n_misses = 0;
+        s_n_dropped = 0;
+        s_max_rows = 0;
+    }
+    __syncthreads();
+
+    if (tid < n_entries) {
+        const int32_t eid = ids[tid];
+        s_ids[tid] = eid;
+        if (d_ids_host != nullptr) d_ids_host[tid] = eid;
+        uint8_t hit = 0;
+        if (eid == -1) {
+            atomicAdd(&s_n_dropped, 1);
+        } else if (eid >= 0 && eid < n_expert && ptab[eid] != 0ull) {
+            hit = 1;
+        } else {
+            atomicAdd(&s_n_misses, 1);
+        }
+        s_hit[tid] = hit;
+    }
+    __syncthreads();
+
+    // Rank hit entries per expert in ascending entry order (warp 0 walks 32 entries at a time).
+    if (tid < 32) {
+        for (int c = 0; c < n_entries; c += 32) {
+            const int j = c + tid;
+            const bool active = (j < n_entries) && (s_hit[j] != 0);
+            const int x = active ? s_ids[j] : -1;
+            unsigned same = __ballot_sync(0xffffffffu, active);
+#pragma unroll
+            for (int bit = 0; bit < 9; ++bit) {
+                const unsigned set = __ballot_sync(0xffffffffu, active && (((x >> bit) & 1) != 0));
+                same &= ((x >> bit) & 1) ? set : ~set;
+            }
+            if (active) {
+                const int base = s_cnt[x];
+                const int r = base + __popc(same & ((1u << tid) - 1u));
+                s_rank[j] = (uint16_t) r;
+                if (r == 0) s_first[x] = j;
+                __syncwarp(same);
+                if (tid == __ffs(same) - 1) s_cnt[x] = base + __popc(same);
+            }
+            __syncwarp();
+        }
+    }
+    __syncthreads();
+
+    // Exclusive prefix scan over entries at each expert's first hit entry -> group index and entry offset.
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    int x_first = -1;
+    int ig = 0;
+    int ie = 0;
+    if (tid < n_entries && s_hit[tid] != 0) {
+        const int eid = s_ids[tid];
+        if (s_first[eid] == tid) {
+            x_first = eid;
+            ig = 1;
+            ie = s_cnt[eid];
+        }
+    }
+    const int ig0 = ig;
+    const int ie0 = ie;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int vg = __shfl_up_sync(0xffffffffu, ig, o);
+        const int ve = __shfl_up_sync(0xffffffffu, ie, o);
+        if (lane >= o) {
+            ig += vg;
+            ie += ve;
+        }
+    }
+    if (lane == 31) {
+        s_wg[warp] = ig;
+        s_we[warp] = ie;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        int g = lane < 16 ? s_wg[lane] : 0;
+        int e = lane < 16 ? s_we[lane] : 0;
+        const int g_in = g;
+        const int e_in = e;
+#pragma unroll
+        for (int o = 1; o < 16; o <<= 1) {
+            const int vg = __shfl_up_sync(0xffffffffu, g, o);
+            const int ve = __shfl_up_sync(0xffffffffu, e, o);
+            if (lane >= o) {
+                g += vg;
+                e += ve;
+            }
+        }
+        if (lane < 16) {
+            s_wg[lane] = g - g_in;
+            s_we[lane] = e - e_in;
+        }
+        if (lane == 15) {
+            s_n_groups = g;
+            s_n_hits = e;
+        }
+    }
+    __syncthreads();
+
+    if (x_first >= 0) {
+        s_grp[x_first] = s_wg[warp] + ig - ig0;
+        s_ent[x_first] = s_we[warp] + ie - ie0;
+        atomicMax(&s_max_rows, ie0);
+    }
+    __syncthreads();
+
+    if (tid < n_expert && s_cnt[tid] > 0) {
+        const int g = s_grp[tid];
+        plan->grp_ptr[g] = (unsigned long long) ptab[tid];
+        plan->grp_start[g] = s_ent[tid];
+    }
+    if (tid < n_entries && s_hit[tid] != 0) {
+        const int at = s_ent[s_ids[tid]] + (int) s_rank[tid];
+        plan->ent_dst[at] = tid;
+        plan->ent_tok[at] = tid / k;
+    }
+    if (tid == 0) {
+        plan->grp_start[s_n_groups] = s_n_hits;
+        plan->n_groups = s_n_groups;
+        plan->n_hits = s_n_hits;
+        plan->n_misses = s_n_misses;
+        plan->n_dropped = s_n_dropped;
+        plan->max_group_rows = s_max_rows;
+    }
+    __syncthreads();
+
+    if (tid == 0 && d_status != nullptr && d_gen != nullptr) {
+        __threadfence_system();
+        const uint32_t gen = *d_gen;
+        *d_status = (static_cast<uint64_t>(gen) << 32) |
+                    (static_cast<uint64_t>(static_cast<uint32_t>(s_n_misses) & 0xffffu) << 16) |
+                    static_cast<uint64_t>(static_cast<uint32_t>(s_n_groups) & 0xffffu);
+    }
+}
+
+__global__ void __launch_bounds__(kDevPlanThreads)
+ds41_dev_moe_plan_kernel(const int32_t* ids, int n_entries, int k, const uint64_t* ptab, int n_expert,
+                         Ds41DevMoePlan* plan, int32_t* d_ids_host, const uint32_t* d_gen, uint64_t* d_status) {
+    ds41_dev_moe_plan_stage((int) threadIdx.x, ids, n_entries, k, ptab, n_expert, plan, d_ids_host, d_gen, d_status);
+}
+
+__device__ __forceinline__ void ds41_wsum_dev_all_hits_stage(int i, int t, const float* ex_rows, const float* w,
+                                                             const int32_t* ids, const Ds41DevMoePlan* plan,
+                                                             const float* add, int n_rows, int n, float* out) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
+    if (plan->n_misses != 0) return;
+    if (i >= n) return;
+    float v[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int r = t * n_rows + k;
+        v[k] = (k < n_rows && ids[r] >= 0) ? ex_rows[(size_t) r * n + i] : 0.f;
+    }
+    float s = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+        if (k < n_rows) s += w[t * n_rows + k] * v[k];
+    out[(size_t) t * n + i] = add ? s + add[(size_t) t * n + i] : s;
+}
+
+__global__ void ds41_wsum_dev_all_hits_kernel(const float* ex_rows, const float* w, const int32_t* ids,
+                                              const Ds41DevMoePlan* plan, const float* add, int n_rows, int n,
+                                              float* out) {
+    ds41_wsum_dev_all_hits_stage((int) (blockIdx.x * blockDim.x + threadIdx.x), (int) blockIdx.y, ex_rows, w, ids,
+                                 plan, add, n_rows, n, out);
+}
+
+}  // namespace
+
+void launch_ds41_dev_moe_plan(const int32_t* ids, int n_entries, int k, const uint64_t* ptab, int n_expert,
+                              Ds41DevMoePlan* plan, int32_t* d_ids_host, const uint32_t* d_gen,
+                              uint64_t* d_status, void* stream) {
+    if (n_entries <= 0 || n_entries > kDevMoeMaxEntries || n_expert <= 0 || n_expert > kDevMoeMaxExperts || k <= 0) {
+        basalt::log::error("basalt deepseek41", "ds41_dev_moe_plan: invalid dims entries=%d k=%d n_expert=%d",
+                           n_entries, k, n_expert);
+        std::exit(1);
+    }
+    ds41_dev_moe_plan_kernel<<<1, kDevPlanThreads, 0, (cudaStream_t) stream>>>(
+        ids, n_entries, k, ptab, n_expert, plan, d_ids_host, d_gen, d_status);
+}
+
+void launch_ds41_wsum_dev_all_hits(const float* ex_rows, const float* w, const int32_t* ids,
+                                   const Ds41DevMoePlan* plan, const float* add, int n_tokens, int n_rows, int n,
+                                   float* out, void* stream) {
+    if (n_tokens <= 0 || n <= 0) return;
+    kernels::launch_pdl(ds41_wsum_dev_all_hits_kernel, dim3((unsigned) ((n + 255) / 256), (unsigned) n_tokens),
+                        dim3(256), 0, (cudaStream_t) stream, ex_rows, w, ids, plan, add, n_rows, n, out);
+}
+
+}  // namespace basalt::models::deepseek41

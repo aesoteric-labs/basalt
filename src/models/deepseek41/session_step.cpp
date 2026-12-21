@@ -187,6 +187,11 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     dump("ffn_moe_weights_scaled", il, pos, rw_, (size_t) g_.n_used * sizeof(float));
     DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
     kernels::pdl_state().plain = 1;
+    if (fused_ && ops_->dev_moe_eligible(il, T)) {
+        if (!ops_->enqueue_dev_moe_graph(il, T, normed_, ids_, rw_, sh_out_, ffn_sum_, st, err_)) return false;
+        DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
+        return true;
+    }
     ops_->stage_ids(T, ids_, st);
     DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
     kernels::pdl_state().plain = 1;
@@ -411,13 +416,17 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
             if (!ops_->routed_experts_staged(il, normed_, ids_, rw_, moe_out_, st, err_)) return false;
             if (!enqueue_tail(il, pos, st)) return false;
         } else {
+            if (il == 0 || is_cut(il)) {
+                ops_->begin_token(pos, T);
+                ops_->prepare_dev_moe_window(st);
+            }
+            const bool dev_moe = ops_->dev_moe_eligible(il, T);
             if (!run_head(il, pos, token, tail_pending, T)) return false;
             if (drafter_ && il == feat_last_on_[(size_t) card_run]) {
                 DS_CUDA(cudaEventRecord(feat_ev_, stream_));
                 feat_ev_ready_[(size_t) card_run] = true;
             }
             if (!en.layers.empty() && il == en.layers[efirst_]) engram_ask(false);
-            if (il == 0 || is_cut(il)) ops_->begin_token(pos, T);
             tail_pending = true;
             if (drafter_ && il == feat_last_) {   // every target row of the window is in the drafter's rows: their latents are made beside it
                 // if the drafter lives on an earlier card than feat_last_, carry taps from every other card here
@@ -484,8 +493,10 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
                 return true;
             };
             if (deferred_eng < en.layers.size()) ops_->set_routed_overlap(run_deferred, &def_eng);
-            const bool routed_ok = T == 1 ? ops_->routed_and_shared_staged(il, normed_, ids_, rw_, ffn_sum_, sh_out_, st, err_)
-                                          : ops_->routed_shared_window(il, T, rw_, ffn_sum_, sh_out_, st, err_);
+            const bool routed_ok = dev_moe
+                ? ops_->finish_dev_moe_layer(il, T, rw_, ffn_sum_, sh_out_, st, err_)
+                : (T == 1 ? ops_->routed_and_shared_staged(il, normed_, ids_, rw_, ffn_sum_, sh_out_, st, err_)
+                          : ops_->routed_shared_window(il, T, rw_, ffn_sum_, sh_out_, st, err_));
             ops_->set_routed_overlap(nullptr, nullptr);
             if (!routed_ok) return def_eng.failed ? fail(err) : false;
             if (deferred_eng < en.layers.size() && !def_eng.ran && !run_deferred(&def_eng)) return fail(err);
@@ -495,6 +506,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     if (!want_out && !next && !logits_out) {
         for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
         for (int c = 0; c < nc_; ++c) DS_CUDA(core::window_sync::host_sync(stream_on(c)));
+        for (int c = 0; c < nc_; ++c) op_[(size_t) c]->harvest_dev_moe_hits();
         return true;
     }
 
@@ -566,6 +578,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         DS_CUDA(cudaMemcpyAsync(h_next_, am_dev_, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
         if (logits_out) DS_CUDA(cudaMemcpyAsync(logits_out, logits_, (size_t) T * g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, stream_));
         DS_CUDA(core::window_sync::host_sync(stream_));
+        for (int c = 0; c < nc_; ++c) op_[(size_t) c]->harvest_dev_moe_hits();
         if (used_vhead_topp && !resolve_vhead_topp_fallback(T, false)) return false;
         std::copy(h_next_, h_next_ + T, next);
         return true;
@@ -574,6 +587,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     if (logits_out)
         DS_CUDA(cudaMemcpyAsync(logits_out, logits_, (size_t) g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, stream_));
     DS_CUDA(core::window_sync::host_sync(stream_));
+    for (int c = 0; c < nc_; ++c) op_[(size_t) c]->harvest_dev_moe_hits();
     if (next && used_vhead_topp && !resolve_vhead_topp_fallback(1, true)) return false;
     if (next) *next = *h_next_;
     return true;

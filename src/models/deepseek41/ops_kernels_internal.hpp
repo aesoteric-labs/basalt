@@ -18,6 +18,7 @@
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "models/deepseek41/attn_batch.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "models/deepseek41/dev_moe.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
@@ -163,6 +164,18 @@ struct CardScratch {
     bool ids_read = false;                           // a layer took the mapped ids and has not cleared them yet
     std::vector<cudaGraphExec_t> share_g;            // [layer * (kMaxK + 1) + experts on the card]
     bool share_g_oom_warned = false;
+    // Device-side STQ PAIR1 MoE inside CUDA graphs (allocated once per card in ensure_tier).
+    bool dev_moe_ready = false;
+    bool all_layers_dev_stq = false;
+    std::vector<uint8_t> layer_dev_stq;              // [nl_card] 1 iff all experts in card-local layer are PAIR1 STQ
+    kernels::Exl3ExpertDesc* dev_v8_descs = nullptr; // [nl_card * n_expert] device descriptors
+    Ds41DevMoePlan* d_dev_plan = nullptr;            // device hit plan written by ds41_dev_moe_plan_kernel
+    uint32_t* d_dev_gen = nullptr;                   // device window generation word read by ds41_dev_moe_plan_kernel
+    uint64_t* h_dev_status = nullptr;                // [nl_card * kDevStatusStride] mapped pinned host status words
+    uint64_t* d_dev_status = nullptr;                // device alias of h_dev_status
+    uint32_t dev_moe_gen = 0;                        // monotonic window generation (never 0 after first window)
+    uint32_t dev_all_main_gen = 0;                   // generation of deferred all-on-main hit counts in dev_all_main_mask
+    uint64_t dev_all_main_mask = 0;                  // bit li = layer li skipped host sync and awaits hit harvest
     ~CardScratch() {
         core::OnDevice here(dev);
         for (cudaGraphExec_t e : share_g)
@@ -214,7 +227,8 @@ inline Staging expert_staging(const DsModel& m) {
 // The staging's device bytes, each buffer at the driver's 2 MiB rounding.
 inline uint64_t staged_bytes(const Staging& st) {
     const auto up = [](size_t b) { return (uint64_t) (b + (2u << 20) - 1) / (2u << 20) * (2u << 20); };
-    return up(st.xq) + up(st.xf32) + up(st.scr) + up(st.rows) + 2 * up(st.plan);
+    // +4 MiB when EXL3 is active: 2 MiB driver granule for CardScratch's dev_blob + 2 MiB for ExpertTier::dev_ptab_.
+    return up(st.xq) + up(st.xf32) + up(st.scr) + up(st.rows) + 2 * up(st.plan) + (st.exl3 ? (4ull << 20) : 0ull);
 }
 
 }  // namespace ops_kernels_detail
@@ -261,6 +275,7 @@ public:
         if (tier_) tier_->begin_token(n_tokens);
     }
     void end_window() override {
+        harvest_dev_moe_hits();
         if (tier_) tier_->pump(-1, core::ExpertTier::kAllPieces);
     }
     bool attention_batch(int il, int64_t pos0, int n_tokens, const int32_t*, const float* x, float* out, int,
@@ -339,6 +354,15 @@ public:
     // ops_kernels_routed.cpp
     bool routed_shared_window(int il, int T, const float* w, float* out, float* shared_out, void* stream,
                               std::string& err) override;
+    bool routed_shared_window_impl(int il, int T, const float* w, float* out, float* shared_out, void* stream,
+                                   bool dev_hits_done, std::string& err);
+    bool dev_moe_eligible(int il, int T) const override;
+    void prepare_dev_moe_window(void* stream) override;
+    bool enqueue_dev_moe_graph(int il, int T, const float* x, const int32_t* ids, const float* w, float* sh_out,
+                               float* ffn_sum, void* stream, std::string& err) override;
+    bool finish_dev_moe_layer(int il, int T, const float* w, float* out, float* shared_out, void* stream,
+                              std::string& err) override;
+    void harvest_dev_moe_hits() override;
     void set_routed_overlap(bool (*fn)(void*), void* ctx) override {
         overlap_fn_ = fn;
         overlap_ctx_ = ctx;

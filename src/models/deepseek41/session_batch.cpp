@@ -289,6 +289,9 @@ bool Session::batch_end(std::optional<cudaError_t> synced) {
         if (any_fallback && core::window_sync::host_sync(stream_) != cudaSuccess) ok = false;
     }
     batch_vhead_topp_sessions_.clear();
+    // Harvest only head_: non-head stages (0..head_-1) already harvest inside end_window() after hand_off_out()'s
+    // host_sync(), and in SplitPipe earlier stages may already be executing the next microbatch concurrently.
+    if (ok && op_[(size_t) head_]) op_[(size_t) head_]->harvest_dev_moe_hits();
     set_card(0);
     return ok;
 }
@@ -399,8 +402,10 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                 DS_CUDA(cudaStreamWaitEvent(stream_, seg(i)->stage_ev_on(c), 0));
         }
         for (int i = 0; i < v.n; ++i) card_segs[i] = seg(i)->op_[(size_t) c].get();
+        op_[(size_t) c]->begin_token(v.reqs[0].pos, R);
         if (graphed) {
             if (!op_[(size_t) c]->stage_batch_attn(v.n, card_segs, r0, nr, host_pos, R, st, err_)) return false;
+            op_[(size_t) c]->prepare_dev_moe_window(st);
             cur_bg = bgraphs_[(size_t) c].get();
             card_cap_att0 = cur_bg->capture_attempts;
             card_cap_ms0 = cur_bg->capture_ms_total;
@@ -476,9 +481,10 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                 }
             }
         }
+        const bool dev_moe = graphed && ops_->dev_moe_eligible(il, R);
         if (graphed) {
-            if (!run_batch_layer_graphed(il, R, v, card_segs, r0, nr, fuse_prev_tail, hca, ra, *cur_bg, cur_bucket,
-                                         cur_key, allow_capture, /*allow_external_evict=*/allow_cross_stage))
+            if (!run_batch_layer_graphed(il, R, v, card_segs, r0, nr, fuse_prev_tail, dev_moe, hca, ra, *cur_bg,
+                                         cur_bucket, cur_key, allow_capture, /*allow_external_evict=*/allow_cross_stage))
                 return false;
         } else {
             const float* pre_prev = il > 0 ? coef_f_[(il - 1) & 1] : nullptr;
@@ -527,7 +533,6 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
             ops_->stage_ids(R, ids_, st);
             if (!ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_)) return false;
         }
-        if (il == 0 || is_cut(il)) ops_->begin_token(v.reqs[0].pos, R);
         if (drafter_ && il == feat_last_) {
             // every target row is in the sessions' feature rows: the drafter stages one session's beside the window (it
             // holds one staging); the others' go in when they next draft (inject), as a window that could not stage
@@ -552,7 +557,11 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                 if (!se.empty()) return fail(se);
             }
         }
-        if (!ops_->routed_shared_window(il, R, rw_, ffn_sum_, sh_out_, st, err_)) return false;
+        if (dev_moe) {
+            if (!ops_->finish_dev_moe_layer(il, R, rw_, ffn_sum_, sh_out_, st, err_)) return false;
+        } else {
+            if (!ops_->routed_shared_window(il, R, rw_, ffn_sum_, sh_out_, st, err_)) return false;
+        }
         if (!graphed) {
             DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
             kernels::pdl_state().plain = 1;
