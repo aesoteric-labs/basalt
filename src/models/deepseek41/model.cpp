@@ -814,8 +814,9 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
             pb.has_vhead_head = true;
             pb.explicit_tier_cap = tiers_.expert_cache > 0 || diag_tier_vram_ >= 0;
             pb.free_bytes = free_b;
+            const core::ExpertTier::Reserve htr = tier_reserve(head_card());
             pb.free_floor = (uint64_t) tiers_.vram_reserve_mib << 20;
-            pb.homes_reserve = tier_reserve(head_card()).homes;
+            pb.homes_reserve = core::policy::effective_margin_room(htr.homes, htr.homes_margin, pb.free_floor);
             pb.need_bytes = (uint64_t) vh.proxy_bytes + (uint64_t) vh.ws_bytes + dspark_wsb + n_sess * q8b;
             if (vhead_prealloc_fits(pb))
                 alloc_vhead_buffers(vh.head->device, vh.proxy_bytes, vh.ws_bytes, vhead_proxy_, vhead_ws_);

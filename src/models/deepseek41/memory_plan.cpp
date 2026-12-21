@@ -240,10 +240,11 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             const uint64_t cap_pl = base_f.one_each_ram > 0 ? whole / base_f.one_each_ram : 0;
             const int ram_cap_c =
                 t.resident_budget > 0 ? -1 : (int) std::min<uint64_t>(cap_pl > 0 ? cap_pl - 1 : 0, 1u << 20);
+            const uint64_t eff_beside_c = core::policy::effective_margin_room(t.beside_homes, t.short_margin, t.vram_floor);
             const int copies_c = (int) std::min<int64_t>(
                 core::policy::copies_slots_beside(t.free + core::policy::kv_floor_credit(t.kv_floor, t.kv_floor_one_conv,
                                                                                          t.caches, t.copies, t.modules),
-                                                  t.copies + t.vram_floor, t.beside_homes, base_f.one_each, t.n_expert,
+                                                  t.copies + t.vram_floor, eff_beside_c, base_f.one_each, t.n_expert,
                                                   t.top_k),
                 t.cap >= 0 ? t.cap : (int64_t) t.n_expert);
             return core::policy::cap_peer_to_overflow(t.n_expert, base_f.room, copies_c, peer_homes, ram_slots_c, ram_cap_c);
@@ -260,6 +261,8 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             t.copies = r.copies;
             t.homes = r.homes;
             t.beside_homes = r.beside_homes;
+            t.short_margin = r.short_margin;
+            t.homes_margin = r.homes_margin;
             t.modules = r.modules;
             t.caches = r.caches;
             t.vram_floor = cm[(size_t) c].reserve;
@@ -404,6 +407,8 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     t.copies = r.copies;
     t.homes = r.homes;
     t.beside_homes = r.beside_homes;
+    t.short_margin = r.short_margin;
+    t.homes_margin = r.homes_margin;
     t.modules = r.modules;
     t.caches = r.caches;
     t.vram_floor = c.reserve;
@@ -466,10 +471,11 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                 const uint64_t cap_pl = base_f.one_each_ram > 0 ? whole / base_f.one_each_ram : 0;
                 const int ram_cap_c =
                     t.resident_budget > 0 ? -1 : (int) std::min<uint64_t>(cap_pl > 0 ? cap_pl - 1 : 0, 1u << 20);
+                const uint64_t eff_beside_c = core::policy::effective_margin_room(t.beside_homes, t.short_margin, t.vram_floor);
                 const int copies_c = (int) std::min<int64_t>(
                     core::policy::copies_slots_beside(t.free + core::policy::kv_floor_credit(t.kv_floor, t.kv_floor_one_conv,
                                                                                              t.caches, t.copies, t.modules),
-                                                      t.copies + t.vram_floor, t.beside_homes, base_f.one_each, t.n_expert,
+                                                      t.copies + t.vram_floor, eff_beside_c, base_f.one_each, t.n_expert,
                                                       t.top_k),
                     t.cap >= 0 ? t.cap : (int64_t) t.n_expert);
                 t.peer_slots =

@@ -42,13 +42,16 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     core::PeerExperts* pc = peer_for(layer);   // this layer's second card: it computes the experts it fetches
     const float share = bus_share_[regime].load(std::memory_order_relaxed);
     const uint32_t obs = bus_obs_[regime].load(std::memory_order_relaxed);
-    int left = core::policy::adaptive_bus_count(np, nf, share);
-    if (left < np && !pc &&
-        core::policy::all_bus_faster(np, nf, use_scratch, miss_bytes, fetch_scratch_bank_bytes_,
-                                     bus_ms_per_mib_, cpu_ms_per_exp_[regime]))
-        left = np;
+    const int measured = !pc
+        ? core::policy::minimax_bus_count(np, nf, use_scratch, miss_bytes, fetch_scratch_bank_bytes_,
+                                          bus_ms_per_mib_, cpu_ms_per_exp_[regime])
+        : -1;
+    int left = measured >= 0 ? measured : core::policy::adaptive_bus_count(np, nf, share);
     const uint32_t probe_mask = core::policy::bus_probe_mask(obs, share);
-    if (nf == 0 && np >= 2 && left >= np && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & probe_mask) == 0) left = np - 1;
+    if (nf == 0 && np >= 2 && left >= np && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & probe_mask) == 0)
+        left = np - 1;
+    else if (left == 0 && np >= 1 && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 255u) == 0)
+        left = 1;
     const double link0 = (size_t) layer < rates_.size() ? rates_[(size_t) layer].link0 : 1.0;
     const double link1 = (size_t) layer < rates_.size() ? rates_[(size_t) layer].link1 : 1.0;
     int far = pc ? std::min(core::policy::adaptive_peer_bus_count(left, link0, link1), pc->scratch_free()) : 0;
@@ -189,7 +192,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         } else {
             ce = core::copy_blobs_h2d(h2d_dst, h2d_src, h2d_bytes, n_h2d, fetch_stream_, /*background=*/false);
         }
-        end_fetch_h2d(total_h2d_bytes, ce);
+        end_fetch_h2d(total_h2d_bytes, (int) n_h2d, ce);
         if (ce != cudaSuccess) {
             basalt::log::error(s_.area.c_str(), "tier fetch layer %d copy: %s", layer, cudaGetErrorString(ce));
             (void) cudaStreamSynchronize(fetch_stream_);

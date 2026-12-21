@@ -72,9 +72,11 @@ TierFit plan_tier(const TierAsk& a) {
     // free up to the caches' room
     const auto credit = [&](uint64_t beside) { return core::policy::kv_floor_credit(a.kv_floor, a.kv_floor_one_conv, a.caches, beside, a.modules); };
     const auto slots = [&](uint64_t room, uint64_t keep) { return (int) core::policy::slots_beside(room, keep, f.one_each, a.n_expert); };
+    const uint64_t eff_beside = core::policy::effective_margin_room(a.beside_homes, a.short_margin, a.vram_floor);
+    const uint64_t eff_homes = core::policy::effective_margin_room(a.homes, a.homes_margin, a.vram_floor);
     int copies = (int) core::policy::copies_slots_beside(a.free + credit(a.copies), a.copies + a.vram_floor,
-                                                         a.beside_homes, f.one_each, a.n_expert, a.top_k);
-    int main_homes = slots(a.free + credit(a.homes), a.homes + a.vram_floor);
+                                                         eff_beside, f.one_each, a.n_expert, a.top_k);
+    int main_homes = slots(a.free + credit(eff_homes), eff_homes + a.vram_floor);
     if (a.cap >= 0) {
         copies = (int) std::min<int64_t>(copies, a.cap);
         main_homes = (int) std::min<int64_t>(main_homes, a.cap);
@@ -113,7 +115,7 @@ TierFit plan_tier(const TierAsk& a) {
     const uint64_t taken = (uint64_t) f.base * f.one_each;
     const bool ext_source = h.main == 0 || h.peer + h.ram + h.file > 0;
     const int64_t ext = f.base < a.n_expert && ext_source
-                            ? core::policy::grow_slots(a.free > taken ? a.free - taken : 0, a.beside_homes + a.modules, a.vram_floor,
+                            ? core::policy::grow_slots(a.free > taken ? a.free - taken : 0, eff_beside + a.modules, a.vram_floor,
                                                        f.one_each, f.base, a.n_expert, a.cap)
                             : 0;
     f.start = f.base + ext;

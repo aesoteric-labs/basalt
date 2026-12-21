@@ -549,6 +549,35 @@ int main() {
         MemoryPlan p;
         plan_tier_card(c, t, 10, "made-up: not enough device memory for the expert tier", p);
         CHECK(p.why == "made-up: not enough device memory for the expert tier" && p.cards.size() == 1 && p.cards[0].experts == 0);
+
+        // short_margin / homes_margin absorption: at vram_floor == 0 full margins apply; at vram_floor >= margin
+        // the redundant margin is absorbed into vram_floor (reclaiming slots without shrinking max(margin, floor)).
+        TierAsk m;
+        m.blob.assign(10, 4 * kMiB);   // 40 MiB/slot
+        m.n_expert = 64;
+        m.top_k = 8;
+        m.copies = 512 * kMiB;
+        m.homes = 2048 * kMiB;
+        m.beside_homes = 1024 * kMiB;
+        m.short_margin = 256 * kMiB;
+        m.homes_margin = 1024 * kMiB;
+        m.modules = 512 * kMiB;
+        m.ram_reserve = 4096 * kMiB;
+        m.host_total = 1ull << 40;
+        m.host_available = 1ull << 40;
+        m.free = 4096 * kMiB;
+        m.vram_floor = 0;
+        const TierFit f0 = plan_tier(m);
+        CHECK(f0.base == (4096 - 512 - 1024 - 256) / 40);
+        m.vram_floor = 512 * kMiB;
+        const TierFit f512 = plan_tier(m);
+        CHECK(f512.base == (4096 - 512 - 1024 - 512) / 40);
+        CHECK(f512.start == f512.base + (4096 - f512.base * 40 - 1024 - 512 - 512) / 40);
+        // Homes mode: homes_margin (1024 MiB) is absorbed when vram_floor == 1024 MiB.
+        m.host_total = 7168 * kMiB;   // below n_expert + main_homes so plan_homes keeps main homes
+        m.vram_floor = 1024 * kMiB;
+        const TierFit fh = plan_tier(m);
+        CHECK(fh.main == (4096 - 2048 - 1024) / 40);
     }
     // gpu-mode peer of an expert tier over a main card and three second cards: each holds a block of layers, every layer's
     // homes the same on every second card, and the main card's tier leaves them to the second cards

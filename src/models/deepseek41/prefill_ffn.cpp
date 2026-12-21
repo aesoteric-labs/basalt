@@ -87,7 +87,11 @@ bool PrefillFfnImpl::init(std::string& err) {
               (all_stq_ ? dev(x_f16_, (size_t) cap_ * n * sizeof(uint16_t))
                         : (dev(xq_tok_, mmq::q8_bytes((int64_t) cap_, g_.n_embd)) &&
                            (!has_stq_ || dev(x_f16_, (size_t) cap_ * n * sizeof(uint16_t)))));
-    const size_t gu_bytes = R * 2 * ff * 4;
+    const size_t gu_bytes = (all_stq_ && has_stq_)
+        ? std::max<size_t>({(size_t) kStqChunkRows * 2 * ff * 4,
+                            (size_t) kSharedRows * 2 * (size_t) nf_shared * 4,
+                            (size_t) prefillp::kStqMinGuBytes})
+        : R * 2 * ff * 4;
     ok = ok && dev(gu_, gu_bytes);
     ok = ok && dev(ident_, E * 4) && dev(rows_, E * n * 4) && dev(map_, E * 4) && dev(sbnd_, 8 * 4) &&
          dev(bnd_all_, bnd_cap * 4);

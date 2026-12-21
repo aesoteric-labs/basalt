@@ -391,12 +391,29 @@ public:
     bool draft(int slots) { return first(slots); }
 };
 
+/// Minimum off-card routed-expert share that benefits from DraftCost's adaptive per-row miss-cost pruning.
+/// High-hit / full-VRAM hosts stay untouched (no calibration probes); partial-VRAM single-GPU hosts enable it
+/// automatically whenever the model opts into measured rounds or full draft windows.
+constexpr double kDraftCostMinOffCardShare = 0.15;
+
+/// Whether batched decode rounds (`total_act > 1`) should price per-slot draft rows with `DraftCost`.
+inline bool should_use_draft_cost(bool reproducible, int max_window, bool split_pipeline, bool full_draft,
+                                  bool measured_rounds, int routed_experts, double off_card_share,
+                                  bool force_full_draft = false) {
+    if (reproducible || max_window <= 1 || split_pipeline) return false;
+    if (!measured_rounds && !full_draft) return false;
+    if (routed_experts > 0 && off_card_share >= kDraftCostMinOffCardShare) return true;
+    if (full_draft) return force_full_draft;
+    return false;
+}
+
 /// How many draft rows a batch round takes (for full_draft_windows or measured MoE models), from a calibrated cost of a
 /// window of R rows: t(R) = a + b R + c U(R), U(R) = E (1 - (1 - k / E)^R) the experts R rows of different sequences
 /// route to (E experts, k a row). Past a few slots U saturates, so a draft row costs little more than its dense share
 /// and the round keeps drafting. a, b, c are fitted (non-negative, relative error) over the windows measured, older ones
-/// fading; the drafter's pass is a measured constant a round. Until the fit holds, rounds take full windows, every fourth
-/// one a random share so the fit sees several widths at each concurrency.
+/// fading; the drafter's pass is a measured constant a round. Until the fit holds across distinct widths, rounds take
+/// full windows with paired structured probes at 0, 1/3, and 2/3 of available draft room so cached graph buckets warm and
+/// produce clean multi-width observations.
 /// Adapted from NInfer (Apache-2.0), src/models/common/speculative/cost_model.cpp and controller.cpp.
 class DraftCost {
 public:
@@ -411,6 +428,8 @@ public:
     /// A window of `rows` rows took `ms`.
     void observe(int rows, double ms) {
         if (rows < 1 || !(ms > 0.0) || !std::isfinite(ms)) return;
+        if (rows < min_rows_) min_rows_ = rows;
+        if (rows > max_rows_) max_rows_ = rows;
         // relative rows (features / ms against 1): every window weighs the same whatever its cost
         const double f[3] = {1.0 / ms, (double) rows / ms, uniq(rows) / ms};
         for (int i = 0; i < 3; ++i) {
@@ -431,7 +450,7 @@ public:
     double predict(int rows) const { return std::max(1e-3, p_[0] + p_[1] * rows + p_[2] * uniq(rows)); }
     /// Every slot's rows (one at least, `most` at most) from each slot's chances that its drafts 1.. are all accepted
     /// (joint[i][j], falling in j): the drafts taken in order of their chance while the expected tokens a ms grow.
-    /// rounds_: the calls so far, for the exploration rounds before the fit holds.
+    /// rounds_: the calls so far, for the paired calibration probes before the fit holds.
     std::vector<int> shares(const std::vector<std::vector<double>>& joint, int most, int cap) {
         const int n = (int) joint.size();
         std::vector<int> out((size_t) n, 1);
@@ -443,7 +462,11 @@ public:
         const int room = std::max(0, std::min((int) marg.size(), cap - n));
         int take = room;
         if (!ok_) {
-            if (rounds_ % 4 == 0 && room > 0) take = (int) (rng() % (uint32_t) (room + 1));
+            if (rounds_ % 3 == 0 && room > 0) {
+                const int slot = (int) ((probes_ / 2) % 3);
+                ++probes_;
+                take = (room * slot) / 3;
+            }
         } else {
             double tok = n, best = n / (predict(n) + draft_ms_);
             take = 0;
@@ -467,11 +490,11 @@ public:
     }
 private:
     static constexpr double kKeep = 0.995;   // an old window's weight fades by this a window
-    uint32_t rng() { return seed_ = seed_ * 1664525u + 1013904223u; }
     // Non-negative least squares by coordinate descent on the columns scaled to unit RMS, a small ridge on the scaled
     // coefficients (NInfer's SpeculativeCostModel::fit)
     void fit() {
-        if (n_ < kMinWindows || w_ <= 0.0) return;
+        if (n_ < kMinWindows || w_ <= 0.0 || min_rows_ >= max_rows_) return;
+        if (max_rows_ - min_rows_ < 2 && max_rows_ > 3) return;
         double norm[3], g[3][3], r[3], x[3] = {0.0, 0.0, 0.0};
         for (int i = 0; i < 3; ++i) norm[i] = std::sqrt(m_[i][i] / w_);
         for (int i = 0; i < 3; ++i) {
@@ -502,9 +525,9 @@ private:
     int e_ = 0, k_ = 0;
     double m_[3][3] = {}, v_[3] = {}, p_[3] = {}, w_ = 0.0;
     double draft_ms_ = 0.0;
-    int64_t n_ = 0, nd_ = 0, rounds_ = 0;
+    int64_t n_ = 0, nd_ = 0, rounds_ = 0, probes_ = 0;
+    int min_rows_ = 1 << 30, max_rows_ = 0;
     bool ok_ = false;
-    uint32_t seed_ = 12345u;
 };
 
 /// Whether a round runs every ready slot (arm 0) or one of them while the others wait (arm 1): on a model whose rows of

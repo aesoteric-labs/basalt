@@ -229,7 +229,7 @@ uint64_t ExpertTier::fetch_scratch_ext_reserve_bytes() const {
 // Non-evicting flat byte-packed PCIe fetch scratch, allocated from headroom left free AFTER base/ext VRAM slots are
 // placed. Before the first prompt loads prefill/cuBLAS modules, keeps free_floor_ + 192 MiB untouched; after decode
 // starts (modules already resident), keeps free_floor_ + 64 MiB. Any enlargement above the baseline bank ceiling sizes
-// strictly from surplus above reserve_ + (after_reclaim ? 0 : modules_), preserving prompt workspace and module room.
+// strictly from surplus above effective_reserve() + (after_reclaim ? 0 : modules_), preserving prompt workspace and module room.
 void ExpertTier::open_fetch_scratch(bool after_reclaim) {
     if (s_.fetch_scratch <= 0 || fetch_scratch_max_blob_ == 0 || fetch_scratch_ != nullptr) return;
     // fetch_impl() only stages pinned RAM misses; skip the scratch arena when no experts live in RAM.
@@ -243,7 +243,7 @@ void ExpertTier::open_fetch_scratch(bool after_reclaim) {
         (ext_per_layer_ == 0 && ext_n_ > 0)
             ? (any_per_expert() ? tiered_ext_bytes(ext_n_) : (uint64_t) ext_n_ * one_each_)
             : 0;
-    uint64_t reserve_room = reserve_ + (after_reclaim ? 0 : modules_);
+    uint64_t reserve_room = effective_reserve() + (after_reclaim ? 0 : modules_);
     if (!after_reclaim && cap_per_layer_ >= 0 && copies_room_ > 0)
         reserve_room = std::max<uint64_t>(reserve_room, copies_room_ + (256ull << 20));
     const uint64_t max_blob = fetch_scratch_max_blob_;
@@ -326,10 +326,11 @@ void ExpertTier::begin_fetch_h2d(int bank) {
                    cudaEventRecord(fetch_t0_, fetch_stream_) == cudaSuccess;
 }
 
-void ExpertTier::end_fetch_h2d(size_t bytes, cudaError_t ce) {
+void ExpertTier::end_fetch_h2d(size_t bytes, int count, cudaError_t ce) {
     const bool t0_ok = fetch_t0_ok_;
     fetch_t0_ok_ = false;
     fetch_main_bytes_ = ce == cudaSuccess ? bytes : 0;
+    fetch_main_count_ = ce == cudaSuccess ? count : 0;
     if (ce == cudaSuccess && t0_ok && !fetch_timing_pending_ && fetch_t0_ && fetch_t1_ && bytes > 0 &&
         cudaEventRecord(fetch_t1_, fetch_stream_) == cudaSuccess) {
         fetch_timing_bytes_ = bytes;
@@ -358,11 +359,18 @@ void ExpertTier::note_cpu_finish(bool had_cpu, double worker_ms) {
         // bank had not been released yet, compare measured backlog-free H2D time against worker cpu_ms so pipelining never
         // drags bus_share_ downward on fast-PCIe hosts.
         bool bus_busy = (q == cudaErrorNotReady) || peer_busy;
-        if (q == cudaErrorNotReady && !peer_busy && fetch_had_backlog_ && bus_ms_per_mib_ > 0.0 && cpu_ms > 0.0) {
+        const float cur = bus_share_[reg].load(std::memory_order_relaxed);
+        const float eq = (!fetch_peer_ && fetch_main_ && fetch_main_count_ > 0 && fetch_main_bytes_ > 0)
+            ? core::policy::measured_bus_share(
+                  ((double) fetch_main_bytes_ / (double) fetch_main_count_) / (1024.0 * 1024.0),
+                  bus_ms_per_mib_, cpu_ms_per_exp_[reg])
+            : -1.0f;
+        if (eq > 0.0f) {
+            bus_busy = cur > eq;
+        } else if (q == cudaErrorNotReady && !fetch_peer_ && fetch_had_backlog_ && bus_ms_per_mib_ > 0.0 && cpu_ms > 0.0) {
             const double est_bus_ms = ((double) fetch_main_bytes_ / (1024.0 * 1024.0)) * bus_ms_per_mib_;
             bus_busy = est_bus_ms > cpu_ms;
         }
-        const float cur = bus_share_[reg].load(std::memory_order_relaxed);
         const uint32_t obs = bus_obs_[reg].fetch_add(1, std::memory_order_relaxed);
         bus_share_[reg].store(core::policy::update_bus_share(cur, bus_busy, obs), std::memory_order_relaxed);
     }

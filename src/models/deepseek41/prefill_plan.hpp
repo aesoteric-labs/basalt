@@ -92,12 +92,24 @@ inline int64_t stage_rows(int64_t n_used, int chunk) {
     return rows < least ? least : rows > kStageRows ? kStageRows : rows;
 }
 
+constexpr uint64_t kStqMinGuBytes = 64ull << 20;   // floor for pure STQ/EXL3 gate/up scratch (also backs fused small-expert batches)
+
+/// Gate/up scratch size for pure STQ/EXL3 prefill workspaces: covers kShortPrompt cuBLAS sub-chunks, kShortChunk
+/// shared-expert MMQ sub-chunks, and batched fused small-expert scratch without sizing to full MMQ stage_rows.
+inline uint64_t stq_gu_bytes(const Dims& d) {
+    const uint64_t stq_chunk = (uint64_t) kShortPrompt * (uint64_t) d.n_ff_exp * 8ull;
+    const uint64_t shared = (uint64_t) kShortChunk * (uint64_t) (d.n_ff_exp * std::max<int64_t>(d.n_shared, 1)) * 8ull;
+    return std::max({stq_chunk, shared, kStqMinGuBytes});
+}
+
 /// Device bytes that do not: the expert launch buffers and the staged blobs, the attention's sub-chunk buffers.
 inline uint64_t fixed_bytes(const Dims& d, int chunk) {
     const uint64_t R = (uint64_t) stage_rows(d.n_used, chunk);
     uint64_t q8 = (uint64_t) d.n_embd * R * 36 / 32 + (uint64_t) d.n_ff_exp * R * 36 / 32;
+    uint64_t gu = R * (uint64_t) d.n_ff_exp * 8;
     if (d.all_stq && d.stq_dq_bytes > 0) {
-        // Pure STQ/EXL3 packs only use xq1_/xq2_ for FP16 GEMM sub-chunks (kShortPrompt) and shared/dense MMQ sub-chunks (kShortChunk).
+        // Pure STQ/EXL3 packs only use xq1_/xq2_/gu_ for FP16 GEMM sub-chunks (kShortPrompt), shared/dense MMQ
+        // sub-chunks (kShortChunk), and fused small-expert scratch (bounded by stq_gu_bytes).
         const uint64_t pad512 = 511ull;
         const uint64_t q1_cols = ((uint64_t) std::max(d.n_embd, d.engram_cols) + pad512) & ~pad512;
         const uint64_t q2_cols = ((uint64_t) (d.n_ff_exp * std::max<int64_t>(d.n_shared, 1)) + pad512) & ~pad512;
@@ -106,10 +118,11 @@ inline uint64_t fixed_bytes(const Dims& d, int chunk) {
         const uint64_t xq2 = std::max<uint64_t>((uint64_t) kShortChunk * q2_cols * 36 / 32,
                                                 (uint64_t) kShortPrompt * (uint64_t) d.n_ff_exp * 2);
         q8 = xq1 + xq2;
+        gu = stq_gu_bytes(d);
     }
     // STQ/EXL3 prefill stages one expert per ring slot (not kStageExperts=32 for MMQ), freeing ~960 MiB/card.
     const uint64_t stage_exp = d.stq_dq_bytes > 0 ? 1ull : (uint64_t) kStageExperts;
-    return q8 + R * (uint64_t) d.n_ff_exp * 8 + 2 * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes +
+    return q8 + gu + 2 * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes +
            d.stq_dq_bytes;
 }
 

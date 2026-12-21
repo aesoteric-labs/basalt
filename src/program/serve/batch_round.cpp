@@ -56,9 +56,9 @@ bool Runtime::batch_round() {
         return false;
     };
     const auto use_draft_cost = [&](const basalt::model::ModelSession& s) {
-        if (o.reproducible || s.max_window() <= 1 || s.split_pipeline_capable()) return false;
-        if (s.full_draft_windows()) return draft_cost_on();
-        return s.measured_rounds() && s.routed_experts().first > 0;
+        return should_use_draft_cost(o.reproducible, s.max_window(), s.split_pipeline_capable(),
+                                     s.full_draft_windows(), s.measured_rounds(), s.routed_experts().first,
+                                     s.off_card_expert_share(), draft_cost_on());
     };
     const auto plan_windows = [&](const std::vector<int>& slots_in, int total_act, int cap, std::vector<SlotWin>& wins,
                                   std::vector<int>& rows, int& spec_cap, int& per_slot_cap, bool& confident, int share_slots) {
@@ -382,7 +382,7 @@ bool Runtime::batch_round() {
     // the rounds measured more without drafts; the groups take up to batch_cap rows, so a slot reading its prompt's forced
     // rows is not held to a draft share
     const bool measured = slot_session(act[0]).measured_rounds() && !o.reproducible;   // --reproducible: the fixed rules
-    const bool dcost_on = use_draft_cost(slot_session(act[0]));
+    const bool dcost_on = n_act > 1 && use_draft_cost(slot_session(act[0]));
     if (dcost_on) {
         const std::pair<int, int> ex = slot_session(act[0]).routed_experts();
         dcost.set_experts(ex.first, ex.second);
@@ -554,15 +554,15 @@ bool Runtime::batch_round() {
                 wins[i].want = n_act * (kSpecMin + 1) > cap ? std::max(0, (cap + n_act - 1) / n_act - 1) : kSpecMax;
             else wins[i].want = std::min(wins[i].want, std::min(per_slot_cap - 1, std::max(0, (spec_cap + n_act - 1) / n_act - 1)));
             // (with no draft row next round the slot keeps this round's ask: its chain still advances its draft K/V)
-            if (wins[i].want > 0 && full_windows && !draft_cost_on() && next_most > 0) wins[i].want = next_most;
+            if (wins[i].want > 0 && full_windows && !dcost_on && next_most > 0) wins[i].want = next_most;
             if (wins[i].want > 0) {
                 const BSlot& sl = bs[(size_t) act[i]];
                 ds.push_back(&slot_session(act[i]));
                 anchors.push_back(sl.x);
                 dpos.push_back(sl.p);
                 // the drafts its chain may make: the ask, or under the cost planner (which can give one slot its whole
-                // window) the most a window takes
-                dn.push_back(full_windows && draft_cost_on() ? slot_session(act[i]).max_window() - 1 : wins[i].want);
+                // window and relies on stable draft supply across paired calibration probes) the most a window takes
+                dn.push_back(dcost_on ? slot_session(act[i]).max_window() - 1 : wins[i].want);
             }
         }
         const Clock::time_point kept0 = Clock::now();

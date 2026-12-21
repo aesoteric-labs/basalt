@@ -943,14 +943,15 @@ int main() {
         CHECK(update_ema(0.0, 1.5) == 1.5);
         CHECK(update_ema(1.5, 0.0) == 1.5);
         CHECK(std::abs(update_ema(1.0, 2.0, 0.2) - 1.2) < 1e-9);
-        // Fast PCIe Gen5 (~50 GB/s -> 0.020 ms/MiB) vs 12-core CPU (1.3 ms/exp): 1..6 misses (<= 72 MiB) go 100% bus;
-        // large miss bursts (16 misses = 192 MiB) stay split; slow PCIe (12 GB/s -> 0.085 ms/MiB, fast CPU 0.4 ms) stays split.
+        // High-bandwidth PCIe (0.020 ms/MiB) vs moderate CPU (1.3 ms/exp): 1..16 misses fitting in scratch go 100% bus
+        // because all-bus finishes within kAllBusHysteresis of the best split; faster CPU (0.6 ms/exp) or slower PCIe stays split.
         const uint64_t MiB = 1ull << 20;
         CHECK(all_bus_faster(6, 0, true, 72 * MiB, 80 * MiB, 0.020, 1.3));
         CHECK(!all_bus_faster(6, 0, false, 72 * MiB, 80 * MiB, 0.020, 1.3));    // no scratch
         CHECK(!all_bus_faster(6, 1, true, 72 * MiB, 80 * MiB, 0.020, 1.3));     // file miss present
         CHECK(!all_bus_faster(8, 0, true, 96 * MiB, 80 * MiB, 0.020, 1.3));     // exceeds scratch bank
-        CHECK(!all_bus_faster(16, 0, true, 192 * MiB, 256 * MiB, 0.020, 1.3));  // huge miss burst splits
+        CHECK(all_bus_faster(16, 0, true, 192 * MiB, 256 * MiB, 0.020, 1.3));   // 3.84 ms <= 3.36 ms * 1.15
+        CHECK(!all_bus_faster(16, 0, true, 192 * MiB, 256 * MiB, 0.020, 0.6));  // faster CPU beats all-bus -> splits
         CHECK(!all_bus_faster(1, 0, true, 12 * MiB, 80 * MiB, 0.085, 0.4));     // slow PCIe + fast CPU stays split
         CHECK(!all_bus_faster(3, 0, true, 36 * MiB, 80 * MiB, 0.0, 1.3));       // unmeasured bus rate
         CHECK(!all_bus_faster(3, 0, true, 36 * MiB, 80 * MiB, 0.020, 0.0));     // unmeasured CPU rate

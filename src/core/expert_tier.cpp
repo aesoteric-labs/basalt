@@ -135,6 +135,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     const uint64_t ram_reserve = platform::ram_reserve();
     const uint64_t asked_free = (uint64_t) s_.vram_reserve_mib << 20;
     const uint64_t vram_floor = unified ? std::max(asked_free, ram_reserve) : asked_free;
+    const uint64_t eff_beside = core::policy::effective_margin_room(reserve.beside_homes, reserve.short_margin, vram_floor);
+    const uint64_t eff_homes = core::policy::effective_margin_room(reserve.homes, reserve.homes_margin, vram_floor);
     auto copies_at = [&](uint64_t room, uint64_t keep) {
         int n = slots_in(room, keep + vram_floor);
         if (any_per_expert)
@@ -142,16 +144,16 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         return n;
     };
     auto copies_in = [&](uint64_t room) {
-        if (reserve.beside_homes > 0) {
-            const int soft = copies_at(room, reserve.copies + reserve.beside_homes);
+        if (eff_beside > 0) {
+            const int soft = copies_at(room, reserve.copies + eff_beside);
             if (soft >= std::max(s_.top_k, 1)) return soft;
         }
         return copies_at(room, reserve.copies);
     };
-    // what the homes leave free: `reserve.homes` and the staging of each expert a layer leaves off the card
-    auto homes_room = [&](int homes) { return reserve.homes + (uint64_t) std::max(n_expert_ - homes, 0) * reserve.per_off; };
+    // what the homes leave free: `eff_homes` and the staging of each expert a layer leaves off the card
+    auto homes_room = [&](int homes) { return eff_homes + (uint64_t) std::max(n_expert_ - homes, 0) * reserve.per_off; };
     auto tiered_main_homes_in = [&](uint64_t room) {
-        int n = (int) core::policy::homes_beside(room, reserve.homes + vram_floor, one_each, reserve.per_off, n_expert_);
+        int n = (int) core::policy::homes_beside(room, eff_homes + vram_floor, one_each, reserve.per_off, n_expert_);
         if (any_per_expert)   // (sized for the staging of every expert: a tiered home's bytes vary)
             n = (int) std::max<int64_t>(
                 n, fit_tiered_slots(room, homes_room(0), vram_floor, n_expert_, /*allow_weighted=*/false));
@@ -168,8 +170,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         return core::policy::kv_floor_credit(s_.kv_floor_bytes, s_.kv_floor_one_conv, reserve.caches, beside, reserve.modules);
     };
     int copies = copies_in(free_b + floor_credit(reserve.copies));
-    const int tiered_main_homes = tiered_main_homes_in(free_b + floor_credit(reserve.homes));
-    int main_homes = main_homes_in(free_b + floor_credit(reserve.homes));
+    const int tiered_main_homes = tiered_main_homes_in(free_b + floor_credit(eff_homes));
+    int main_homes = main_homes_in(free_b + floor_credit(eff_homes));
     start_floor_ = free_floor_ = vram_floor;
     if (s_.expert_cache > 0) {
         cap_per_layer_ = s_.expert_cache / n_layers_;
@@ -272,8 +274,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // Subtract only the excess of vram_floor over ram_reserve here since ram_tier_room subtracts ram_reserve itself.
     // The homes' bytes count the staging of the experts they leave off the card, so a count that falls later (the file
     // ring, the carve) adds the staging it moves off.
-    auto homes_commit = [&](int homes) { return main_homes_bytes(homes) + homes_room(homes) - reserve.homes; };
-    const uint64_t unified_gpu_reserve = reserve.homes + (unified ? vram_floor - ram_reserve : 0);
+    auto homes_commit = [&](int homes) { return main_homes_bytes(homes) + homes_room(homes) - eff_homes; };
+    const uint64_t unified_gpu_reserve = eff_homes + (unified ? vram_floor - ram_reserve : 0);
     auto ram_avail_for = [&](uint64_t host_avail, int homes) -> uint64_t {
         return unified ? core::policy::unified_ram_available_bytes(host_avail, homes_commit(homes), unified_gpu_reserve)
                        : host_avail;
@@ -483,6 +485,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // the base arena (homes, or copies a long prompt borrows) leaves its reserve free; plan_ext() sizes what fills it
     // beside a short prompt
     reserve_ = reserve.beside_homes;
+    short_margin_ = reserve.short_margin;
     if (s_.kv_floor_bytes > 0) {
         const uint64_t room = homes_.main > 0 ? floor_credit(homes_room(homes_.main)) : floor_credit(reserve.copies);
         if (s_.kv_floor_bytes > room)

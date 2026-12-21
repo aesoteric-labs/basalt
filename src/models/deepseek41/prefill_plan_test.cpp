@@ -446,7 +446,7 @@ int main() {
                                                        /*peer_reduce=*/true);
         CHECK(split.give_from_ram >= 40 && split.give_from_ram <= 60);
 
-        // Pure STQ/EXL3 packs (all_stq == true) drop unused R-row MMQ xq1_/xq2_ sizing, reclaiming ~98 MiB at R=16384;
+        // Pure STQ/EXL3 packs (all_stq == true) drop unused R-row MMQ xq1_/xq2_/gu_ sizing;
         // mixed packs (all_stq == false) keep full R-row MMQ staging bytes.
         Dims ds_mixed = stq;
         ds_mixed.n_used = 8;
@@ -455,10 +455,25 @@ int main() {
         ds_mixed.all_stq = false;
         Dims ds_pure = ds_mixed;
         ds_pure.all_stq = true;
+        CHECK(stq_gu_bytes(ds_pure) == kStqMinGuBytes);
         const uint64_t fb_mixed = fixed_bytes(ds_mixed, kShortPrompt);
         const uint64_t fb_pure = fixed_bytes(ds_pure, kShortPrompt);
         CHECK(fb_mixed > fb_pure);
-        CHECK(fb_mixed - fb_pure == (98ull << 20));   // (90 - 20) + (36 - 8) = 98 MiB reclaimed
+        CHECK(fb_mixed - fb_pure == ((98ull + 192ull) << 20));   // 98 MiB xq1/xq2 + 192 MiB gu_ reclaimed
+        // Wider shared experts scale stq_gu_bytes above the 64 MiB floor.
+        Dims ds_wide = ds_pure;
+        ds_wide.n_ff_exp = 2304;
+        ds_wide.n_shared = 4;
+        CHECK(stq_gu_bytes(ds_wide) == (uint64_t) kShortChunk * (uint64_t) (2304 * 4) * 8ull);
+        CHECK(stq_gu_bytes(ds_wide) > kStqMinGuBytes);
+        // Standard 2304-wide pure STQ pack reclaims 224 MiB of gu_ vs 288 MiB R-row sizing.
+        Dims ds_2304 = ds_pure;
+        ds_2304.n_ff_exp = 2304;
+        ds_2304.n_shared = 1;
+        CHECK(stq_gu_bytes(ds_2304) == kStqMinGuBytes);
+        Dims ds_2304_mixed = ds_2304;
+        ds_2304_mixed.all_stq = false;
+        CHECK(fixed_bytes(ds_2304_mixed, kShortPrompt) - fixed_bytes(ds_2304, kShortPrompt) > (300ull << 20));
     }
 
     if (g_fail) return 1;

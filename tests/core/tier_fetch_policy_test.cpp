@@ -143,23 +143,94 @@ int main() {
         CHECK(reclaim_free - (uint64_t) reclaim_plan.banks * reclaim_plan.bank_bytes >= free_floor + reserve + ext_bytes);
     }
 
-    // 3. all_bus_faster + minimax split with enlarged 312 MiB scratch vs old 80 MiB cliff.
+    // 3. all_bus_faster, minimax_bus_count, and measured_bus_share across 1..40 misses on fast vs slower PCIe links.
     {
         const uint64_t old_cap = 80 * MiB;
         const uint64_t new_cap = 312 * MiB;
         // High-bandwidth PCIe (~50 GB/s -> 0.020 ms/MiB) vs moderate CPU (1.8 ms/exp):
-        // A 9-miss burst (99 MiB) previously failed the 80 MiB cliff and stalled on CPU; with 312 MiB it fits
-        // cleanly inside all_bus_faster (1.98 ms <= 1.8 * 1.15 = 2.07 ms).
+        // A 9-miss burst (99 MiB) fits in 312 MiB and routes all-bus; fails 80 MiB cap.
         CHECK(!all_bus_faster(9, 0, true, 99 * MiB, old_cap, 0.020, 1.8));
         CHECK(all_bus_faster(9, 0, true, 99 * MiB, new_cap, 0.020, 1.8));
 
-        // Larger burst (20 misses = 220 MiB -> 4.4 ms H2D > 2.07 ms): all_bus_faster returns false so minimax
-        // adaptive_bus_count splits across PCIe + CPU, AND all PCIe-selected experts fit inside the 312 MiB bank.
-        CHECK(!all_bus_faster(20, 0, true, 220 * MiB, new_cap, 0.020, 1.8));
-        const int bus_k = adaptive_bus_count(20, 0, 0.90f);   // 18 PCIe + 2 CPU
-        CHECK(bus_k == 18);
-        CHECK((uint64_t) bus_k * 11 * MiB <= new_cap);
-        CHECK((uint64_t) bus_k * 11 * MiB > old_cap);
+        // 20-miss burst (220 MiB -> 4.40 ms H2D) vs best split (18 PCIe = 3.96 ms, 2 CPU = 3.60 ms; 3.96 * 1.15 = 4.55 ms):
+        // all_bus_faster routes all 20 over PCIe without stalling on CPU join.
+        CHECK(all_bus_faster(20, 0, true, 220 * MiB, new_cap, 0.020, 1.8));
+        CHECK(minimax_bus_count(20, 0, true, 220 * MiB, new_cap, 0.020, 1.8) == 20);
+
+        // Sweep 1..40 misses (12 MiB/blob) on fast PCIe (0.021 ms/MiB) + moderate CPU (2.0 ms/exp) with 312 MiB bank:
+        // 1..26 fit in 312 MiB and go 100% PCIe; 27..28 balance bus vs CPU minimax (24+3, 25+3); 29..40 saturate 26 slots.
+        for (int np = 1; np <= 40; ++np) {
+            const uint64_t bytes = (uint64_t) np * 12 * MiB;
+            const int k = minimax_bus_count(np, 0, true, bytes, new_cap, 0.021, 2.0);
+            if (np <= 26) {
+                CHECK(all_bus_faster(np, 0, true, bytes, new_cap, 0.021, 2.0));
+                CHECK(k == np);
+            } else {
+                CHECK(!all_bus_faster(np, 0, true, bytes, new_cap, 0.021, 2.0));
+                const int want = np == 27 ? 24 : np == 28 ? 25 : 26;
+                CHECK(k == want);
+            }
+        }
+
+        // Fast PCIe (0.020 ms/MiB) + fast CPU (0.6 ms/exp) at 20 misses (220 MiB):
+        // all-bus (4.40 ms) exceeds best split (15 PCIe = 3.30 ms, 5 CPU = 3.00 ms; 3.30 * 1.15 = 3.80 ms),
+        // so CPU stays active and cuts critical path by 25%.
+        CHECK(!all_bus_faster(20, 0, true, 220 * MiB, new_cap, 0.020, 0.6));
+        const int k_fast_cpu = minimax_bus_count(20, 0, true, 220 * MiB, new_cap, 0.020, 0.6);
+        CHECK(k_fast_cpu == 15);
+
+        // Slower PCIe (~12 GB/s -> 0.087 ms/MiB) + fast CPU (0.8 ms/exp) with 80 MiB bank across 1..40 misses:
+        // CPU always participates and bounds critical path below all-bus.
+        for (int np = 1; np <= 40; ++np) {
+            const uint64_t bytes = (uint64_t) np * 12 * MiB;
+            CHECK(!all_bus_faster(np, 0, true, bytes, old_cap, 0.087, 0.8));
+            const int k = minimax_bus_count(np, 0, true, bytes, old_cap, 0.087, 0.8);
+            CHECK(k >= 0 && k <= std::min(np, 6));
+            if (np == 1) CHECK(k == 0);
+            if (np == 6) CHECK(k == 3);
+            if (np >= 15) CHECK(k == 6);
+        }
+
+        // File-backed misses (nf > 0): all_bus_faster is false and minimax accounts for mandatory CPU file work.
+        CHECK(!all_bus_faster(6, 2, true, 72 * MiB, new_cap, 0.021, 2.0));
+        CHECK(minimax_bus_count(6, 2, true, 72 * MiB, new_cap, 0.021, 2.0) == 6);
+        CHECK(minimax_bus_count(6, 4, true, 72 * MiB, old_cap, 0.087, 0.8) == 4);
+
+        // Unmeasured rates safely signal fallback (-1) to adaptive_bus_count.
+        CHECK(minimax_bus_count(8, 0, true, 96 * MiB, new_cap, 0.0, 2.0) == -1);
+        CHECK(minimax_bus_count(8, 0, true, 96 * MiB, new_cap, 0.021, 0.0) == -1);
+        CHECK(minimax_bus_count(0, 0, true, 0, new_cap, 0.021, 2.0) == -1);
+
+        // Edge cases: use_scratch=false (uncapped by scratch_cap), scratch_cap=0, and scratch_cap < avg_blob.
+        CHECK(minimax_bus_count(10, 0, false, 120 * MiB, 0, 0.021, 2.0) == 9);
+        CHECK(minimax_bus_count(10, 0, true, 120 * MiB, 0, 0.021, 2.0) == 0);
+        CHECK(minimax_bus_count(4, 0, true, 48 * MiB, 8 * MiB, 0.021, 2.0) == 0);
+
+        // Equilibrium share helper tracks true PCIe-vs-CPU ratio and clamps cleanly to [kBusShareMin, kBusShareMax].
+        const float eq_fast = measured_bus_share(12.0, 0.021, 2.0);
+        const float eq_slow = measured_bus_share(12.0, 0.087, 0.8);
+        CHECK(eq_fast > 0.85f && eq_fast <= kBusShareMax);
+        CHECK(eq_slow >= kBusShareMin && eq_slow < 0.50f);
+        CHECK(measured_bus_share(12.0, 0.001, 10.0) == kBusShareMax);
+        CHECK(measured_bus_share(12.0, 1.0, 0.1) == kBusShareMin);
+        CHECK(measured_bus_share(0.0, 0.021, 2.0) < 0.0f);
+    }
+
+    // 3b. effective_margin_room eliminates double-counting fixed margins against free_floor.
+    {
+        const uint64_t ws = 1610 * MiB;
+        const uint64_t short_m = 256 * MiB;
+        const uint64_t long_m = 1024 * MiB;
+        for (uint64_t floor : {uint64_t{0}, 128 * MiB, 256 * MiB, 512 * MiB, 1024 * MiB, 2048 * MiB}) {
+            CHECK(effective_margin_room(ws, short_m, floor) + floor == ws + std::max(short_m, floor));
+            CHECK(effective_margin_room(ws, long_m, floor) + floor == ws + std::max(long_m, floor));
+            CHECK(effective_margin_room(ws, 0, floor) == ws);
+        }
+        // At 512 MiB and 1024 MiB floors, 256 MiB short margin is fully absorbed (reclaims 256 MiB vs ws + short_m + floor)
+        // while keeping ws + max(short_m, floor) intact for standing 2048-row prefill workspaces.
+        CHECK(effective_margin_room(ws, short_m, 512 * MiB) == ws);
+        CHECK(effective_margin_room(ws, short_m, 1024 * MiB) == ws);
+        CHECK(effective_margin_room(ws, short_m, 0) == ws + short_m);
     }
 
     // 4. 2-wave pipelined H2D partitioning: threshold, wave sizes, disjoint complete cover, and priority ordering.

@@ -478,15 +478,70 @@ inline double update_ema(double cur, double sample, double alpha = 0.2) {
     return cur <= 0.0 ? sample : cur + alpha * (sample - cur);
 }
 
-/// True when H2D-fetching all `pinned` misses into non-evicting fetch scratch is faster than stalling the GPU on
-/// `wait_word` for even a single CPU expert. Requires both measured H2D rate (ms/MiB, backlog-free) and measured
-/// CPU time per expert (ms), zero file misses, and total miss bytes fitting inside one scratch bank.
+/// Hysteresis factor favoring all-bus H2D over a bus+CPU split when eliminating CPU wakeup, join synchronization,
+/// and host memory-bus contention outweighs the marginal transfer time.
+constexpr double kAllBusHysteresis = 1.15;
+
+/// True when H2D-fetching all `pinned` misses into non-evicting fetch scratch finishes within `kAllBusHysteresis`
+/// of the best minimax bus+CPU split over `1..pinned` CPU experts. Requires measured H2D rate (ms/MiB, backlog-free),
+/// measured CPU time per expert (ms), zero file misses, and total miss bytes fitting inside one scratch bank.
 inline bool all_bus_faster(int pinned, int file, bool use_scratch, uint64_t total_bytes, uint64_t scratch_cap,
                            double bus_ms_per_mib, double cpu_ms_per_exp) {
     if (file > 0 || pinned <= 0 || !use_scratch || total_bytes == 0 || total_bytes > scratch_cap) return false;
     if (bus_ms_per_mib <= 0.0 || cpu_ms_per_exp <= 0.0) return false;
     const double bus_ms = ((double) total_bytes / (1024.0 * 1024.0)) * bus_ms_per_mib;
-    return bus_ms <= cpu_ms_per_exp * 1.15;
+    const double t_bus = bus_ms / (double) pinned;
+    const double t_cpu = cpu_ms_per_exp;
+    const double c_opt = (double) pinned * t_bus / (t_bus + t_cpu);
+    const int c_lo = std::clamp((int) std::floor(c_opt), 1, pinned);
+    const int c_hi = std::clamp((int) std::ceil(c_opt), 1, pinned);
+    const auto split_ms = [&](int c) {
+        return std::max((double) (pinned - c) * t_bus, (double) c * t_cpu);
+    };
+    const double best_split_ms = std::min(split_ms(c_lo), split_ms(c_hi));
+    return bus_ms <= best_split_ms * kAllBusHysteresis;
+}
+
+/// Minimax-optimal count of `pinned` misses to fetch over PCIe H2D given measured per-MiB bus time and per-expert
+/// CPU time (leaving `file + pinned - k` misses on CPU). Prefers all-bus when `all_bus_faster` holds, respects
+/// non-evicting scratch bank capacity when `use_scratch` is true, and returns `-1` when timing is not yet measured.
+inline int minimax_bus_count(int pinned, int file, bool use_scratch, uint64_t total_bytes, uint64_t scratch_cap,
+                             double bus_ms_per_mib, double cpu_ms_per_exp) {
+    if (pinned <= 0 || total_bytes == 0 || bus_ms_per_mib <= 0.0 || cpu_ms_per_exp <= 0.0) return -1;
+    if (all_bus_faster(pinned, file, use_scratch, total_bytes, scratch_cap, bus_ms_per_mib, cpu_ms_per_exp))
+        return pinned;
+    const double avg_bytes = (double) total_bytes / (double) pinned;
+    const double t_bus = (avg_bytes / (1024.0 * 1024.0)) * bus_ms_per_mib;
+    const double t_cpu = cpu_ms_per_exp;
+    int k_max = pinned;
+    if (use_scratch && total_bytes > scratch_cap)
+        k_max = std::min(pinned, (int) ((double) scratch_cap / avg_bytes));
+    const int m = pinned + file;
+    const double k_opt = (double) m * t_cpu / (t_bus + t_cpu);
+    const int cands[3] = {
+        std::clamp((int) std::floor(k_opt), 0, k_max),
+        std::clamp((int) std::ceil(k_opt), 0, k_max),
+        k_max,
+    };
+    int best_k = 0;
+    double best_ms = 1e30;
+    for (const int k : cands) {
+        const double ms = std::max((double) k * t_bus, (double) (m - k) * t_cpu);
+        if (ms < best_ms - 1e-12 || (std::fabs(ms - best_ms) <= 1e-12 && k > best_k)) {
+            best_ms = ms;
+            best_k = k;
+        }
+    }
+    return best_k;
+}
+
+/// Equilibrium PCIe share implied by measured per-MiB H2D time and per-expert CPU time for an expert of `avg_mib`,
+/// clamped to `[kBusShareMin, kBusShareMax]`, or `-1.0f` when rates are unmeasured.
+inline float measured_bus_share(double avg_mib, double bus_ms_per_mib, double cpu_ms_per_exp) {
+    if (avg_mib <= 0.0 || bus_ms_per_mib <= 0.0 || cpu_ms_per_exp <= 0.0) return -1.0f;
+    const double t_bus = avg_mib * bus_ms_per_mib;
+    const float eq = (float) (cpu_ms_per_exp / (t_bus + cpu_ms_per_exp));
+    return std::clamp(eq, kBusShareMin, kBusShareMax);
 }
 
 /// Minimum unidirectional PCIe link rate (bytes/s) considered a high-bandwidth link for enlarged fetch scratch.
@@ -596,6 +651,12 @@ inline int64_t peer_groups(int n_tok) { return 2 * (int64_t) n_tok + 1; }
 
 /// Copies of at most kPieceBytes needed for `bytes`.
 inline int pieces(uint64_t bytes) { return (int) ((bytes + kPieceBytes - 1) / kPieceBytes); }
+
+/// Room to hold back beside `free_floor` when an operation needs `base + max(margin, free_floor)` rather than
+/// `base + margin + free_floor` (avoids double-counting a fixed safety margin against `--vram-reserve-mib`).
+inline uint64_t effective_margin_room(uint64_t base, uint64_t margin, uint64_t free_floor) {
+    return base + (margin > free_floor ? margin - free_floor : 0);
+}
 
 /// Slots per layer that fit in `free_bytes` with `keep` left free; at most `most`.
 inline int64_t slots_beside(uint64_t free_bytes, uint64_t keep, uint64_t one_each, int64_t most) {

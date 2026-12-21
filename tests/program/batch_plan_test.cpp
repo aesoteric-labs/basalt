@@ -646,6 +646,100 @@ int run_batch_plan_test() {
         }
         check(dense.ready() && std::isfinite(dense.predict(8)) && std::fabs(dense.predict(8) - 7.4) < 0.5,
               "DraftCost: dense (0, 0) model calibrates cleanly");
+
+        // Single-width or 1-row-jitter observations at wide widths must NOT calibrate a degenerate zero-slope model.
+        basalt::program::serve::DraftCost single_w;
+        single_w.set_experts(384, 8);
+        for (int i = 0; i < 40; ++i) single_w.observe(30, true_ms(30));
+        check(!single_w.ready(), "DraftCost: single observed width never locks in a degenerate constant fit");
+        single_w.observe(29, true_ms(29));
+        check(!single_w.ready(), "DraftCost: 1-row jitter at wide width does not lock in prematurely");
+
+        // Narrow room edge cases (room == 0, 1, 2) stay bounded and R in {2, 3} still calibrates.
+        {
+            basalt::program::serve::DraftCost narrow;
+            narrow.set_experts(384, 8);
+            const Joint r0 = {{}, {}};
+            check(narrow.shares(r0, 6, 64) == Rows({1, 1}), "DraftCost: room == 0 returns 1 row per slot");
+            const Joint r1 = {{0.8}, {}};
+            const Joint r2 = {{0.8}, {0.7}};
+            for (int i = 0; i < 6; ++i) {
+                const Rows s1 = narrow.shares(r1, 2, 3);
+                const Rows s2 = narrow.shares(r2, 2, 4);
+                check(s1[0] + s1[1] >= 2 && s1[0] + s1[1] <= 3, "DraftCost: room == 1 probes stay in bounds");
+                check(s2[0] + s2[1] >= 2 && s2[0] + s2[1] <= 4, "DraftCost: room == 2 probes stay in bounds");
+            }
+            for (int i = 0; i < 30; ++i) narrow.observe(i % 2 == 0 ? 2 : 3, i % 2 == 0 ? true_ms(2) : true_ms(3));
+            check(narrow.ready(), "DraftCost: narrow R in {2, 3} still calibrates cleanly");
+        }
+
+        // Concurrency transition (C=2 -> C=5): model calibrated at C=2 extrapolates smoothly and adapts to C=5.
+        {
+            basalt::program::serve::DraftCost trans;
+            trans.set_experts(384, 8);
+            trans.observe_draft(5.0);
+            const auto partial_ms = [&](int r) { return 20.0 + 0.2 * r + 0.50 * trans.uniq(r); };
+            for (int i = 0; i < 32; ++i) {
+                const int r = 2 + (i % 4) * 3;   // C=2 widths: 2, 5, 8, 11
+                trans.observe(r, partial_ms(r));
+            }
+            check(trans.ready(), "DraftCost: calibrated at C=2");
+            const Joint c5(5, {0.85, 0.65, 0.45, 0.28, 0.16});
+            const Rows sh = trans.shares(c5, 6, 64);
+            int sum_r = 0;
+            for (int r : sh) sum_r += r;
+            check(sum_r < 30 && sum_r >= 10, "DraftCost: C=2 calibration extrapolates to prune C=5 cleanly");
+        }
+
+        // Paired structured calibration probes warm bounded graph buckets and calibrate accurately even when every
+        // first-seen row width is skipped as window_cold().
+        basalt::program::serve::DraftCost cold_sim;
+        cold_sim.set_experts(384, 8);
+        cold_sim.observe_draft(5.0);
+        const auto partial_ms = [&](int r) { return 20.0 + 0.2 * r + 0.50 * cold_sim.uniq(r); };
+        const Joint c5_joint(5, {0.85, 0.65, 0.45, 0.28, 0.16});
+        std::vector<int> warm_widths;
+        int cal_round = 0;
+        for (int rd = 1; rd <= 48; ++rd) {
+            const Rows sh = cold_sim.shares(c5_joint, 6, 64);
+            int total_r = 0;
+            for (int r : sh) total_r += r;
+            const bool cold = std::find(warm_widths.begin(), warm_widths.end(), total_r) == warm_widths.end();
+            if (cold) warm_widths.push_back(total_r);
+            else cold_sim.observe(total_r, partial_ms(total_r));
+            if (cold_sim.ready() && cal_round == 0) cal_round = rd;
+        }
+        check(cal_round > 0 && cal_round <= 36, "DraftCost: paired probes calibrate quickly despite cold first captures");
+        check(warm_widths.size() <= 6, "DraftCost: paired probes warm a small bounded set of graph buckets");
+        check(std::fabs(cold_sim.predict(15) - partial_ms(15)) / partial_ms(15) < 0.05,
+              "DraftCost: cold-skipped paired calibration predicts partial-VRAM cost within 5%");
+        const Rows pruned_c5 = cold_sim.shares(c5_joint, 6, 64);
+        int pruned_total = 0;
+        for (int r : pruned_c5) pruned_total += r;
+        check(pruned_total < 30 && pruned_total >= 10,
+              "DraftCost: partial-VRAM C=5 prunes low-value tail rows instead of running all 30");
+
+        // should_use_draft_cost gating: partial-VRAM single-GPU hosts on by default; high-hit/full-VRAM,
+        // split-pipeline, reproducible, and non-drafting hosts stay untouched.
+        using basalt::program::serve::should_use_draft_cost;
+        check(should_use_draft_cost(false, 6, false, false, true, 384, 0.55),
+              "should_use_draft_cost: partial-VRAM single-GPU measured MoE enabled by default");
+        check(should_use_draft_cost(false, 6, false, true, false, 384, 0.55),
+              "should_use_draft_cost: partial-VRAM single-GPU full-draft MoE enabled by default");
+        check(!should_use_draft_cost(false, 6, false, false, true, 384, 0.0),
+              "should_use_draft_cost: full-VRAM host stays untouched");
+        check(!should_use_draft_cost(false, 6, false, false, true, 384, 0.10),
+              "should_use_draft_cost: high-hit (>85% resident) host stays untouched");
+        check(!should_use_draft_cost(false, 6, true, false, true, 384, 0.35),
+              "should_use_draft_cost: split-pipeline host stays untouched");
+        check(!should_use_draft_cost(true, 6, false, false, true, 384, 0.55),
+              "should_use_draft_cost: --reproducible stays untouched");
+        check(!should_use_draft_cost(false, 1, false, false, true, 384, 0.55),
+              "should_use_draft_cost: non-drafting session stays untouched");
+        check(!should_use_draft_cost(false, 6, false, false, false, 384, 0.55),
+              "should_use_draft_cost: model opting out of measured/full-draft stays untouched");
+        check(should_use_draft_cost(false, 6, false, true, false, 0, 0.0, /*force_full_draft=*/true),
+              "should_use_draft_cost: explicit full-draft override still works");
     }
 
     std::printf("%s\n", failures ? "FAILED" : "all passed");

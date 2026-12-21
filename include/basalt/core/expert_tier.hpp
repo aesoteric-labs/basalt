@@ -221,6 +221,8 @@ public:
         /// the homes and the staging's room come from one reading of the free memory
         uint64_t per_off = 0;
         uint64_t beside_homes = 0; ///< beside homes and the copies next to them, where a short prompt's workspaces fit
+        uint64_t short_margin = 0; ///< safety margin beside `beside_homes` absorbed by `free_floor` via max(margin, floor)
+        uint64_t homes_margin = 0; ///< safety margin beside `homes` absorbed by `free_floor` via max(margin, floor)
         uint64_t modules = 0;      ///< ... until a first token has loaded the kernel modules
         /// Of `copies` and `homes`, the caches of one whole-context conversation, which grow into that room: what a KV floor
         /// held before the tier stands for (0: the reserves are workspaces alone and the caches grow into the tier's slots).
@@ -671,6 +673,7 @@ private:
     bool fetch_timing_pending_ = false;
     size_t fetch_timing_bytes_ = 0;
     size_t fetch_main_bytes_ = 0;
+    int fetch_main_count_ = 0;
     bool fetch_had_backlog_ = false;
     double bus_ms_per_mib_ = 0.0;
     double cpu_ms_per_exp_[core::policy::kBusRegimes] = {0.0, 0.0};
@@ -686,8 +689,11 @@ private:
     cudaEvent_t gap_ev_ = nullptr;          ///< the main stream's point the pumped pieces start behind
     bool gap_marked_ = false;               ///< gap_ev_ was recorded for the next pump
     uint64_t tick_ = 0;
-    uint64_t one_each_ = 0, reserve_ = 0, modules_ = 0, copies_room_ = 0;
+    uint64_t one_each_ = 0, reserve_ = 0, short_margin_ = 0, modules_ = 0, copies_room_ = 0;
     uint64_t start_floor_ = 0, free_floor_ = 0;
+    uint64_t effective_reserve() const {
+        return core::policy::effective_margin_room(reserve_, short_margin_, free_floor_);
+    }
     int64_t cap_per_layer_ = -1;            ///< --expert-cache or the diagnostic's slots per layer, -1 when neither
 
     std::vector<core::RamAllocation> ram_allocations_;
@@ -740,7 +746,7 @@ private:
     void close_fetch_scratch();
     void harvest_fetch_timing();
     void begin_fetch_h2d(int bank);
-    void end_fetch_h2d(size_t bytes, cudaError_t ce);
+    void end_fetch_h2d(size_t bytes, int count, cudaError_t ce);
     void note_cpu_start(int jobs, bool reading);
     void note_cpu_finish(bool had_cpu, double worker_ms);
     int fetch_impl(int layer, Lookup& lk, const Use* use, const int* start, bool pipeline_waves);
