@@ -1,7 +1,9 @@
 """The image and video encoder process, and the GPU helpers the engine and encoder environments are built from."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import inspect
 import json
 import os
 import shutil
@@ -15,6 +17,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from serve.engine import lifeline
+from serve.engine.errors import ClientGone
 from serve.engine.image_source import VIDEO, ImageSources, load_image
 from serve.engine.vision_config import (  # noqa: F401
     GPU_MODES, VISION_MODES, VISION_USAGE, check_gpu, child_env, engine_args,
@@ -275,7 +278,7 @@ class Vision:
         getattr(self, "_verified_blobs", {}).clear()
         shutil.rmtree(self.dir, ignore_errors=True)
 
-    def _cleanup_proc(self, proc=None) -> None:
+    def _cleanup_proc(self, proc=None, *, reader=None) -> None:
         """Kill, reap, and close the pipes of a sidecar child process."""
         proc = self.proc if proc is None else proc
         if proc is None:
@@ -293,7 +296,12 @@ class Vision:
                 wait(timeout=5)
             except (OSError, subprocess.TimeoutExpired):
                 pass
-        for stream in (getattr(proc, "stdin", None), getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+        if reader is not None:
+            reader.join(timeout=1.0)
+        close_stdout = reader is None or not reader.is_alive()
+        streams = (getattr(proc, "stdin", None), getattr(proc, "stdout", None) if close_stdout else None,
+                   getattr(proc, "stderr", None))
+        for stream in streams:
             if stream is not None and hasattr(stream, "close"):
                 try:
                     stream.close()
@@ -325,11 +333,11 @@ class Vision:
         self.ready_s = time.time() - t0
         self.stopped = False
 
-    def _readline(self, timeout: float, what: str) -> str:
-        """One line from the encoder, waiting at most `timeout` s. On a timeout the encoder is killed, so the next
-        request starts a fresh one, and the read raises RuntimeError instead of holding the request turn."""
-        proc = self.proc
-        got: queue.Queue = queue.Queue()
+    def _readline(self, timeout: float, what: str, cancel=None) -> str:
+        """One line from the encoder, waiting at most `timeout` s. On timeout the encoder is killed and RuntimeError is
+        raised; if `cancel` fires, the encoder is stopped cleanly and ClientGone is raised."""
+        from serve.engine.process_control import _WAKE, _attach_wake
+        proc, got = self.proc, queue.Queue()
 
         def read():
             try:
@@ -337,15 +345,34 @@ class Vision:
             except (OSError, ValueError):               # killed under the read
                 got.put("")
 
-        threading.Thread(target=read, daemon=True).start()
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        detach, deadline = _attach_wake(cancel, got), time.monotonic() + timeout
         try:
-            return got.get(timeout=timeout)
-        except queue.Empty:
+            while True:
+                if cancel is not None and cancel.is_set():
+                    self._restart_on_next = True
+                    self.stopped = True
+                    self._cleanup_proc(proc, reader=reader)
+                    raise ClientGone
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                try:
+                    item = got.get(timeout=max(0.01, min(0.2, left) if cancel is not None else left))
+                except queue.Empty:
+                    if cancel is None or time.monotonic() >= deadline:
+                        break
+                    continue
+                if item is not _WAKE:
+                    return item
             try:
                 proc.kill()
             except OSError:
                 pass
             raise RuntimeError(f"{what}: it said nothing for {timeout:.0f} s") from None
+        finally:
+            detach()
 
     video = None                                        # "on <release> ..." or "off <reason>", from the encoder
 
@@ -367,8 +394,12 @@ class Vision:
 
     def restart(self):
         """Start the encoder again, keeping the cache."""
-        self._cleanup_proc()
-        self._start()
+        with self.lock:
+            if self.alive():
+                return
+            self._restart_on_next = False
+            self._cleanup_proc()
+            self._start()
 
     def _workdir(self) -> Path:
         return self._ensure_workdir() if hasattr(self, "_workdir_lock") else self.dir
@@ -376,8 +407,13 @@ class Vision:
     def _bypass_cache(self, no_cache: bool = False) -> bool:
         return bool(no_cache or getattr(self, "disable_cache", False))
 
-    def _encode_uncached(self, key: str, ext: str, data: bytes, run, kind: str) -> tuple[bytes, str]:
-        with self.lock:
+    def _encode_uncached(self, key: str, ext: str, data: bytes, run, kind: str, cancel=None) -> tuple[bytes, str]:
+        if cancel is not None and cancel.is_set():
+            raise ClientGone
+        lock = contextlib.nullcontext() if getattr(self, "in_engine", False) else self.lock
+        with lock:
+            if cancel is not None and cancel.is_set():
+                raise ClientGone
             d, tag = self._workdir(), uuid.uuid4().hex[:8]
             src, part = d / f"{key}-{tag}.{ext}", d / f"{key}-{tag}.part"
             src.write_bytes(data)
@@ -390,7 +426,7 @@ class Vision:
                 for p in (src, part):
                     _unlink_quietly(p)
 
-    def read(self, sources: list, allowed: ImageSources | None = None, *, no_cache: bool = False) -> list[bytes]:
+    def read(self, sources: list, allowed: ImageSources | None = None, *, no_cache: bool = False, cancel=None) -> list[bytes]:
         """The request's images, read under its policy and normalized, each source once. Called outside the request
         turn, so a slow source holds up only its own request."""
         seen: dict[str, bytes] = {}
@@ -400,6 +436,8 @@ class Vision:
         raw_keys = getattr(self, "raw_keys", None)
         cache = getattr(self, "cache", None)
         for source in sources:
+            if cancel is not None and cancel.is_set():
+                raise ClientGone
             if not isinstance(source, str) or source not in seen:
                 raw = load_image(source, allowed)
                 hit = False
@@ -488,11 +526,12 @@ class Vision:
         im.save(out, format="PNG", compress_level=1)
         return out.getvalue()
 
-    def encode(self, images: list[bytes], *, no_cache: bool = False) -> tuple[Path, list[int]]:
+    def encode(self, images: list[bytes], *, no_cache: bool = False, cancel=None) -> tuple[Path, list[int]]:
         """Encode a request's images (from read) into one embeddings file; return it and each image's token count."""
         pins = []
+        kw = {k: v for k, v in (("no_cache", True if no_cache else None), ("cancel", cancel)) if v is not None}
         try:
-            encoded = self._encode_pinned(images, pins, no_cache=True) if no_cache else self._encode_pinned(images, pins)
+            encoded = self._encode_pinned(images, pins, **kw)
             return self._combine(encoded, no_cache=no_cache), [n for _, n in encoded]
         finally:
             with self.lock:
@@ -502,20 +541,23 @@ class Vision:
                         del self.pinned[k]
                 self._evict()
 
-    def encode_media(self, jobs: list, *, no_cache: bool = False) -> tuple[Path, list]:
+    def encode_media(self, jobs: list, *, no_cache: bool = False, cancel=None) -> tuple[Path, list]:
         """Encode a request's images and videos, (kind, bytes, video options) in prompt order, into one embeddings
         file; return it and per item an image's token count or a video's VideoRows."""
         pins = []
+        kw = {k: v for k, v in (("no_cache", True if no_cache else None), ("cancel", cancel)) if v is not None}
         try:
             img_list = [data for kind, data, _ in jobs if kind == "image"]
-            images = self._encode_pinned(img_list, pins, no_cache=True) if no_cache else self._encode_pinned(img_list, pins)
+            images = self._encode_pinned(img_list, pins, **kw)
             parts, k = [], 0
             for kind, data, opts in jobs:
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone
                 if kind == "image":
                     parts.append(images[k])             # (verified bytes, token count)
                     k += 1
                 else:
-                    parts.append(self._encode_video(data, opts or {}, pins, no_cache=no_cache))   # (verified bytes, VideoRows)
+                    parts.append(self._encode_video(data, opts or {}, pins, no_cache=no_cache, cancel=cancel))
             return self._combine(parts, no_cache=no_cache), [r for _, r in parts]
         finally:
             with self.lock:
@@ -554,58 +596,85 @@ class Vision:
             return MediaManifest(combined, blobs, invalidate)
         return combined
 
-    def _encode_video(self, data: bytes, opts: dict, pins: list[str], *, no_cache: bool = False) -> tuple[bytes, VideoRows]:
+    def _encode_video(self, data: bytes, opts: dict, pins: list[str], *, no_cache: bool = False, cancel=None) -> tuple[bytes, VideoRows]:
         """One video through ENCV, cached by its bytes and the sampling asked for."""
+        if cancel is not None and cancel.is_set():
+            raise ClientGone
         words = " ".join(f"{k}={opts[k]!r}" if isinstance(opts[k], float) else f"{k}={opts[k]}" for k in sorted(opts))
         key = hashlib.sha256(data + b"\0" + words.encode()).hexdigest()[:32]
         if self._bypass_cache(no_cache):
-            blob, line = self._encode_uncached(key, "vid", data, lambda s, p: self._encv(s, p, words), "video")
+            run = (lambda s, p: self._encv(s, p, words, cancel=cancel)) if cancel is not None else (lambda s, p: self._encv(s, p, words))
+            blob, line = self._encode_uncached(key, "vid", data, run, "video", cancel=cancel)
             return blob, video_rows(line)
         with self.lock:
+            if cancel is not None and cancel.is_set():
+                raise ClientGone
             self._pin(key, pins)
             blob = self._read_verified(key)
             if blob is not None and key in self.videos:
                 return blob, self.videos[key]
-            tag = uuid.uuid4().hex[:8]                                 # per attempt, as for an image
             directory = self._ensure_workdir()
+        lock = contextlib.nullcontext() if getattr(self, "in_engine", False) else self.lock
+        with lock:
+            if cancel is not None and cancel.is_set():
+                raise ClientGone
+            if not getattr(self, "in_engine", False):
+                blob = self._read_verified(key)
+                if blob is not None and key in self.videos:
+                    return blob, self.videos[key]
+            tag = uuid.uuid4().hex[:8]                                 # per attempt, as for an image
             vid, part, out = directory / f"{key}-{tag}.vid", directory / f"{key}-{tag}.part", directory / f"{key}.sve"
             vid.write_bytes(data)
             try:
-                line = self._encv(vid, part, words)
+                line = self._encv(vid, part, words, cancel=cancel) if cancel is not None else self._encv(vid, part, words)
+            except BaseException:
+                _unlink_quietly(part)
+                raise
             finally:
                 _unlink_quietly(vid)
             if not line.startswith("OK"):
                 _unlink_quietly(part)
                 raise ValueError("the video could not be read: " + (line[4:] if line.startswith("ERR") else
                                                                      "the vision encoder stopped"))
-            os.replace(part, out)                                      # published whole
-            rows = video_rows(line)
-            self.videos[key] = rows
-            blob, _ = self._remember(key, out, rows.groups * rows.rows)
-            return blob, rows
+            with (contextlib.nullcontext() if not getattr(self, "in_engine", False) else self.lock):
+                os.replace(part, out)                                  # published whole
+                rows = video_rows(line)
+                self.videos[key] = rows
+                blob, _ = self._remember(key, out, rows.groups * rows.rows)
+                return blob, rows
 
-    def _encv(self, video: Path, out: Path, words: str) -> str:
-        """One ENCV round trip with the sidecar: its `OK <groups> ...` or `ERR ...` line."""
-        if self.proc is None:
+    def _sidecar_roundtrip(self, cmd: str, what: str, cancel=None) -> str:
+        """Send one ENC/ENCV command to the sidecar process (caller holds self.lock)."""
+        if cancel is not None and cancel.is_set():
+            raise ClientGone
+        if self.proc is None and getattr(self, "_restart_on_next", False) and hasattr(self, "spawn") and not getattr(self, "_workdir_closed", False):
+            self._restart_on_next = False
+            self._start()
+        proc = self.proc
+        if proc is None:
             self.stopped = True
             return ""
         try:
-            self.proc.stdin.write(f"ENCV {video} {out} {words}\n".rstrip() + "\n")
-            self.proc.stdin.flush()
+            proc.stdin.write(cmd)
+            proc.stdin.flush()
         except (OSError, ValueError):                   # pipe broken: the sidecar stopped
             self.stopped = True
-            self._cleanup_proc()
+            self._cleanup_proc(proc)
             return ""
         try:
-            line = self._readline(VISION_ENCODE_S, "the video could not be read").strip()
-        except RuntimeError as e:
-            self.stopped = True
-            self._cleanup_proc()
+            line = self._readline(VISION_ENCODE_S, f"the {what} could not be read", cancel=cancel).strip()
+        except RuntimeError as e:                       # silent: the encoder was ended
+            self.stopped = True                         # alive() is False, so the next request starts it again
+            self._cleanup_proc(proc)
             raise ValueError(str(e)) from None
         if not line:
             self.stopped = True
-            self._cleanup_proc()
+            self._cleanup_proc(proc)
         return line
+
+    def _encv(self, video: Path, out: Path, words: str, cancel=None) -> str:
+        """One ENCV round trip with the sidecar: its `OK <groups> ...` or `ERR ...` line."""
+        return self._sidecar_roundtrip(f"ENCV {video} {out} {words}\n".rstrip() + "\n", "video", cancel=cancel)
 
     def _pin(self, key: str, pins: list[str]) -> None:
         self.pinned[key] = self.pinned.get(key, 0) + 1
@@ -613,12 +682,15 @@ class Vision:
         if key in self.cache:
             self.cache[key] = self.cache.pop(key)
 
-    def _encode_pinned(self, images: list[bytes], pins: list[str], *, no_cache: bool = False) -> list[tuple[bytes, int]]:
-        return [self._encode_one(data, pins, no_cache=no_cache) for data in images]
+    def _encode_pinned(self, images: list[bytes], pins: list[str], *, no_cache: bool = False, cancel=None) -> list[tuple[bytes, int]]:
+        return [self._encode_one(data, pins, no_cache=no_cache, cancel=cancel) for data in images]
 
-    def _encode_one(self, data: bytes, pins: list[str], *, no_cache: bool = False) -> tuple[bytes, int]:
+    def _encode_one(self, data: bytes, pins: list[str], *, no_cache: bool = False, cancel=None) -> tuple[bytes, int]:
+        if cancel is not None and cancel.is_set():
+            raise ClientGone
         if self._bypass_cache(no_cache):
-            blob, line = self._encode_uncached(hashlib.sha256(data).hexdigest()[:32], "img", data, self._enc, "image")
+            run = (lambda s, p: self._enc(s, p, cancel=cancel)) if cancel is not None else self._enc
+            blob, line = self._encode_uncached(hashlib.sha256(data).hexdigest()[:32], "img", data, run, "image", cancel=cancel)
             return blob, int(line.split()[1])
         rkey = hashlib.sha256(data).hexdigest()[:32]
         raw_keys = getattr(self, "raw_keys", {})
@@ -635,6 +707,8 @@ class Vision:
         else:
             key = rkey
         with self.lock:
+            if cancel is not None and cancel.is_set():
+                raise ClientGone
             self._pin(key, pins)
             blob = self._read_verified(key)
             if blob is not None:
@@ -646,7 +720,10 @@ class Vision:
             img, part, out = directory / f"{key}-{tag}.img", directory / f"{key}-{tag}.part", directory / f"{key}.sve"
             img.write_bytes(data)
             try:
-                line = self._enc(img, part)
+                line = self._enc(img, part, cancel=cancel) if cancel is not None else self._enc(img, part)
+            except BaseException:
+                _unlink_quietly(part)
+                raise
             finally:                                                   # also when the pipe is gone
                 _unlink_quietly(img)
             if not line.startswith("OK"):
@@ -656,33 +733,17 @@ class Vision:
             os.replace(part, out)                                      # published whole: a reader never sees half of it
             return self._remember(key, out, int(line.split()[1]))
 
-    def _enc(self, img: Path, out: Path) -> str:
+    def _enc(self, img: Path, out: Path, cancel=None) -> str:
         """One ENC round trip with the sidecar: its `OK <n> ...` or `ERR ...` line."""
-        if self.proc is None:
-            self.stopped = True
-            return ""
-        try:
-            self.proc.stdin.write(f"ENC {_enc_path(img)} {_enc_path(out)}\n")
-            self.proc.stdin.flush()
-        except (OSError, ValueError):                   # pipe broken: the sidecar stopped
-            self.stopped = True
-            self._cleanup_proc()
-            return ""
-        try:
-            line = self._readline(VISION_ENCODE_S, "the image could not be read").strip()
-        except RuntimeError as e:                       # silent: the encoder was ended
-            self.stopped = True                         # alive() is False, so the next request starts it again
-            self._cleanup_proc()
-            raise ValueError(str(e)) from None
-        if not line:
-            self.stopped = True
-            self._cleanup_proc()
-        return line
+        return self._sidecar_roundtrip(f"ENC {_enc_path(img)} {_enc_path(out)}\n", "image", cancel=cancel)
 
     def _remember(self, key: str, out: Path, n: int) -> tuple[bytes, int]:
         """Publish an encoder's answer: read and digest its bytes ONCE, and hand them back, so the request that
         published them sends the very bytes it verified rather than trusting a later read of a Low-writable file."""
         blob = out.read_bytes()
+        old = self.cache.get(key)
+        if old is not None:
+            self.cache_bytes -= old[2]
         self.cache[key] = (out, n, len(blob), hashlib.sha256(blob).hexdigest())
         self.cache_bytes += len(blob)
         if getattr(self, "media_cache", False):
@@ -788,9 +849,29 @@ class EngineVision(Vision):
         """Whether the engine's encoder reads video, from its start lines; None before the engine has run."""
         return getattr(self.engine, "video", None)
 
-    def _encv(self, video: Path, out: Path, words: str) -> str:
+    @staticmethod
+    def _call_opt(fn, *args, **opts):
+        """Call `fn(*args)` forwarding only keyword options that `fn`'s signature accepts."""
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        return fn(*args, **{k: v for k, v in opts.items() if v is not None and k in params})
+
+    def _encv(self, video: Path, out: Path, words: str, cancel=None) -> str:
         """ENCV over the engine's own pipe: the engine borrows its slots once for the video's groups."""
-        return self.engine.encode_video(video, out, words)
+        return self._call_opt(self.engine.encode_video, video, out, words, cancel=cancel)
+
+    def _yield_between_images(self) -> bool:
+        """Yield control between images when batch decode slots are active or another request waits."""
+        eng = self.engine
+        if not getattr(eng, "batch", 0):
+            return False
+        active = getattr(eng, "batch_active", None)
+        return (callable(active) and active()) or bool(getattr(eng, "waiting", 0))
+
+    def _call_encode_images(self, jobs: list, *, register: bool = False, cancel=None) -> list[str]:
+        return self._call_opt(self.engine.encode_images, jobs, register=True if register else None, cancel=cancel)
 
     def alive(self) -> bool:                            # the engine's life is the engine's business
         return True
@@ -805,22 +886,32 @@ class EngineVision(Vision):
         """Shutdown: the work folder goes with the embeddings cached in it."""
         self._close_workdir()
 
-    def _encode_pinned(self, images: list[bytes], pins: list[str], *, no_cache: bool = False) -> list[tuple[bytes, int]]:
-        """Every image not cached yet goes to the engine in one ENC, so it borrows its slots once."""
+    def _encode_pinned(self, images: list[bytes], pins: list[str], *, no_cache: bool = False, cancel=None) -> list[tuple[bytes, int]]:
+        """Encode uncached images via the engine; batch-active runs go one image per ENC so active decoders keep running."""
+        if cancel is not None and cancel.is_set():
+            raise ClientGone
         if self._bypass_cache(no_cache):
             if not images:
                 return []
-            with self.lock:
-                d, tag = self._workdir(), uuid.uuid4().hex[:8]
-                jobs = [(d / f"nc-{i}-{tag}.img", d / f"nc-{i}-{tag}.part") for i in range(len(images))]
+            d, tag = self._workdir(), uuid.uuid4().hex[:8]
+            out_rows: list[tuple[bytes, int]] = []
+            idx = 0
+            while idx < len(images):
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone
+                step = 1 if self._yield_between_images() else len(images) - idx
+                chunk = images[idx:idx + step]
+                jobs = [(d / f"nc-{idx + j}-{tag}.img", d / f"nc-{idx + j}-{tag}.part") for j in range(len(chunk))]
                 try:
-                    for (img, _), data in zip(jobs, images):
+                    for (img, _), data in zip(jobs, chunk):
                         img.write_bytes(data)
-                    return [(part.read_bytes(), int(line.split()[1]))
-                            for (_, part), line in zip(jobs, self.engine.encode_images(jobs))]
+                    lines = self._call_encode_images(jobs, cancel=cancel)
+                    out_rows.extend((part.read_bytes(), int(line.split()[1])) for (_, part), line in zip(jobs, lines))
                 finally:
                     for p in (x for pair in jobs for x in pair):
                         _unlink_quietly(p)
+                idx += step
+            return out_rows
         keys, datas = [], {}
         raw_keys = getattr(self, "raw_keys", {})
         rkeys = [hashlib.sha256(data).hexdigest()[:32] for data in images]
@@ -846,7 +937,7 @@ class EngineVision(Vision):
                 datas[key] = data
             for k in keys:
                 self._pin(k, pins)
-            results = {}                                  # key -> (verified bytes, tokens): the same read the model gets
+            results = {}
             todo = []
             for k in dict.fromkeys(keys):
                 blob = self._read_verified(k)
@@ -856,28 +947,44 @@ class EngineVision(Vision):
                     results[k] = (blob, self.cache[k][1])
             if not todo:
                 return [results[k] for k in keys]
-            # per attempt, as on the sidecar path: the engine holds an image while it reads it
-            tag = uuid.uuid4().hex[:8]
             directory = self._ensure_workdir()
-            jobs = [(directory / f"{k}-{tag}.img", directory / f"{k}-{tag}.part") for k in todo]
+        register = self.media_cache and getattr(self.engine, "info", {}).get("media_cache") == 1
+        idx = 0
+        while idx < len(todo):
+            if cancel is not None and cancel.is_set():
+                raise ClientGone
+            step = 1 if self._yield_between_images() else len(todo) - idx
+            batch_keys = []
+            with self.lock:
+                for k in todo[idx:idx + step]:
+                    blob = self._read_verified(k)
+                    if blob is not None:
+                        results[k] = (blob, self.cache[k][1])
+                    else:
+                        batch_keys.append(k)
+            idx += step
+            if not batch_keys:
+                continue
+            tag = uuid.uuid4().hex[:8]
+            jobs = [(directory / f"{k}-{tag}.img", directory / f"{k}-{tag}.part") for k in batch_keys]
             try:
-                for (img, _), k in zip(jobs, todo):
+                for (img, _), k in zip(jobs, batch_keys):
                     img.write_bytes(datas[k])
-                register = self.media_cache and getattr(self.engine, "info", {}).get("media_cache") == 1
-                lines = self.engine.encode_images(jobs, register=True) if register else self.engine.encode_images(jobs)
-                for k, (_, part), line in zip(todo, jobs, lines):
-                    n = int(line.split()[1])              # an ERR line raises here, as it did before
-                    out = directory / f"{k}.sve"
-                    os.replace(part, out)                 # published whole: a reader never sees half of it
-                    results[k] = self._remember(k, out, n)
-                    handle = next((w[6:] for w in line.split() if w.startswith("media=")), None)
-                    if register and handle:
-                        self._media_handles[k] = handle
+                lines = self._call_encode_images(jobs, register=register, cancel=cancel)
+                with self.lock:
+                    for k, (_, part), line in zip(batch_keys, jobs, lines):
+                        n = int(line.split()[1])
+                        out = directory / f"{k}.sve"
+                        os.replace(part, out)
+                        results[k] = self._remember(k, out, n)
+                        handle = next((w[6:] for w in line.split() if w.startswith("media=")), None)
+                        if register and handle:
+                            self._media_handles[k] = handle
             finally:
                 for img, part in jobs:
                     _unlink_quietly(img)
                     _unlink_quietly(part)
-            return [results[k] for k in keys]
+        return [results[k] for k in keys]
 
 
 def gpu_card_name(index: int) -> str | None:

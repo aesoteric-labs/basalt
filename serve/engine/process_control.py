@@ -9,7 +9,7 @@ import time
 
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
 from serve.engine import suspend
-from serve.engine.errors import EngineDied, EngineSilent, WakeBlocked
+from serve.engine.errors import ClientGone, EngineDied, EngineSilent, WakeBlocked
 from serve.util import vram
 from serve.engine.process_lines import request_err
 
@@ -419,17 +419,28 @@ class EngineControl:
 
     ENC_TIMEOUT_S = 300.0
 
-    def encode_images(self, jobs: list, timeout: float | None = None, *, register: bool = False) -> list[str]:
-        """ENC: the engine's in-process image encoder reads each (image file, output file) of `jobs` and answers one
-        `OK <n> <nx> <ny> <ms>` line per image. Caller holds the service FIFO; with batch slots the control lines are
-        taken here too (a decoding slot pauses for the encode). ValueError carries the engine's refusal."""
-        fields = " ".join(f"{_enc_path(img)} {_enc_path(out)}" for img, out in jobs)
-        return self._encode(("ENCM " if register else "ENC ") + fields, len(jobs), "image", timeout)
+    def batch_active(self) -> bool:
+        """Whether any batch slot is currently busy decoding."""
+        if not getattr(self, "batch", 0):
+            return False
+        slot_cv = getattr(self, "slot_cv", None)
+        slot_busy = getattr(self, "slot_busy", None)
+        if slot_cv is None or slot_busy is None:
+            return False
+        with slot_cv:
+            return any(slot_busy)
 
-    def encode_video(self, video, out, words: str = "", timeout: float | None = None) -> str:
+    def encode_images(self, jobs: list, timeout: float | None = None, *, register: bool = False, cancel=None) -> list[str]:
+        """ENC: the engine's in-process image encoder reads each (image file, output file) of `jobs` and answers one
+        `OK <n> <nx> <ny> <ms>` line per image. With batch slots the control lines are taken here and released between
+        calls so active decoders and waiting requests are not stalled. ValueError carries the engine's refusal."""
+        fields = " ".join(f"{_enc_path(img)} {_enc_path(out)}" for img, out in jobs)
+        return self._encode(("ENCM " if register else "ENC ") + fields, len(jobs), "image", timeout, cancel=cancel)
+
+    def encode_video(self, video, out, words: str = "", timeout: float | None = None, *, cancel=None) -> str:
         """ENCV: the engine's in-process encoder reads the video file and writes one record per group to `out`; its
         `OK <groups> <nx> <ny> <ms> <time,...>` line. As encode_images otherwise."""
-        return self._encode(f"ENCV {video} {out} {words}".rstrip(), 1, "video", timeout)[0]
+        return self._encode(f"ENCV {video} {out} {words}".rstrip(), 1, "video", timeout, cancel=cancel)[0]
 
     def _retire(self, why: str) -> None:
         """End the engine after an encode timeout: a late reply leaves the command stream unsafe to
@@ -445,42 +456,66 @@ class EngineControl:
             except (OSError, subprocess.TimeoutExpired):
                 pass
 
-    def _encode(self, command: str, replies: int, what: str, timeout: float | None) -> list[str]:
+    def _encode(self, command: str, replies: int, what: str, timeout: float | None, *, cancel=None) -> list[str]:
         if not self.alive():
             raise EngineDied("the engine is not running")
+        if cancel is not None and cancel.is_set():
+            raise ClientGone
         timeout = self.ENC_TIMEOUT_S if timeout is None else timeout
         have_ctl = False
         if self.batch:
-            turn = self._take_control(threading.Event(), 1)
+            ev = cancel if cancel is not None else threading.Event()
+            turn = self._take_control(ev, max(1, replies * 512))
             try:
                 while True:
                     next(turn)
-            except StopIteration:
+            except StopIteration as done:
+                if done.value is False:
+                    raise ClientGone from None
                 have_ctl = True
+        detach_cancel = _attach_wake(cancel, self.lines)
         try:
+            if cancel is not None and cancel.is_set():
+                raise ClientGone
             self._send(command)
             deadline = time.monotonic() + timeout
             got: list[str] = []
+            stopped = False
             while len(got) < replies:
-                try:
-                    line = self.lines.get(timeout=max(0.1, deadline - time.monotonic()))
-                except queue.Empty:
+                if cancel is not None and cancel.is_set() and not stopped:
+                    self._send("STOP")
+                    stopped = True
+                left = deadline - time.monotonic()
+                if left <= 0:
                     self._retire(f"the {what} command timed out")
-                    raise EngineDied(f"the engine did not answer the {what} command") from None
+                    raise EngineDied(f"the engine did not answer the {what} command")
+                wait = min(0.2, left) if cancel is not None else max(0.1, left)
+                try:
+                    line = self.lines.get(timeout=max(0.01, wait))
+                except queue.Empty:
+                    if cancel is None or time.monotonic() >= deadline:
+                        self._retire(f"the {what} command timed out")
+                        raise EngineDied(f"the engine did not answer the {what} command") from None
+                    continue
                 if line is _WAKE:
                     continue
                 if line is None:
                     raise EngineDied("the engine ended")
                 line = line.strip()
                 if line.startswith("ENC ERR"):
+                    if stopped or (cancel is not None and cancel.is_set()):
+                        raise ClientGone
                     raise ValueError(f"the {what} could not be read: " + (line[8:].strip() or "the engine refused it"))
                 if line.startswith("ENC OK "):
                     got.append(line[4:])
                 elif time.monotonic() > deadline:
                     self._retire(f"the {what} command timed out")
                     raise EngineDied(f"the engine did not answer the {what} command")
+            if stopped or (cancel is not None and cancel.is_set()):
+                raise ClientGone
             return got
         finally:
+            detach_cancel()
             if have_ctl:
                 self._release_control()
 

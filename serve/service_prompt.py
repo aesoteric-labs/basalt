@@ -5,7 +5,7 @@ import inspect
 import time
 from pathlib import Path
 
-from serve.engine.errors import EngineStarting, ModelBusy
+from serve.engine.errors import ClientGone, EngineStarting, ModelBusy
 from serve.frontend import EFFORT_TIERS, effort_kwargs, images_of, mark_think_literals, media_of, unmark_think_literals
 from serve.prompt import CTX_SLACK, PromptText, overflow_error, room_error
 from serve.engine.image_source import USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused
@@ -220,7 +220,7 @@ class ServicePrompt:
         if not state.startswith("on"):
             _refuse_images("this server cannot read video: " + state[4:].strip())
 
-    def prepare(self, messages, tools, kwargs, max_new=None, force=None, image_access=None, *, no_cache: bool = False):
+    def prepare(self, messages, tools, kwargs, max_new=None, force=None, image_access=None, *, no_cache: bool = False, cancel=None):
         """Return (ids, thinking, max_new); an unset or non-positive max_new means the rest of the context.
         `force` (frontend.forced_call): the opening of the call the reply must make.  Without thinking it ends the
         prompt; with thinking, run() writes it once the thinking is over.  `image_access`: what this request's
@@ -229,7 +229,7 @@ class ServicePrompt:
         kwargs = self.thinking_kwargs(kwargs)
         try:
             return self._prepare(messages, tools, kwargs, max_new, force, image_access or self.image_sources,
-                                 no_cache=no_cache)
+                                 no_cache=no_cache, cancel=cancel)
         except BaseException:
             if self.embeddings.path:
                 Path(self.embeddings.path).unlink(missing_ok=True)
@@ -275,14 +275,14 @@ class ServicePrompt:
                 Path(self.embeddings.path).unlink(missing_ok=True)
                 self.embeddings.path = None
 
-    def _prepare(self, messages, tools, kwargs, max_new, force, image_access, *, no_cache: bool = False):
+    def _prepare(self, messages, tools, kwargs, max_new, force, image_access, *, no_cache: bool = False, cancel=None):
         media = media_of(messages)
         if not media and getattr(self.engine, "takes_text", False):
             return self._prepare_text(messages, tools, kwargs, max_new, force)
-        ids = self._prompt_ids(messages, tools, kwargs, force, image_access, media, no_cache=no_cache)
+        ids = self._prompt_ids(messages, tools, kwargs, force, image_access, media, no_cache=no_cache, cancel=cancel)
         return self._fit(ids, kwargs, max_new)
 
-    def _prompt_ids(self, messages, tools, kwargs, force, image_access, media, *, no_cache: bool = False):
+    def _prompt_ids(self, messages, tools, kwargs, force, image_access, media, *, no_cache: bool = False, cancel=None):
         images = [item["source"] for item in media if item["type"] == "image"]
         videos = [item for item in media if item["type"] == "video"]
         if images:
@@ -291,7 +291,7 @@ class ServicePrompt:
             self._check_videos(videos)
         results, spliced = [], None
         if media:
-            results = self._encode_media(media, images, videos, image_access, no_cache=no_cache)
+            results = self._encode_media(media, images, videos, image_access, no_cache=no_cache, cancel=cancel)
             # each video's marker becomes its groups' text before the prompt is tokenized
             spliced = [self.dialect.video_text(r.times, r.rows) for r in results if not isinstance(r, int)] if videos else None
         ids = self.encode_prompt(messages, tools, kwargs, spliced, force)
@@ -463,18 +463,24 @@ class ServicePrompt:
         return now
 
     @staticmethod
-    def _call_vision(fn, *args, bypass: bool = False):
-        if bypass:
+    def _call_vision(fn, *args, bypass: bool = False, cancel=None):
+        kw = {}
+        if bypass or cancel is not None:
             try:
-                if "no_cache" in inspect.signature(fn).parameters:
-                    return fn(*args, no_cache=True)
+                params = inspect.signature(fn).parameters
             except (TypeError, ValueError):
-                pass
-        return fn(*args)
+                params = {}
+            if bypass and "no_cache" in params:
+                kw["no_cache"] = True
+            if cancel is not None and "cancel" in params:
+                kw["cancel"] = cancel
+        return fn(*args, **kw)
 
-    def _encode_media(self, media, images, videos, image_access, *, no_cache: bool = False) -> list:
+    def _encode_media(self, media, images, videos, image_access, *, no_cache: bool = False, cancel=None) -> list:
         """The request's images and videos read and encoded into one embeddings file in prompt order
         (self.embeddings.path); per item its result: an image's token count, a video's VideoRows."""
+        if cancel is not None and cancel.is_set():
+            raise ClientGone
         if videos and getattr(self.vision, "in_engine", False):   # the engine's encoder says whether it reads video
             with self.fifo:
                 self.ensure_loaded()
@@ -483,11 +489,13 @@ class ServicePrompt:
         bypass = bool(no_cache or getattr(self, "disable_vision_cache", False))
         try:                                            # before the fifo: a slow source must not hold the turn
             if images:
-                read = iter(self._call_vision(self.vision.read, images, image_access, bypass=bypass))
+                read = iter(self._call_vision(self.vision.read, images, image_access, bypass=bypass, cancel=cancel))
             else:
                 read = iter(())
             datas, video_bytes = [], 0
             for item in media:
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone
                 if item["type"] == "image":
                     datas.append(next(read))
                 else:
@@ -507,24 +515,39 @@ class ServicePrompt:
             if self.images_waiting + held > IMAGE_WAITING_BYTES:
                 raise ModelBusy("too many images are waiting to be encoded; try again shortly")
             self.images_waiting += held
+        par = bool(getattr(self.engine, "batch", 0))
+
+        def run_encode() -> tuple[list, float]:
+            if cancel is not None and cancel.is_set():
+                raise ClientGone
+            try:
+                started = time.monotonic()
+                if not videos:
+                    self.embeddings.path, res = self._call_vision(self.vision.encode, datas, bypass=bypass, cancel=cancel)
+                else:
+                    jobs = [(item["type"], data, None if item["type"] == "image" else
+                             {"max_tokens": self.video_max_tokens, **{k: item[k] for k in ("fps", "max_frames") if k in item}})
+                            for item, data in zip(media, datas)]
+                    self.embeddings.path, res = self._call_vision(self.vision.encode_media, jobs, bypass=bypass, cancel=cancel)
+                return res, (time.monotonic() - started) * 1000
+            except ValueError as e:                 # a refused image or video: the client gets the 400, the log says why
+                print(f"[server] error: {e}", flush=True)
+                raise
+
         try:
-            # encode under the fifo: the encoder and a running engine must not use the GPU together
-            with self.fifo:
+            if par:
+                # Batch mode: do not hold the service FIFO across vision encoding so concurrent text/load requests
+                # stay unblocked. Sidecar encodes run in their own process; in-engine encodes coordinate via engine.ctl.
                 if getattr(self.vision, "in_engine", False) or self._vision_down():
-                    self.ensure_loaded()
-                try:
-                    started = time.monotonic()
-                    if not videos:
-                        self.embeddings.path, results = self._call_vision(self.vision.encode, datas, bypass=bypass)
-                    else:
-                        jobs = [(item["type"], data, None if item["type"] == "image" else
-                                 {"max_tokens": self.video_max_tokens, **{k: item[k] for k in ("fps", "max_frames") if k in item}})
-                                for item, data in zip(media, datas)]
-                        self.embeddings.path, results = self._call_vision(self.vision.encode_media, jobs, bypass=bypass)
-                    ms = (time.monotonic() - started) * 1000
-                except ValueError as e:                 # a refused image or video: the client gets the 400, the log says why
-                    print(f"[server] error: {e}", flush=True)
-                    raise
+                    with self.fifo:
+                        self.ensure_loaded()
+                results, ms = run_encode()
+            else:
+                # Solo mode: encode under the fifo so the encoder and a running solo engine do not overlap on the GPU.
+                with self.fifo:
+                    if getattr(self.vision, "in_engine", False) or self._vision_down():
+                        self.ensure_loaded()
+                    results, ms = run_encode()
         finally:
             with self.images_lock:
                 self.images_waiting -= held

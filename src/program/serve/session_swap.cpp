@@ -198,63 +198,164 @@ bool SessionRuntime::next_batch_window() {
 // ENC <image> <out> [<image> <out> ...]: one `ENC OK <n> <nx> <ny> <ms>` per image, or one `ENC ERR <message>`.
 // ENCV <video> <out> [k=v ...] (a model that reads the shared preprocessor's patches): one `ENC OK <groups> <nx> <ny>
 // <ms> <time,time,...>`, the file holding one record per two-frame group.
-void SessionRuntime::enc_command(const std::string& cmd) {
+// When batch slots are decoding, each image or video group releases its encoder borrow (`images_done`) before running
+// fair decode windows (`prompt_decode_windows`), and CPU video decode/patchify runs on a worker thread beside those
+// windows so active decoders do not stall across a multi-image or video encode.
+bool SessionRuntime::enc_command(const std::string& cmd) {
+    // Track per-ENC STOP sequence so a STOP sent while this ENC was queued in `in_lines` is preserved,
+    // while a stale STOP from before this ENC was queued is ignored. When called directly without the input
+    // reader thread (enc_seq_ == 0, e.g. unit tests), fall back to stop_req directly.
+    const uint64_t queued_seq = enc_seq_.load(std::memory_order_acquire);
+    const uint64_t my_seq = queued_seq > enc_handled_seq_ ? ++enc_handled_seq_ : 0;
+    const auto enc_cancelled = [&]() -> bool {
+        if (stdin_lost.load() || ram_stop.load()) return true;
+        if (my_seq > 0) return enc_stop_seq_.load(std::memory_order_acquire) >= my_seq;
+        return stop_req.load();
+    };
+    const auto enc_window_ready = [&]() -> bool {
+        // Active batch decoders are stopped individually by BSTOP, never by STOP on ENC/ENCV.
+        if (stdin_lost.load() || ram_stop.load() || !batch_on()) return false;
+        std::lock_guard<std::mutex> lk(in_mu);
+        return prompt_read_queue(in_lines, bs);
+    };
+    if (my_seq > 0 && enc_stop_seq_.load(std::memory_order_acquire) < my_seq) stop_req.store(false);
     const bool video = cmd.rfind("ENCV ", 0) == 0;
     const bool retain = cmd.rfind("ENCM ", 0) == 0;
     std::vector<std::string> replies;
     std::string fail;
-    std::vector<basalt::model::ModelSession::ImageKvHold> holds(sessions_.size());
-    for (size_t b = 0; b < bs.size() && b < holds.size(); ++b) {
-        const BSlot& sl = bs[b];
-        if (!sl.swapped)
-            holds[b] = {std::max<int64_t>((int64_t) sl.ids.size(), sl.active ? sl.p : 0), sl.active};
-    }
-    // Slot 0 also serves the solo path. Keep both books' positions if they name the same model session.
-    if (solo_out != nullptr || live_ok || solo_busy) {
-        const auto& ids = solo_out != nullptr ? solo_out->live : live;
-        holds[0].positions = std::max<int64_t>(holds[0].positions, (int64_t) ids.size());
-        holds[0].active = holds[0].active || solo_busy;
-    }
-    session().images_begin(holds);
+    auto make_holds = [&] {
+        std::vector<basalt::model::ModelSession::ImageKvHold> holds(sessions_.size());
+        for (size_t b = 0; b < bs.size() && b < holds.size(); ++b) {
+            const BSlot& sl = bs[b];
+            if (!sl.swapped)
+                holds[b] = {std::max<int64_t>((int64_t) sl.ids.size(), sl.active ? sl.p : 0), sl.active};
+        }
+        // Slot 0 also serves the solo path. Keep both books' positions if they name the same model session.
+        if (solo_out != nullptr || live_ok || solo_busy) {
+            const auto& ids = solo_out != nullptr ? solo_out->live : live;
+            holds[0].positions = std::max<int64_t>(holds[0].positions, (int64_t) ids.size());
+            holds[0].active = holds[0].active || solo_busy;
+        }
+        return holds;
+    };
+    struct BorrowGuard {
+        basalt::model::ModelSession& s;
+        bool on = false;
+        void begin(const std::vector<basalt::model::ModelSession::ImageKvHold>& holds) {
+            if (!on) {
+                s.images_begin(holds);
+                on = true;
+            }
+        }
+        void end() {
+            if (on) {
+                s.images_done();
+                on = false;
+            }
+        }
+        ~BorrowGuard() { end(); }
+    } borrow{session()};
+    auto interleave_windows = [&](Clock::time_point work_start, bool stop_on_cancel) -> bool {
+        if (borrow.on || !batch_on()) return true;
+        if (stop_on_cancel && enc_cancelled()) return true;
+        int active_decoders = 0;
+        for (const BSlot& sl : bs)
+            if (sl.active && !sl.swapped) ++active_decoders;
+        if (active_decoders <= 0) return true;
+        auto ready = [&]() -> bool {
+            if (stop_on_cancel && enc_cancelled()) return false;
+            return enc_window_ready();
+        };
+        if (!prompt_decode_windows(work_start, ready, [&] { return next_batch_window(); }, active_decoders))
+            return false;
+        return drain_split_pipeline();
+    };
     const auto ms_since = [](Clock::time_point t) { return (int) std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
     const auto write_record = [&](std::FILE* fo, const std::vector<float>& rows, int n, basalt::model::ImageGrid grid) {
         const int32_t width = n > 0 ? (int32_t) (rows.size() / (size_t) n) : 0;
         const int32_t hdr[5] = {kEmbeddingsMagic, n, grid.nx, grid.ny, width};
         return std::fwrite(hdr, sizeof hdr, 1, fo) == 1 && std::fwrite(rows.data(), sizeof(float), rows.size(), fo) == rows.size();
     };
+    Clock::time_point last_work = Clock::now();
+    bool ran_any = false;
+    bool window_failed = false;
     if (video) {
         std::string vpath, opath;
         basalt::vision::VideoOptions vo;
         const basalt::vision::Geometry geo;
         vo.group_tokens = geo.max_tokens;
         basalt::vision::Video v;
+        std::vector<float> patches, rows;
         const auto te = Clock::now();
         if (!session().reads_patches()) fail = "this model reads no video";
         else if (!basalt::vision::parse_encv(cmd, vpath, opath, vo, fail)) {
-        } else if (!basalt::vision::read_video(vpath, vo, v, fail)) {
         } else {
-            std::vector<float> patches, rows;
-            basalt::vision::patchify_video(v.frames, (int) v.indices.size(), v.canvas, geo, patches);
-            std::vector<uint8_t>().swap(v.frames);   // release decoded RGB frames before group encoding
-            const int groups = v.groups(), nx = v.canvas.w / 32, ny = v.canvas.h / 32;
-            if (groups <= 0) {
-                fail = "video has no frames";
-            } else {
-                const size_t per = patches.size() / (size_t) groups;
-                std::FILE* fo = basalt::platform::open_file_utf8(opath, "wb");
-                const int we = errno;                       // the code from the failed open, taken at the failing call
-                if (!fo) fail = "cannot write " + opath + " (errno " + std::to_string(we) + ")";
-                for (int gi = 0; fail.empty() && gi < groups; ++gi) {
-                    const std::vector<float> part(patches.begin() + (ptrdiff_t) (gi * per), patches.begin() + (ptrdiff_t) ((gi + 1) * per));
-                    const basalt::model::Result er = session().encode_patches(part, v.canvas.w, v.canvas.h, rows);
-                    if (!er.ok()) fail = er.message;
-                    else if (!write_record(fo, rows, nx * ny, {nx, ny})) fail = "short write to " + opath;
+            auto prep_video = [&]() {
+                if (!basalt::vision::read_video(vpath, vo, v, fail)) return;
+                basalt::vision::patchify_video(v.frames, (int) v.indices.size(), v.canvas, geo, patches);
+                std::vector<uint8_t>().swap(v.frames);   // release decoded RGB frames before group encoding
+            };
+            if (batch_on()) {
+                // Pure-CPU FFmpeg decode and patchify run beside active decode windows (no GPU or session access).
+                // Keep driving active decoders even if STOP cancels this video request while FFmpeg finishes.
+                std::atomic<bool> prep_done{false};
+                struct ThreadJoin {
+                    std::thread t;
+                    ~ThreadJoin() { if (t.joinable()) t.join(); }
+                } worker{std::thread([&] {
+                    prep_video();
+                    prep_done.store(true, std::memory_order_release);
+                })};
+                while (!prep_done.load(std::memory_order_acquire)) {
+                    basalt::core::progress_beat();
+                    if (!window_failed && enc_window_ready()) {
+                        if (!next_batch_window()) window_failed = true;
+                    } else {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
                 }
-                if (fo) std::fclose(fo);
-                if (fail.empty())
-                    replies.push_back("ENC OK " + std::to_string(groups) + " " + std::to_string(nx) + " " + std::to_string(ny) + " " +
-                                      std::to_string(ms_since(te)) + " " +
-                                      basalt::vision::times_text(basalt::vision::group_times(v.indices, v.fps)));
+                if (worker.t.joinable()) worker.t.join();
+                if (!window_failed && !drain_split_pipeline()) window_failed = true;
+            } else {
+                prep_video();
+            }
+            if (window_failed) return false;
+            if (fail.empty() && enc_cancelled()) fail = "cancelled";
+            if (fail.empty()) {
+                const int groups = v.groups(), nx = v.canvas.w / 32, ny = v.canvas.h / 32;
+                if (groups <= 0) {
+                    fail = "video has no frames";
+                } else {
+                    const size_t per = patches.size() / (size_t) groups;
+                    std::FILE* fo = basalt::platform::open_file_utf8(opath, "wb");
+                    const int we = errno;                       // the code from the failed open, taken at the failing call
+                    if (!fo) fail = "cannot write " + opath + " (errno " + std::to_string(we) + ")";
+                    for (int gi = 0; fail.empty() && gi < groups; ++gi) {
+                        basalt::core::progress_beat();
+                        if (enc_cancelled()) { fail = "cancelled"; break; }
+                        const bool active_batch = batch_on();
+                        const auto tg = Clock::now();
+                        const std::vector<float> part(patches.begin() + (ptrdiff_t) (gi * per), patches.begin() + (ptrdiff_t) ((gi + 1) * per));
+                        borrow.begin(make_holds());
+                        const basalt::model::Result er = session().encode_patches(part, v.canvas.w, v.canvas.h, rows);
+                        if (active_batch) borrow.end();
+                        if (!er.ok()) fail = er.message;
+                        else if (!write_record(fo, rows, nx * ny, {nx, ny})) fail = "short write to " + opath;
+                        last_work = tg;
+                        ran_any = true;
+                        if (fail.empty() && active_batch && gi + 1 < groups) {
+                            if (!interleave_windows(tg, /*stop_on_cancel=*/true)) {
+                                if (fo) std::fclose(fo);
+                                return false;
+                            }
+                        }
+                    }
+                    if (fo) std::fclose(fo);
+                    if (fail.empty())
+                        replies.push_back("ENC OK " + std::to_string(groups) + " " + std::to_string(nx) + " " + std::to_string(ny) + " " +
+                                          std::to_string(ms_since(te)) + " " +
+                                          basalt::vision::times_text(basalt::vision::group_times(v.indices, v.fps)));
+                }
             }
         }
     } else {
@@ -276,6 +377,8 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         }
         if (words.empty() || words.size() % 2 != 0) fail = usage;
         for (size_t i = 0; i + 1 < words.size() && fail.empty(); i += 2) {
+            basalt::core::progress_beat();
+            if (enc_cancelled()) { fail = "cancelled"; break; }
             std::vector<uint8_t> bytes;
             if (std::FILE* fi = basalt::platform::open_file_utf8(words[i], "rb")) {
                 uint8_t buf[16384];
@@ -283,12 +386,15 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                     bytes.insert(bytes.end(), buf, buf + got);
                 std::fclose(fi);
             }
+            if (bytes.empty()) { fail = "cannot read the image " + words[i]; break; }
             std::vector<float> rows;
             int rows_n = 0;
             basalt::model::ImageGrid grid;
+            const bool active_batch = batch_on();
             const auto te = Clock::now();
-            const basalt::model::Result er = bytes.empty() ? basalt::model::Result{basalt::model::Status::Error, "cannot read the image " + words[i]}
-                                                           : session().encode_image(bytes.data(), bytes.size(), rows, rows_n, grid);
+            borrow.begin(make_holds());
+            const basalt::model::Result er = session().encode_image(bytes.data(), bytes.size(), rows, rows_n, grid);
+            if (active_batch) borrow.end();
             if (!er.ok()) { fail = er.message; break; }
             std::FILE* fo = basalt::platform::open_file_utf8(words[i + 1], "wb");
             const int we = errno;                           // the code from the failed open, before write_record/fclose touch it
@@ -308,14 +414,27 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             }
             replies.push_back("ENC OK " + std::to_string(rows_n) + " " + std::to_string(grid.nx) + " " + std::to_string(grid.ny) + " " +
                               std::to_string(ms_since(te)) + (handle.empty() ? "" : " media=" + handle));
+            last_work = te;
+            ran_any = true;
+            if (active_batch && i + 2 < words.size()) {
+                if (!interleave_windows(te, /*stop_on_cancel=*/true)) return false;
+            }
         }
     }
-    session().images_done();
+    borrow.end();
     // the server raises the refusal to the client; the engine log keeps it beside the cache and KV lines that explain it
     if (!fail.empty()) basalt::log::info("basalt serve", "the %s could not be read: %s", video ? "video" : "image", fail.c_str());
     if (!fail.empty()) std::printf("ENC ERR %s\n", fail.c_str());
     else for (const std::string& r : replies) std::printf("%s\n", r.c_str());
     std::fflush(stdout);
+    // Clear STOP that belonged to this ENC so a late STOP never stalls subsequent batch/write_beside windows.
+    if (my_seq == 0 || enc_stop_seq_.load(std::memory_order_acquire) <= my_seq) stop_req.store(false);
+    // Give active decode slots their fair windows after the reply is flushed so consecutive single-image ENC commands
+    // from the server still interleave decode windows between every image.
+    if (fail.empty() && ran_any && batch_on()) {
+        if (!interleave_windows(last_work, /*stop_on_cancel=*/false)) return false;
+    }
+    return true;
 }
 
 }  // namespace basalt::program::serve

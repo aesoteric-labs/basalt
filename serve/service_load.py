@@ -19,6 +19,14 @@ class ServiceLoad:
     def _vision_down(self) -> bool:
         return self.vision is not None and hasattr(self.vision, "alive") and not self.vision.alive()
 
+    def _media_busy(self) -> bool:
+        """Whether any request is currently reading or encoding media."""
+        lock = getattr(self, "images_lock", None)
+        if lock is None:
+            return bool(getattr(self, "images_waiting", 0))
+        with lock:
+            return bool(getattr(self, "images_waiting", 0))
+
     def free_vram_mib(self) -> int | None:
         """Free VRAM on the first GPU from NVML; None when unreadable (nothing is then refused)."""
         try:
@@ -195,6 +203,8 @@ class ServiceLoad:
             with self.status_lock:
                 if self.live_reqs or self.status.get("busy"):
                     return None
+            if self._media_busy():
+                return None
             with self.vram_cv:
                 job = self.vram_queued
             if job is None:
@@ -438,6 +448,8 @@ class ServiceLoad:
             with self.status_lock:
                 if self.live_reqs or self.status.get("busy") or self.status.get("queued"):
                     return Outcome("busy", "a request is running or queued")
+            if self._media_busy():
+                return Outcome("busy", "media is being encoded")
             if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
                 return Outcome("busy", f"not idle for {idle_for:g} s yet")
             # an idle sleep the engine refused is tried again after the next request, not on every round
@@ -536,6 +548,8 @@ class ServiceLoad:
             with self.status_lock:
                 if self.live_reqs or self.status.get("busy") or self.status.get("queued"):
                     return "busy"
+            if self._media_busy():
+                return "busy"
             if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
                 return "busy"
             if self.external_sleep and getattr(self.engine, "asleep", False) is True:

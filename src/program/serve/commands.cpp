@@ -264,7 +264,13 @@ Flow Runtime::dispatch() {
     }
     if (line.rfind("BYIELD", 0) == 0) return Flow::next;   // for a prompt read that has ended meanwhile
     if (line.rfind("ENC ", 0) == 0 || line.rfind("ENCM ", 0) == 0 || line.rfind("ENCV ", 0) == 0) {   // the in-engine encoder, between requests and windows
-        enc_command(line);
+        const bool was_batch = batch_on();
+        if (!enc_command(line)) return Flow::error;
+        if (was_batch && !batch_on()) {
+            stats_tick(true);
+            stats_peer_slots();
+            slot_session(0).between_requests();
+        }
         return Flow::next;
     }
     if (line.rfind("VRAM", 0) == 0) {   // between requests, not a request

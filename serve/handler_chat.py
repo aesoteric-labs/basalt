@@ -50,10 +50,10 @@ class ChatRoutes:
         self._take_turn(bool(req.get("stream")), messages=messages)
         self.svc.load()
         req[BIAS_KEY] = checked_bias(req, self.svc.engine)     # a bad logit_bias is a 400 before streaming
-        ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
-                                             image_access=self._image_access(), no_cache=self._req_no_store)
-        _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
         cancel = self._client_cancel()
+        ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
+                                             image_access=self._image_access(), no_cache=self._req_no_store, cancel=cancel)
+        _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
         chunks = primed(self.svc.monitor.capture(
             openai_chunks(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
                           session=self._session_id(req), live=self.live, include_usage=include_usage,
@@ -250,9 +250,10 @@ class ChatRoutes:
         self._open_live(responses_api.new_id("resp"), req)
         self._take_turn(bool(req.get("stream")), messages=messages)
         self.svc.load()
+        cancel = self._client_cancel()
         try:
             ids, thinking, max_new = self.svc.prepare(messages, tools, kw, req.get("max_output_tokens") or 0, force=force,
-                                                 image_access=self._image_access(), no_cache=self._req_no_store)
+                                                 image_access=self._image_access(), no_cache=self._req_no_store, cancel=cancel)
         except ResponsesError:
             raise
         except ValueError as e:                          # too long for the context, or an image without vision
@@ -283,10 +284,10 @@ class ChatRoutes:
         self._open_live("msg_" + uuid.uuid4().hex[:24], req)
         self._take_turn(bool(req.get("stream")), messages=messages)
         self.svc.load()
-        ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
-                                             image_access=self._image_access(), no_cache=self._req_no_store)
-        _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
         cancel = self._client_cancel()
+        ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
+                                             image_access=self._image_access(), no_cache=self._req_no_store, cancel=cancel)
+        _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
         events = primed(self.svc.monitor.capture(
             anthropic_events(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
                               session=self._session_id(req), live=self.live,

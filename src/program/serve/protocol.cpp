@@ -424,7 +424,11 @@ int Runtime::init_protocol() {
         };
         while (getline_fd(l)) {
             if (!l.empty() && l.back() == '\r') l.pop_back();
-            if (l == "STOP") { stop_req.store(true); continue; }
+            if (l == "STOP") {
+                stop_req.store(true);
+                enc_stop_seq_.store(enc_seq_.load(std::memory_order_relaxed), std::memory_order_release);
+                continue;
+            }
             if (l == "TRACE") {   // a flight-recorder dump on request: the recorder's ticket is taken here (its
                 // calls are thread-safe), the one answer line comes from the command thread; a TRACE while one
                 // is outstanding is dropped (the server sends one at a time).  The reader writes nothing.
@@ -462,12 +466,16 @@ int Runtime::init_protocol() {
                     break;
                 }
             }
+            if (l.rfind("ENC ", 0) == 0 || l.rfind("ENCM ", 0) == 0 || l.rfind("ENCV ", 0) == 0) {
+                enc_seq_.fetch_add(1, std::memory_order_release);
+            }
             std::lock_guard<std::mutex> lk(in_mu);
             in_lines.push_back(l);
             in_cv.notify_one();
         }
         stdin_lost.store(true);
         stop_req.store(true);
+        enc_stop_seq_.store(enc_seq_.load(std::memory_order_relaxed), std::memory_order_release);
         std::lock_guard<std::mutex> lk(in_mu);
         in_eof = true;
         in_cv.notify_one();
