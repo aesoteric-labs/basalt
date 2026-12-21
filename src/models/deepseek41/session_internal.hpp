@@ -84,6 +84,12 @@ inline void vhead_run(int head_type, const void* proxy, const void* weights, con
     else kernels::q80_vhead(proxy, weights, x_q8_1, y, n_in, n_out, ncols, scratch, stream);
 }
 
+inline const kernels::VheadColCert* vhead_certs(int head_type, const void* scratch) {
+    if (head_type == 14) return kernels::q6k_vhead_certs(scratch);
+    if (head_type == 8) return kernels::q80_vhead_certs(scratch);
+    return nullptr;
+}
+
 // The window rows every session's windows share on one card (DsModel::window_rows): windows run one at a time, each to
 // its end, so the layers' rows, the router's and the head's live once a card, sized for a batch window, and a session
 // keeps only what lives with its conversation (its logits and drafter rows: fixed regions of the pool).
@@ -349,7 +355,11 @@ private:
     // session_decode.cpp
     core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }   // on the head card
     bool can_use_vhead(int ncols, bool want_logits) const;
+    bool use_vhead_topp_sampler() const;
+    bool ensure_exact_head_on(cudaStream_t st, std::string& err);
     bool ensure_exact_head(std::string& err);
+    bool enqueue_vhead_topp_fallback(int n_rows, bool single_row, cudaStream_t st, std::string& err);
+    bool resolve_vhead_topp_fallback(int n_rows, bool single_row);
     bool prepare_draw(const model::DecodeRequest& r, std::string& err);
     bool fail(const std::string& s);
     const float* wf(int layer, const char* suffix);
@@ -652,6 +662,9 @@ private:
     void *am_ws_ = nullptr, *head_q8_ = nullptr;
     VheadLazyState head_vstate_{};
     bool batch_head_approx_ = false;
+    int batch_cert_row0_ = 0;
+    int batch_vhead_topp_rows_ = 0;
+    std::vector<Session*> batch_vhead_topp_sessions_;
     float* h_emb_ = nullptr;    // a window's embeddings (one stream; broadcast to four on device), pinned
     bool fused_ = false;
     bool use_batch_graphs_ = true;

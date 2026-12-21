@@ -401,7 +401,7 @@ bool stream_capturing(void* stream) {
 // smaller than its live one, so a slot holds twice the cap at most.  nullptr
 // when the memory cannot be had, and the caller falls back to the one-block kernel; a failed grow is remembered, so
 // later calls of that size do not retry cudaMalloc each time.
-int2* split_scratch(void* stream, size_t entries, unsigned** done) {
+int2* split_scratch_get(void* stream, size_t entries, unsigned** done, bool allow_alloc) {
     struct Slot {
         int device;
         void* stream;
@@ -423,10 +423,12 @@ int2* split_scratch(void* stream, size_t entries, unsigned** done) {
     for (Slot& s : slots)
         if (s.device == device && s.stream == stream) slot = &s;
     if (slot == nullptr) {
+        if (!allow_alloc) return nullptr;
         slots.push_back({device, stream, nullptr, 0, 0, nullptr});
         slot = &slots.back();
     }
     if (slot->done == nullptr) {
+        if (!allow_alloc) return nullptr;
         unsigned* d = nullptr;
         // zeroed in the stream's own order: a non-blocking stream does not wait for the legacy stream
         if (cudaMalloc(&d, kSplitMaxRows * sizeof(unsigned)) != cudaSuccess ||
@@ -439,6 +441,7 @@ int2* split_scratch(void* stream, size_t entries, unsigned** done) {
     }
     *done = slot->done;
     if (slot->entries >= entries) return slot->ptr;
+    if (!allow_alloc) return nullptr;
     if (slot->failed != 0 && entries >= slot->failed) return nullptr;
     constexpr size_t kCap = (size_t) kSplitMaxRows * kSplitMaxBlocks * kSelMax;
     size_t want = 2 * slot->entries < kCap ? 2 * slot->entries : kCap;
@@ -457,6 +460,10 @@ int2* split_scratch(void* stream, size_t entries, unsigned** done) {
     slot->ptr = ptr;
     slot->entries = want;
     return ptr;
+}
+
+int2* split_scratch(void* stream, size_t entries, unsigned** done) {
+    return split_scratch_get(stream, entries, done, /*allow_alloc=*/true);
 }
 
 }  // namespace

@@ -55,6 +55,7 @@
 #include "sampler_tail.cuh"
 #include "sampler_split.cuh"
 #include "sampler_sort.cuh"
+#include "sampler_vhead_topp.cuh"
 #include "sampler_wide.cuh"
 
 namespace basalt::kernels {
@@ -67,6 +68,50 @@ size_t sampler_wide_bytes(int n_vocab) {
 bool sampler_wide_reserve(int n_vocab, void* stream) {
     WideBuffers w{};
     return n_vocab > 0 && wide_buffers(stream, n_vocab, w);
+}
+
+bool sample_vhead_topp_reserve(int n_vocab, int max_rows, void* stream) {
+    if (n_vocab <= 0 || max_rows <= 0) return false;
+    const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
+    if (n_blocks > kSplitMaxBlocks) return false;
+    const int rows = max_rows > 16 ? (max_rows < kSplitMaxRows ? max_rows : kSplitMaxRows) : 16;
+    unsigned* done = nullptr;
+    return split_scratch_get(stream, (size_t) rows * (size_t) n_blocks * (size_t) kSelMax, &done,
+                             !stream_capturing(stream)) != nullptr;
+}
+
+bool sample_vhead_topp(const float* logits, int n_tokens, int n_vocab, const SamplerParams& p,
+                       const VheadColCert* certs, int cert_offset, int* out, void* stream) {
+    if (n_tokens <= 0 || n_vocab <= 0) return true;
+    if (logits == nullptr || certs == nullptr || out == nullptr || cert_offset < 0) return false;
+    if (p.greedy || p.temperature <= 0.0f) return false;
+    if (p.top_k > 0 && p.top_k < n_vocab) return false;
+    if (!(p.top_p < 1.0f || p.min_p > 0.0f)) return false;
+    if (p.min_keep > kVheadTopPSpan) return false;
+    if (p.logit_bias != nullptr || p.allow_mask != nullptr || p.top_ids != nullptr) return false;
+    if (p.penalty_last_n > 0 &&
+        (p.penalty_repeat != 1.0f || p.penalty_freq != 0.0f || p.penalty_present != 0.0f))
+        return false;
+    if (p.top_a > 0.0f || (p.tfs_z > 0.0f && p.tfs_z < 1.0f) || (p.typical_p > 0.0f && p.typical_p < 1.0f) ||
+        p.xtc_prob > 0.0f || p.dyna_low != p.dyna_high || p.smooth_factor > 0.0f)
+        return false;
+    const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
+    if (n_blocks > kSplitMaxBlocks || n_tokens > kSplitMaxRows) return false;
+    unsigned* done = nullptr;
+    const int alloc_rows = n_tokens > 16 ? n_tokens : 16;
+    int2* scratch = split_scratch_get(stream, (size_t) alloc_rows * (size_t) n_blocks * (size_t) kSelMax, &done,
+                                      !stream_capturing(stream));
+    if (scratch == nullptr || done == nullptr) return false;
+    const cudaStream_t cs = (cudaStream_t) stream;
+    sampler_vhead_topp_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_tokens), kSortWarps * 32, 0, cs>>>(
+        logits, n_vocab, p, certs, cert_offset, n_blocks, scratch, done, out);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "sample_vhead_topp launch: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    if (stream == nullptr) cudaDeviceSynchronize();
+    return true;
 }
 
 bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream) {

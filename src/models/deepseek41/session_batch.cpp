@@ -185,6 +185,8 @@ void Session::batch_take(const model::BatchView& v, int i) {
     const float* src = lead->blogits_ + (size_t) row0_h * V;
     const bool has_lead_q8 = lead->rows_[(size_t) head_] != nullptr && lead->rows_[(size_t) head_]->q8 != nullptr;
     head_vstate_.record(lead->batch_head_approx_, h);
+    batch_cert_row0_ = row0_h;
+    batch_vhead_topp_rows_ = 0;
     if (head_vstate_.approx && head_q8_ && has_lead_q8) {
         const size_t qrow = kernels::native_q8_1_bytes((int) g_.n_embd, 1);
         const auto* qsrc = (const uint8_t*) lead->rows_[(size_t) head_]->q8 + (size_t) row0_h * qrow;
@@ -209,6 +211,10 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
     void* st = v.stream;
     const float* draw_logits = batch_draw_logits_ ? batch_draw_logits_ : logits_;
     batch_draw_logits_ = nullptr;
+    auto* lead = static_cast<Session*>(v.ss[0]);
+    const DevTensor* head = m_.tensor("output.weight");
+    const kernels::VheadColCert* certs =
+        (head && use_vhead_topp_sampler()) ? vhead_certs(head->type, m_.vhead_ws()) : nullptr;
     if (h > 1) {
         if (draw_kernel_) {
             if (sampling_.n_drawn > 0 &&
@@ -217,7 +223,16 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
                 err = "the drawn drafts upload failed";
                 return nullptr;
             }
-            kernels::sample_tokens(draw_logits, h, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_, st);
+            if (certs &&
+                kernels::sample_vhead_topp(draw_logits, h, g_.n_vocab, sampling_, certs, batch_cert_row0_, am_dev_, st)) {
+                batch_vhead_topp_rows_ = h;
+                lead->batch_vhead_topp_sessions_.push_back(this);
+            } else {
+                const bool promoted = use_vhead_topp_sampler();
+                if (promoted && !ensure_exact_head_on((cudaStream_t) st, err)) return nullptr;
+                kernels::sample_tokens(promoted ? logits_ : draw_logits, h, g_.n_vocab,
+                                       history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_, st);
+            }
         } else {
             kernels::PdlScope pdl(!pdl_force_off_, /*first_plain=*/true);
             argmax_rows(draw_logits, h, g_.n_vocab, am_dev_, am_ws_, st);
@@ -229,7 +244,16 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
         sp.q_ids = nullptr;
         sp.q_p = nullptr;
         sp.q_n = 0;
-        kernels::sample_tokens(draw_logits, 1, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, am_dev_, st);
+        if (certs &&
+            kernels::sample_vhead_topp(draw_logits, 1, g_.n_vocab, sp, certs, batch_cert_row0_, am_dev_, st)) {
+            batch_vhead_topp_rows_ = 1;
+            lead->batch_vhead_topp_sessions_.push_back(this);
+        } else {
+            const bool promoted = use_vhead_topp_sampler();
+            if (promoted && !ensure_exact_head_on((cudaStream_t) st, err)) return nullptr;
+            kernels::sample_tokens(promoted ? logits_ : draw_logits, 1, g_.n_vocab,
+                                   history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, am_dev_, st);
+        }
     } else {
         argmax_index(draw_logits, g_.n_vocab, am_dev_, am_ws_, st);
     }
@@ -241,9 +265,30 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
 }
 
 // The batch leaves its leader on the head card, where its last layers ran: end every batch back on the first,
-// where the engine is served.
+// where the engine is served. Also resolves any rare certified-top-p fallback rows (`h_next_[r] < 0`) on head_
+// before the driver copies picks back to callers.
 bool Session::batch_end(std::optional<cudaError_t> synced) {
-    const bool ok = synced == cudaSuccess;
+    bool ok = synced == cudaSuccess;
+    if (ok && !batch_vhead_topp_sessions_.empty()) {
+        set_card(head_);   // peers' batch_draw ~ToCard() may have left the thread on card 0 in split mode
+        bool any_fallback = false;
+        std::string ferr;
+        for (Session* s : batch_vhead_topp_sessions_) {
+            const int h = s->batch_vhead_topp_rows_;
+            bool need = false;
+            for (int r = 0; r < h; ++r) {
+                if (s->h_next_[r] < 0) { need = true; break; }
+            }
+            if (!need) continue;
+            any_fallback = true;
+            if (!s->enqueue_vhead_topp_fallback(h, h == 1, stream_, ferr)) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok && any_fallback && core::window_sync::host_sync(stream_) != cudaSuccess) ok = false;
+    }
+    batch_vhead_topp_sessions_.clear();
     set_card(0);
     return ok;
 }
@@ -544,12 +589,14 @@ bool Session::run_batch_head_body(int R, bool use_vhead, void* st) {
 }
 
 bool Session::run_batch_head(const model::BatchView& v, int R, void* st) {
+    batch_vhead_topp_sessions_.clear();
     const bool use_vhead = compute_batch_use_vhead(v, R);
     batch_head_approx_ = use_vhead;
     return run_batch_head_body(R, use_vhead, st);
 }
 
 bool Session::run_batch_final_head(const model::BatchView& v, int R, bool allow_external_evict) {
+    batch_vhead_topp_sessions_.clear();
     const size_t n = (size_t) g_.n_embd;
     bool any_dfly = false;
     for (int i = 0; i < v.n; ++i) {

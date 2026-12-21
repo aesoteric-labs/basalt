@@ -20,8 +20,11 @@ struct VheadEligibility {
     bool draw_kernel = false;
     bool bias_on = false;
     bool has_penalties = false;
+    bool has_allow_mask = false;
+    bool has_extra_filters = false;
     bool greedy = false;
     bool narrow_top_k = false;
+    bool cert_top_p = false;
 };
 
 /// True when a session's head pass may run through the two-stage verify head (2-bit proxy screening + exact Q6_K or
@@ -29,8 +32,9 @@ struct VheadEligibility {
 inline bool vhead_eligible(const VheadEligibility& e) {
     if (e.want_logits || !e.has_proxy || !e.has_ws || !e.has_q8 || !e.shape_supported) return false;
     if (!e.draw_kernel) return true;
-    if (e.bias_on || e.has_penalties) return false;
-    return e.greedy || e.narrow_top_k;
+    if (e.bias_on || e.has_penalties || e.has_allow_mask) return false;
+    if (e.greedy || e.narrow_top_k) return true;
+    return e.cert_top_p && !e.has_extra_filters;
 }
 
 struct VheadBatchSlot {

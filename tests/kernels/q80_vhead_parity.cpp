@@ -13,6 +13,7 @@
 //   q80_vproxy_parity [rows] [iters] [n_in] [spread|flat]    (iters 0: no microbench, e.g. under compute-sanitizer)
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/q80_vhead.hpp"
+#include "basalt/kernels/sampler.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -403,6 +404,109 @@ int main(int argc, char** argv) {
     const float flat[8] = {0.02f, 1, 0.1f, 1, 0.3f, 1, 0.02f, 1};
     if (only.empty() || only == "spread") run_set("spread", spread);
     if (only.empty() || only == "flat") run_set("flat", flat);
+
+    // End-to-end certified top-p (top_k=0, top_p=0.95) parity: q80_vhead + sample_vhead_topp (with exact fallback on
+    // -1) vs full native_mmvq(8) + sample_tokens (sample_wide), across spiked spread columns, flat high-entropy
+    // columns, min_p, temperature != 1.0, drawn_drafts, and CUDA Graph capture/replay.
+    {
+        constexpr int kNC = 8;
+        if (!k::sampler_wide_reserve(rows, s) || !k::sample_vhead_topp_reserve(rows, kNC, s)) {
+            std::fprintf(stderr, "top-p sampler reserve failed\n");
+            fail = 1;
+        } else {
+            // Craft 8 activations: cols 0..3 spiked (strong alignment with a few weight rows -> sharp nucleus),
+            // cols 4..7 flat/high-entropy (small scale or unspiked -> forces fallback or n_pruned==0).
+            std::vector<float> dq_top((size_t) n_in);
+            std::vector<float> hx_tp((size_t) kNC * (size_t) n_in);
+            for (int c = 0; c < kNC; ++c) {
+                if (c < 4) {
+                    dequant_row(&hw[(size_t) (c * 17 + 3) * (size_t) xblk * kBlk], xblk, dq_top.data());
+                    double n2 = 0.0;
+                    for (int i = 0; i < n_in; ++i) n2 += (double) dq_top[(size_t) i] * (double) dq_top[(size_t) i];
+                    const float inv = n2 > 0.0 ? (float) (std::sqrt((double) n_in) / std::sqrt(n2)) : 1.0f;
+                    for (int i = 0; i < n_in; ++i)
+                        hx_tp[(size_t) c * (size_t) n_in + (size_t) i] =
+                            0.45f * hx0[(size_t) c * (size_t) n_in + (size_t) i] + 0.14f * dq_top[(size_t) i] * inv;
+                } else {
+                    const float sc = (c == 4 || c == 5) ? 0.55f : 0.02f;
+                    for (int i = 0; i < n_in; ++i)
+                        hx_tp[(size_t) c * (size_t) n_in + (size_t) i] =
+                            hx0[(size_t) c * (size_t) n_in + (size_t) i] * sc;
+                }
+            }
+            ck(cudaMemcpy(x, hx_tp.data(), hx_tp.size() * 4, cudaMemcpyHostToDevice), "x tp");
+            k::native_quantize_q8_1(x, xq, n_in, kNC, s);
+            k::native_mmvq_set_fast_wide(false);
+            k::native_mmvq(8, w, xq, y0, n_in, rows, kNC, s);
+            k::q80_vhead(proxy, w, xq, y1, n_in, rows, kNC, scratch, s);
+
+            int *d_out_ref = nullptr, *d_out_vh = nullptr;
+            ck(cudaMalloc(&d_out_ref, kNC * sizeof(int)), "out_ref");
+            ck(cudaMalloc(&d_out_vh, kNC * sizeof(int)), "out_vh");
+
+            auto check_topp_case = [&](const char* label, const k::SamplerParams& sp, bool check_graph) {
+                k::sample_tokens(y0, kNC, rows, nullptr, 0, sp, d_out_ref, s);
+                const bool launched =
+                    k::sample_vhead_topp(y1, kNC, rows, sp, k::q80_vhead_certs(scratch), 0, d_out_vh, s);
+                ck(cudaStreamSynchronize(s), "tp sync");
+                std::vector<int> h_ref(kNC), h_vh(kNC);
+                ck(cudaMemcpy(h_ref.data(), d_out_ref, kNC * sizeof(int), cudaMemcpyDeviceToHost), "ref down");
+                ck(cudaMemcpy(h_vh.data(), d_out_vh, kNC * sizeof(int), cudaMemcpyDeviceToHost), "vh down");
+                int n_cert = 0, n_fb = 0, mismatch = 0;
+                for (int c = 0; c < kNC; ++c) {
+                    if (h_vh[c] >= 0) {
+                        ++n_cert;
+                        if (h_vh[c] != h_ref[c]) ++mismatch;
+                    } else {
+                        ++n_fb;
+                    }
+                }
+                int graph_mismatch = 0;
+                if (check_graph && launched) {
+                    cudaGraph_t gr = nullptr;
+                    cudaGraphExec_t gx = nullptr;
+                    ck(cudaMemsetAsync(d_out_vh, 0, kNC * sizeof(int), s), "tp gr clear");
+                    ck(cudaStreamSynchronize(s), "tp gr clear sync");
+                    ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed), "tp gr begin");
+                    k::q80_vhead(proxy, w, xq, y1, n_in, rows, kNC, scratch, s);
+                    const bool gl =
+                        k::sample_vhead_topp(y1, kNC, rows, sp, k::q80_vhead_certs(scratch), 0, d_out_vh, s);
+                    ck(cudaStreamEndCapture(s, &gr), "tp gr end");
+                    ck(cudaGraphInstantiate(&gx, gr, nullptr, nullptr, 0), "tp gr inst");
+                    ck(cudaGraphLaunch(gx, s), "tp gr run");
+                    ck(cudaStreamSynchronize(s), "tp gr sync");
+                    std::vector<int> h_gr(kNC);
+                    ck(cudaMemcpy(h_gr.data(), d_out_vh, kNC * sizeof(int), cudaMemcpyDeviceToHost), "tp gr down");
+                    if (!gl || h_gr != h_vh) graph_mismatch = 1;
+                    cudaGraphExecDestroy(gx);
+                    cudaGraphDestroy(gr);
+                }
+                const bool bad = !launched || mismatch != 0 || graph_mismatch != 0 || n_cert == 0;
+                std::printf("top_p %s n_in %d: %s (certified %d/%d, fallback %d, mismatch %d, graph_bad %d)\n", label,
+                            n_in, bad ? "FAIL" : "ok", n_cert, kNC, n_fb, mismatch, graph_mismatch);
+                if (bad) fail = 1;
+            };
+
+            k::SamplerParams sp1{};
+            sp1.top_k = 0;
+            sp1.top_p = 0.95f;
+            sp1.min_p = 0.0f;
+            sp1.temperature = 1.0f;
+            sp1.seed = 1234567ULL;
+            sp1.counter = 42ULL;
+            check_topp_case("k0_p095_t1", sp1, /*check_graph=*/true);
+
+            k::SamplerParams sp2 = sp1;
+            sp2.temperature = 0.7f;
+            sp2.min_p = 0.05f;
+            sp2.seed = 9876543ULL;
+            check_topp_case("k0_p095_mp005_t07", sp2, /*check_graph=*/false);
+
+            cudaFree(d_out_ref);
+            cudaFree(d_out_vh);
+        }
+    }
+
     k::native_mmvq_set_fast_wide(prev_fw);
     std::printf("%s\n", fail ? "q80_vproxy_parity: FAIL" : "q80_vproxy_parity: OK");
     return fail;

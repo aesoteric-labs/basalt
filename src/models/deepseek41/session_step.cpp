@@ -499,6 +499,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     }
 
     // head: collapse with the last FFN's pre-mix, norm, Q6_K output matrix
+    bool used_vhead_topp = false;
     {
         kernels::PdlScope pdl(!pdl_force_off_, /*first_plain=*/true);
         hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, T, (int) n, cur_, st);
@@ -531,21 +532,41 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
                     DS_CUDA(cudaMemcpyAsync(d_drawn_, h_drawn_, sizeof(DrawnPack), cudaMemcpyHostToDevice, stream_));
                     kernels::pdl_state().plain = 1;
                 }
-                kernels::sample_tokens(logits_, T, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_, st);
+                const kernels::VheadColCert* certs =
+                    use_vhead_topp_sampler() ? vhead_certs(head->type, m_.vhead_ws()) : nullptr;
+                if (certs && kernels::sample_vhead_topp(logits_, T, g_.n_vocab, sampling_, certs, 0, am_dev_, st)) {
+                    used_vhead_topp = true;
+                } else {
+                    std::string ee;
+                    if (use_vhead_topp_sampler() && !ensure_exact_head(ee)) return fail(ee);
+                    kernels::sample_tokens(logits_, T, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_,
+                                           sampling_, am_dev_, st);
+                }
             } else {
                 argmax_rows(logits_, T, g_.n_vocab, am_dev_, am_ws_, st);
             }
         } else if (next) {
-            if (draw_kernel_)
-                kernels::sample_tokens(logits_, 1, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_, st);
-            else
+            if (draw_kernel_) {
+                const kernels::VheadColCert* certs =
+                    use_vhead_topp_sampler() ? vhead_certs(head->type, m_.vhead_ws()) : nullptr;
+                if (certs && kernels::sample_vhead_topp(logits_, 1, g_.n_vocab, sampling_, certs, 0, am_dev_, st)) {
+                    used_vhead_topp = true;
+                } else {
+                    std::string ee;
+                    if (use_vhead_topp_sampler() && !ensure_exact_head(ee)) return fail(ee);
+                    kernels::sample_tokens(logits_, 1, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_,
+                                           sampling_, am_dev_, st);
+                }
+            } else {
                 argmax_index(logits_, g_.n_vocab, am_dev_, am_ws_, st);
+            }
         }
     }
     if (T > 1) {
         DS_CUDA(cudaMemcpyAsync(h_next_, am_dev_, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
         if (logits_out) DS_CUDA(cudaMemcpyAsync(logits_out, logits_, (size_t) T * g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, stream_));
         DS_CUDA(core::window_sync::host_sync(stream_));
+        if (used_vhead_topp && !resolve_vhead_topp_fallback(T, false)) return false;
         std::copy(h_next_, h_next_ + T, next);
         return true;
     }
@@ -553,6 +574,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     if (logits_out)
         DS_CUDA(cudaMemcpyAsync(logits_out, logits_, (size_t) g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, stream_));
     DS_CUDA(core::window_sync::host_sync(stream_));
+    if (next && used_vhead_topp && !resolve_vhead_topp_fallback(1, true)) return false;
     if (next) *next = *h_next_;
     return true;
 }

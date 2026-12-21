@@ -4,6 +4,7 @@
 #pragma once
 
 #include "basalt/kernels/vhead_cands.hpp"
+#include "basalt/kernels/vhead_cert.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -31,5 +32,8 @@ bool q6k_vhead_supported(int n_in, int n_out, int ncols);
 /// `cands` (optional, may be null): when non-null with `cap > 0`, also exports rescored `(row, exact_logit)` pairs.
 void q6k_vhead(const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
                void* scratch, void* stream, const int* col_from = nullptr, const VheadCandOut* cands = nullptr);
+
+/// Device pointer to the per-column `VheadColCert[kQ6kVheadMaxCols]` summary written inside `scratch` by `q6k_vhead`.
+const VheadColCert* q6k_vhead_certs(const void* scratch);
 
 }  // namespace basalt::kernels

@@ -130,6 +130,19 @@ bool sampler_wide_reserve(int n_vocab, void* stream);
 // The device bytes sampler_wide_reserve takes for `n_vocab` entries (a plan counts them); 0 when the sort cannot size itself.
 size_t sampler_wide_bytes(int n_vocab);
 
+struct VheadColCert;
+
+// Reserves the per-stream split scratch needed by `sample_vhead_topp` (outside CUDA graph capture).
+bool sample_vhead_topp_reserve(int n_vocab, int max_rows, void* stream);
+
+// Compact single-launch certified top-p / min-p sampler for `q6k_vhead` / `q80_vhead` logits (full-vocab `top_k == 0`
+// or `top_k >= n_vocab`, no bias/mask/penalties/extra list filters). Writes either the exact sampled token id `>= 0`
+// (bitwise identical to full `native_mmvq` + `sample_wide`) or `-1` on any row whose tail-mass certificate did not
+// hold, signalling the caller to run `ensure_exact_head()` + `sample_tokens` on that row. Returns false (nothing
+// launched) when the shape or scratch is unsupported.
+bool sample_vhead_topp(const float* logits, int n_tokens, int n_vocab, const SamplerParams& p,
+                       const VheadColCert* certs, int cert_offset, int* out, void* stream);
+
 // The greedy pick (no penalties) on a thread-block cluster of 8 CTAs per row (needs thread-block clusters): the same token as
 // sample_tokens' one-block argmax.  False (nothing launched) where it
 // cannot run: a device without thread-block clusters.  Device pointers; capturable.

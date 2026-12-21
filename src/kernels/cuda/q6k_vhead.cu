@@ -141,7 +141,7 @@ __global__ void q6k_vproxy_pack_kernel(const Q6KBlock* __restrict__ q6, int64_t 
 template <int BPR>
 __global__ void __launch_bounds__(VRESCORE) q6k_vrescore_kernel(const Q6KBlock* __restrict__ w,
                                                                 const Q81Block* __restrict__ x, float* __restrict__ y,
-                                                                int n_out, int ncols, const VScratch* __restrict__ vs,
+                                                                int n_out, int ncols, VScratch* __restrict__ vs,
                                                                 const int* __restrict__ col_from,
                                                                 int32_t* __restrict__ cand_ids,
                                                                 float* __restrict__ cand_logits,
@@ -151,6 +151,7 @@ __global__ void __launch_bounds__(VRESCORE) q6k_vrescore_kernel(const Q6KBlock* 
     extern __shared__ __align__(16) int2 xv[];   // up to 8 columns' q8_1 values, then the block's list
     uint32_t* list = reinterpret_cast<uint32_t*>(xv + (size_t) slab_max * XBLK * 8);
     __shared__ float thr[8];
+    __shared__ VrescoreSlabCert sc_cert;
     __shared__ unsigned count;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     pdl_wait();
@@ -170,6 +171,7 @@ __global__ void __launch_bounds__(VRESCORE) q6k_vrescore_kernel(const Q6KBlock* 
                               __float_as_int(__low2float(*reinterpret_cast<const half2*>(&dsb))));
         }
         if (tid < sc) thr[tid] = __ldcg(&vs->thr[c0 + tid]);
+        vrescore_cert_init(sc_cert, vs, c0, sc, tid);
         if (tid == 0) count = 0u;
         __syncthreads();
         const int total = sc * n4;
@@ -177,13 +179,16 @@ __global__ void __launch_bounds__(VRESCORE) q6k_vrescore_kernel(const Q6KBlock* 
             const int i = i0 + tid;
             unsigned m = 0u;
             int col = 0, r4 = 0;
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             if (i < total) {
                 col = i / n4;
                 r4 = i - col * n4;
-                const float4 v = __ldcg(reinterpret_cast<const float4*>(y + (size_t) (c0 + col) * n_out) + r4);
+                v = __ldcg(reinterpret_cast<const float4*>(y + (size_t) (c0 + col) * n_out) + r4);
                 const float th = thr[col];
-                m = (v.x >= th ? 1u : 0u) | (v.y >= th ? 2u : 0u) | (v.z >= th ? 4u : 0u) | (v.w >= th ? 8u : 0u);
+                m = (!(v.x < th) ? 1u : 0u) | (!(v.y < th) ? 2u : 0u) | (!(v.z < th) ? 4u : 0u) |
+                    (!(v.w < th) ? 8u : 0u);
             }
+            vrescore_cert_pruned_step(sc_cert, col, i < total, v, m, lane);
             const int cnt = __popc(m);
             int pre = cnt;
 #pragma unroll
@@ -209,15 +214,18 @@ __global__ void __launch_bounds__(VRESCORE) q6k_vrescore_kernel(const Q6KBlock* 
                 for (unsigned c = (unsigned) warp; c < n; c += VRESCORE / 32) {
                     const uint32_t e = list[c];
                     const int row = (int) (e & 0x3ffffu), cc = (int) (e >> 18);
-                    const float v = q6k_row_one<BPR>(w + (size_t) row * BPR, xv + (size_t) cc * XBLK * 8, lane);
+                    const float ve = q6k_row_one<BPR>(w + (size_t) row * BPR, xv + (size_t) cc * XBLK * 8, lane);
                     if (lane == 0) {
                         const int col_idx = c0 + cc;
-                        y[(size_t) col_idx * n_out + row] = v;
+                        float* dst = y + (size_t) col_idx * n_out + row;
+                        const float v_ap = *dst;
+                        *dst = ve;
+                        vrescore_cert_rescored_one(sc_cert, cc, v_ap, ve);
                         if (cand_ids != nullptr) {
                             const uint32_t pos = atomicAdd(&cand_count[col_idx], 1u);
                             if (pos < (uint32_t) cand_cap) {
                                 cand_ids[(size_t) col_idx * cand_cap + pos] = row;
-                                cand_logits[(size_t) col_idx * cand_cap + pos] = v;
+                                cand_logits[(size_t) col_idx * cand_cap + pos] = ve;
                             }
                         }
                     }
@@ -227,6 +235,9 @@ __global__ void __launch_bounds__(VRESCORE) q6k_vrescore_kernel(const Q6KBlock* 
                 __syncthreads();
             }
         }
+        __syncthreads();
+        vrescore_cert_flush(sc_cert, vs, c0, sc, sc_from, tid);
+        __syncthreads();
     }
 }
 
@@ -268,7 +279,7 @@ void vhead_dispatch(const void* proxy, const void* weights, const void* x_q8_1, 
     vhead_score_run(BPR, proxy, x_q8_1, y, n_out, ncols, vs, col_from, s);
     const int slab_max = ncols < 8 ? ncols : 8;
     launch_pdl(q6k_vrescore_kernel<BPR>, dim3((unsigned) n_sms), dim3(VRESCORE), vrescore_smem<BPR>(slab_max), s,
-               (const Q6KBlock*) weights, (const Q81Block*) x_q8_1, y, n_out, ncols, (const VScratch*) vs, col_from,
+               (const Q6KBlock*) weights, (const Q81Block*) x_q8_1, y, n_out, ncols, vs, col_from,
                emit_cands ? cands->ids : nullptr, emit_cands ? cands->logits : nullptr,
                emit_cands ? cands->count : nullptr, emit_cands ? cands->cap : 0);
 }
@@ -327,6 +338,10 @@ void q6k_vhead(const void* proxy, const void* weights, const void* x_q8_1, float
         basalt::log::error("basalt", "q6k_vhead: %s", cudaGetErrorString(e));
         std::exit(1);
     }
+}
+
+const VheadColCert* q6k_vhead_certs(const void* scratch) {
+    return scratch != nullptr ? static_cast<const VScratch*>(scratch)->cert : nullptr;
 }
 
 }  // namespace basalt::kernels

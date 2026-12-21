@@ -1,15 +1,18 @@
 // src/models/deepseek41/vhead_policy_test.cpp - CPU unit test for Q6_K/Q8_0 verify-head dispatch guards, proxy
 // sizing, VRAM gating, and lazy exact fallback.
 #include "models/deepseek41/vhead_policy.hpp"
+#include "basalt/kernels/vhead_cert.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <numeric>
+#include <random>
 #include <string>
 #include <vector>
 
 using namespace basalt::models::deepseek41;
+namespace bk = basalt::kernels;
 
 namespace {
 
@@ -155,13 +158,28 @@ int main() {
             CHECK(!vhead_eligible(e));
         }
 
-        // Stochastic sampling: narrow top_k (<= 64) eligible, wide top_k ineligible
+        // Stochastic sampling: narrow top_k (<= 64) eligible, certified full-vocab top_p / min_p eligible,
+        // wide uncertified top_k or extra list filters / allow_mask ineligible.
         {
             VheadEligibility e = base;
             e.greedy = false;
             e.narrow_top_k = true;
             CHECK(vhead_eligible(e));
             e.narrow_top_k = false;
+            CHECK(!vhead_eligible(e));
+
+            e.cert_top_p = true;
+            CHECK(vhead_eligible(e));
+            e.has_extra_filters = true;
+            CHECK(!vhead_eligible(e));
+            e.has_extra_filters = false;
+            e.has_allow_mask = true;
+            CHECK(!vhead_eligible(e));
+            e.has_allow_mask = false;
+            e.bias_on = true;
+            CHECK(!vhead_eligible(e));
+            e.bias_on = false;
+            e.has_penalties = true;
             CHECK(!vhead_eligible(e));
         }
     }
@@ -367,6 +385,180 @@ int main() {
             CHECK(!vhead_proxy_fits(t));
             t.free_bytes = 710 * kMiB;   // 512 + 198
             CHECK(vhead_proxy_fits(t));
+        }
+    }
+
+    // 5. Exact top-p / min-p sufficiency certificate (vhead_cert_bounds + vhead_topp_certify)
+    {
+        auto exact_ref_keep = [](const std::vector<float>& logits, float top_p, float min_p, int min_keep) {
+            std::vector<float> s = logits;
+            std::sort(s.begin(), s.end(), std::greater<float>());
+            const int n = (int) s.size();
+            const float m = s[0];
+            std::vector<double> ex((size_t) n);
+            double total = 0.0;
+            for (int i = 0; i < n; ++i) {
+                ex[(size_t) i] = s[(size_t) i] > -INFINITY ? std::exp((double) s[(size_t) i] - (double) m) : 0.0;
+                total += ex[(size_t) i];
+            }
+            int cut = n;
+            if (top_p < 1.0f) {
+                const double thr = (double) top_p * total;
+                double cum = 0.0;
+                for (int i = 0; i < n; ++i) {
+                    cum += ex[(size_t) i];
+                    if (cum >= thr) { cut = i + 1; break; }
+                }
+            }
+            if (cut < min_keep) cut = std::min(min_keep, n);
+            int below = n;
+            if (min_p > 0.0f) {
+                const float mp_thr = m + std::log(min_p);
+                for (int i = 0; i < n; ++i) {
+                    if (s[(size_t) i] < mp_thr) { below = i; break; }
+                }
+            }
+            return std::min(cut, below);
+        };
+
+        auto build_cert = [](const std::vector<float>& exact, const std::vector<float>& approx, float thr,
+                             bk::VheadColCert& cert, std::vector<float>& top_x, std::vector<double>& top_e) {
+            float m_ap = -INFINITY;
+            for (float v : approx) m_ap = std::max(m_ap, v);
+            cert = {};
+            cert.thr = thr;
+            cert.m_ref = std::floor(m_ap * 8.0f + 1.0f) / 8.0f;
+            cert.max_pruned_proxy = -INFINITY;
+            std::vector<float> resc;
+            for (size_t i = 0; i < exact.size(); ++i) {
+                if (!(approx[i] < thr)) {
+                    resc.push_back(exact[i]);
+                    const float err = exact[i] - approx[i];
+                    if (err > cert.max_pos_err) cert.max_pos_err = err;
+                    cert.sum_err += (double) err;
+                    cert.sum_sq_err += (double) err * (double) err;
+                    cert.z_rescored += std::exp((double) exact[i] - (double) cert.m_ref);
+                    ++cert.n_rescored;
+                } else {
+                    if (approx[i] > cert.max_pruned_proxy) cert.max_pruned_proxy = approx[i];
+                    cert.z_pruned += std::exp((double) approx[i] - (double) cert.m_ref);
+                    ++cert.n_pruned;
+                }
+            }
+            std::sort(resc.begin(), resc.end(), std::greater<float>());
+            const int K = std::min<int>((int) resc.size(), bk::kVheadTopPCandMax);
+            top_x.assign((size_t) bk::kVheadTopPCandMax, -INFINITY);
+            top_e.assign((size_t) bk::kVheadTopPCandMax, 0.0);
+            const float m = K > 0 ? resc[0] : -INFINITY;
+            for (int i = 0; i < K; ++i) {
+                top_x[(size_t) i] = resc[(size_t) i];
+                top_e[(size_t) i] = std::exp((double) resc[(size_t) i] - (double) m);
+            }
+        };
+
+        // 5a. Full-vocab (V=129280) realistic distributions: sharp/medium certify with exact k*, flat falls back.
+        std::mt19937 rng(2026);
+        std::normal_distribution<float> bulk(0.0f, 2.2f);
+        std::normal_distribution<float> noise(0.0f, 0.77f);
+        constexpr int V = 129280;
+        std::vector<float> logits((size_t) V), approx((size_t) V);
+        auto run_profile = [&](const std::vector<float>& tops, float top_p, float min_p, int min_keep,
+                               bool expect_cert) {
+            for (int i = 0; i < V; ++i) logits[(size_t) i] = bulk(rng);
+            for (size_t i = 0; i < tops.size(); ++i) logits[i] = tops[i];
+            for (int i = 0; i < V; ++i) approx[(size_t) i] = logits[(size_t) i] + noise(rng);
+            std::vector<float> sap = approx;
+            std::nth_element(sap.begin(), sap.begin() + 63, sap.end(), std::greater<float>());
+            const float thr = sap[63] - 4.0f;
+
+            bk::VheadColCert cert{};
+            std::vector<float> tx;
+            std::vector<double> te;
+            build_cert(logits, approx, thr, cert, tx, te);
+            double z_cand = 0.0, z_tail_ub = 0.0;
+            float max_pruned_ub = -INFINITY;
+            const bool ok_b = bk::vhead_cert_bounds(cert, tx[0], z_cand, max_pruned_ub, z_tail_ub);
+            int n_keep = 0;
+            const bool ok_c = ok_b && bk::vhead_topp_certify(tx.data(), te.data(), bk::kVheadTopPCandMax, z_cand,
+                                                             z_tail_ub, max_pruned_ub, top_p, min_p, min_keep, n_keep);
+            const int k_ref = exact_ref_keep(logits, top_p, min_p, min_keep);
+            if (ok_c) CHECK(n_keep == k_ref);
+            if (expect_cert) CHECK(ok_c && n_keep == k_ref);
+            else CHECK(!ok_c);
+        };
+        run_profile({21.0f, 16.5f, 15.0f, 14.0f}, 0.95f, 0.0f, 1, /*expect_cert=*/true);
+        run_profile({19.5f, 17.0f, 15.5f, 14.5f, 13.5f}, 0.95f, 0.0f, 1, /*expect_cert=*/true);
+        run_profile({18.0f, 17.2f, 16.5f, 15.8f, 15.2f, 14.7f, 14.2f, 13.8f, 13.3f}, 0.95f, 0.0f, 1, true);
+        // Combined top_p + min_p where min_p cuts before top_p
+        run_profile({19.5f, 18.0f, 17.0f, 14.0f}, 0.95f, 0.05f, 1, /*expect_cert=*/true);
+        // min_p alone (top_p = 1.0)
+        run_profile({19.5f, 18.5f, 17.5f, 14.0f}, 1.0f, 0.05f, 1, /*expect_cert=*/true);
+        // Flat high-entropy row must fall back cleanly
+        {
+            std::vector<float> flat_tops(200);
+            for (int i = 0; i < 200; ++i) flat_tops[(size_t) i] = 11.0f - 0.02f * (float) i;
+            run_profile(flat_tops, 0.95f, 0.0f, 1, /*expect_cert=*/false);
+        }
+
+        // 5b. Unit corner cases: n_pruned == 0, ULP boundary, ordering violation, overflow, min_keep > 64.
+        {
+            std::vector<float> tx(64, -INFINITY);
+            std::vector<double> te(64, 0.0);
+            tx[0] = 10.0f; tx[1] = 8.0f; tx[2] = 6.0f;
+            te[0] = 1.0; te[1] = std::exp(-2.0); te[2] = std::exp(-4.0);
+            const double z = te[0] + te[1] + te[2];
+
+            // n_pruned == 0 -> exact zero tail bound, certifies cleanly
+            bk::VheadColCert c0{};
+            c0.m_ref = 10.0f;
+            c0.max_pruned_proxy = -INFINITY;
+            c0.z_rescored = z;
+            c0.n_rescored = 3;
+            c0.n_pruned = 0;
+            double zc = 0.0, zt = 0.0;
+            float mpub = 0.0f;
+            int nk = 0;
+            CHECK(bk::vhead_cert_bounds(c0, tx[0], zc, mpub, zt) && zt == 0.0 && mpub == -INFINITY);
+            CHECK(bk::vhead_topp_certify(tx.data(), te.data(), 64, zc, zt, mpub, 0.95f, 0.0f, 1, nk) && nk == 2);
+
+            // Ordering violation: cand[nk-1] <= max_pruned_ub must reject
+            CHECK(!bk::vhead_topp_certify(tx.data(), te.data(), 64, zc, 0.0, 8.0f, 0.95f, 0.0f, 1, nk));
+
+            // ULP boundary: top_p right at S[0] / Z (exact dyadic 0.5) must reject via +/-1e-11 guard
+            {
+                std::vector<float> ex_x(64, -INFINITY);
+                std::vector<double> ex_e(64, 0.0);
+                ex_x[0] = 10.0f; ex_x[1] = 10.0f;
+                ex_e[0] = 1.0; ex_e[1] = 1.0;
+                CHECK(!bk::vhead_topp_certify(ex_x.data(), ex_e.data(), 64, 2.0, 0.0, -INFINITY, 0.5f, 0.0f, 1, nk));
+                // Slightly above or below 0.5 (outside +/-1e-11) certifies cleanly
+                CHECK(bk::vhead_topp_certify(ex_x.data(), ex_e.data(), 64, 2.0, 0.0, -INFINITY, 0.499f, 0.0f, 1, nk) &&
+                      nk == 1);
+                CHECK(bk::vhead_topp_certify(ex_x.data(), ex_e.data(), 64, 2.0, 0.0, -INFINITY, 0.501f, 0.0f, 1, nk) &&
+                      nk == 2);
+            }
+
+            // min_keep > 64 must reject
+            CHECK(!bk::vhead_topp_certify(tx.data(), te.data(), 64, zc, 0.0, -INFINITY, 0.95f, 0.0f, 65, nk));
+
+            // overflow != 0 or n_rescored == 0 must reject
+            bk::VheadColCert bad = c0;
+            bad.overflow = 1u;
+            CHECK(!bk::vhead_cert_bounds(bad, tx[0], zc, mpub, zt));
+            bad = c0;
+            bad.n_rescored = 0u;
+            CHECK(!bk::vhead_cert_bounds(bad, tx[0], zc, mpub, zt));
+
+            // min_p cuts before top_p even when top_p has not closed within top-64
+            std::vector<float> wide_x(64, 5.0f);
+            std::vector<double> wide_e(64, std::exp(-5.0));
+            wide_x[0] = 10.0f; wide_e[0] = 1.0;
+            wide_x[1] = 9.0f;  wide_e[1] = std::exp(-1.0);
+            // Total mass huge (100.0), so top_p=0.95 cannot close in 64, but min_p=0.1 (thresh=7.697) cuts at b=2!
+            CHECK(bk::vhead_topp_certify(wide_x.data(), wide_e.data(), 64, 100.0, 50.0, 7.0f, 0.95f, 0.1f, 1, nk) &&
+                  nk == 2);
+            // If max_pruned_ub >= min_p_thresh (7.697), min_p cannot certify -> must reject!
+            CHECK(!bk::vhead_topp_certify(wide_x.data(), wide_e.data(), 64, 100.0, 50.0, 7.8f, 0.95f, 0.1f, 1, nk));
         }
     }
 

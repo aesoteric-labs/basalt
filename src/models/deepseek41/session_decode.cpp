@@ -248,12 +248,26 @@ bool Session::can_use_vhead(int ncols, bool want_logits) const {
     e.bias_on = draws_.bias_on();
     e.has_penalties = history_len_ > 0 && (sampling_.penalty_repeat != 1.0f || sampling_.penalty_freq != 0.0f ||
                                            sampling_.penalty_present != 0.0f);
+    e.has_allow_mask = sampling_.allow_mask != nullptr;
+    e.has_extra_filters = sampling_.top_a > 0.0f || (sampling_.tfs_z > 0.0f && sampling_.tfs_z < 1.0f) ||
+                          (sampling_.typical_p > 0.0f && sampling_.typical_p < 1.0f) || sampling_.xtc_prob > 0.0f ||
+                          sampling_.dyna_low != sampling_.dyna_high || sampling_.smooth_factor > 0.0f ||
+                          sampling_.top_ids != nullptr;
     e.greedy = sampling_.greedy || sampling_.temperature <= 0.0f;
     e.narrow_top_k = kernels::sampler_list_len(sampling_.top_k, g_.n_vocab) <= kernels::kSamplerNarrowMax;
+    const bool full_vocab = sampling_.top_k <= 0 || sampling_.top_k >= g_.n_vocab;
+    e.cert_top_p = full_vocab && (sampling_.top_p < 1.0f || sampling_.min_p > 0.0f) &&
+                   sampling_.min_keep <= kernels::kVheadTopPCandMax && g_.n_vocab <= 64 * 4096;
     return vhead_eligible(e);
 }
 
-bool Session::ensure_exact_head(std::string& err) {
+bool Session::use_vhead_topp_sampler() const {
+    if (!head_vstate_.approx || !draw_kernel_) return false;
+    if (sampling_.greedy || sampling_.temperature <= 0.0f) return false;
+    return kernels::sampler_list_len(sampling_.top_k, g_.n_vocab) > kernels::kSamplerNarrowMax;
+}
+
+bool Session::ensure_exact_head_on(cudaStream_t st, std::string& err) {
     return head_vstate_.ensure_exact(
         [&](int n_rows, std::string& e) {
             const DevTensor* head = m_.tensor("output.weight");
@@ -261,8 +275,7 @@ bool Session::ensure_exact_head(std::string& err) {
                 e = "deepseek41: cannot recompute exact head logits";
                 return false;
             }
-            kernels::native_mmvq(head->type, head->ptr, head_q8_, logits_, (int) g_.n_embd, g_.n_vocab, n_rows,
-                                 stream_);
+            kernels::native_mmvq(head->type, head->ptr, head_q8_, logits_, (int) g_.n_embd, g_.n_vocab, n_rows, st);
             if (cudaPeekAtLastError() != cudaSuccess) {
                 e = std::string("deepseek41: exact head recompute failed: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
@@ -270,6 +283,55 @@ bool Session::ensure_exact_head(std::string& err) {
             return true;
         },
         err);
+}
+
+bool Session::ensure_exact_head(std::string& err) { return ensure_exact_head_on(stream_, err); }
+
+bool Session::enqueue_vhead_topp_fallback(int n_rows, bool single_row, cudaStream_t st, std::string& err) {
+    bool any = false;
+    for (int r = 0; r < n_rows; ++r) {
+        if (h_next_[r] < 0) { any = true; break; }
+    }
+    if (!any) return true;
+    if (!ensure_exact_head_on(st, err)) return false;
+    for (int r = 0; r < n_rows; ++r) {
+        if (h_next_[r] >= 0) continue;
+        kernels::SamplerParams sp = sampling_;
+        if (sp.row_offsets) sp.row_offsets = sp.row_offsets + r;
+        else sp.counter = sp.counter + (uint64_t) r;
+        if (!single_row && r < sp.n_drawn) {
+            sp.n_drawn = 1;
+            sp.drafts = sp.drafts + r;
+            sp.q_ids = sp.q_ids + (size_t) r * sp.q_n;
+            sp.q_p = sp.q_p + (size_t) r * sp.q_n;
+        } else {
+            sp.n_drawn = 0;
+            sp.drafts = nullptr;
+            sp.q_ids = nullptr;
+            sp.q_p = nullptr;
+            sp.q_n = 0;
+        }
+        const int* hist = history_len_ > 0 ? d_hist_ + (size_t) r * history_len_ : nullptr;
+        kernels::sample_tokens(logits_ + (size_t) r * g_.n_vocab, 1, g_.n_vocab, hist, history_len_, sp, am_dev_ + r,
+                               st);
+        if (cudaMemcpyAsync(h_next_ + r, am_dev_ + r, sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess) {
+            err = "deepseek41: exact top-p fallback pick copy failed";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Session::resolve_vhead_topp_fallback(int n_rows, bool single_row) {
+    bool any = false;
+    for (int r = 0; r < n_rows; ++r) {
+        if (h_next_[r] < 0) { any = true; break; }
+    }
+    if (!any) return true;
+    std::string e;
+    if (!enqueue_vhead_topp_fallback(n_rows, single_row, stream_, e)) return fail(e);
+    DS_CUDA(core::window_sync::host_sync(stream_));
+    return true;
 }
 
 model::Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
@@ -335,9 +397,12 @@ bool Session::prepare_draw(const model::DecodeRequest& r, std::string& err) {
     draw_kernel_ = !sampling_.greedy || draws_.bias_on() || history_len_ > 0;
     ToCard hc(*this, head_);   // the sampler, its wide workspace and the penalties stand with the head card
     const bool narrow = kernels::sampler_list_len(sampling_.top_k, g_.n_vocab) <= kernels::kSamplerNarrowMax;
-    if (!sampling_.greedy && !narrow && !kernels::sampler_wide_reserve(g_.n_vocab, stream_)) {
-        err = "out of device memory for the sampler";
-        return false;
+    if (!sampling_.greedy && !narrow) {
+        if (!kernels::sampler_wide_reserve(g_.n_vocab, stream_)) {
+            err = "out of device memory for the sampler";
+            return false;
+        }
+        (void) kernels::sample_vhead_topp_reserve(g_.n_vocab, kMaxWindow, stream_);
     }
     int drawn_n = 0;
     const bool have_drawn = last_drawn_.drawn && r.tokens != nullptr && last_drawn_.pos == r.pos &&

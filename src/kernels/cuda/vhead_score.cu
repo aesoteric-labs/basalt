@@ -30,6 +30,59 @@ __device__ __forceinline__ void emit_vscore_max(float& vmax, int lane, int ocol,
     vmax = __int_as_float(0xff800000);
 }
 
+// Compute column `c`'s threshold and initialize its VheadColCert summary from `vs->hist[c]`, then clear the histogram.
+__device__ __forceinline__ void vscore_finish_col(VScratch* vs, int c, int lane) {
+    unsigned v[VHIST / 32], tot[VHIST / 32];   // lane l of row i: bin 32 i + l
+#pragma unroll
+    for (int i = 0; i < VHIST / 32; ++i) v[i] = __ldcg(&vs->hist[c][i * 32 + lane]);
+#pragma unroll
+    for (int i = 0; i < VHIST / 32; ++i) tot[i] = __reduce_add_sync(0xffffffffu, v[i]);
+    unsigned run = 0, row_v = 0, max_row_v = 0;
+    int row = -1, max_row = -1;
+#pragma unroll
+    for (int i = VHIST / 32 - 1; i >= 0; --i) {
+        if (max_row < 0 && tot[i] > 0u) { max_row = i; max_row_v = v[i]; }
+        if (row < 0) {
+            if (run + tot[i] >= (unsigned) VKEEP) { row = i; row_v = v[i]; }
+            else run += tot[i];
+        }
+    }
+    int bin = -1;
+    if (row >= 0) {
+        unsigned suf = row_v;   // this bin's count and those of the bins above it in the row
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const unsigned u = __shfl_down_sync(0xffffffffu, suf, o);
+            if (lane + o < 32) suf += u;
+        }
+        const unsigned m = __ballot_sync(0xffffffffu, run + suf >= (unsigned) VKEEP);
+        bin = row * 32 + 31 - __clz((int) m);
+    }
+    int max_bin = -1;
+    if (max_row >= 0) {
+        const unsigned mm = __ballot_sync(0xffffffffu, max_row_v > 0u);
+        max_bin = max_row * 32 + 31 - __clz((int) mm);
+    }
+    if (lane == 0) {   // fewer than VKEEP maxima, or the lowest bin: every row
+        const float th = bin > 0 ? (float) (bin - VHIST / 2) / VBIN - VDELTA : __int_as_float(0xff800000);
+        vs->thr[c] = th;
+        VheadColCert& cert = vs->cert[c];
+        cert.thr = th;
+        cert.m_ref = max_bin >= 0 ? (float) (max_bin + 1 - VHIST / 2) / VBIN : 0.0f;
+        cert.max_pruned_proxy = __int_as_float(0xff800000);
+        cert.max_pos_err = 0.0f;
+        cert.z_rescored = 0.0;
+        cert.z_pruned = 0.0;
+        cert.sum_err = 0.0;
+        cert.sum_sq_err = 0.0;
+        cert.n_pruned = 0u;
+        cert.n_rescored = 0u;
+        cert.overflow = max_bin >= 0 ? 0u : 1u;
+        cert.pad = 0u;
+    }
+    for (int i = lane; i < VHIST; i += 32) vs->hist[c][i] = 0u;
+}
+
 // Approximate logits of every row into y, persistent blocks of WARPS warps (4 for BPR=10, 8 for BPR=20);
 // warp w holds groups 20w..20w+19 of every tile (its column fragments stay in registers) and the block adds the
 // partial sums in warp order. Each block flushes disjoint tile-group maxima into the histogram so even GPUs with
@@ -157,35 +210,7 @@ __global__ void __launch_bounds__(v_warps(BPR) * WARP) vhead_score_kernel(const 
     __syncthreads();
     if (!last) return;
     __threadfence();
-    for (int c = warp; c < NC; c += WARPS) {
-        unsigned v[VHIST / 32], tot[VHIST / 32];   // lane l of row i: bin 32 i + l
-#pragma unroll
-        for (int i = 0; i < VHIST / 32; ++i) v[i] = __ldcg(&vs->hist[c][i * 32 + lane]);
-#pragma unroll
-        for (int i = 0; i < VHIST / 32; ++i) tot[i] = __reduce_add_sync(0xffffffffu, v[i]);
-        unsigned run = 0, row_v = 0;
-        int row = -1;
-#pragma unroll
-        for (int i = VHIST / 32 - 1; i >= 0; --i)
-            if (row < 0) {
-                if (run + tot[i] >= (unsigned) VKEEP) { row = i; row_v = v[i]; }
-                else run += tot[i];
-            }
-        int bin = -1;
-        if (row >= 0) {
-            unsigned suf = row_v;   // this bin's count and those of the bins above it in the row
-#pragma unroll
-            for (int o = 1; o < 32; o <<= 1) {
-                const unsigned u = __shfl_down_sync(0xffffffffu, suf, o);
-                if (lane + o < 32) suf += u;
-            }
-            const unsigned m = __ballot_sync(0xffffffffu, run + suf >= (unsigned) VKEEP);
-            bin = row * 32 + 31 - __clz((int) m);
-        }
-        if (lane == 0)   // fewer than VKEEP maxima, or the lowest bin: every row
-            vs->thr[c] = bin > 0 ? (float) (bin - VHIST / 2) / VBIN - VDELTA : __int_as_float(0xff800000);
-        for (int i = lane; i < VHIST; i += 32) vs->hist[c][i] = 0u;
-    }
+    for (int c = warp; c < NC; c += WARPS) vscore_finish_col(vs, c, lane);
     if (tid == 0) vs->done_score = 0u;
 }
 
@@ -338,35 +363,7 @@ __global__ void __launch_bounds__(v_warps(BPR) * WARP) vhead_score_wide_kernel(c
     __syncthreads();
     if (!last) return;
     __threadfence();
-    for (int c = warp; c < ncols; c += WARPS) {
-        unsigned v[VHIST / 32], tot[VHIST / 32];
-#pragma unroll
-        for (int i = 0; i < VHIST / 32; ++i) v[i] = __ldcg(&vs->hist[c][i * 32 + lane]);
-#pragma unroll
-        for (int i = 0; i < VHIST / 32; ++i) tot[i] = __reduce_add_sync(0xffffffffu, v[i]);
-        unsigned run = 0, row_v = 0;
-        int row = -1;
-#pragma unroll
-        for (int i = VHIST / 32 - 1; i >= 0; --i)
-            if (row < 0) {
-                if (run + tot[i] >= (unsigned) VKEEP) { row = i; row_v = v[i]; }
-                else run += tot[i];
-            }
-        int bin = -1;
-        if (row >= 0) {
-            unsigned suf = row_v;
-#pragma unroll
-            for (int o = 1; o < 32; o <<= 1) {
-                const unsigned u = __shfl_down_sync(0xffffffffu, suf, o);
-                if (lane + o < 32) suf += u;
-            }
-            const unsigned m = __ballot_sync(0xffffffffu, run + suf >= (unsigned) VKEEP);
-            bin = row * 32 + 31 - __clz((int) m);
-        }
-        if (lane == 0)
-            vs->thr[c] = bin > 0 ? (float) (bin - VHIST / 2) / VBIN - VDELTA : __int_as_float(0xff800000);
-        for (int i = lane; i < VHIST; i += 32) vs->hist[c][i] = 0u;
-    }
+    for (int c = warp; c < ncols; c += WARPS) vscore_finish_col(vs, c, lane);
     if (tid == 0) vs->done_score = 0u;
 }
 
