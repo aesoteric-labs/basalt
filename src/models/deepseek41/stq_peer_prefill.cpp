@@ -361,6 +361,7 @@ struct StqPeerPrefill::Impl {
         fp16_x_only_ = false;
         tok_used_[0] = tok_used_[1] = fused_used_[0] = fused_used_[1] = false;
         worker_err_.clear();
+        (void) cudaGetLastError();   // clear any sticky allocation error left on peer_device by a failed open()
     }
 
     void worker_loop() {

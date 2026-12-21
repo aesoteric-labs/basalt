@@ -22,9 +22,17 @@ def _prompt_key(ids, extra=()):
     """Compact prefix-match key for a prompt: raw text for PromptText, or an int32 array for token ids."""
     if isinstance(ids, PromptText):
         return ids.text
+    out = array("i", (int(t) for t in ids))
     if extra:
-        return array("i", (int(t) for t in ids)) + array("i", (int(t) for t in extra))
-    return array("i", (int(t) for t in ids))
+        out.extend(int(t) for t in extra)
+    return out
+
+
+def _extend_key(base_key, tail):
+    """Append token ids to an existing int32 array prompt key without re-iterating the prefix."""
+    out = array("i", base_key)
+    out.extend(int(t) for t in tail)
+    return out
 
 
 def _common_prefix_len(a, b, step: int = 4096) -> int:
@@ -238,9 +246,10 @@ class EngineSlots:
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
-            lines = getattr(self, "lines", None)
-            if lines is not None:
-                lines.put(_WAKE)
+            if getattr(self, "admitting", 0) > 0:
+                lines = getattr(self, "lines", None)
+                if lines is not None:
+                    lines.put(_WAKE)
         beat = time.monotonic()
         acquired = False
         try:
@@ -249,7 +258,7 @@ class EngineSlots:
                     # engine gone and not restarting: end now rather than wait for lines nobody will answer
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
-                    turn = after_epoch is None or self.ctl_epoch > after_epoch or not behind_any()
+                    turn = not behind_any()
                 if turn and self.ctl.acquire(timeout=0.5):
                     # a much shorter waiting request goes first: a decoder asking again is not held behind long reads
                     with self.slot_cv:
@@ -258,13 +267,11 @@ class EngineSlots:
                         acquired = True
                         break
                     self.ctl.release()                  # died or restarting while acquiring, or another goes first
-                    if behind:
-                        with self.slot_cv:
-                            self.slot_cv.notify_all()
                     turn = False
                 if not turn:
                     with self.slot_cv:
-                        self.slot_cv.wait(timeout=0.5)
+                        if not cancel.is_set() and behind_any():
+                            self.slot_cv.wait(timeout=0.5)
                 if cancel.is_set():
                     return False
                 if time.monotonic() - beat >= 10.0:     # heartbeat every 10 s
@@ -278,7 +285,7 @@ class EngineSlots:
                 if acquired:
                     self.admitting = getattr(self, "admitting", 0) + 1
                     self.ctl_epoch += 1
-                    self.slot_cv.notify_all()
+                self.slot_cv.notify_all()
         return True
 
     def _release_control(self):
@@ -331,7 +338,10 @@ class EngineSlots:
                 if any(self.slot_busy[b] and self.slot_owner.get(b) == session and scope_ok(b) for b in order):
                     return 0
             for b in order:
-                if self.slot_busy[b] or b >= len(sp) or sp[b] is None or not scope_ok(b):
+                if self.slot_busy[b] or b >= len(sp) or not scope_ok(b):
+                    continue
+                entry = sp[b]
+                if entry is None:
                     continue
                 held = self.slot_held[b]
                 if held <= 0:
@@ -340,10 +350,10 @@ class EngineSlots:
                 if owner is not None and owner != session:
                     continue
                 is_canc = bool(cancelled and b < len(cancelled) and cancelled[b])
-                candidates.append((held, sp[b], is_canc))
+                candidates.append((held, entry, is_canc))
         best = 0
-        for held, (cached_key, cached_tokens), is_canc in candidates:
-            if type(key) is not type(cached_key) or not cached_key or cached_tokens <= 0:
+        for held, (stored_scope, cached_key, cached_tokens), is_canc in candidates:
+            if stored_scope != scope or type(key) is not type(cached_key) or not cached_key or cached_tokens <= 0:
                 continue
             common = _common_prefix_len(key, cached_key)
             if common <= 0:
@@ -370,12 +380,15 @@ class EngineSlots:
                 ss[slot] = None
             elif scope is not _UNSET:
                 ss[slot] = scope
+            eff_scope = ss[slot]
+        else:
+            eff_scope = None if (held == 0 or scope is _UNSET) else scope
         sp = getattr(self, "slot_prompt", None)
         if sp is not None and slot < len(sp):
-            if held == 0:
+            if held == 0 or prompt is None:
                 sp[slot] = None
             elif prompt is not _UNSET:
-                sp[slot] = prompt
+                sp[slot] = (eff_scope, prompt[0], prompt[1])
         sc = getattr(self, "slot_cancelled", None)
         if sc is not None and slot < len(sc):
             sc[slot] = bool(cancelled)
@@ -451,13 +464,14 @@ class EngineSlots:
                     w = w.removesuffix(":turn")
                 match, held = (int(v) for v in w.split(":"))
                 meet[b] = match
-                if not self.slot_busy[b]:
-                    self.slot_held[b] = held
-                    if held == 0:
-                        if hasattr(self, "slot_scope") and b < len(self.slot_scope):
-                            self.slot_scope[b] = None
-                        if hasattr(self, "slot_prompt") and b < len(self.slot_prompt):
-                            self.slot_prompt[b] = None
+                with self.slot_cv:
+                    if not self.slot_busy[b]:
+                        self.slot_held[b] = held
+                        if held == 0:
+                            if hasattr(self, "slot_scope") and b < len(self.slot_scope):
+                                self.slot_scope[b] = None
+                            if hasattr(self, "slot_prompt") and b < len(self.slot_prompt):
+                                self.slot_prompt[b] = None
         except ValueError:
             raise EngineError(f"the engine's reply to a prompt was not understood: {line}") from None
         return meet, turns
@@ -567,9 +581,14 @@ class EngineSlots:
         """Bind `slot` to `session` (caller holds slot_cv), dropping whoever held it: one slot, one owner.  A session
         keeps every slot it took: its agents' conversations may run in several at once."""
         self.slot_thread[slot] = threading.get_ident()
+        new_scope = None if no_store else scope
         ss = getattr(self, "slot_scope", None)
+        sp = getattr(self, "slot_prompt", None)
+        old_scope = ss[slot] if (ss is not None and slot < len(ss)) else None
         if ss is not None and slot < len(ss):
-            ss[slot] = None if no_store else scope
+            ss[slot] = new_scope
+        if sp is not None and slot < len(sp) and (no_store or old_scope != new_scope):
+            sp[slot] = None
         if no_store:
             self.slot_owner.pop(slot, None)
             return

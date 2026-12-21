@@ -7,7 +7,7 @@ import time
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
 from serve.engine.errors import EngineDied
 from serve.engine.process_control import DeadlinePassed, ProgressDeadline, ProgressPump, _NO_LINE
-from serve.engine.process_slots import _prompt_key
+from serve.engine.process_slots import _extend_key, _prompt_key
 from serve.prompt import PromptText, room_error
 
 
@@ -126,16 +126,17 @@ class EngineBatch:
                 return self.pick_slot(m, size(), session, pin_session, turns, scope=req_scope, no_store=req_no_store)
             return self.pick_slot(m, size(), session, pin_session, turns)
 
-        prompt_key = None if req_no_store else _prompt_key(ids)
+        prompt_key = None if (req_no_store or embeddings) else _prompt_key(ids)
 
         def kept_prompt(tokens_out: list[int] | None = None):
-            if req_no_store or prompt_key is None:
+            if req_no_store or embeddings or prompt_key is None:
                 return None
             if isinstance(ids, PromptText):
                 return (prompt_key, n)
             if tokens_out and len(tokens_out) > 1:
-                return (_prompt_key(ids, extra + tokens_out[:-1]), size() + len(tokens_out) - 1)
-            return (_prompt_key(ids, extra), size()) if extra else (prompt_key, n)
+                tail = extra + tokens_out[:-1] if extra else tokens_out[:-1]
+                return (_extend_key(prompt_key, tail), size() + len(tokens_out) - 1)
+            return (_extend_key(prompt_key, extra), size()) if extra else (prompt_key, n)
 
         def wait_work(claimed_slot: int | None = None) -> int:
             total = size()
@@ -144,19 +145,32 @@ class EngineBatch:
                 cached = cur[claimed_slot] if claimed_slot < len(cur) else 0
                 return max(1, total - min(cached, total - 1))
             cached = 0
-            if meet:
+            if meet and not req_no_store:
                 cur = meets()
                 order = getattr(self, "slot_order", range(self.batch))
+                slot_scope = getattr(self, "slot_scope", None)
                 with self.slot_cv:
-                    for b in order:
-                        if not self.slot_busy[b] and b < len(cur) and cur[b] > cached:
-                            owner = self.slot_owner.get(b)
-                            if owner is None or owner == session:
-                                cached = cur[b]
-            est_key = prompt_key if (isinstance(ids, PromptText) or not extra) else _prompt_key(ids, extra)
-            est = self._estimate_cached_prefix(
-                est_key, total, session, pin_session, scope=req_scope, no_store=req_no_store
-            )
+                    def scope_ok(b: int) -> bool:
+                        if slot_scope is not None and b < len(slot_scope):
+                            return slot_scope[b] == req_scope
+                        return req_scope is None
+
+                    pin_blocked = (
+                        pin_session and session is not None and
+                        any(self.slot_busy[b] and self.slot_owner.get(b) == session and scope_ok(b) for b in order)
+                    )
+                    if not pin_blocked:
+                        for b in order:
+                            if not self.slot_busy[b] and b < len(cur) and cur[b] > cached and scope_ok(b):
+                                owner = self.slot_owner.get(b)
+                                if owner is None or owner == session:
+                                    cached = cur[b]
+            est = 0
+            if prompt_key is not None:
+                est_key = prompt_key if (isinstance(ids, PromptText) or not extra) else _extend_key(prompt_key, extra)
+                est = self._estimate_cached_prefix(
+                    est_key, total, session, pin_session, scope=req_scope, no_store=req_no_store
+                )
             return max(1, total - min(max(cached, est), total - 1))
 
         def read_pos(base_cached: int) -> int:
@@ -440,7 +454,7 @@ class EngineBatch:
                                 self.slot_busy[slot] = False
                                 self.slot_cv.notify_all()
                             slot, slot_gen = None, None
-                            last_yield_at = 0
+                            yields, last_yield_at = 0, 0
                             self._release_control()
                             holding = False
                             beat = time.monotonic()

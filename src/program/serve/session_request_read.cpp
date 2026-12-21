@@ -318,7 +318,7 @@ Flow SessionRequest::read_to(int64_t to) {
                 if (r.ok() && at < text_end && !beside) {
                     int active_decoders = 0;
                     for (const BSlot& sl : rt_.bs)
-                        if (sl.active) ++active_decoders;
+                        if (sl.active && !sl.swapped) ++active_decoders;
                     if (!prompt_decode_windows(start, [&] { return rt_.read_window_ready(); },
                                                [&] { return rt_.next_batch_window(); }, active_decoders))
                         return Flow::error;

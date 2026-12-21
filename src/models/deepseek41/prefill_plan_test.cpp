@@ -417,38 +417,15 @@ int main() {
         CHECK(stq_peer_pick_config(bad, 1024ull << 20, true, true).chunk_rows == 0);
     }
 
-    // short_chunk, stq_peer_fallback_tokens, and stq_peer_prefer_f16_x (split offload starvation guard)
+    // short_chunk, kConcurrentChunk, and stq_peer_prefer_f16_x (split offload starvation guard)
     {
         Dims mmq = d;
         mmq.stq_dq_bytes = 0;
         Dims stq = d;
         stq.stq_dq_bytes = 167ull << 20;
-        CHECK(short_chunk(mmq) == kConcurrentChunk);
-        CHECK(short_chunk(stq) == kConcurrentChunk);
-        CHECK(stq_peer_fallback_tokens(2048) == kConcurrentChunk);
-        CHECK(stq_peer_fallback_tokens(8192) == kConcurrentChunk);
-        CHECK(stq_peer_fallback_tokens(kConcurrentChunk) == 0);
-        CHECK(stq_peer_fallback_tokens(256) == 0);
-
-        // Tight partner VRAM that cannot back max_tokens=2048 still fits when falling back to max_tokens=512.
-        StqPeerDims full_d;
-        full_d.n_embd = 5120;
-        full_d.n_ff = 2304;
-        full_d.max_tokens = 2048;
-        full_d.max_rows = 2048 * 8;
-        full_d.max_blob_bytes = 11ull << 20;
-        full_d.fused_scratch_bytes = 32ull << 20;
-        full_d.fused_plan_bytes = 4ull << 20;
-        StqPeerDims fb_d = full_d;
-        fb_d.max_tokens = stq_peer_fallback_tokens(2048);
-        fb_d.max_rows = fb_d.max_tokens * 8;
-        const uint64_t fp_full_min = stq_peer_footprint(full_d, kStqPeerMinChunkRows, false, true);
-        const uint64_t fp_fb_min = stq_peer_footprint(fb_d, kStqPeerMinChunkRows, true, true);
-        CHECK(fp_fb_min < fp_full_min);
-        const uint64_t tight_partner = fp_fb_min + kStqPeerSlackBytes;
-        CHECK(stq_peer_pick_config(full_d, tight_partner, true, true).chunk_rows == 0);
-        const StqPeerConfig fb_cfg = stq_peer_pick_config(fb_d, tight_partner, true, true);
-        CHECK(fb_cfg.chunk_rows >= kStqPeerMinChunkRows && fb_cfg.with_acc);
+        CHECK(short_chunk(mmq) == kShortChunk);
+        CHECK(short_chunk(stq) == kShortPrompt);
+        CHECK(kConcurrentChunk == 512 && kConcurrentChunk <= kShortChunk && kConcurrentChunk >= kMinChunk);
 
         const uint64_t x_f16_1024 = 1024ull * 5120ull * 2ull;   // 10 MiB
         // Split mode (peer_list empty, fused_peer_bytes == 0) with small RAM experts must NOT set peer_f16_ok

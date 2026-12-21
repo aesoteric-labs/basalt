@@ -35,7 +35,6 @@ struct PrefillSplitShares {
 
     std::array<std::unique_ptr<prefill::PeerShare>, kMaxSplitCards> mmq;
     std::array<std::unique_ptr<StqPeerPrefill>, kMaxSplitCards> stq;
-    int stq_want_t = 0;
 
     bool any_open(int nc) const {
         for (int c = 0; c < nc; ++c)
@@ -44,7 +43,6 @@ struct PrefillSplitShares {
     }
 
     void close(int nc, const std::array<PrefillFfn*, kMaxSplitCards>& ffns) {
-        stq_want_t = 0;
         for (int c = 0; c < nc; ++c) {
             if (ffns[(size_t) c]) {
                 ffns[(size_t) c]->set_split_share(nullptr, {});
@@ -75,10 +73,8 @@ struct PrefillSplitShares {
         if (any_open(nc)) {
             const int want_t = std::min(cap, total_tokens);
             bool need_reopen = false;
-            if (want_t > stq_want_t) {
-                for (int c = 0; c < nc; ++c)
-                    if (stq[(size_t) c] && stq[(size_t) c]->max_tokens() < want_t) need_reopen = true;
-            }
+            for (int c = 0; c < nc; ++c)
+                if (stq[(size_t) c] && stq[(size_t) c]->max_tokens() < want_t) need_reopen = true;
             if (!need_reopen) return;
             close(nc, ffns);
         }
@@ -125,7 +121,6 @@ struct PrefillSplitShares {
         }
         if (any_exl3) {
             const int max_t = std::min(cap, total_tokens);
-            stq_want_t = max_t;
             int active_cnt = 0;
             for (int c = 0; c < nc; ++c) {
                 const int p = partner[c];
@@ -145,14 +140,7 @@ struct PrefillSplitShares {
                 d.allow_fp16_x = true;
                 auto sp = std::make_unique<StqPeerPrefill>();
                 std::string ignore;
-                if (!sp->open(d, ignore)) {
-                    const int fb_t = prefillp::stq_peer_fallback_tokens(max_t);
-                    if (fb_t <= 0) continue;
-                    d.max_tokens = fb_t;
-                    d.max_rows = (int64_t) fb_t * g.n_used;
-                    sp = std::make_unique<StqPeerPrefill>();
-                    if (!sp->open(d, ignore)) continue;
-                }
+                if (!sp->open(d, ignore)) continue;
                 stq[(size_t) c] = std::move(sp);
                 if (ffns[(size_t) c]) ffns[(size_t) c]->set_split_stq(stq[(size_t) c].get(), rates[c]);
                 ++active_cnt;
@@ -161,14 +149,8 @@ struct PrefillSplitShares {
                 std::string desc;
                 for (int c = 0; c < nc; ++c) {
                     if (c > 0) desc += ", ";
-                    desc += "card " + std::to_string(c) + "->" + std::to_string(partner[c]) + " ";
-                    if (!stq[(size_t) c]) {
-                        desc += "off";
-                    } else {
-                        desc += stq[(size_t) c]->has_reduce() ? "active+reduce" : "active";
-                        if (stq[(size_t) c]->max_tokens() < max_t)
-                            desc += "@" + std::to_string(stq[(size_t) c]->max_tokens());
-                    }
+                    desc += "card " + std::to_string(c) + "->" + std::to_string(partner[c]) + " " +
+                            (stq[(size_t) c] ? (stq[(size_t) c]->has_reduce() ? "active+reduce" : "active") : "off");
                 }
                 basalt::log::info("basalt deepseek41", "split prompt StqPeerPrefill: %s (up to %d tokens)",
                                   desc.c_str(), max_t);

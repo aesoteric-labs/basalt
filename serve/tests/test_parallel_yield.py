@@ -115,7 +115,6 @@ class YieldFairnessUnit(unittest.TestCase):
     def test_take_control_urgent_caps_passes_so_yielded_read_never_starves(self):
         e = _stub_engine(2)   # pass_limit = max(2, batch) = 2
         order = []
-        started = threading.Event()
 
         def take(name, plen, after_epoch=None):
             for _ in e._take_control(threading.Event(), plen, after_epoch=after_epoch):
@@ -134,13 +133,122 @@ class YieldFairnessUnit(unittest.TestCase):
             deadline = time.time() + 5
             while len(e.wait_lens) < 4 and time.time() < deadline:
                 time.sleep(0.005)
-            started.set()
         for th in (long_th, s1, s2, s3):
             th.join(10)
         self.assertFalse(any(th.is_alive() for th in (long_th, s1, s2, s3)))
         # Exactly 2 short requests pass the yielded read, then the yielded read becomes urgent ahead of the 3rd.
         self.assertEqual(order.index("long"), 2, order)
         self.assertEqual((e.waiting, e.wait_lens), (0, []))
+
+    def test_aborted_claim_slot_and_scope_mismatch_cannot_leak_slot_prompt(self):
+        e = _stub_engine(2)
+        tok = ByteTokenizer()
+        prefix = "secret-tenant-a " * 3000
+        pt_a = PromptText(tok, prefix)
+        pt_b = PromptText(tok, prefix + "probe")
+        e.claim_slot(0, "sess-a", scope="tenant-a")
+        e._hold(0, 48000, scope="tenant-a", prompt=(_prompt_key(pt_a), 48000))
+        self.assertEqual(e.slot_prompt[0][0], "tenant-a")
+        # Tenant B claims slot 0 (changing slot_scope) and then aborts without calling _hold(0, 0).
+        e.claim_slot(0, "sess-b", scope="tenant-b")
+        self.assertIsNone(e.slot_prompt[0])
+        self.assertEqual(
+            e._estimate_cached_prefix(_prompt_key(pt_b), 48005, session="sess-b", scope="tenant-b"),
+            0,
+        )
+        # Even if slot_prompt still held a stale tenant-a tuple under a mismatched slot_scope, stored_scope blocks it.
+        e.slot_scope[0] = "tenant-b"
+        e.slot_prompt[0] = ("tenant-a", _prompt_key(pt_a), 48000)
+        self.assertEqual(
+            e._estimate_cached_prefix(_prompt_key(pt_b), 48005, session="sess-b", scope="tenant-b"),
+            0,
+        )
+
+    def test_take_control_front_cancel_wakes_behind_waiters_without_busy_spin(self):
+        e = _stub_engine(2)
+        acquired = []
+        front_cancel = threading.Event()
+        long_cancel = threading.Event()
+        acquire_calls = 0
+        real_ctl = e.ctl
+
+        class CountingLock:
+            def acquire(self, *a, **kw):
+                nonlocal acquire_calls
+                acquire_calls += 1
+                return real_ctl.acquire(*a, **kw)
+
+            def release(self):
+                return real_ctl.release()
+
+        e.ctl = CountingLock()
+
+        def run_waiter(name, plen, cancel_ev):
+            gen = e._take_control(cancel_ev, plen)
+            try:
+                while True:
+                    next(gen)
+            except StopIteration as stop:
+                if stop.value:
+                    acquired.append((name, time.monotonic()))
+                    e._release_control()
+
+        with real_ctl:
+            front = threading.Thread(target=run_waiter, args=("short", 100, front_cancel))
+            behind1 = threading.Thread(target=run_waiter, args=("long1", 60000, long_cancel))
+            behind2 = threading.Thread(target=run_waiter, args=("long2", 60000, long_cancel))
+            front.start()
+            deadline = time.time() + 5
+            while len(e.wait_lens) < 1 and time.time() < deadline:
+                time.sleep(0.005)
+            # Start two behind waiters while front is waiting; they must sleep on slot_cv without busy-spinning ctl.
+            calls_before = acquire_calls
+            behind1.start()
+            behind2.start()
+            while len(e.wait_lens) < 3 and time.time() < deadline:
+                time.sleep(0.005)
+            time.sleep(0.08)
+            self.assertLessEqual(acquire_calls - calls_before, 1, acquire_calls - calls_before)
+            # Cancel front waiter; once it leaves wait_lens, behind waiters wake up promptly on ctl release.
+            front_cancel.set()
+            front.join(5)
+            t_release = time.monotonic()
+        behind1.join(5)
+        behind2.join(5)
+        self.assertFalse(front.is_alive() or behind1.is_alive() or behind2.is_alive())
+        self.assertEqual(sorted(name for name, _ in acquired), ["long1", "long2"])
+        self.assertLess(min(ts for _, ts in acquired) - t_release, 0.2)
+        self.assertEqual((e.waiting, e.wait_lens), (0, []))
+
+    def test_multimodal_embeddings_skip_slot_prompt_and_prefix_estimation(self):
+        e = _stub_engine(2)
+        seen_wait = []
+        orig_take = e._take_control
+
+        def spy_take(cancel, plen, after_epoch=None):
+            seen_wait.append(plen)
+            return orig_take(cancel, plen, after_epoch=after_epoch)
+
+        e._take_control = spy_take
+        img_ids = [259] * 38000 + [1, 2, 3]
+        e._hold(0, 38003, prompt=(_prompt_key(img_ids), 38003))
+
+        def fake_send(cmd):
+            if cmd.startswith("PMATCH "):
+                e.lines.put("PMATCH 1 0:38003 0:0")
+            elif cmd.startswith(("BGEN ", "BGENI ")):
+                e.lines.put("T 68")
+                e.lines.put("DONE 1 40000 10.0 1.0 stop 0 0 0")
+                e.lines.put("BADM 1 0")
+
+        e._send = fake_send
+        req_ids = [259] * 38000 + [9] * 2000
+        out = [t for t in e._generate_batched(req_ids, {"handle": 1, "gen": 1}, 40000, 16, {},
+                                              threading.Event(), "/tmp/fake.emb", None, None) if t is not None]
+        self.assertEqual(out, [68])
+        # Cold multimodal request with identical placeholder IDs must report full 40000 work, not 2000.
+        self.assertEqual(seen_wait[0], 40000, seen_wait)
+        self.assertIsNone(e.slot_prompt[1])
 
     def test_remaining_work_prevents_yield_near_finish_and_allows_after_progress(self):
         e = _stub_engine(2)
