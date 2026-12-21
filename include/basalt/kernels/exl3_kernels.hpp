@@ -75,7 +75,7 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
                                 const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
                                 const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const float* x,
                                 void* scratch, float* out, void* stream, int64_t grid_groups = 0,
-                                float swiglu_limit = 0.f);
+                                float swiglu_limit = 0.f, int max_group_rows = 0);
 
 /// One expert blob's gate and up in the original basis as fp16, interleaved as the prompt path reads them: row 2r =
 /// gate row r, row 2r+1 = up row r, n_embd values each.

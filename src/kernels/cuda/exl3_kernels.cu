@@ -226,12 +226,14 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
                                 const int32_t* ent_expert_ids, const unsigned long long* grp_ptr,
                                 const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
                                 const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const float* x,
-                                void* scratch, float* out, void* stream, int64_t grid_groups, float swiglu_limit) {
+                                void* scratch, float* out, void* stream, int64_t grid_groups, float swiglu_limit,
+                                int max_group_rows) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
-    if (n_embd <= 0 || n_ff <= 0 || n_embd % kHad != 0 || n_ff % kHad != 0 || cap_entries > 65535 ||
+    const int64_t gg64 = (grid_groups > 0 && grid_groups < cap_groups) ? grid_groups : cap_groups;
+    if (n_embd <= 0 || n_ff <= 0 || n_embd % kHad != 0 || n_ff % kHad != 0 || cap_entries > 65535 || gg64 > 65535 ||
         !expert_descs || !ent_expert_ids) {
-        basalt::log::error("basalt", "exl3_expert_grouped_v8_dev: bad geometry %lld x %lld, entries %lld",
-                           (long long) n_embd, (long long) n_ff, (long long) cap_entries);
+        basalt::log::error("basalt", "exl3_expert_grouped_v8_dev: bad geometry %lld x %lld, groups %lld, entries %lld",
+                           (long long) n_embd, (long long) n_ff, (long long) gg64, (long long) cap_entries);
         std::exit(1);
     }
     cudaStream_t s = (cudaStream_t) stream;
@@ -250,21 +252,27 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
     float* gu = (float*) take(2 * c * (size_t) nf * f);
     float* dn = (float*) take(c * (size_t) ne * f);
     const unsigned ce = (unsigned) cap_entries;
-    const unsigned gg = (unsigned) ((grid_groups > 0 && grid_groups < cap_groups) ? grid_groups : cap_groups);
+    const unsigned gg = (unsigned) gg64;
+    const bool need_wide = (max_group_rows > 4) || (max_group_rows <= 0 && cap_entries > 4);
+    auto launch_dev_mat = [&](const PairV8DevArgs& a) {
+        const bool use_band_pair = (a.n_out % 32 == 0) && ((long long) a.n_mat * (a.n_out / 32) * gg >= 256);
+        const dim3 grid((unsigned) (a.n_mat * (a.n_out / (use_band_pair ? 32 : 16))), gg);
+        const int nb = a.n_in / kHad;
+        if (nb % 4 == 0) launch_pair_v8_dev_w<4>(grid, s, a, use_band_pair, need_wide);
+        else if (nb % 5 == 0) launch_pair_v8_dev_w<5>(grid, s, a, use_band_pair, need_wide);
+        else if (nb % 6 == 0) launch_pair_v8_dev_w<6>(grid, s, a, use_band_pair, need_wide);
+        else launch_pair_v8_dev_w<8>(grid, s, a, use_band_pair, need_wide);
+    };
     // Plain launch: exl3_in_stage has no pdl_wait and reads the plan arrays written before this call; the four
     // dependent stages below use launch_pdl inside the caller's PdlScope (and prefetch weights ahead of pdl_wait).
     exl3_in_v8_dev_kernel<<<dim3((unsigned) (2 * ne / kHad), ce), kHad, 0, s>>>(
         grp_ptr, grp_start, n_groups, ent_tok, ent_dst, ent_expert_ids, expert_descs, x, xa, ne, nf,
         (long long) cap_entries);
+    pdl_state().plain = 0;   // plain exl3_in above already broke any incoming PDL chain; dependent stages chain via PDL
     {
         PairV8DevArgs a{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, xa, gu,
                         (long long) cap_entries, 2, ne, nf, 0};
-        const dim3 grid((unsigned) (2 * nf / 16), gg);
-        const int nb = ne / kHad;
-        if (nb % 4 == 0) launch_pdl(exl3_pair_rows_v8_dev_kernel<4>, grid, dim3(32 * 4), 0, s, a);
-        else if (nb % 5 == 0) launch_pdl(exl3_pair_rows_v8_dev_kernel<5>, grid, dim3(32 * 5), 0, s, a);
-        else if (nb % 6 == 0) launch_pdl(exl3_pair_rows_v8_dev_kernel<6>, grid, dim3(32 * 6), 0, s, a);
-        else launch_pdl(exl3_pair_rows_v8_dev_kernel<8>, grid, dim3(32 * 8), 0, s, a);
+        launch_dev_mat(a);
     }
     launch_pdl(exl3_mid_v8_dev_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
                ent_dst, ent_expert_ids, expert_descs, (const float*) gu, ha, ne, nf, (long long) cap_entries,
@@ -272,12 +280,7 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
     {
         PairV8DevArgs d{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, ha, dn,
                         (long long) cap_entries, 1, nf, ne, 1};
-        const dim3 grid((unsigned) (ne / 16), gg);
-        const int nb = nf / kHad;
-        if (nb % 4 == 0) launch_pdl(exl3_pair_rows_v8_dev_kernel<4>, grid, dim3(32 * 4), 0, s, d);
-        else if (nb % 5 == 0) launch_pdl(exl3_pair_rows_v8_dev_kernel<5>, grid, dim3(32 * 5), 0, s, d);
-        else if (nb % 6 == 0) launch_pdl(exl3_pair_rows_v8_dev_kernel<6>, grid, dim3(32 * 6), 0, s, d);
-        else launch_pdl(exl3_pair_rows_v8_dev_kernel<8>, grid, dim3(32 * 8), 0, s, d);
+        launch_dev_mat(d);
     }
     launch_pdl(exl3_out_v8_dev_kernel, dim3((unsigned) (ne / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
                ent_dst, ent_expert_ids, expert_descs, (const float*) dn, out, ne, nf);

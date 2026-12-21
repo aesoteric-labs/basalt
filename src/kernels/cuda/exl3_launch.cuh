@@ -68,6 +68,16 @@ void launch_pair_v8_w(const dim3& grid, cudaStream_t s, const PairV8Args& a, boo
     }
 }
 
+template<int NWARP>
+void launch_pair_v8_dev_w(const dim3& grid, cudaStream_t s, const PairV8DevArgs& a, bool use_band_pair, bool need_wide) {
+    if (use_band_pair) {
+        launch_pdl(exl3_pair_bands_v8_dev_narrow_kernel<NWARP>, grid, dim3(32 * NWARP), 0, s, a, need_wide);
+        if (need_wide) launch_pdl(exl3_pair_bands_v8_dev_wide_kernel<NWARP>, grid, dim3(32 * NWARP), 0, s, a);
+    } else {
+        launch_pdl(exl3_pair_rows_v8_dev_kernel<NWARP>, grid, dim3(32 * NWARP), 0, s, a);
+    }
+}
+
 bool try_launch_pair_v8(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* grp_idx,
                         const uint32_t* grp_mat_off, const Exl3RateBucket* buckets, int n_buckets, const ActRef& x,
                         float* out, long long cap, int n_mat, int n_in, int n_out, cudaStream_t s,
