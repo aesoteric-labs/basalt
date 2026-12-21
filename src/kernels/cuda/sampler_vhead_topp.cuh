@@ -1,7 +1,8 @@
 // src/kernels/cuda/sampler_vhead_topp.cuh - compact single-launch certified top-p / min-p sampler for two-stage
 // verify-head logits (`q6k_vhead` / `q80_vhead`). Extracts the top 64 candidates per row with bitonic warp merges,
-// checks the exact two-sided tail-mass sufficiency certificate (`vhead_cert.hpp`), and either draws bit-for-bit
-// identically to `sampler_wide.cuh` or writes `-1` so the caller lazily promotes the row via `ensure_exact_head()`.
+// checks the conservative empirical-moment two-sided tail-mass sufficiency certificate (`vhead_cert.hpp`), and
+// either draws using `sampler_wide.cuh`'s pass-2 arithmetic over the exact-rescored nucleus or writes `-1` so the
+// caller lazily promotes the row via `ensure_exact_head()`.
 #pragma once
 
 #include "sampler_sort.cuh"

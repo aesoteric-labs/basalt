@@ -246,8 +246,9 @@ bool Session::can_use_vhead(int ncols, bool want_logits) const {
     e.shape_supported = head && vhead_supported(head->type, (int) g_.n_embd, g_.n_vocab, ncols);
     e.draw_kernel = draw_kernel_;
     e.bias_on = draws_.bias_on();
-    e.has_penalties = history_len_ > 0 && (sampling_.penalty_repeat != 1.0f || sampling_.penalty_freq != 0.0f ||
-                                           sampling_.penalty_present != 0.0f);
+    e.has_penalties = sampling_.penalty_last_n > 0 &&
+                      (sampling_.penalty_repeat != 1.0f || sampling_.penalty_freq != 0.0f ||
+                       sampling_.penalty_present != 0.0f);
     e.has_allow_mask = sampling_.allow_mask != nullptr;
     e.has_extra_filters = sampling_.top_a > 0.0f || (sampling_.tfs_z > 0.0f && sampling_.tfs_z < 1.0f) ||
                           (sampling_.typical_p > 0.0f && sampling_.typical_p < 1.0f) || sampling_.xtc_prob > 0.0f ||

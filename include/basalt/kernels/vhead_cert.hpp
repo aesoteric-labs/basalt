@@ -1,5 +1,6 @@
-// include/basalt/kernels/vhead_cert.hpp - per-column 2-bit verify-head tail-mass summary and exact top-p / min-p
-// sufficiency certificate shared by vhead_score, q6k_vhead, q80_vhead, sampler_vhead_topp, and CPU unit tests.
+// include/basalt/kernels/vhead_cert.hpp - per-column 2-bit verify-head tail-mass summary and conservative
+// empirical-moment top-p / min-p sufficiency certificate shared by vhead_score, q6k_vhead, q80_vhead,
+// sampler_vhead_topp, and CPU unit tests.
 #pragma once
 
 #include <cmath>
@@ -59,9 +60,10 @@ BASALT_VHEAD_HD float neg_inf_f() {
 
 }  // namespace vhead_cert_detail
 
-/// Computes conservative pruned-tail upper bounds `(max_pruned_ub, z_tail_ub)` and exact rescored partition sum
-/// `z_cand_out` (shifted to `m_cand`) from a column's `VheadColCert`. Returns false if the column cannot be certified
-/// (overflow, zero rescored rows, or non-finite inputs).
+/// Computes conservative empirical-moment pruned-tail upper bounds `(max_pruned_ub, z_tail_ub)` and exact rescored
+/// partition sum `z_cand_out` (shifted to `m_cand`) from a column's `VheadColCert`. Returns false if the column
+/// cannot be certified (overflow, zero rescored rows, insufficient rescored sample size `< 32` when rows were pruned,
+/// or non-finite inputs).
 BASALT_VHEAD_HD bool vhead_cert_bounds(const VheadColCert& c, float m_cand, double& z_cand_out, float& max_pruned_ub,
                                        double& z_tail_ub) {
     if (c.overflow != 0u || c.n_rescored == 0u || !vhead_cert_detail::is_finite_f(m_cand) ||
@@ -79,6 +81,7 @@ BASALT_VHEAD_HD bool vhead_cert_bounds(const VheadColCert& c, float m_cand, doub
         z_tail_ub = 0.0;
         return true;
     }
+    if (c.n_rescored < 32u) return false;
     if (!vhead_cert_detail::is_finite_f(c.max_pruned_proxy)) {
         // Every pruned row was -inf: zero tail mass and no pruned row can enter the nucleus.
         if (c.max_pruned_proxy < 0.0f) {
@@ -108,8 +111,9 @@ BASALT_VHEAD_HD bool vhead_cert_bounds(const VheadColCert& c, float m_cand, doub
     max_pruned_ub = c.max_pruned_proxy + (float) delta_order;
     if (!vhead_cert_detail::is_finite_f(max_pruned_ub)) return false;
 
-    // Account for __expf relative precision (< 1e-6) and FP32 underflow floor (< 1e-38) in z_pruned.
-    const double z_pruned_cand = c.z_pruned * scale * 1.0001 + (double) c.n_pruned * 1e-37;
+    // Account for __expf relative precision (< 1e-6) and FP32 FTZ underflow floor (< 2e-38 in the m_ref frame)
+    // before scaling from the m_ref frame to the m_cand frame.
+    const double z_pruned_cand = (c.z_pruned * 1.0001 + (double) c.n_pruned * 2e-38) * scale;
     if (!vhead_cert_detail::is_finite_d(z_pruned_cand)) return false;
 
     // Empirical moment + Bernstein tail-mass bound plus single-outlier cushion, capped by the per-row worst-case
@@ -136,10 +140,10 @@ BASALT_VHEAD_HD bool vhead_cert_bounds(const VheadColCert& c, float m_cand, doub
     return vhead_cert_detail::is_finite_d(z_tail_ub) && z_tail_ub >= 0.0;
 }
 
-/// Exact two-sided top-p / min-p nucleus sufficiency certificate over the top `n_cand` exact-rescored candidates
-/// sorted in selection order (`cand_logits[0]` is `m_cand`, `cand_exps[i] = exp((double)cand_logits[i] - m_cand)`).
-/// When this returns true, the exact full-vocab top-p + min-p surviving prefix is guaranteed to be
-/// `cand[0 .. n_keep_out)` with bitwise-identical logits to full `native_mmvq` + `sample_wide`.
+/// Two-sided top-p / min-p nucleus sufficiency certificate over the top `n_cand` exact-rescored candidates sorted in
+/// selection order (`cand_logits[0]` is `m_cand`, `cand_exps[i] = exp((double)cand_logits[i] - m_cand)`). Exact when
+/// `(max_pruned_ub, z_tail_ub)` bound the pruned tail (as calibrated conservatively from each column's rescored
+/// empirical residuals by `vhead_cert_bounds`), in which case the surviving prefix is `cand[0 .. n_keep_out)`.
 BASALT_VHEAD_HD bool vhead_topp_certify(const float* cand_logits, const double* cand_exps, int n_cand, double z_cand,
                                         double z_tail_ub, float max_pruned_ub, float top_p, float min_p, int min_keep,
                                         int& n_keep_out) {

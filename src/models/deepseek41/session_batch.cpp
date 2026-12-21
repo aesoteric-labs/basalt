@@ -286,7 +286,7 @@ bool Session::batch_end(std::optional<cudaError_t> synced) {
                 break;
             }
         }
-        if (ok && any_fallback && core::window_sync::host_sync(stream_) != cudaSuccess) ok = false;
+        if (any_fallback && core::window_sync::host_sync(stream_) != cudaSuccess) ok = false;
     }
     batch_vhead_topp_sessions_.clear();
     set_card(0);

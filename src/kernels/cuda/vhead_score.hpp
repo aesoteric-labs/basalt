@@ -84,7 +84,7 @@ __device__ __forceinline__ void vrescore_cert_pruned_elem(float x, float mref, f
     ++np;
     if (vcert_is_finite(x)) {
         const float d = x - mref;
-        if (d <= 500.0f) zp += __expf(d);
+        if (d <= 80.0f) zp += __expf(d);
         else ov = 1u;
         mp = fmaxf(mp, x);
     } else if (!vcert_is_neginf(x)) {

@@ -245,7 +245,8 @@ template <int BPR>
 constexpr size_t vrescore_smem(int ncols) {
     return (size_t) ncols * (size_t) v_xblk(BPR) * 8 * sizeof(int2) + VLIST * sizeof(uint32_t);
 }
-static_assert(vrescore_smem<20>(8) <= 99u * 1024u, "max rescore dynamic smem must fit within the 99 KiB opt-in limit");
+static_assert(vrescore_smem<20>(8) + sizeof(VrescoreSlabCert) + 64u <= 99u * 1024u,
+              "max Q6_K rescore total smem must fit within the 99 KiB opt-in limit");
 
 template <int BPR>
 int q6k_vrescore_prepare() {

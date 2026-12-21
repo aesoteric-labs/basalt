@@ -459,6 +459,26 @@ int main(int argc, char** argv) {
                         if (h_vh[c] != h_ref[c]) ++mismatch;
                     } else {
                         ++n_fb;
+                        // Exercise exact single-row fallback with shifted counter & drawn_drafts slices
+                        k::SamplerParams sf = sp;
+                        sf.counter = sp.counter + (uint64_t) c;
+                        if (c < sp.n_drawn && sp.drafts != nullptr && sp.q_ids != nullptr && sp.q_p != nullptr) {
+                            sf.n_drawn = 1;
+                            sf.drafts = sp.drafts + c;
+                            sf.q_ids = sp.q_ids + (size_t) c * (size_t) sp.q_n;
+                            sf.q_p = sp.q_p + (size_t) c * (size_t) sp.q_n;
+                        } else {
+                            sf.n_drawn = 0;
+                            sf.drafts = nullptr;
+                            sf.q_ids = nullptr;
+                            sf.q_p = nullptr;
+                            sf.q_n = 0;
+                        }
+                        k::sample_tokens(y0 + (size_t) c * (size_t) rows, 1, rows, nullptr, 0, sf, d_out_vh + c, s);
+                        ck(cudaStreamSynchronize(s), "tp fb sync");
+                        int fb_tok = -1;
+                        ck(cudaMemcpy(&fb_tok, d_out_vh + c, sizeof(int), cudaMemcpyDeviceToHost), "tp fb down");
+                        if (fb_tok != h_ref[c]) ++mismatch;
                     }
                 }
                 int graph_mismatch = 0;
@@ -502,6 +522,47 @@ int main(int argc, char** argv) {
             sp2.seed = 9876543ULL;
             check_topp_case("k0_p095_mp005_t07", sp2, /*check_graph=*/false);
 
+            // Drawn drafts (speculative sampling): cover both draft acceptance (cols 0, 2) and residual draw
+            // (cols 1, 3), plus shifted fallback on flat cols 4..7.
+            constexpr int kQN = 8;
+            std::vector<int> h_drafts(kNC, 0), h_qids((size_t) kNC * kQN, 0);
+            std::vector<float> h_qp((size_t) kNC * kQN, 0.0f);
+            for (int c = 0; c < kNC; ++c) {
+                const int spiked_id = (c < 4) ? (c * 17 + 3) : (c * 5 + 1);
+                const bool force_reject = (c & 1) != 0;
+                h_drafts[(size_t) c] = force_reject ? ((spiked_id + 1) % rows) : spiked_id;
+                h_qids[(size_t) c * kQN + 0] = spiked_id;
+                h_qp[(size_t) c * kQN + 0] = force_reject ? 0.02f : 0.45f;
+                h_qids[(size_t) c * kQN + 1] = (spiked_id + 1) % rows;
+                h_qp[(size_t) c * kQN + 1] = force_reject ? 0.90f : 0.15f;
+                for (int j = 2; j < kQN; ++j) {
+                    h_qids[(size_t) c * kQN + (size_t) j] = (spiked_id + j) % rows;
+                    h_qp[(size_t) c * kQN + (size_t) j] = 0.01f;
+                }
+            }
+            int *d_drafts = nullptr, *d_qids = nullptr;
+            float* d_qp = nullptr;
+            ck(cudaMalloc(&d_drafts, h_drafts.size() * sizeof(int)), "d_drafts");
+            ck(cudaMalloc(&d_qids, h_qids.size() * sizeof(int)), "d_qids");
+            ck(cudaMalloc(&d_qp, h_qp.size() * sizeof(float)), "d_qp");
+            ck(cudaMemcpy(d_drafts, h_drafts.data(), h_drafts.size() * sizeof(int), cudaMemcpyHostToDevice), "drafts up");
+            ck(cudaMemcpy(d_qids, h_qids.data(), h_qids.size() * sizeof(int), cudaMemcpyHostToDevice), "qids up");
+            ck(cudaMemcpy(d_qp, h_qp.data(), h_qp.size() * sizeof(float), cudaMemcpyHostToDevice), "qp up");
+
+            k::SamplerParams sp3 = sp1;
+            sp3.seed = 2468135ULL;
+            sp3.counter = 100ULL;
+            sp3.draw_drafts = true;
+            sp3.drafts = d_drafts;
+            sp3.q_ids = d_qids;
+            sp3.q_p = d_qp;
+            sp3.q_n = kQN;
+            sp3.n_drawn = kNC;
+            check_topp_case("k0_p095_drawn_drafts", sp3, /*check_graph=*/false);
+
+            cudaFree(d_drafts);
+            cudaFree(d_qids);
+            cudaFree(d_qp);
             cudaFree(d_out_ref);
             cudaFree(d_out_vh);
         }

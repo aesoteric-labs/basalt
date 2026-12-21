@@ -362,6 +362,11 @@ target_include_directories(q80_vproxy_parity PRIVATE ${_gpu_include_directories}
 target_link_libraries(q80_vproxy_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME q80_vproxy_parity COMMAND q80_vproxy_parity 65536 5 2560)
 basalt_gpu_test(NAME q80_vproxy_5120_parity COMMAND q80_vproxy_parity 65536 5 5120)
+add_executable(vhead_cert_test tests/kernels/vhead_cert_test.cpp)
+target_include_directories(vhead_cert_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(vhead_cert_test PRIVATE warnings)
+basalt_embed_manifest(vhead_cert_test)
+basalt_cpu_test(NAME vhead_cert_test COMMAND vhead_cert_test)
 if(BASALT_MODEL_QWEN4EXP)
 # the decode GDN block against the per-stage verify kernels, bitwise (synthetic, GPU, no model; --bench)
 add_executable(dec_gdn_parity
