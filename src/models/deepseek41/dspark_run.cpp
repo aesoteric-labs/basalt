@@ -90,10 +90,14 @@ void DsparkDrafter::Impl::run_head(int n, bool draw_stochastic) {
     const size_t V = (size_t) main.geo().n_vocab;
     kernels::native_quantize_q8_1(normed, xq, kN, n, st);
     const void* vp = head_on_main ? main.vhead_proxy() : owned_vproxy;
-    if (vp && vhead_ws && head.type == 14 && kernels::q6k_vhead_supported(kN, (int) V, n)) {
-        kernels::q6k_vhead(vp, head.p, xq, logits, kN, (int) V, n, vhead_ws, st);
-    } else if (vp && vhead_ws && head.type == 8 && kernels::q80_vhead_supported(kN, (int) V, n)) {
-        kernels::q80_vhead(vp, head.p, xq, logits, kN, (int) V, n, vhead_ws, st);
+    const bool use_q6k_vhead = vp && vhead_ws && head.type == 14 && kernels::q6k_vhead_supported(kN, (int) V, n);
+    const bool use_q80_vhead = !use_q6k_vhead && vp && vhead_ws && head.type == 8 && kernels::q80_vhead_supported(kN, (int) V, n);
+    const bool use_cands = (use_q6k_vhead || use_q80_vhead) && cand_ids && cand_logits && cand_count && cand_col;
+    const kernels::VheadCandOut vc{cand_ids, cand_logits, cand_count, kDsparkCandCap};
+    if (use_q6k_vhead) {
+        kernels::q6k_vhead(vp, head.p, xq, logits, kN, (int) V, n, vhead_ws, st, nullptr, use_cands ? &vc : nullptr);
+    } else if (use_q80_vhead) {
+        kernels::q80_vhead(vp, head.p, xq, logits, kN, (int) V, n, vhead_ws, st, nullptr, use_cands ? &vc : nullptr);
     } else {
         kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, n, st);
     }
@@ -103,12 +107,32 @@ void DsparkDrafter::Impl::run_head(int n, bool draw_stochastic) {
         dspark_markov_gather(w1, tok0 + i, wi, st);
         after(st, br_st, ev_br[0]);
         dspark_conf(conf_w, hcout + (size_t) i * kN, wi, kN, dconf + i, br_st);
-        dspark_markov_bias(w2, wi, logits + (size_t) i * V, (int) V, col, st);
-        if (draw_stochastic) {
-            dspark_sample_row(col, (int) V, d_draw_meta, i, dtok + i + 1, d_q_ids + (size_t) i * kDsparkQMax,
-                              d_q_p + (size_t) i * kDsparkQMax, sample_ws, st);
+        if (use_cands) {
+            dspark_markov_bias_cands_batch(w2, wi, cand_ids, cand_logits, cand_count, kDsparkCandCap, 1, n, i,
+                                           cand_col, st);
+            if (draw_stochastic) {
+                dspark_sample_cands_batch(cand_ids, cand_col, cand_count, kDsparkCandCap, (int) V, d_draw_meta, i, 1,
+                                          n, dtok, kT + 1, n, d_q_ids, d_q_p, st);
+            } else {
+                dspark_argmax_cands_batch(cand_ids, cand_col, cand_count, kDsparkCandCap, 1, n, i, dtok, kT + 1,
+                                          i + 1, st);
+            }
+            dspark_markov_bias_fallback_batch(w2, wi, logits, (int) V, 1, n, i, cand_count, kDsparkCandCap, col, st);
+            if (draw_stochastic) {
+                dspark_sample_fallback_batch(col, (int) V, d_draw_meta, i, 1, n, cand_count, kDsparkCandCap, dtok,
+                                             kT + 1, n, d_q_ids, d_q_p, sample_ws, st);
+            } else {
+                dspark_argmax_fallback_batch(col, (int) V, 1, n, i, cand_count, kDsparkCandCap, dtok, kT + 1, i + 1,
+                                             am_ws_batch, st);
+            }
         } else {
-            argmax_index(col, (int) V, dtok + i + 1, am_ws, st);
+            dspark_markov_bias(w2, wi, logits + (size_t) i * V, (int) V, col, st);
+            if (draw_stochastic) {
+                dspark_sample_row(col, (int) V, d_draw_meta, i, dtok + i + 1, d_q_ids + (size_t) i * kDsparkQMax,
+                                  d_q_p + (size_t) i * kDsparkQMax, sample_ws, st);
+            } else {
+                argmax_index(col, (int) V, dtok + i + 1, am_ws, st);
+            }
         }
     }
     if (n > 0) after(br_st, st, ev_br[1]);
@@ -239,10 +263,14 @@ void DsparkDrafter::Impl::run_head_batch(int S, int n, bool draw_stochastic) {
     }
     kernels::native_quantize_q8_1(head_in, xq, kN, total_n, st);
     const void* vp = head_on_main ? main.vhead_proxy() : owned_vproxy;
-    if (vp && vhead_ws && head.type == 14 && kernels::q6k_vhead_supported(kN, (int) V, total_n)) {
-        kernels::q6k_vhead(vp, head.p, xq, logits, kN, (int) V, total_n, vhead_ws, st);
-    } else if (vp && vhead_ws && head.type == 8 && kernels::q80_vhead_supported(kN, (int) V, total_n)) {
-        kernels::q80_vhead(vp, head.p, xq, logits, kN, (int) V, total_n, vhead_ws, st);
+    const bool use_q6k_vhead = vp && vhead_ws && head.type == 14 && kernels::q6k_vhead_supported(kN, (int) V, total_n);
+    const bool use_q80_vhead = !use_q6k_vhead && vp && vhead_ws && head.type == 8 && kernels::q80_vhead_supported(kN, (int) V, total_n);
+    const bool use_cands = (use_q6k_vhead || use_q80_vhead) && cand_ids && cand_logits && cand_count && cand_col;
+    const kernels::VheadCandOut vc{cand_ids, cand_logits, cand_count, kDsparkCandCap};
+    if (use_q6k_vhead) {
+        kernels::q6k_vhead(vp, head.p, xq, logits, kN, (int) V, total_n, vhead_ws, st, nullptr, use_cands ? &vc : nullptr);
+    } else if (use_q80_vhead) {
+        kernels::q80_vhead(vp, head.p, xq, logits, kN, (int) V, total_n, vhead_ws, st, nullptr, use_cands ? &vc : nullptr);
     } else {
         kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, total_n, st);
     }
@@ -251,11 +279,31 @@ void DsparkDrafter::Impl::run_head_batch(int S, int n, bool draw_stochastic) {
         dspark_markov_gather_batch(w1, dtok_b, kT + 1, i, S, wi, st);
         after(st, br_st, ev_br[0]);
         dspark_conf_batch(conf_w, hcout, kT, i, wi, kN, S, kT, dconf, br_st);
-        dspark_markov_bias_batch(w2, wi, logits, (int) V, S, n, i, col, st);
-        if (draw_stochastic) {
-            dspark_sample_batch(col, (int) V, d_draw_meta, i, S, dtok_b, kT + 1, n, d_q_ids, d_q_p, sample_ws, st);
+        if (use_cands) {
+            dspark_markov_bias_cands_batch(w2, wi, cand_ids, cand_logits, cand_count, kDsparkCandCap, S, n, i,
+                                           cand_col, st);
+            if (draw_stochastic) {
+                dspark_sample_cands_batch(cand_ids, cand_col, cand_count, kDsparkCandCap, (int) V, d_draw_meta, i, S,
+                                          n, dtok_b, kT + 1, n, d_q_ids, d_q_p, st);
+            } else {
+                dspark_argmax_cands_batch(cand_ids, cand_col, cand_count, kDsparkCandCap, S, n, i, dtok_b, kT + 1,
+                                          i + 1, st);
+            }
+            dspark_markov_bias_fallback_batch(w2, wi, logits, (int) V, S, n, i, cand_count, kDsparkCandCap, col, st);
+            if (draw_stochastic) {
+                dspark_sample_fallback_batch(col, (int) V, d_draw_meta, i, S, n, cand_count, kDsparkCandCap, dtok_b,
+                                             kT + 1, n, d_q_ids, d_q_p, sample_ws, st);
+            } else {
+                dspark_argmax_fallback_batch(col, (int) V, S, n, i, cand_count, kDsparkCandCap, dtok_b, kT + 1, i + 1,
+                                             am_ws_batch, st);
+            }
         } else {
-            dspark_argmax_batch(col, (int) V, S, dtok_b, kT + 1, i + 1, am_ws_batch, st);
+            dspark_markov_bias_batch(w2, wi, logits, (int) V, S, n, i, col, st);
+            if (draw_stochastic) {
+                dspark_sample_batch(col, (int) V, d_draw_meta, i, S, dtok_b, kT + 1, n, d_q_ids, d_q_p, sample_ws, st);
+            } else {
+                dspark_argmax_batch(col, (int) V, S, dtok_b, kT + 1, i + 1, am_ws_batch, st);
+            }
         }
     }
     if (n > 0) after(br_st, st, ev_br[1]);

@@ -372,8 +372,9 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         // the window's first taps on this card's rows wait for the last staging to have read them, and for the
         // last window's taps to have crossed the cut
         if (drafter_ && il == feat_first_on_[(size_t) card_run]) {
-            if (card_run == drafter_card_) drafter_->after_staging(stream_);
-            else if (split_) DS_CUDA(cudaStreamWaitEvent(stream_, feat_xfer_ev_on(drafter_card_), 0));
+            drafter_->after_staging(stream_);
+            if (split_ && card_run != drafter_card_)
+                DS_CUDA(cudaStreamWaitEvent(stream_, feat_xfer_ev_on(drafter_card_), 0));
         }
 
         // Engram
@@ -401,12 +402,20 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         // later Engram layers' reads launch behind the first Engram layer's head so they never contend with it on the SSD queue
         if (!graphs) {
             if (!enqueue_head(il, pos, token, st, false)) return false;
+            if (drafter_ && il == feat_last_on_[(size_t) card_run]) {
+                DS_CUDA(cudaEventRecord(feat_ev_, stream_));
+                feat_ev_ready_[(size_t) card_run] = true;
+            }
             if (!en.layers.empty() && il == en.layers[efirst_]) engram_ask(false);
             if (il == 0 || is_cut(il)) ops_->begin_token(pos, T);
             if (!ops_->routed_experts_staged(il, normed_, ids_, rw_, moe_out_, st, err_)) return false;
             if (!enqueue_tail(il, pos, st)) return false;
         } else {
             if (!run_head(il, pos, token, tail_pending, T)) return false;
+            if (drafter_ && il == feat_last_on_[(size_t) card_run]) {
+                DS_CUDA(cudaEventRecord(feat_ev_, stream_));
+                feat_ev_ready_[(size_t) card_run] = true;
+            }
             if (!en.layers.empty() && il == en.layers[efirst_]) engram_ask(false);
             if (il == 0 || is_cut(il)) ops_->begin_token(pos, T);
             tail_pending = true;

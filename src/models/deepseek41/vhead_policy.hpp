@@ -48,6 +48,14 @@ inline bool vhead_batch_eligible(bool has_proxy, bool has_ws, bool has_q8, bool 
     return true;
 }
 
+/// True when `Session::batch_take` can skip the D2D copy from shared `blogits_` into per-session `logits_` and let
+/// `batch_draw` read directly from `blogits_ + row0_h * V`: requires the two-stage verify head to have saved `head_q8_`
+/// for lazy exact recompute (`resample_row` / `row_logprobs` / `copy_logits`) and no caller `r.logits` copy.
+inline bool vhead_can_skip_batch_take_copy(bool batch_head_approx, bool has_head_q8, bool has_lead_q8,
+                                           bool want_logits) {
+    return batch_head_approx && has_head_q8 && has_lead_q8 && !want_logits;
+}
+
 /// Tracks whether a session's current logits buffer holds approximate non-candidate entries from the two-stage verify
 /// head and lazily promotes it to full-vocab exact `native_mmvq` logits once before `resample_row`, `row_logprobs`, or
 /// `copy_logits`.

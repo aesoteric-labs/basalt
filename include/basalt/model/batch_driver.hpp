@@ -92,8 +92,15 @@ public:
         for (int i = 0; i < n; ++i)
             if (!ss[(size_t) i]->batch_reserve(reqs[i], err)) return {Status::Refused, who + ": " + err};
         for (int i = 1; i < n; ++i) {
-            core::window_clock::Timer t(core::window_clock::Part::gpu_wait);   // one per sync, not the loop
-            if (cudaStreamSynchronize(ss[(size_t) i]->batch_stream()) != cudaSuccess) return {Status::Error, who + ": a session's stream failed"};
+            const cudaStream_t si = ss[(size_t) i]->batch_stream();
+            if (si == st) continue;
+            if (const cudaEvent_t ev = ss[(size_t) i]->batch_reserve_event(-1)) {
+                if (cudaEventRecord(ev, si) != cudaSuccess || cudaStreamWaitEvent(st, ev, 0) != cudaSuccess)
+                    return {Status::Error, who + ": a session's stream sync failed"};
+            } else {
+                core::window_clock::Timer t(core::window_clock::Part::gpu_wait);   // one per sync, not the loop
+                if (cudaStreamSynchronize(si) != cudaSuccess) return {Status::Error, who + ": a session's stream failed"};
+            }
         }
         std::vector<int> head((size_t) n, 0);
         for (int i = 0; i < n; ++i) {
@@ -237,9 +244,16 @@ public:
             const cudaStream_t st0 = batch_stream_stage(0);
             for (int i = 0; i < n; ++i)
                 if (!ss[(size_t) i]->batch_reserve_stage(0, reqs[i], err)) return {Status::Refused, who + ": " + err};
-            for (int i = 1; i < n; ++i)
-                if (cudaStreamSynchronize(ss[(size_t) i]->batch_stream_stage(0)) != cudaSuccess)
+            for (int i = 1; i < n; ++i) {
+                const cudaStream_t si = ss[(size_t) i]->batch_stream_stage(0);
+                if (si == st0) continue;
+                if (const cudaEvent_t ev = ss[(size_t) i]->batch_reserve_event(0)) {
+                    if (cudaEventRecord(ev, si) != cudaSuccess || cudaStreamWaitEvent(st0, ev, 0) != cudaSuccess)
+                        return {Status::Error, who + ": a session's stream sync failed"};
+                } else if (cudaStreamSynchronize(si) != cudaSuccess) {
                     return {Status::Error, who + ": a session's stream failed"};
+                }
+            }
             std::vector<int> head((size_t) n, 0);
             for (int i = 0; i < n; ++i) {
                 const DecodeRequest& r = reqs[i];
@@ -283,11 +297,19 @@ public:
                 split_stage_.next_stage = 0;
                 return {Status::Refused, who + ": " + err};
             }
-        for (int i = 1; i < n; ++i)
-            if (cudaStreamSynchronize(split_stage_.ss[(size_t) i]->batch_stream_stage(stage)) != cudaSuccess) {
+        for (int i = 1; i < n; ++i) {
+            const cudaStream_t si = split_stage_.ss[(size_t) i]->batch_stream_stage(stage);
+            if (si == sts) continue;
+            if (const cudaEvent_t ev = split_stage_.ss[(size_t) i]->batch_reserve_event(stage)) {
+                if (cudaEventRecord(ev, si) != cudaSuccess || cudaStreamWaitEvent(sts, ev, 0) != cudaSuccess) {
+                    split_stage_.next_stage = 0;
+                    return {Status::Error, who + ": a session's stage-" + std::to_string(stage) + " stream sync failed"};
+                }
+            } else if (cudaStreamSynchronize(si) != cudaSuccess) {
                 split_stage_.next_stage = 0;
                 return {Status::Error, who + ": a session's stage-" + std::to_string(stage) + " stream failed"};
             }
+        }
         const BatchView vs{split_stage_.w, split_stage_.ss.data(), reqs, split_stage_.head.data(), n, sts,
                            split_stage_.handoff_slot};
         if (!batch_forward_stage(stage, vs, err)) {
@@ -377,6 +399,10 @@ protected:
     virtual cudaStream_t batch_stream_stage(int stage) const {
         return stage == 0 ? batch_stream_stage0() : batch_stream_stage1();
     }
+    /// Optional per-stage CUDA event on the same device as `batch_stream_stage(stage)` (or `batch_stream()` when
+    /// `stage < 0`), used to order follower sessions' reserve work onto the leader stream via `cudaEventRecord` +
+    /// `cudaStreamWaitEvent` instead of a blocking host `cudaStreamSynchronize`. Null falls back to host sync.
+    virtual cudaEvent_t batch_reserve_event(int /*stage*/) const { return nullptr; }
     virtual bool batch_reserve_stage0(const DecodeRequest& r, std::string& err) { return batch_reserve(r, err); }
     virtual bool batch_reserve_stage1(const DecodeRequest&, std::string&) { return true; }
     virtual bool batch_reserve_stage(int stage, const DecodeRequest& r, std::string& err) {

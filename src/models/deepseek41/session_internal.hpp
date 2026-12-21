@@ -30,6 +30,7 @@
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dfly.hpp"
 #include "models/deepseek41/dspark.hpp"
+#include "models/deepseek41/dspark_cand_policy.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
@@ -267,6 +268,14 @@ protected:
             if (l >= 0 && m_.card_of(l) != drafter_card_) return false;
         return true;
     }
+    bool can_p2p_all_taps() const {
+        if (!drafter_) return false;
+        return can_p2p_tap_cards(
+            drafter_card_, drafter_->device(), feat_layers_.data(), feat_layers_.size(),
+            [this](int il) { return m_.card_of(il); },
+            [this](int c) { return cs_[(size_t) c].dev; },
+            [this](int a, int b) { return peer_pair_[a][b]; });
+    }
     bool batch_stage0_capable() const override {
         if (!split_ || dfly_) return false;
         for (int a = 0; a < nc_; ++a)
@@ -280,6 +289,7 @@ protected:
     cudaStream_t batch_stream_stage0() const override { return stream_on(0); }
     cudaStream_t batch_stream_stage1() const override { return stream_on(head_); }
     cudaStream_t batch_stream_stage(int stage) const override { return stream_on(stage); }
+    cudaEvent_t batch_reserve_event(int stage) const override { return stage_ev_on(stage < 0 ? head_ : stage); }
     // session_batch.cpp
     bool batch_ready() const override;
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override;
@@ -516,7 +526,8 @@ private:
     struct CardState {
         int dev = 0;
         cudaStream_t stream = nullptr, mix_st = nullptr, row_st = nullptr, eng_st = nullptr;
-        cudaEvent_t mix_ev[4] = {}, row_ev[2] = {}, eng_go = nullptr, feat_ev = nullptr, feat_xfer_ev = nullptr;
+        cudaEvent_t mix_ev[4] = {}, row_ev[2] = {}, eng_go = nullptr, feat_ev = nullptr, feat_xfer_ev = nullptr,
+                    stage_ev = nullptr;
         std::vector<cudaEvent_t> eng_ev;
         float *x = nullptr, *x2 = nullptr, *cur = nullptr, *normed = nullptr, *attn_out = nullptr, *moe_out = nullptr,
               *sh_out = nullptr, *ffn_sum = nullptr, *coef_a = nullptr, *coef_f[2] = {nullptr, nullptr},
@@ -548,6 +559,7 @@ private:
     cudaEvent_t feat_xfer_ev_on(int c) const {
         return !split_ || c == card_ ? feat_xfer_ev_ : cs_[(size_t) c].feat_xfer_ev;
     }
+    cudaEvent_t stage_ev_on(int c) const { return !split_ || c == card_ ? stage_ev_ : cs_[(size_t) c].stage_ev; }
     float* ekv_on(size_t k, int c) const { return !split_ || c == card_ ? ekv_[k] : cs_[(size_t) c].ekv[k]; }
     float* erow_d_on(size_t k, int c) const { return !split_ || c == card_ ? erow_d_[k] : cs_[(size_t) c].erow_d[k]; }
     void* eq8_on(size_t k, int c) const { return !split_ || c == card_ ? eq8_[k] : cs_[(size_t) c].eq8[k]; }
@@ -612,6 +624,7 @@ private:
           *sh_out_ = nullptr, *ffn_sum_ = nullptr, *coef_a_ = nullptr, *coef_f_[2] = {nullptr, nullptr},
           *hc_ws_ = nullptr, *rlogits_ = nullptr, *rw_ = nullptr, *logits_ = nullptr;
     float* blogits_ = nullptr;  // a batch window's logits (the card's WindowRows), which each segment's take copies out
+    const float* batch_draw_logits_ = nullptr;   // zero-copy source for batch_draw (points into blogits_ or logits_)
     std::shared_ptr<WindowRows> rows_[kMaxSplitCards];   // [card] the window rows every session shares there
     std::shared_ptr<CardBatchGraphs> bgraphs_[kMaxSplitCards];   // [card] bounded per-card batch CUDA graph cache
     float* lp_buf_ = nullptr;   // row_logprobs: its scratch, kLogprobStride floats a row, then the picks
@@ -674,11 +687,14 @@ private:
     bool staged_ = false;        // those rows' latents were made beside their window (DsparkDrafter::stage)
     int feat_last_ = -1;               // the drafter's last target layer
     int feat_first_on_[kMaxSplitCards] = {-1, -1, -1, -1};  // its first target layer on each card: where that card's taps begin
+    int feat_last_on_[kMaxSplitCards] = {-1, -1, -1, -1};   // its last target layer on each card: where feat_ev_ is recorded
+    bool feat_ev_ready_[kMaxSplitCards] = {};               // feat_ev_on(c) was recorded after the latest tap on card c
     std::vector<int> feat_layers_;   // the target layer behind each feature slot (-1: none)
     int drafter_dev_ = -1;           // the device the shared drafter runs on
     int drafter_card_ = 0;           // the card whose rows its stages read (the head card, or card 0 of a split)
     cudaEvent_t feat_ev_ = nullptr;          // the last target layer's rows are in dfeat_
     cudaEvent_t feat_xfer_ev_ = nullptr;     // this card's feature rows crossed the cut (order only, never host-synced)
+    cudaEvent_t stage_ev_ = nullptr;         // this session's reserve/stage_token work landed on stream_on(card)
     int tap_rows_ = 0;           // the rows the running prompt chunk leaves in dfeat_
 };
 

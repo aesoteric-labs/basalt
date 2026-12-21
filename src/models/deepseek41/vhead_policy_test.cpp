@@ -177,6 +177,14 @@ int main() {
 
         const VheadBatchSlot one_bad[3] = {{2, true}, {1, false}, {4, true}};
         CHECK(!vhead_batch_eligible(true, true, true, true, one_bad, 3));
+
+        // Zero-copy batch_take guard: skip blogits_->logits_ copy only when vhead saved head_q8_ and !want_logits
+        CHECK(vhead_can_skip_batch_take_copy(/*batch_head_approx=*/true, /*has_head_q8=*/true,
+                                             /*has_lead_q8=*/true, /*want_logits=*/false));
+        CHECK(!vhead_can_skip_batch_take_copy(false, true, true, false));
+        CHECK(!vhead_can_skip_batch_take_copy(true, false, true, false));
+        CHECK(!vhead_can_skip_batch_take_copy(true, true, false, false));
+        CHECK(!vhead_can_skip_batch_take_copy(true, true, true, true));
     }
 
     // 3. Proxy ON vs OFF parity and lazy exact fallback across resample_row / row_logprobs / copy_logits

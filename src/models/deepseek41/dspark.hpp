@@ -85,6 +85,7 @@ public:
     int feature_slot(int il) const;
     int feature_floats() const;   ///< n_target_layers * n_embd
     int device() const;
+    void* stream() const;         ///< drafter's primary CUDA stream on `device()`
     uint64_t device_bytes() const;   ///< what it took on its card
     const std::string& kept() const;   ///< how many experts each stage kept, and why all when that was not asked
 

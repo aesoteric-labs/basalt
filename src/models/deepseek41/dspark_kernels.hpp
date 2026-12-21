@@ -147,4 +147,38 @@ void dspark_sample_batch(const float* col_batch, int n_vocab, const DsparkDrawMe
                          int32_t* dtok_batch, int tok_stride, int q_rows_per_slot, int32_t* q_ids_batch,
                          float* q_p_batch, void* workspace, void* stream);
 
+/// Candidate-scoped Markov bias over exact-rescored verify-head candidates: reads `w2` only at `cand_ids` for each
+/// slot `s < n_slots` whose `0 < cand_count[s * slot_logit_rows + step_i] <= cand_cap`.
+void dspark_markov_bias_cands_batch(const uint16_t* w2, const float* w1p_batch, const int32_t* cand_ids,
+                                    const float* cand_logits, const uint32_t* cand_count, int cand_cap, int n_slots,
+                                    int slot_logit_rows, int step_i, float* cand_col, void* stream);
+
+/// Graph-capturable overflow fallback for full-vocab Markov bias: exits immediately unless a slot at `step_i` had
+/// `cand_count == 0` or `cand_count > cand_cap`, in which case it computes full-vocab bias for overflowing slots only.
+void dspark_markov_bias_fallback_batch(const uint16_t* w2, const float* w1p_batch, const float* logits, int n_vocab,
+                                       int n_slots, int slot_logit_rows, int step_i, const uint32_t* cand_count,
+                                       int cand_cap, float* col_batch, void* stream);
+
+/// Candidate-scoped greedy argmax over compact candidates for non-overflowed slots (lowest vocab id on ties).
+void dspark_argmax_cands_batch(const int32_t* cand_ids, const float* cand_col, const uint32_t* cand_count, int cand_cap,
+                               int n_slots, int slot_logit_rows, int step_i, int32_t* dtok_batch, int tok_stride,
+                               int dst_offset, void* stream);
+
+/// Overflow fallback for greedy argmax: runs full-vocab argmax only for slots whose `cand_count` overflowed `cand_cap`.
+void dspark_argmax_fallback_batch(const float* col_batch, int n_vocab, int n_slots, int slot_logit_rows, int step_i,
+                                  const uint32_t* cand_count, int cand_cap, int32_t* dtok_batch, int tok_stride,
+                                  int dst_offset, void* workspace, void* stream);
+
+/// Candidate-scoped stochastic/mixed draft draw over compact candidates for non-overflowed slots.
+void dspark_sample_cands_batch(const int32_t* cand_ids, const float* cand_col, const uint32_t* cand_count, int cand_cap,
+                               int n_vocab, const DsparkDrawMeta* meta_batch, int step_i, int n_slots,
+                               int slot_logit_rows, int32_t* dtok_batch, int tok_stride, int q_rows_per_slot,
+                               int32_t* q_ids_batch, float* q_p_batch, void* stream);
+
+/// Overflow fallback for stochastic/mixed draft draw: runs full-vocab sampling only for overflowed slots.
+void dspark_sample_fallback_batch(const float* col_batch, int n_vocab, const DsparkDrawMeta* meta_batch, int step_i,
+                                  int n_slots, int slot_logit_rows, const uint32_t* cand_count, int cand_cap,
+                                  int32_t* dtok_batch, int tok_stride, int q_rows_per_slot, int32_t* q_ids_batch,
+                                  float* q_p_batch, void* workspace, void* stream);
+
 }  // namespace basalt::models::deepseek41

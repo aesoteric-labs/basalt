@@ -23,6 +23,7 @@
 #include "basalt/models/deepseek41/attn.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
+#include "models/deepseek41/dspark_cand_policy.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
 #include "models/deepseek41/graph_cache_policy.hpp"
 #include "models/deepseek41/model.hpp"
@@ -117,6 +118,10 @@ struct DsparkDrafter::Impl {
     uint8_t* d_mqa_row_seg = nullptr;       // [cap_rows] fixed segment index per row
     uint8_t* d_mqa_row_local = nullptr;     // [cap_rows] fixed local row index per row
     float *d_q_p = nullptr;
+    int32_t* cand_ids = nullptr;     // [cap_rows * kDsparkCandCap] exact-rescored verify-head vocab ids
+    float* cand_logits = nullptr;    // [cap_rows * kDsparkCandCap] exact-rescored logits matching cand_ids
+    float* cand_col = nullptr;       // [batch_cap * kDsparkCandCap] per-step Markov-biased candidate logits
+    uint32_t* cand_count = nullptr;  // [cap_rows] rescored row count per column (> kDsparkCandCap: overflow)
     DsparkDrawMeta* d_draw_meta = nullptr;
     float* x_mask = nullptr;   // the mask rows of the block's input, four streams each
 

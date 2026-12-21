@@ -161,6 +161,7 @@ void Session::end_prompt() {
     in_prompt_ = false;
     reopen_plan_ = 0;
     tap_rows_ = 0;
+    for (int c = 0; c < kMaxSplitCards; ++c) feat_ev_ready_[c] = false;
     last_drawn_.drawn = false;
     has_sampling_ = false;
     if (prefill_) {
@@ -592,13 +593,17 @@ void Session::tap_features() {
     if (!drafter_) return;
     prefill_->layer_tap = [this](int il, const float* x, int T, void* st) {
         const int card = m_.card_of(il);
-        if (il == feat_first_on_[(size_t) card] && card == drafter_card_) drafter_->after_staging(st);
+        if (il == feat_first_on_[(size_t) card]) drafter_->after_staging(st);
         const int slot = drafter_->feature_slot(il);
         if (slot < 0) return;
         tap_rows_ = std::min(T, kDsparkWindow);
         const size_t n = (size_t) g_.n_embd;
         dspark_hc_mean(x + (size_t) (T - tap_rows_) * kHcMult * n, tap_rows_, (int) n,
                        dfeat_on(card) + (size_t) slot * n, drafter_->feature_floats(), st);
+        if (il == feat_last_on_[(size_t) card]) {
+            (void) cudaEventRecord(feat_ev_on(card), (cudaStream_t) st);
+            feat_ev_ready_[(size_t) card] = true;
+        }
     };
     prefill_->chunk_done = [this](int T, int64_t pos0, std::string& err) {
         staged_ = false;
@@ -609,24 +614,90 @@ void Session::tap_features() {
     };
 }
 
-// The features of the last rows before `upto` (the accepted ones) go to the drafter: on a single card holding the
-// drafter, project directly from device memory without a host roundtrip; otherwise read each card's slots to host.
+// The features of the last rows before `upto` (the accepted ones) go to the drafter: when every tap card can reach
+// the drafter's device directly (local or P2P), gather remote slots asynchronously onto `dfeat_on(drafter_card_)` on
+// the drafter's stream behind each tap card's completion event and project directly from device memory without any
+// host sync; otherwise fall back to reading each card's slots through pinned host staging.
 bool Session::flush_features(int64_t upto, std::string& err) {
     if (!drafter_ || !feat_n_) return true;
     const int q = (int) std::clamp<int64_t>(upto - feat_pos0_, 0, feat_n_);
     feat_n_ = 0;
+    const auto clear_ready = [&]() {
+        for (int c = 0; c < nc_; ++c) feat_ev_ready_[(size_t) c] = false;
+    };
     if (staged_) {   // the window's rows were made beside it: the accepted ones move into the rings
         staged_ = false;
-        if (drafter_->commit(dwin_, feat_pos0_, q, err)) return true;
-        if (!err.empty()) return false;
+        if (drafter_->commit(dwin_, feat_pos0_, q, err)) {
+            clear_ready();
+            return true;
+        }
+        if (!err.empty()) {
+            clear_ready();
+            return false;
+        }
     }
-    if (!q) return true;
-    if (all_taps_on_drafter()) {
-        core::OnDevice here(cs_[(size_t) drafter_card_].dev);
-        return drafter_->inject_device(dwin_, feat_pos0_, q, dfeat_on(drafter_card_), stream_on(drafter_card_), err);
+    if (!q) {
+        clear_ready();
+        return true;
+    }
+    if (can_p2p_all_taps()) {
+        const int dst_card = drafter_card_;
+        const int dst_dev = cs_[(size_t) dst_card].dev;
+        const auto dst_st = static_cast<cudaStream_t>(drafter_->stream());
+        for (int c = 0; c < nc_; ++c) {
+            if (feat_first_on_[(size_t) c] < 0) continue;
+            if (!feat_ev_ready_[(size_t) c]) {
+                core::OnDevice src_here(cs_[(size_t) c].dev);
+                if (cudaEventRecord(feat_ev_on(c), stream_on(c)) != cudaSuccess) {
+                    clear_ready();
+                    err = "deepseek41: cannot record the drafter's feature event";
+                    return false;
+                }
+            }
+            core::OnDevice dst_here(dst_dev);
+            if (cudaStreamWaitEvent(dst_st, feat_ev_on(c), 0) != cudaSuccess) {
+                clear_ready();
+                err = "deepseek41: cannot order the drafter's feature rows";
+                return false;
+            }
+        }
+        core::OnDevice here(dst_dev);
+        const size_t ff = (size_t) drafter_->feature_floats(), n = (size_t) g_.n_embd;
+        float* dst_base = dfeat_on(dst_card);
+        TapSpan spans[16];
+        const size_t n_spans = coalesce_tap_spans(
+            feat_layers_.data(), feat_layers_.size(), [this](int il) { return m_.card_of(il); }, spans, 16);
+        for (size_t sp = 0; sp < std::min<size_t>(n_spans, 16); ++sp) {
+            const TapSpan& ts = spans[sp];
+            if (ts.card == dst_card) continue;
+            const int src_dev = cs_[(size_t) ts.card].dev;
+            const float* src_base = dfeat_on(ts.card);
+            const size_t bytes = ts.count * n * sizeof(float);
+            const bool same_dev = (src_dev == dst_dev);
+            for (int r = 0; r < q; ++r) {
+                const size_t off = (size_t) r * ff + ts.slot0 * n;
+                const cudaError_t ce =
+                    same_dev ? cudaMemcpyAsync(dst_base + off, src_base + off, bytes, cudaMemcpyDeviceToDevice, dst_st)
+                             : cudaMemcpyPeerAsync(dst_base + off, dst_dev, src_base + off, src_dev, bytes, dst_st);
+                if (ce != cudaSuccess) {
+                    clear_ready();
+                    err = "deepseek41: cannot P2P-copy the drafter's features";
+                    return false;
+                }
+            }
+        }
+        if (split_ && cudaEventRecord(feat_xfer_ev_on(dst_card), dst_st) != cudaSuccess) {
+            clear_ready();
+            err = "deepseek41: cannot record the drafter's feature transfer event";
+            return false;
+        }
+        clear_ready();
+        return drafter_->inject_device(dwin_, feat_pos0_, q, dst_base, /*ready_stream=*/nullptr, err);
     }
     const size_t ff = (size_t) drafter_->feature_floats(), n = (size_t) g_.n_embd;
     if (!split_) {
+        if (feat_ev_ready_[0]) (void) cudaStreamWaitEvent(stream_, feat_ev_on(0), 0);
+        clear_ready();
         if (cudaMemcpyAsync(h_dfeat_, dfeat_, (size_t) q * ff * sizeof(float), cudaMemcpyDeviceToHost, stream_) !=
                 cudaSuccess ||
             core::window_sync::host_sync(stream_) != cudaSuccess) {
@@ -636,23 +707,34 @@ bool Session::flush_features(int64_t upto, std::string& err) {
         return drafter_->inject(dwin_, feat_pos0_, q, h_dfeat_, err);
     }
     for (int c = 0; c < nc_; ++c) {
+        if (feat_first_on_[(size_t) c] < 0) continue;
         core::OnDevice here(cs_[(size_t) c].dev);
         const float* src = dfeat_on(c);
         const cudaStream_t st = stream_on(c);
+        if (feat_ev_ready_[(size_t) c]) {
+            if (cudaStreamWaitEvent(st, feat_ev_on(c), 0) != cudaSuccess) {
+                clear_ready();
+                err = "deepseek41: cannot order the drafter's features";
+                return false;
+            }
+        }
         for (size_t sl = 0; sl < feat_layers_.size(); ++sl) {
             if (feat_layers_[sl] < 0 || m_.card_of(feat_layers_[sl]) != c) continue;
             for (int r = 0; r < q; ++r)
                 if (cudaMemcpyAsync(h_dfeat_ + (size_t) r * ff + sl * n, src + (size_t) r * ff + sl * n,
                                     n * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess) {
+                    clear_ready();
                     err = "deepseek41: cannot read the drafter's features";
                     return false;
                 }
         }
         if (core::window_sync::host_sync(st) != cudaSuccess) {
+            clear_ready();
             err = "deepseek41: cannot read the drafter's features";
             return false;
         }
     }
+    clear_ready();
     return drafter_->inject(dwin_, feat_pos0_, q, h_dfeat_, err);
 }
 

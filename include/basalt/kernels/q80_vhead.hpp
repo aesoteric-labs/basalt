@@ -3,6 +3,8 @@
 // (n_in = 256 * BPR), bitwise equal on rescored rows to native_mmvq (type 8, exact layout).
 #pragma once
 
+#include "basalt/kernels/vhead_cands.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
@@ -26,7 +28,8 @@ size_t q80_vhead_scratch_bytes();
 bool q80_vhead_supported(int n_in, int n_out, int ncols);
 /// `col_from` (device-readable, may be null: 0): the columns below it have their picks discarded, so they are left
 /// approximate (no rescoring); at `ncols` or more nothing is scored and `y` is left as it was.
+/// `cands` (optional, may be null): when non-null with `cap > 0`, also exports rescored `(row, exact_logit)` pairs.
 void q80_vhead(const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
-               void* scratch, void* stream, const int* col_from = nullptr);
+               void* scratch, void* stream, const int* col_from = nullptr, const VheadCandOut* cands = nullptr);
 
 }  // namespace basalt::kernels

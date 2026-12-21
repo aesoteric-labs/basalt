@@ -329,13 +329,18 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
          alloc(&moe_hq, kernels::native_q8_1_bytes(cap_rows * kUsed * kFF, 1)) &&
          alloc(&moe_group_ws, dspark_moe_group_workspace_bytes(cap_rows, kUsed, kExperts)) &&
          alloc(&am_ws, argmax_workspace_bytes()) &&
+         alloc(&am_ws_batch, dspark_argmax_batch_workspace_bytes(batch_cap)) &&
          alloc(&sample_ws, (size_t) batch_cap * dspark_sample_workspace_bytes()) &&
+         buf(cand_ids, (size_t) cap_rows * kDsparkCandCap) &&
+         buf(cand_logits, (size_t) cap_rows * kDsparkCandCap) &&
+         buf(cand_col, (size_t) batch_cap * kDsparkCandCap) &&
+         buf(cand_count, (size_t) cap_rows) &&
          buf(d_draw_meta, (size_t) batch_cap) && buf(d_q_ids, (size_t) cap_rows * kDsparkQMax) &&
          buf(d_q_p, (size_t) cap_rows * kDsparkQMax) && buf(ids, (size_t) cap_rows * kUsed) &&
          buf(dmeta, kMetaInts) && buf(dpos1, kInjectRows) && buf(x_mask, (size_t) 4 * (kT - 1) * kN) &&
          buf(staged, (size_t) kStages * kInjectRows * kLatent) && buf(s_pos, kInjectRows);
     if (batch_cap > 1) {
-        ok = ok && alloc(&am_ws_batch, dspark_argmax_batch_workspace_bytes(batch_cap)) &&
+        ok = ok &&
              buf(dmeta_b, (size_t) batch_cap * kMetaUpload) && buf(dpos_b, (size_t) cap_rows) &&
              buf(dsel_b, (size_t) cap_rows * kT) && buf(dlive_b, (size_t) batch_cap) &&
              buf(dtok_b, (size_t) batch_cap * (kT + 1)) &&

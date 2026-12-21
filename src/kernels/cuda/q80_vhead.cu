@@ -115,7 +115,10 @@ template <int BPR>
 __global__ void __launch_bounds__(VRESCORE) q80_vrescore_kernel(const Q80Block* __restrict__ w,
                                                                 const Q81Block* __restrict__ x, float* __restrict__ y,
                                                                 int n_out, int ncols, const VScratch* __restrict__ vs,
-                                                                const int* __restrict__ col_from) {
+                                                                const int* __restrict__ col_from,
+                                                                int32_t* __restrict__ cand_ids,
+                                                                float* __restrict__ cand_logits,
+                                                                uint32_t* __restrict__ cand_count, int cand_cap) {
     constexpr int XBLK = v_xblk(BPR);
     const int slab_max = ncols < 8 ? ncols : 8;
     extern __shared__ __align__(16) int2 xq[];   // [slab_max][XBLK * 4] int2 qs, then [slab_max][XBLK] float d, then list
@@ -186,7 +189,17 @@ __global__ void __launch_bounds__(VRESCORE) q80_vrescore_kernel(const Q80Block* 
                     const int row = (int) (e & 0x3ffffu), cc = (int) (e >> 18);
                     const float v = q80_row_one<BPR>(w + (size_t) row * XBLK, xq + (size_t) cc * XBLK * 4,
                                                      xd + (size_t) cc * XBLK, lane);
-                    if (lane == 0) y[(size_t) (c0 + cc) * n_out + row] = v;
+                    if (lane == 0) {
+                        const int col_idx = c0 + cc;
+                        y[(size_t) col_idx * n_out + row] = v;
+                        if (cand_ids != nullptr) {
+                            const uint32_t pos = atomicAdd(&cand_count[col_idx], 1u);
+                            if (pos < (uint32_t) cand_cap) {
+                                cand_ids[(size_t) col_idx * cand_cap + pos] = row;
+                                cand_logits[(size_t) col_idx * cand_cap + pos] = v;
+                            }
+                        }
+                    }
                 }
                 __syncthreads();
                 if (tid == 0) count = 0u;
@@ -227,12 +240,17 @@ int q80_vrescore_prepare() {
 
 template <int BPR>
 void q80_vhead_dispatch(const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_out, int ncols,
-                        VScratch* vs, const int* col_from, cudaStream_t s) {
+                        VScratch* vs, const int* col_from, const VheadCandOut* cands, cudaStream_t s) {
     const int n_sms = q80_vrescore_prepare<BPR>();
+    const bool emit_cands =
+        cands != nullptr && cands->cap > 0 && cands->ids != nullptr && cands->logits != nullptr && cands->count != nullptr;
+    if (emit_cands) cudaMemsetAsync(cands->count, 0, (size_t) ncols * sizeof(uint32_t), s);
     vhead_score_run(BPR, proxy, x_q8_1, y, n_out, ncols, vs, col_from, s);
     const int slab_max = ncols < 8 ? ncols : 8;
     launch_pdl(q80_vrescore_kernel<BPR>, dim3((unsigned) n_sms), dim3(VRESCORE), q80_vrescore_smem<BPR>(slab_max), s,
-               (const Q80Block*) weights, (const Q81Block*) x_q8_1, y, n_out, ncols, (const VScratch*) vs, col_from);
+               (const Q80Block*) weights, (const Q81Block*) x_q8_1, y, n_out, ncols, (const VScratch*) vs, col_from,
+               emit_cands ? cands->ids : nullptr, emit_cands ? cands->logits : nullptr,
+               emit_cands ? cands->count : nullptr, emit_cands ? cands->cap : 0);
 }
 
 template <int BPR>
@@ -274,7 +292,7 @@ size_t q80_vhead_scratch_bytes() { return sizeof(VScratch); }
 bool q80_vhead_supported(int n_in, int n_out, int ncols) { return vhead_shape_supported(n_in, n_out, ncols); }
 
 void q80_vhead(const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
-               void* scratch, void* stream, const int* col_from) {
+               void* scratch, void* stream, const int* col_from, const VheadCandOut* cands) {
     const int bpr = vhead_bpr(n_in);
     if (!q80_vhead_supported(n_in, n_out, ncols) || !proxy || !weights || !x_q8_1 || !y || !scratch) {
         basalt::log::error("basalt", "q80_vhead: unsupported shape (n_in %d, n_out %d, ncols %d)", n_in, n_out, ncols);
@@ -282,8 +300,8 @@ void q80_vhead(const void* proxy, const void* weights, const void* x_q8_1, float
     }
     const auto s = (cudaStream_t) stream;
     VScratch* vs = (VScratch*) scratch;
-    if (bpr == 10) q80_vhead_dispatch<10>(proxy, weights, x_q8_1, y, n_out, ncols, vs, col_from, s);
-    else q80_vhead_dispatch<20>(proxy, weights, x_q8_1, y, n_out, ncols, vs, col_from, s);
+    if (bpr == 10) q80_vhead_dispatch<10>(proxy, weights, x_q8_1, y, n_out, ncols, vs, col_from, cands, s);
+    else q80_vhead_dispatch<20>(proxy, weights, x_q8_1, y, n_out, ncols, vs, col_from, cands, s);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "q80_vhead: %s", cudaGetErrorString(e));

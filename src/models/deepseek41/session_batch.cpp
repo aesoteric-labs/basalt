@@ -88,10 +88,6 @@ bool Session::batch_reserve_stage(int stage, const model::DecodeRequest& r, std:
         err = se.empty() ? "deepseek41: stage " + std::to_string(stage) + " token staging failed" : se;
         return false;
     }
-    if (cudaStreamSynchronize(stream_on(stage)) != cudaSuccess) {
-        err = "the stage-" + std::to_string(stage) + " staged rows did not land";
-        return false;
-    }
     return true;
 }
 
@@ -177,17 +173,29 @@ void Session::batch_take(const model::BatchView& v, int i) {
         feat_pos0_ = r.pos;
         feat_n_ = r.n_tokens;
     }
-    if (h == 0) return;
+    if (h == 0) {
+        batch_draw_logits_ = nullptr;
+        return;
+    }
     const int row0_h = sg.row0 + sg.rows - h;
     const float* src = lead->blogits_ + (size_t) row0_h * V;
-    cudaMemcpyAsync(logits_, src, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
+    const bool has_lead_q8 = lead->rows_[(size_t) head_] != nullptr && lead->rows_[(size_t) head_]->q8 != nullptr;
     head_vstate_.record(lead->batch_head_approx_, h);
-    if (head_vstate_.approx && head_q8_ && lead->rows_[(size_t) head_] && lead->rows_[(size_t) head_]->q8) {
+    if (head_vstate_.approx && head_q8_ && has_lead_q8) {
         const size_t qrow = kernels::native_q8_1_bytes((int) g_.n_embd, 1);
         const auto* qsrc = (const uint8_t*) lead->rows_[(size_t) head_]->q8 + (size_t) row0_h * qrow;
         cudaMemcpyAsync(head_q8_, qsrc, (size_t) h * qrow, cudaMemcpyDeviceToDevice, v.stream);
     }
-    if (r.logits) cudaMemcpyAsync(r.logits, logits_, (size_t) (r.n_tokens > 1 ? h : 1) * V * 4, cudaMemcpyDeviceToHost, v.stream);
+    // Zero-copy fast path: when vhead saved head_q8_ for lazy exact recompute (resample_row / row_logprobs /
+    // copy_logits) and the caller did not ask for r.logits, let batch_draw read directly from blogits_ + row0_h * V
+    // (which stays untouched until the batch driver's stream sync completes).
+    if (vhead_can_skip_batch_take_copy(lead->batch_head_approx_, head_q8_ != nullptr, has_lead_q8, r.logits != nullptr)) {
+        batch_draw_logits_ = src;
+    } else {
+        cudaMemcpyAsync(logits_, src, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
+        batch_draw_logits_ = logits_;
+        if (r.logits) cudaMemcpyAsync(r.logits, logits_, (size_t) (r.n_tokens > 1 ? h : 1) * V * 4, cudaMemcpyDeviceToHost, v.stream);
+    }
 }
 
 // its draws, as step() draws a window's (every row) or one token's
@@ -195,6 +203,8 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
     ToCard hc(*this, head_);   // the sampler reads the head card's logits
     const int h = v.head[i];
     void* st = v.stream;
+    const float* draw_logits = batch_draw_logits_ ? batch_draw_logits_ : logits_;
+    batch_draw_logits_ = nullptr;
     if (h > 1) {
         if (draw_kernel_) {
             if (sampling_.n_drawn > 0 &&
@@ -203,10 +213,10 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
                 err = "the drawn drafts upload failed";
                 return nullptr;
             }
-            kernels::sample_tokens(logits_, h, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_, st);
+            kernels::sample_tokens(draw_logits, h, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, am_dev_, st);
         } else {
             kernels::PdlScope pdl(!pdl_force_off_, /*first_plain=*/true);
-            argmax_rows(logits_, h, g_.n_vocab, am_dev_, am_ws_, st);
+            argmax_rows(draw_logits, h, g_.n_vocab, am_dev_, am_ws_, st);
         }
     } else if (draw_kernel_) {
         kernels::SamplerParams sp = sampling_;
@@ -215,9 +225,9 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
         sp.q_ids = nullptr;
         sp.q_p = nullptr;
         sp.q_n = 0;
-        kernels::sample_tokens(logits_, 1, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, am_dev_, st);
+        kernels::sample_tokens(draw_logits, 1, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, am_dev_, st);
     } else {
-        argmax_index(logits_, g_.n_vocab, am_dev_, am_ws_, st);
+        argmax_index(draw_logits, g_.n_vocab, am_dev_, am_ws_, st);
     }
     if (cudaMemcpyAsync(h_next_, am_dev_, (size_t) h * sizeof(int32_t), cudaMemcpyDeviceToHost, (cudaStream_t) st) != cudaSuccess) {
         err = "the picks' copy failed";
@@ -249,12 +259,15 @@ bool Session::batch_prologue(const int32_t* tokens, int T, int64_t pos, bool car
         invalidate_dfly_tap();
     }
     {
-        // the driver waits for the batch stream only, the head card's: with a split the first card's staged rows
-        // and the last window's queued compressions must be read on that card's stream here instead
+        // Record per-card stage events for non-pipelined split batches (enter_card waits on them on the leader
+        // stream); pipelined stages order follower streams via batch_driver's batch_reserve_event(stage).
         std::string se;
         for (int c = 0; c < c_end; ++c) {
             if (!op_[(size_t) c]->stage_token(pos, T, stream_on(c), se)) return fail(se);
-            if (split_ && core::window_sync::host_sync(stream_on(c)) != cudaSuccess) return fail("the staged rows did not land");
+            if (split_ && !card0_only) {
+                core::OnDevice here(cs_[(size_t) c].dev);
+                DS_CUDA(cudaEventRecord(stage_ev_on(c), stream_on(c)));
+            }
         }
     }
     fused_ = true;
@@ -334,6 +347,10 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
     const auto enter_card = [&](int c) -> bool {
         if (staged_card == c) return true;
         flush_card_capture();
+        if (allow_cross_stage && split_) {
+            for (int i = 1; i < v.n; ++i)
+                DS_CUDA(cudaStreamWaitEvent(stream_, seg(i)->stage_ev_on(c), 0));
+        }
         for (int i = 0; i < v.n; ++i) card_segs[i] = seg(i)->op_[(size_t) c].get();
         if (graphed) {
             if (!op_[(size_t) c]->stage_batch_attn(v.n, card_segs, r0, nr, host_pos, R, st, err_)) return false;
@@ -394,13 +411,22 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                     drafter_->after_staging(stream_);
                     kernels::pdl_state().plain = 1;
                 } else if (split_ && allow_cross_stage) {
+                    drafter_->after_staging(stream_);
                     DS_CUDA(cudaStreamWaitEvent(stream_, feat_xfer_ev_on(drafter_card_), 0));
                     kernels::pdl_state().plain = 1;
                 }
             }
-            if (const int slot = drafter_->feature_slot(il); slot >= 0)
+            if (const int slot = drafter_->feature_slot(il); slot >= 0) {
                 for (int i = 0; i < v.n; ++i)
                     dspark_hc_mean(x_ + row0(i) * kHcMult * n, rows(i), (int) n, seg(i)->dfeat_on((int) card) + (size_t) slot * n, drafter_->feature_floats(), st);
+                if (il == feat_last_on_[(size_t) card]) {
+                    for (int i = 0; i < v.n; ++i) {
+                        Session* s = seg(i);
+                        DS_CUDA(cudaEventRecord(s->feat_ev_on((int) card), stream_));
+                        s->feat_ev_ready_[(size_t) card] = true;
+                    }
+                }
+            }
         }
         if (graphed) {
             if (!run_batch_layer_graphed(il, R, v, card_segs, r0, nr, fuse_prev_tail, hca, ra, *cur_bg, cur_bucket,

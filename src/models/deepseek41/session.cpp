@@ -92,6 +92,7 @@ void Session::free_card(int c) {
     if (eng_st_) cudaStreamDestroy(eng_st_);
     if (feat_ev_) cudaEventDestroy(feat_ev_);
     if (feat_xfer_ev_) cudaEventDestroy(feat_xfer_ev_);
+    if (stage_ev_) cudaEventDestroy(stage_ev_);
     if (c == head_ && dfly_ev_) { cudaEventDestroy(dfly_ev_); dfly_ev_ = nullptr; }
     for (cudaEvent_t e : row_ev_)
         if (e) cudaEventDestroy(e);
@@ -335,7 +336,8 @@ bool Session::init_card(int card, std::string& err) {
          cudaEventCreateWithFlags(&eng_go_, cudaEventDisableTiming) == cudaSuccess &&
          cudaStreamCreateWithFlags(&row_st_, cudaStreamNonBlocking) == cudaSuccess &&
          cudaEventCreateWithFlags(&row_ev_[0], cudaEventDisableTiming) == cudaSuccess &&
-         cudaEventCreateWithFlags(&row_ev_[1], cudaEventDisableTiming) == cudaSuccess;
+         cudaEventCreateWithFlags(&row_ev_[1], cudaEventDisableTiming) == cudaSuccess &&
+         cudaEventCreateWithFlags(&stage_ev_, cudaEventDisableTiming) == cudaSuccess;
     if (!ok) {
         err = "out of device memory for the session";
         return false;
@@ -405,8 +407,10 @@ bool Session::init_drafter(std::string& err) {
             feat_last_ = il;
             if (feat_layers_.size() <= (size_t) slot) feat_layers_.resize((size_t) slot + 1, -1);
             feat_layers_[(size_t) slot] = il;
-            if (feat_first_on_[(size_t) m_.card_of(il)] < 0)
-                feat_first_on_[(size_t) m_.card_of(il)] = il;   // the taps cross the cut once per window, at the first
+            const int c = m_.card_of(il);
+            if (feat_first_on_[(size_t) c] < 0)
+                feat_first_on_[(size_t) c] = il;   // the taps cross the cut once per window, at the first
+            feat_last_on_[(size_t) c] = il;
         }
     return true;
 }
@@ -422,7 +426,7 @@ void Session::set_card(int to) {
         std::swap(f##_, g.f); \
     } while (0)
     CARRY(stream); CARRY(mix_st); CARRY(row_st); CARRY(eng_st);
-    CARRY(eng_go); CARRY(feat_ev); CARRY(feat_xfer_ev);
+    CARRY(eng_go); CARRY(feat_ev); CARRY(feat_xfer_ev); CARRY(stage_ev);
     for (int q = 0; q < 4; ++q) { std::swap(mix_ev_[q], k.mix_ev[q]); std::swap(mix_ev_[q], g.mix_ev[q]); }
     for (int q = 0; q < 2; ++q) { std::swap(row_ev_[q], k.row_ev[q]); std::swap(row_ev_[q], g.row_ev[q]); }
     for (int q = 0; q < 2; ++q) { std::swap(coef_f_[q], k.coef_f[q]); std::swap(coef_f_[q], g.coef_f[q]); }

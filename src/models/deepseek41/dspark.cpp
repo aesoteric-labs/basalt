@@ -111,6 +111,7 @@ int DsparkDrafter::feature_slot(int il) const {
     return -1;
 }
 int DsparkDrafter::device() const { return p_->device; }
+void* DsparkDrafter::stream() const { return p_->st; }
 uint64_t DsparkDrafter::device_bytes() const { return p_->bytes_taken; }
 const std::string& DsparkDrafter::kept() const { return p_->kept_note; }
 
