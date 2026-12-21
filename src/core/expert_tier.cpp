@@ -64,6 +64,7 @@ ExpertTier::~ExpertTier() {
         for (cudaEvent_t e : events_) cudaEventDestroy(e);
         for (cudaEvent_t e : out_events_) cudaEventDestroy(e);
         if (fetch_ev_) cudaEventDestroy(fetch_ev_);
+        if (fetch_wave1_ev_) cudaEventDestroy(fetch_wave1_ev_);
         if (fetch_t0_) cudaEventDestroy(fetch_t0_);
         if (fetch_t1_) cudaEventDestroy(fetch_t1_);
         close_fetch_scratch();
@@ -493,6 +494,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                               (double) s_.kv_floor_bytes / 1048576.0);
     }
     modules_ = reserve.modules;
+    const uint64_t copies_credit = floor_credit(reserve.copies);
+    copies_room_ = reserve.copies > copies_credit ? reserve.copies - copies_credit : 0;
     per_layer_ = homes_.main > 0 ? homes_.main : copies;
     if (homes_.main == 0 && per_layer_ < s_.top_k) {
         // A card cap below one token's pick count is not tight memory, it is a configuration that cannot run: with
@@ -517,6 +520,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     int lo_prio = 0, hi_prio = 0;
     cudaDeviceGetStreamPriorityRange(&lo_prio, &hi_prio);
     if (cudaEventCreateWithFlags(&fetch_ev_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&fetch_wave1_ev_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&fetch_t0_, cudaEventDefault) != cudaSuccess ||
         cudaEventCreateWithFlags(&fetch_t1_, cudaEventDefault) != cudaSuccess ||
         cudaEventCreateWithFlags(&gap_ev_, cudaEventDisableTiming) != cudaSuccess ||

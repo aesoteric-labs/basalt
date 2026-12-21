@@ -220,43 +220,39 @@ bool ExpertTier::attach(std::string& err) {
     return true;
 }
 
-// Non-evicting flat byte-packed PCIe fetch scratch, allocated only from headroom left free AFTER base/ext VRAM slots
-// are placed so it never evicts a permanent slot per layer. Before the first prompt loads prefill/cuBLAS modules,
-// keeps free_floor_ + 192 MiB untouched; after reclaim() (modules already resident), keeps free_floor_ + 64 MiB.
-// Double-buffered (2 banks + 2 events) when each bank can hold at least 4 max-size blobs; falls back to 1 bank (or off)
-// rather than activating a tiny bank that would starve wide-window fetches.
+uint64_t ExpertTier::fetch_scratch_ext_reserve_bytes() const {
+    if (s_.fetch_scratch <= 0 || fetch_scratch_max_blob_ == 0 || homes_.ram <= 0) return 0;
+    const uint64_t want_bank = ((uint64_t) s_.fetch_scratch * fetch_scratch_max_blob_) & ~uint64_t(255u);
+    return core::policy::fetch_scratch_ext_reserve(want_bank, fetch_scratch_max_blob_);
+}
+
+// Non-evicting flat byte-packed PCIe fetch scratch, allocated from headroom left free AFTER base/ext VRAM slots are
+// placed. Before the first prompt loads prefill/cuBLAS modules, keeps free_floor_ + 192 MiB untouched; after decode
+// starts (modules already resident), keeps free_floor_ + 64 MiB. Any enlargement above the baseline bank ceiling sizes
+// strictly from surplus above reserve_ + (after_reclaim ? 0 : modules_), preserving prompt workspace and module room.
 void ExpertTier::open_fetch_scratch(bool after_reclaim) {
     if (s_.fetch_scratch <= 0 || fetch_scratch_max_blob_ == 0 || fetch_scratch_ != nullptr) return;
-    // fetch_impl() only stages pinned RAM misses; skip the ~160 MiB scratch arena when no experts live in RAM.
+    // fetch_impl() only stages pinned RAM misses; skip the scratch arena when no experts live in RAM.
     if (homes_.ram <= 0) return;
     uint64_t free_b = 0, total_b = 0;
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) return;
     const uint64_t headroom = after_reclaim ? (64ull << 20) : (192ull << 20);
-    const uint64_t keep = free_floor_ + headroom;
-    if (free_b <= keep) return;
-    const uint64_t avail = free_b - keep;
+    // Preserve VRAM earmarked for planned extension slots when called before grow_start() (e.g. inside reclaim()).
+    const uint64_t ext_reserve =
+        (ext_per_layer_ == 0 && ext_n_ > 0)
+            ? (any_per_expert() ? tiered_ext_bytes(ext_n_) : (uint64_t) ext_n_ * one_each_)
+            : 0;
+    uint64_t reserve_room = reserve_ + (after_reclaim ? 0 : modules_);
+    if (!after_reclaim && cap_per_layer_ >= 0 && copies_room_ > 0)
+        reserve_room = std::max<uint64_t>(reserve_room, copies_room_ + (256ull << 20));
     const uint64_t max_blob = fetch_scratch_max_blob_;
     const uint64_t want_bank = ((uint64_t) s_.fetch_scratch * max_blob) & ~uint64_t(255u);
-    if (want_bank < max_blob) return;
-    const uint64_t min_bank = std::min<uint64_t>(want_bank, uint64_t{4} * max_blob);
-    int banks = 0;
-    uint64_t bank_bytes = 0;
-    if (avail >= 2 * want_bank) {
-        banks = 2;
-        bank_bytes = want_bank;
-    } else if (s_.admit_uses == 0 && avail >= 2 * min_bank) {
-        banks = 2;
-        bank_bytes = (avail / 2) & ~uint64_t(255u);
-    } else if (avail >= want_bank) {
-        banks = 1;
-        bank_bytes = want_bank;
-    } else if (avail >= min_bank) {
-        banks = 1;
-        bank_bytes = avail & ~uint64_t(255u);
-    } else {
-        return;
-    }
+    const core::policy::FetchScratchPlan plan = core::policy::plan_fetch_scratch_budgeted(
+        free_b, free_floor_, headroom, ext_reserve, reserve_room, want_bank, max_blob, s_.admit_uses == 0);
+    if (plan.banks <= 0 || plan.bank_bytes == 0) return;
+    const int banks = plan.banks;
+    const uint64_t bank_bytes = plan.bank_bytes;
     const size_t total_alloc = (size_t) banks * (size_t) bank_bytes;
     bool ev_ok = true;
     for (int i = 0; i < banks; ++i)
@@ -267,6 +263,8 @@ void ExpertTier::open_fetch_scratch(bool after_reclaim) {
         fetch_scratch_bank_ = 0;
         fetch_scratch_used_ = false;
         fetch_scratch_released_[0] = fetch_scratch_released_[1] = false;
+        basalt::log::info(s_.area.c_str(), "PCIe fetch scratch: %d x %.0f MiB (%.0f MiB total)", banks,
+                          (double) bank_bytes / 1048576.0, (double) total_alloc / 1048576.0);
     } else {
         (void) cudaGetLastError();
         for (int i = 0; i < 2; ++i) {

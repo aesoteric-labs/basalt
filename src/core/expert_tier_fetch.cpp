@@ -11,13 +11,16 @@
 
 namespace basalt::core {
 
-int ExpertTier::fetch(int layer, Lookup& lk, const Use* use) { return fetch_impl(layer, lk, use, nullptr); }
+int ExpertTier::fetch(int layer, Lookup& lk, const Use* use) { return fetch_impl(layer, lk, use, nullptr, false); }
 
-int ExpertTier::fetch_rows(int layer, Lookup& lk, const int* start) { return fetch_impl(layer, lk, nullptr, start); }
+int ExpertTier::fetch_rows(int layer, Lookup& lk, const int* start, bool pipeline_waves) {
+    return fetch_impl(layer, lk, nullptr, start, pipeline_waves);
+}
 
-int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* start) {
+int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* start, bool pipeline_waves) {
     fetch_active_.store(false, std::memory_order_relaxed);   // an early return leaves no stale fetch for finish_cpu to observe
     fetch_scratch_used_ = false;
+    fetch_waves_ = 0;
     // with the RAM tier caching the file the bus stays with the reads and the promotions
     if (s_.diag_tier_frozen || reads_.is_open()) return 0;
     const bool use_scratch = fetch_scratch_ != nullptr && fetch_scratch_banks_ > 0 && fetch_scratch_bank_bytes_ > 0;
@@ -168,8 +171,24 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     if (n_h2d > 0) {
         size_t total_h2d_bytes = 0;
         for (size_t k = 0; k < n_h2d; ++k) total_h2d_bytes += h2d_bytes[k];
+        const int wave1 = (pipeline_waves && fetch_wave1_ev_) ? core::policy::fetch_wave1_count((int) n_h2d) : 0;
+        for (size_t k = 0; k < n_h2d; ++k)
+            lk.fetch_wave[h2d_items[k].lk_idx] = (wave1 > 0 && k >= (size_t) wave1) ? 2 : 1;
         begin_fetch_h2d(bank);
-        const cudaError_t ce = core::copy_blobs_h2d(h2d_dst, h2d_src, h2d_bytes, n_h2d, fetch_stream_, /*background=*/false);
+        cudaError_t ce = cudaSuccess;
+        if (wave1 > 0) {
+            ce = core::copy_blobs_h2d(h2d_dst, h2d_src, h2d_bytes, (size_t) wave1, fetch_stream_, /*background=*/false);
+            if (ce == cudaSuccess) {
+                ce = cudaEventRecord(fetch_wave1_ev_, fetch_stream_);
+                if (ce == cudaSuccess) (void) cudaStreamQuery(fetch_stream_);
+            }
+            if (ce == cudaSuccess) {
+                ce = core::copy_blobs_h2d(h2d_dst + wave1, h2d_src + wave1, h2d_bytes + wave1,
+                                          n_h2d - (size_t) wave1, fetch_stream_, /*background=*/false);
+            }
+        } else {
+            ce = core::copy_blobs_h2d(h2d_dst, h2d_src, h2d_bytes, n_h2d, fetch_stream_, /*background=*/false);
+        }
         end_fetch_h2d(total_h2d_bytes, ce);
         if (ce != cudaSuccess) {
             basalt::log::error(s_.area.c_str(), "tier fetch layer %d copy: %s", layer, cudaGetErrorString(ce));
@@ -180,6 +199,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                 lk.dev[it.lk_idx] = nullptr;
                 lk.host[it.lk_idx] = it.orig_host;
                 lk.fetched[it.lk_idx] = false;
+                lk.fetch_wave[it.lk_idx] = 0;
                 lk.scratch[it.lk_idx] = false;
                 ++cpu_;
                 --fetched_;
@@ -224,10 +244,26 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                     lk.dev[it.lk_idx] = nullptr;
                     lk.host[it.lk_idx] = it.orig_host;
                     lk.fetched[it.lk_idx] = false;
+                    lk.fetch_wave[it.lk_idx] = 0;
                     ++cpu_;
                     --fetched_;
                     --started;
                     tier_failed_ = true;
+                }
+            }
+            if (started > 0) {
+                bool has_w1 = false, has_w2 = false;
+                for (size_t k = 0; k < n_h2d; ++k) {
+                    const uint8_t w = lk.fetch_wave[h2d_items[k].lk_idx];
+                    if (w == 1) has_w1 = true;
+                    else if (w == 2) has_w2 = true;
+                }
+                if (wave1 > 0 && has_w1 && has_w2) {
+                    fetch_waves_ = 2;
+                } else {
+                    fetch_waves_ = 1;
+                    for (size_t k = 0; k < n_h2d; ++k)
+                        if (lk.fetch_wave[h2d_items[k].lk_idx] == 2) lk.fetch_wave[h2d_items[k].lk_idx] = 1;
                 }
             }
         }
@@ -247,6 +283,14 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
 }
 
 void ExpertTier::await_fetch(cudaStream_t main) { cudaStreamWaitEvent(main, fetch_ev_, 0); }
+
+void ExpertTier::await_fetch_wave(cudaStream_t main, int wave) {
+    if (wave == 1 && fetch_waves_ >= 2 && fetch_wave1_ev_) {
+        cudaStreamWaitEvent(main, fetch_wave1_ev_, 0);
+        return;
+    }
+    cudaStreamWaitEvent(main, fetch_ev_, 0);
+}
 
 void ExpertTier::release_fetch(cudaStream_t main) {
     if (!fetch_scratch_used_ || fetch_scratch_banks_ <= 0) return;

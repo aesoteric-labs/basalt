@@ -441,12 +441,28 @@ core::ExpertTierSpec DsModel::tier_spec(int card, bool for_plan) const {
     s.lend_segment = 128ull << 20;
     if (g.n_layers == 40 && s.n_expert == 384 && lo >= 0 && n > 0 && lo + n <= 40)
         s.layer_weights.assign(kLayerSlotWeights + lo, kLayerSlotWeights + lo + n);
-    // Non-evicting flat byte-packed PCIe fetch scratch (~80 MiB/bank, 2 double-buffered banks allocated in attach()
-    // strictly from post-slot headroom so permanent VRAM slots per layer are never reduced).
+    // Non-evicting flat byte-packed PCIe fetch scratch (2 double-buffered banks): 80 MiB/bank by default, scaling up to
+    // 256-320 MiB/bank on single-GPU high-bandwidth PCIe hosts (reserved from ext_ headroom in plan_ext() so reserve_
+    // and modules_ stay intact) so wide-window miss bursts stream over PCIe.
     uint64_t max_layer_blob = 0;
     for (const auto& tl : s.layers) max_layer_blob = std::max(max_layer_blob, tl.blob_bytes);
-    if (max_layer_blob > 0)
-        s.fetch_scratch = (int) std::clamp<uint64_t>((80ull << 20) / max_layer_blob, 6ull, 12ull);
+    if (max_layer_blob > 0) {
+        const bool single_gpu = cards() == 1 && s.gpus.cards.size() <= 1;
+        double link_bytes = 0.0;
+        if (single_gpu) {
+            const int dev = card_device(card);
+            if (!core::device_is_integrated(dev)) {
+                const core::DeviceRates rates = core::device_rates(dev);
+                link_bytes = rates.link_bytes;
+                if (!for_plan && link_bytes < core::policy::kFastPcieLinkBytes &&
+                    (link_bytes <= 0.0 || rates.max_pcie_gen >= 5)) {
+                    const double measured_gbps = core::device_h2d_gbps(dev);
+                    if (measured_gbps > 0.0) link_bytes = std::max(link_bytes, measured_gbps * 1e9);
+                }
+            }
+        }
+        s.fetch_scratch = core::policy::fetch_scratch_slots(max_layer_blob, single_gpu, link_bytes);
+    }
     s.ring_pieces = prefillp::kRingPieces;
     s.share_max_tokens = prefillp::kMaxChunk;
     // EXL3/STQ packs skip MMQ PeerShare and instead run parallel STQ peer prefill when a peer card has headroom.
@@ -518,21 +534,27 @@ prefillp::Dims DsModel::prompt_dims() const {
     d.n_used = g.n_used;
     d.n_expert = g.n_expert;
     d.n_ff_exp = g.n_ff_exp;
+    d.n_shared = std::max(g.n_shared, 1);
     d.engram_cols = (int64_t) pack_.engram.hash.n_cols() * 256;
     d.engram_row_bytes = (uint64_t) pack_.engram.hash.n_cols() * pack_.engram.row_bytes;
     bool has_stq = false;
+    bool all_stq = !pack_.experts.empty();
     auto is_stq_or_exl3 = [](int t) {
         return basalt::kernels::cpu::exl3_supported(t) || basalt::kernels::cpu::stq_pair_supported(t);
     };
     for (const ExpertLayer& e : pack_.experts) {
         d.expert_blob_bytes = std::max<uint64_t>(d.expert_blob_bytes, e.blob_bytes);
-        if (is_stq_or_exl3(e.gu_type) || is_stq_or_exl3(e.d_type)) has_stq = true;
-        for (int t : e.expert_gu_type)
-            if (is_stq_or_exl3(t)) { has_stq = true; break; }
-        if (!has_stq)
+        bool layer_stq = is_stq_or_exl3(e.gu_type) || is_stq_or_exl3(e.d_type);
+        if (!layer_stq)
+            for (int t : e.expert_gu_type)
+                if (is_stq_or_exl3(t)) { layer_stq = true; break; }
+        if (!layer_stq)
             for (int t : e.expert_d_type)
-                if (is_stq_or_exl3(t)) { has_stq = true; break; }
+                if (is_stq_or_exl3(t)) { layer_stq = true; break; }
+        has_stq = has_stq || layer_stq;
+        all_stq = all_stq && layer_stq;
     }
+    d.all_stq = all_stq;
     if (has_stq) {
         // double-buffered FP16 gate/up [2*n_ff, n_embd] + down [n_embd, n_ff] + 32 MiB cuBLAS room
         d.stq_dq_bytes = 2ull * (3ull * (uint64_t) g.n_embd * (uint64_t) g.n_ff_exp * 2ull) + (32ull << 20);

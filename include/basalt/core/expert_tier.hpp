@@ -185,6 +185,7 @@ public:
         int experts[kMaxK] = {};
         bool again[kMaxK] = {};            ///< a miss that repeats one from the last kPromoteWindow tokens
         bool fetched[kMaxK] = {};          ///< `dev` or `peer` is being copied in by `fetch`
+        uint8_t fetch_wave[kMaxK] = {};    ///< 0: not main-card fetched; 1: wave 1 (or single-wave); 2: wave 2
         bool scratch[kMaxK] = {};          ///< `dev` points into temporary fetch_scratch_ (not a permanent VRAM slot)
         bool reading[kMaxK] = {};          ///<  is a RAM place a file read is filling (await_reads)
         bool dropped[kMaxK] = {};          ///< id -1: --route-tail-skip dropped the entry; nothing computes it
@@ -332,8 +333,13 @@ public:
     /// makes `main` wait for them.
     int fetch(int layer, Lookup& lk, const Use* use = nullptr);
     /// fetch over a window of up to kMaxRows rows: expert i has the rows [start[i], start[i + 1]) of the window's entries.
-    int fetch_rows(int layer, Lookup& lk, const int* start);
+    /// With `pipeline_waves`, splits large main-card H2D batches into 2 waves signaled via `await_fetch_wave()`.
+    int fetch_rows(int layer, Lookup& lk, const int* start, bool pipeline_waves = false);
+    /// Number of main-card H2D waves queued by the last fetch()/fetch_rows() call (0, 1, or 2).
+    int fetch_waves() const { return fetch_waves_; }
     void await_fetch(cudaStream_t main);
+    /// Makes `main` wait for Wave `wave` (1: early Wave-1 event when 2-wave pipelining is active; else final `fetch_ev_`).
+    void await_fetch_wave(cudaStream_t main, int wave);
     /// Marks the point on `main` after which the last fetch()'s non-evicting scratch slots may be overwritten by a
     /// subsequent layer's fetch(). No-op when fetch_scratch is 0 or the last fetch used no scratch slot.
     void release_fetch(cudaStream_t main);
@@ -658,6 +664,8 @@ private:
     cudaStream_t out_stream_ = nullptr;     ///< the homes they replace, out to RAM beside them
     cudaStream_t fetch_stream_ = nullptr;   ///< copies a layer waits for (high priority)
     cudaEvent_t fetch_ev_ = nullptr;
+    cudaEvent_t fetch_wave1_ev_ = nullptr;  ///< recorded after Wave 1 in 2-wave pipelined H2D fetches
+    int fetch_waves_ = 0;                   ///< main-card H2D waves queued by the last fetch_impl() (0, 1, or 2)
     cudaEvent_t fetch_t0_ = nullptr, fetch_t1_ = nullptr; ///< timing-enabled events around copy_blobs_h2d (never synced)
     bool fetch_t0_ok_ = false;
     bool fetch_timing_pending_ = false;
@@ -678,7 +686,7 @@ private:
     cudaEvent_t gap_ev_ = nullptr;          ///< the main stream's point the pumped pieces start behind
     bool gap_marked_ = false;               ///< gap_ev_ was recorded for the next pump
     uint64_t tick_ = 0;
-    uint64_t one_each_ = 0, reserve_ = 0, modules_ = 0;
+    uint64_t one_each_ = 0, reserve_ = 0, modules_ = 0, copies_room_ = 0;
     uint64_t start_floor_ = 0, free_floor_ = 0;
     int64_t cap_per_layer_ = -1;            ///< --expert-cache or the diagnostic's slots per layer, -1 when neither
 
@@ -727,6 +735,7 @@ private:
     int route_tail_skip_ = 0;
     float route_prior_ = 0.0f;
     bool open_route(std::string& err);
+    uint64_t fetch_scratch_ext_reserve_bytes() const;
     void open_fetch_scratch(bool after_reclaim = false);
     void close_fetch_scratch();
     void harvest_fetch_timing();
@@ -734,7 +743,7 @@ private:
     void end_fetch_h2d(size_t bytes, cudaError_t ce);
     void note_cpu_start(int jobs, bool reading);
     void note_cpu_finish(bool had_cpu, double worker_ms);
-    int fetch_impl(int layer, Lookup& lk, const Use* use, const int* start);
+    int fetch_impl(int layer, Lookup& lk, const Use* use, const int* start, bool pipeline_waves);
     bool held(int layer, int e) const;
     int32_t* held_dev_ = nullptr;            ///< [layer * n_expert + e] 0 when a GPU holds it, else -1 (device)
     int32_t* held_pin_ = nullptr;            ///< its staging (pinned host)

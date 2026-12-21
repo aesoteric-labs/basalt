@@ -730,6 +730,121 @@ int main() {
             platform::close_fd(v8_fd);
         }
     }
+    // Fetch-scratch headroom & lifecycle (both copies-only and permanent homes+RAM) plus explicit 2-wave gating:
+    {
+        float* h_rows = nullptr;
+        CHECK(cudaHostAlloc((void**) &h_rows, 128 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
+        const auto run_scratch_lifecycle = [&](bool keep_homes, const char* tag) {
+            core::ExpertTierSpec sp;
+            sp.area = "basalt test";
+            sp.name = tag;
+            sp.n_layers = kLayers;
+            sp.n_expert = kExperts;
+            sp.top_k = 2;
+            sp.n_embd = kDim;
+            sp.n_ff = kDim;
+            for (int l = 0; l < kLayers; ++l)
+                sp.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
+            sp.path = path;
+            sp.fd = fd;
+            sp.range = core::FileRange(path, 0, data.size());
+            sp.diag_tier_ram = kExperts;
+            sp.diag_tier_vram = 12;
+            sp.keep_homes = keep_homes;
+            sp.fetch_scratch = 16;
+            sp.admit_uses = 0;
+            core::ExpertTier tier(sp);
+            core::LoadPlan plan;
+            std::string err;
+            core::ExpertTier::Reserve res;
+            res.beside_homes = 64ull << 20;
+            res.modules = 32ull << 20;
+            bool ok = tier.open(res, h_rows, plan, err);
+            if (ok) {
+                core::Loader loader;
+                ok = loader.run(plan, err) && tier.attach(err);
+            }
+            if (!ok) std::fprintf(stderr, "%s: %s\n", tag, err.c_str());
+            CHECK(ok);
+            if (!ok) return;
+            CHECK(tier.fetch_scratch_bytes() > 0);
+            if (keep_homes) CHECK(tier.main_card_homes() > 0);
+            else CHECK(tier.main_card_homes() == 0);
+            size_t free_after = 0, total_b = 0;
+            CHECK(core::gpu_mem_info(&free_after, &total_b) == cudaSuccess);
+            CHECK((uint64_t) free_after >= res.beside_homes + res.modules + tier.free_floor());
+
+            // Explicit pipeline_waves gating: default fetch_rows() uses 1 wave; pipeline_waves=true splits >= 6 misses.
+            std::vector<int32_t> miss_ids;
+            for (int e = 0; e < kExperts && (int) miss_ids.size() < 8; ++e)
+                if (!tier.locate(0, e).dev) miss_ids.push_back(e);
+            if ((int) miss_ids.size() >= 6) {
+                const int nm = (int) miss_ids.size();
+                std::vector<int> start((size_t) nm + 1);
+                for (int i = 0; i <= nm; ++i) start[(size_t) i] = i;
+                tier.begin_token(4);
+                core::ExpertTier::Lookup lk;
+                CHECK(tier.lookup(0, miss_ids.data(), nm, lk, err));
+                for (int i = 0; i < nm; ++i) CHECK(lk.fetch_wave[i] == 0);
+                const int nf_single = tier.fetch_rows(0, lk, start.data());
+                if (nf_single > 0) {
+                    CHECK(tier.fetch_waves() == 1);
+                    tier.await_fetch(nullptr);
+                    tier.release_fetch(nullptr);
+                }
+                tier.settle();
+                // Re-lookup reuses `lk` and must reset stale fetch_wave entries before pipeline_waves=true fetch.
+                miss_ids.clear();
+                for (int e = 0; e < kExperts && (int) miss_ids.size() < 8; ++e)
+                    if (!tier.locate(0, e).dev) miss_ids.push_back(e);
+                if ((int) miss_ids.size() >= 6) {
+                    const int nm2 = (int) miss_ids.size();
+                    start.resize((size_t) nm2 + 1);
+                    for (int i = 0; i <= nm2; ++i) start[(size_t) i] = i;
+                    tier.begin_token(4);
+                    CHECK(tier.lookup(0, miss_ids.data(), nm2, lk, err));
+                    for (int i = 0; i < nm2; ++i) CHECK(lk.fetch_wave[i] == 0);
+                    const int nf_pipe = tier.fetch_rows(0, lk, start.data(), /*pipeline_waves=*/true);
+                    if (nf_pipe >= core::policy::kFetchWave2MinCount) {
+                        CHECK(tier.fetch_waves() == 2);
+                        int w1 = 0, w2 = 0;
+                        for (int i = 0; i < nm2; ++i) {
+                            w1 += lk.fetch_wave[i] == 1;
+                            w2 += lk.fetch_wave[i] == 2;
+                        }
+                        CHECK(w1 == core::policy::kFetchWave1Count && w1 + w2 == nf_pipe);
+                        tier.await_fetch_wave(nullptr, 1);
+                        tier.await_fetch_wave(nullptr, 2);
+                        std::vector<uint8_t> back(blob);
+                        for (int i = 0; i < nm2; ++i) {
+                            if (!lk.fetched[i] || !lk.dev[i]) continue;
+                            CHECK(cudaMemcpy(back.data(), lk.dev[i], blob, cudaMemcpyDeviceToHost) == cudaSuccess);
+                            CHECK(std::memcmp(back.data(), data.data() + (size_t) miss_ids[(size_t) i] * blob, blob) == 0);
+                        }
+                        tier.release_fetch(nullptr);
+                    } else if (nf_pipe > 0) {
+                        tier.await_fetch(nullptr);
+                        tier.release_fetch(nullptr);
+                    }
+                }
+            }
+            tier.settle();
+
+            // lend_all() must release fetch_scratch_ for BOTH copies-only and permanent homes+RAM; reclaim() restores it.
+            const int64_t slots_before = tier.slots();
+            tier.lend_all();
+            CHECK(tier.fetch_scratch_bytes() == 0);
+            if (keep_homes) CHECK(tier.slots() > 0);
+            else CHECK(tier.slots() == 0);
+            CHECK(tier.reclaim(err, /*restore_lent=*/false));
+            tier.grow();
+            CHECK(tier.slots() == slots_before);
+            CHECK(tier.fetch_scratch_bytes() > 0);
+        };
+        run_scratch_lifecycle(/*keep_homes=*/false, "scratch-copies");
+        run_scratch_lifecycle(/*keep_homes=*/true, "scratch-homes");
+        cudaFreeHost(h_rows);
+    }
     platform::close_fd(fd);
     std::printf("expert_tier_test: %s\n", g_fail ? "FAILED" : "ok");
     return g_fail ? 1 : 0;

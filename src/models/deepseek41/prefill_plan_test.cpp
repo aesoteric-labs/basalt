@@ -445,6 +445,20 @@ int main() {
                                                        /*peer_f16_ok=*/false, 0.0, 0.0, {}, small_ram,
                                                        /*peer_reduce=*/true);
         CHECK(split.give_from_ram >= 40 && split.give_from_ram <= 60);
+
+        // Pure STQ/EXL3 packs (all_stq == true) drop unused R-row MMQ xq1_/xq2_ sizing, reclaiming ~98 MiB at R=16384;
+        // mixed packs (all_stq == false) keep full R-row MMQ staging bytes.
+        Dims ds_mixed = stq;
+        ds_mixed.n_used = 8;
+        ds_mixed.n_ff_exp = 2048;
+        ds_mixed.n_shared = 1;
+        ds_mixed.all_stq = false;
+        Dims ds_pure = ds_mixed;
+        ds_pure.all_stq = true;
+        const uint64_t fb_mixed = fixed_bytes(ds_mixed, kShortPrompt);
+        const uint64_t fb_pure = fixed_bytes(ds_pure, kShortPrompt);
+        CHECK(fb_mixed > fb_pure);
+        CHECK(fb_mixed - fb_pure == (98ull << 20));   // (90 - 20) + (36 - 8) = 98 MiB reclaimed
     }
 
     if (g_fail) return 1;

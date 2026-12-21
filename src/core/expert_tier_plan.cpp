@@ -37,7 +37,11 @@ void ExpertTier::shrink() {
 
 void ExpertTier::lend_all() {
     shrink();
-    if (lent_per_layer_ > 0 || !cache_.valid() || homes_.main > 0) return;
+    if (homes_.main > 0) {
+        close_fetch_scratch();
+        return;
+    }
+    if (lent_per_layer_ > 0 || !cache_.valid()) return;
     settle();
     for (int l = 0; l < n_layers_; ++l) recall(l, base_lo_[(size_t) l], live_n(l));
     std::fill(res_.begin(), res_.end(), -1);
@@ -417,7 +421,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, const float* hist)
         }
     }
     if (lent_per_layer_ == 0) {
-        open_fetch_scratch(/*after_reclaim=*/true);
+        open_fetch_scratch(/*after_reclaim=*/token_ > 0);
         return true;
     }
     const int64_t want = std::max(lent_per_layer_, planned_per_layer_);
@@ -436,7 +440,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, const float* hist)
         return false;
     }
     if (!reopen_base(n, err)) return false;
-    open_fetch_scratch(/*after_reclaim=*/true);
+    open_fetch_scratch(/*after_reclaim=*/token_ > 0);
     if (restore_lent && !restore(h != nullptr, h)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
     if (n < want)
         basalt::log::warn(s_.area.c_str(), "VRAM expert tier takes back %lld of its %lld slots per layer (%lld MiB free)", (long long) n,
@@ -458,11 +462,20 @@ bool ExpertTier::plan_ext(std::string& err) {
     if (per_layer_ >= n_expert_ || !cache_.valid() || no_ext_source) {
         ext_n_ = 0;
     } else {
-        const int64_t uniform_ext = core::policy::grow_slots(free_b, reserve_ + modules_, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
+        uint64_t scratch_room = exact_per_layer_ <= 0 ? fetch_scratch_ext_reserve_bytes() : 0;
+        const uint64_t base_room = reserve_ + modules_;
+        if (scratch_room > 0) {
+            const int64_t all_need = n_expert_ - per_layer_;
+            const int64_t u_all = core::policy::grow_slots(free_b, base_room, free_floor_, one_each_, per_layer_, n_expert_, -1);
+            const int64_t t_all = any_per_expert() ? fit_tiered_ext_slots(free_b, base_room, free_floor_, all_need) : u_all;
+            if (std::max(u_all, t_all) >= all_need) scratch_room = 0;
+        }
+        const uint64_t room = base_room + scratch_room;
+        const int64_t uniform_ext = core::policy::grow_slots(free_b, room, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
         const int64_t limit = cap_per_layer_ >= 0 && cap_per_layer_ < n_expert_ ? cap_per_layer_ : n_expert_;
         const int64_t max_ext = std::max<int64_t>(0, limit - per_layer_);
         ext_n_ = any_per_expert()
-            ? std::max(uniform_ext, fit_tiered_ext_slots(free_b, reserve_ + modules_, free_floor_, max_ext))
+            ? std::max(uniform_ext, fit_tiered_ext_slots(free_b, room, free_floor_, max_ext))
             : uniform_ext;
     }
     if (!core::policy::holds_exact(exact_per_layer_, per_layer_, ext_n_)) {
@@ -501,7 +514,15 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
     if (per_layer_ >= n_expert_ || !cache_.valid() || no_ext_source) {
         ext_n_ = 0;
     } else {
-        const uint64_t room = reserve_ + (token_ > 0 ? 0 : modules_);
+        const uint64_t base_room = reserve_ + (token_ > 0 ? 0 : modules_);
+        uint64_t scratch_room = exact_per_layer_ <= 0 ? fetch_scratch_ext_reserve_bytes() : 0;
+        if (scratch_room > 0) {
+            const int64_t all_need = n_expert_ - per_layer_;
+            const int64_t u_all = core::policy::grow_slots(free_b, base_room, free_floor_, one_each_, per_layer_, n_expert_, -1);
+            const int64_t t_all = any_per_expert() ? fit_tiered_ext_slots(free_b, base_room, free_floor_, all_need) : u_all;
+            if (std::max(u_all, t_all) >= all_need) scratch_room = 0;
+        }
+        const uint64_t room = base_room + scratch_room;
         const int64_t uniform_ext = core::policy::grow_slots(free_b, room, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
         const int64_t limit = cap_per_layer_ >= 0 && cap_per_layer_ < n_expert_ ? cap_per_layer_ : n_expert_;
         const int64_t max_ext = std::max<int64_t>(0, limit - per_layer_);

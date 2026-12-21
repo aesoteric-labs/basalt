@@ -50,6 +50,7 @@ bool device_is_integrated(int ordinal);
 struct DeviceRates {
     double link_bytes = 0;    // bytes per second
     double sm_hz = 0;         // SMs x clock (cycles per second summed over SMs)
+    int max_pcie_gen = 0;     // NVML max PCIe link generation (0 when unknown or integrated)
 };
 DeviceRates device_rates(int ordinal);
 

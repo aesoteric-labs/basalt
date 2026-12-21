@@ -274,6 +274,7 @@ private:
     size_t slot_ = 0;
     std::vector<void*> dev_, pinned_;
     uint64_t dev_bytes_ = 0;
+    size_t xq1_bytes_ = 0;
     void *xq1_ = nullptr, *xq2_ = nullptr, *xq_tok_ = nullptr;
     uint16_t* x_f16_ = nullptr;
     int32_t *ident_ = nullptr, *sbnd_ = nullptr;

@@ -129,8 +129,10 @@ DeviceRates device_rates(int ordinal) {
         // NVML_SUCCESS: a plan built on that 0.25 GB/s "link" is worse off than on nothing, which is what a card
         // NVML cannot open leaves as unknown.
         const bool on_link = !device_is_integrated(ordinal);
-        if (on_link && gen && width && gen(h, &g) == 0 && width(h, &w) == 0 && g >= 1 && g <= 6)
-            r.link_bytes = kLaneBytes[g] * w;
+        if (on_link && gen && gen(h, &g) == 0 && g >= 1 && g <= 6) {
+            r.max_pcie_gen = (int) g;
+            if (width && width(h, &w) == 0) r.link_bytes = kLaneBytes[g] * w;
+        }
         if (clk && clk(h, 1 /* NVML_CLOCK_SM */, &mhz) == 0) r.sm_hz = (double) sms * mhz * 1e6;
     }
     if (shut) shut();

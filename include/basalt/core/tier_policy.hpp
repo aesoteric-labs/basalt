@@ -489,6 +489,107 @@ inline bool all_bus_faster(int pinned, int file, bool use_scratch, uint64_t tota
     return bus_ms <= cpu_ms_per_exp * 1.15;
 }
 
+/// Minimum unidirectional PCIe link rate (bytes/s) considered a high-bandwidth link for enlarged fetch scratch.
+constexpr double kFastPcieLinkBytes = 40.0e9;
+
+/// Per-bank byte targets for non-evicting PCIe fetch scratch (standard vs single-GPU high-bandwidth PCIe hosts).
+constexpr uint64_t kFetchScratchDefaultBytes = 80ull << 20;
+constexpr uint64_t kFetchScratchFastBytes = 320ull << 20;
+
+/// Computes the target per-bank fetch-scratch slot count (`ExpertTierSpec::fetch_scratch`) from the largest expert
+/// blob size, whether the tier runs alone on a single GPU (no split or peer cards), and the card's PCIe link rate
+/// in bytes/s (`0` when unknown). Single-GPU high-bandwidth PCIe hosts scale up to 256-320 MiB/bank ([16, 32] slots)
+/// so wide-window miss bursts stream over PCIe instead of spilling onto CPU workers; all other hosts stay at 80 MiB.
+inline int fetch_scratch_slots(uint64_t max_blob_bytes, bool single_gpu, double link_bytes) {
+    if (max_blob_bytes == 0) return 0;
+    if (single_gpu && link_bytes >= kFastPcieLinkBytes)
+        return (int) std::clamp<uint64_t>(kFetchScratchFastBytes / max_blob_bytes, 16ull, 32ull);
+    return (int) std::clamp<uint64_t>(kFetchScratchDefaultBytes / max_blob_bytes, 6ull, 12ull);
+}
+
+/// Planned non-evicting PCIe fetch-scratch bank geometry (`banks` in {0, 1, 2}, `bank_bytes` 256-byte aligned).
+struct FetchScratchPlan {
+    int banks = 0;
+    uint64_t bank_bytes = 0;
+};
+
+/// Sizes a non-evicting PCIe fetch-scratch arena from post-slot free device memory `avail` (after floor, planned
+/// extension slots, and headroom). Prefers 2 double-buffered banks of `want_bank` bytes; shrinks 2 banks down to
+/// `min_bank` (`min(want_bank, 4 * max_blob)`) when `allow_shrink_two_banks` is true, else falls back to 1 bank.
+inline FetchScratchPlan plan_fetch_scratch(uint64_t avail, uint64_t want_bank, uint64_t max_blob,
+                                           bool allow_shrink_two_banks) {
+    if (max_blob == 0 || want_bank < max_blob) return {};
+    const uint64_t aligned_want = want_bank & ~uint64_t(255u);
+    if (aligned_want < max_blob) return {};
+    const uint64_t min_bank = std::min<uint64_t>(aligned_want, uint64_t{4} * max_blob);
+    if (avail >= 2 * aligned_want) return {2, aligned_want};
+    if (allow_shrink_two_banks && avail >= 2 * min_bank) return {2, (avail / 2) & ~uint64_t(255u)};
+    if (avail >= aligned_want) return {1, aligned_want};
+    if (avail >= min_bank) return {1, avail & ~uint64_t(255u)};
+    return {};
+}
+
+/// Per-bank baseline ceiling (`kFetchScratchDefaultBytes`, [6, 12] slots) targeted by standard PCIe fetch scratch.
+inline uint64_t baseline_fetch_scratch_bank(uint64_t want_bank, uint64_t max_blob) {
+    if (max_blob == 0 || want_bank < max_blob) return 0;
+    const uint64_t base_slots = std::clamp<uint64_t>(kFetchScratchDefaultBytes / max_blob, 6ull, 12ull);
+    const uint64_t base_bank = (base_slots * max_blob) & ~uint64_t(255u);
+    return std::min(want_bank & ~uint64_t(255u), base_bank);
+}
+
+/// Extra VRAM `plan_ext()` and `replan()` hold back above `reserve_ + modules_ + free_floor_` so enlarged fast-PCIe
+/// fetch scratch (`want_bank > baseline`) gets 2 full banks without carving into `reserve_` or `modules_`. Returns 0
+/// for standard baseline-sized scratch so non-enlarged slot counts stay unchanged.
+inline uint64_t fetch_scratch_ext_reserve(uint64_t want_bank, uint64_t max_blob) {
+    if (max_blob == 0 || want_bank < max_blob) return 0;
+    const uint64_t aligned_want = want_bank & ~uint64_t(255u);
+    const uint64_t base_bank = baseline_fetch_scratch_bank(aligned_want, max_blob);
+    return aligned_want > base_bank ? 2 * aligned_want : 0;
+}
+
+/// Plans non-evicting PCIe fetch scratch from `free_b` while protecting `reserve_room` (`reserve_ + modules_` before
+/// first decode, `reserve_` after) for any sizing above the baseline bank ceiling. Standard baseline-sized scratch
+/// keeps the `free_floor + headroom + ext_reserve` floor; enlarged scratch sizes strictly from surplus above
+/// `free_floor + ext_reserve + max(headroom, reserve_room)`, falling back to the baseline plan only if surplus cannot
+/// match baseline.
+inline FetchScratchPlan plan_fetch_scratch_budgeted(uint64_t free_b, uint64_t free_floor, uint64_t headroom,
+                                                    uint64_t ext_reserve, uint64_t reserve_room,
+                                                    uint64_t want_bank, uint64_t max_blob,
+                                                    bool allow_shrink_two_banks) {
+    if (max_blob == 0 || want_bank < max_blob) return {};
+    const uint64_t aligned_want = want_bank & ~uint64_t(255u);
+    const uint64_t base_bank = baseline_fetch_scratch_bank(aligned_want, max_blob);
+    const uint64_t base_keep = free_floor + headroom + ext_reserve;
+    const uint64_t avail_base = free_b > base_keep ? free_b - base_keep : 0;
+    if (aligned_want <= base_bank)
+        return plan_fetch_scratch(avail_base, aligned_want, max_blob, allow_shrink_two_banks);
+    const uint64_t surplus_keep = free_floor + ext_reserve + std::max(headroom, reserve_room);
+    const uint64_t avail_surplus = free_b > surplus_keep ? free_b - surplus_keep : 0;
+    const FetchScratchPlan surplus_plan =
+        plan_fetch_scratch(avail_surplus, aligned_want, max_blob, allow_shrink_two_banks);
+    const FetchScratchPlan base_plan =
+        plan_fetch_scratch(avail_base, base_bank, max_blob, allow_shrink_two_banks);
+    const uint64_t surplus_total = (uint64_t) surplus_plan.banks * surplus_plan.bank_bytes;
+    const uint64_t base_total = (uint64_t) base_plan.banks * base_plan.bank_bytes;
+    if (surplus_plan.banks > 0 &&
+        (surplus_plan.bank_bytes > base_plan.bank_bytes ||
+         (surplus_plan.bank_bytes == base_plan.bank_bytes && surplus_total >= base_total)))
+        return surplus_plan;
+    return base_plan;
+}
+
+/// Threshold and Wave-1 size for 2-wave pipelined H2D miss fetching: when a layer fetches at least
+/// `kFetchWave2MinCount` experts over PCIe, Wave 1 transfers `kFetchWave1Count` experts and signals early so GPU
+/// compute overlaps Wave 2's remaining PCIe transfers.
+constexpr int kFetchWave2MinCount = 6;
+constexpr int kFetchWave1Count = 4;
+
+/// Returns the Wave 1 expert count for 2-wave pipelined H2D fetching, or `0` when single-wave fetching applies.
+inline int fetch_wave1_count(int n_h2d, int min_count = kFetchWave2MinCount, int wave1_target = kFetchWave1Count) {
+    if (min_count < 2 || wave1_target < 1 || n_h2d < min_count) return 0;
+    return wave1_target < n_h2d ? wave1_target : n_h2d - 1;
+}
+
 /// The second card's share is queued before its plan, so its grouped kernels run this many groups side by side and stride
 /// over the rest: about the experts a window of `n_tok` rows sends it.
 inline int64_t peer_groups(int n_tok) { return 2 * (int64_t) n_tok + 1; }

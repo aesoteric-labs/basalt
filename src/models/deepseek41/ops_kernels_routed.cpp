@@ -85,7 +85,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     }
     core::ExpertTier::Lookup lk;
     if (!tier_->lookup(tl, uniq, nu, lk, err)) return false;
-    const int n_fetched = tier_->fetch_rows(tl, lk, start);
+    const int n_fetched = tier_->fetch_rows(tl, lk, start, /*pipeline_waves=*/true);
     // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
     // experts it fetched over its own link are planned beside the ones it holds
     core::JoinWord jw;
@@ -120,7 +120,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
                                                dp->tok, ng, ne, act_buf, ex_scr_, ex_rows_, stream);
     };
     // Bundled v8 EXL3/PAIR1 dispatch: one compact put_words upload + one exl3_in/mid/out pass across all rates.
-    const auto dispatch_v8_exl3 = [&](bool fetched, void* dev_plan_base) -> bool {
+    const auto dispatch_v8_exl3 = [&](bool fetched, void* dev_plan_base, uint8_t wave_filter = 0) -> bool {
         unsigned long long ptr[core::ExpertTier::kMaxK];
         int32_t gstart[core::ExpertTier::kMaxK + 1];
         int32_t dst[kLookupK], tok_i[kLookupK];
@@ -131,6 +131,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         int ng = 0, ne = 0, max_rows = 0;
         for (int i = 0; i < nu; ++i) {
             if (!lk.dev[i] || lk.fetched[i] != fetched) continue;
+            if (wave_filter != 0 && lk.fetch_wave[i] != wave_filter) continue;
             const int gt = el.gu_type_of(uniq[i]), dt = el.d_type_of(uniq[i]);
             const kernels::NativeExpertLayout lb = kernels::exl3_expert_layout(gt, dt, n, g_.n_ff_exp);
             ptr[ng] = (unsigned long long) lk.dev[i];
@@ -211,17 +212,19 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
                                         ex_scr_, ex_rows_, stream, g_.clamp_exp[(size_t) il], max_rows);
         return true;
     };
-    const auto dispatch_v8 = [&](bool fetched, void* dev_plan_base) -> bool {
-        if (layer_is_exl3(el)) return dispatch_v8_exl3(fetched, dev_plan_base);
+    const auto dispatch_v8 = [&](bool fetched, void* dev_plan_base, uint8_t wave_filter = 0) -> bool {
+        if (layer_is_exl3(el)) return dispatch_v8_exl3(fetched, dev_plan_base, wave_filter);
         bool done[core::ExpertTier::kMaxK] = {};
         int bucket = 0;
         for (int i0 = 0; i0 < nu; ++i0) {
             if (done[i0] || !lk.dev[i0] || lk.fetched[i0] != fetched) continue;
+            if (wave_filter != 0 && lk.fetch_wave[i0] != wave_filter) continue;
             const int gu_t = el.gu_type_of(uniq[i0]), d_t = el.d_type_of(uniq[i0]);
             WindowPlan pl{};
             int ng = 0, ne = 0;
             for (int i = i0; i < nu; ++i) {
                 if (done[i] || !lk.dev[i] || lk.fetched[i] != fetched) continue;
+                if (wave_filter != 0 && lk.fetch_wave[i] != wave_filter) continue;
                 if (el.gu_type_of(uniq[i]) != gu_t || el.d_type_of(uniq[i]) != d_t) continue;
                 done[i] = true;
                 pl.ptr[ng] = (unsigned long long) lk.dev[i];
@@ -252,17 +255,30 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
             return false;
         }
         if (n_fetched) {
-            tier_->await_fetch(st);
-            kernels::pdl_state().plain = 1;
-            const bool ok = dispatch_v8(true, ex_plan2_);
+            bool ok = true;
+            if (tier_->fetch_waves() == 2) {
+                tier_->await_fetch_wave(st, 1);
+                kernels::pdl_state().plain = 1;
+                ok = dispatch_v8(true, ex_plan2_, 1);
+                if (ok) {
+                    tier_->await_fetch_wave(st, 2);
+                    kernels::pdl_state().plain = 1;
+                    ok = dispatch_v8(true, ex_plan2_, 2);
+                }
+            } else {
+                tier_->await_fetch(st);
+                kernels::pdl_state().plain = 1;
+                ok = dispatch_v8(true, ex_plan2_);
+            }
             tier_->release_fetch(st);
             if (!ok) return false;
         }
     } else {
-        const auto make_plan = [&](WindowPlan& pl, bool fetched, int& entries) {
+        const auto make_plan = [&](WindowPlan& pl, bool fetched, int& entries, uint8_t wave_filter = 0) {
             int ng = 0, ne = 0;
             for (int i = 0; i < nu; ++i) {
                 if (!lk.dev[i] || lk.fetched[i] != fetched) continue;
+                if (wave_filter != 0 && lk.fetch_wave[i] != wave_filter) continue;
                 pl.ptr[ng] = (unsigned long long) lk.dev[i];
                 pl.start[ng] = ne;
                 for (int j = start[i]; j < start[i + 1]; ++j) {
@@ -282,10 +298,25 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         const int nhits = make_plan(plan, false, entries);
         if (nhits) gpu_share_L(L, plan, ex_plan_, nhits, entries);
         if (n_fetched) {
-            const int ng = make_plan(plan, true, entries);
-            tier_->await_fetch(st);
-            kernels::pdl_state().plain = 1;
-            gpu_share_L(L, plan, ex_plan2_, ng, entries);
+            if (tier_->fetch_waves() == 2) {
+                const int ng1 = make_plan(plan, true, entries, 1);
+                if (ng1) {
+                    tier_->await_fetch_wave(st, 1);
+                    kernels::pdl_state().plain = 1;
+                    gpu_share_L(L, plan, ex_plan2_, ng1, entries);
+                }
+                const int ng2 = make_plan(plan, true, entries, 2);
+                if (ng2) {
+                    tier_->await_fetch_wave(st, 2);
+                    kernels::pdl_state().plain = 1;
+                    gpu_share_L(L, plan, ex_plan2_, ng2, entries);
+                }
+            } else {
+                const int ng = make_plan(plan, true, entries);
+                tier_->await_fetch(st);
+                kernels::pdl_state().plain = 1;
+                gpu_share_L(L, plan, ex_plan2_, ng, entries);
+            }
             tier_->release_fetch(st);
         }
     }
