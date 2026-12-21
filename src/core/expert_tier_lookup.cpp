@@ -298,6 +298,22 @@ bool ExpertTier::all_on_main() const {
     return true;
 }
 
+void ExpertTier::note_dev_all_hits(int layer, const int32_t* ids, int n_entries) {
+    if (layer < 0 || layer >= n_layers_ || !ids || n_entries <= 0) return;
+    const uint64_t now = ++tick_;
+    const size_t base = (size_t) layer * (size_t) n_expert_;
+    for (int r = 0; r < n_entries; ++r) {
+        const int e = ids[r];
+        if ((uint32_t) e >= (uint32_t) n_expert_) continue;
+        const size_t idx = base + (size_t) e;
+        if (stamp_[idx] == now) continue;   // deduplicate distinct experts in O(1)
+        stamp_[idx] = now;
+        map_.note(layer, e);
+        if (!looks_.empty()) core::policy::count_look(looks_[idx]);
+        ++hits_;
+    }
+}
+
 void ExpertTier::start_cpu(int layer, const float* x, const Lookup& lk, float* rows, bool reading) {
     if (!fmt_at_.empty() && has_per_expert(layer)) {
         cpu_start_grouped(layer, x, lk, nullptr, nullptr, nullptr, rows, reading);

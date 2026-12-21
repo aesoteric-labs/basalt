@@ -78,6 +78,12 @@ ExpertTier::~ExpertTier() {
         }
         cudaFree(held_dev_);
         cudaFreeHost(held_pin_);
+        if (ptab_ev_) {
+            if (ptab_ev_recorded_) cudaEventSynchronize(ptab_ev_);
+            cudaEventDestroy(ptab_ev_);
+        }
+        cudaFree(dev_ptab_);
+        cudaFreeHost(ptab_pin_);
         cudaFree(route_counts_);
         cudaFree(zero_row_);
         ext_.close();

@@ -431,6 +431,32 @@ public:
     /// n_embd zeros on the main card: the output row of a dropped entry.
     const float* zero_row() const { return zero_row_; }
 
+    /// Lazily allocates the per-card device residency pointer table `[n_layers_ * n_expert_]` (main-card blob
+    /// device address, or 0 when not resident on this card) for graph-capturable device-side routed MoE planning.
+    /// The returned device pointer for each layer stays fixed for the tier's lifetime.
+    bool ensure_dev_ptab();
+    bool dev_ptab_ready() const { return dev_ptab_ != nullptr; }
+    const uint64_t* dev_ptab(int layer) const {
+        return dev_ptab_ != nullptr ? dev_ptab_ + (size_t) layer * (size_t) n_expert_ : nullptr;
+    }
+    /// Exact blob device address currently published in `dev_ptab_` for `(layer, e)` (0 when not resident).
+    uint64_t published_dev_ptr(int layer, int e) const {
+        const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) e;
+        return idx < ptab_pub_.size() ? ptab_pub_[idx] : 0ull;
+    }
+    /// True when every expert of `layer` is resident in `dev_ptab_` with no pending/queued copies on that layer.
+    bool layer_all_on_main(int layer) const {
+        return dev_ptab_ != nullptr && layer >= 0 && (size_t) layer < layer_all_main_.size() &&
+               layer_all_main_[(size_t) layer] != 0;
+    }
+    /// Non-blockingly reaps completed promotions and publishes every changed layer's main-card blob pointer row
+    /// into `dev_ptab_` on `stream` (zero H2D traffic when nothing changed since the last window).
+    void reap_and_publish_dev_ptab(cudaStream_t stream);
+    /// Updates LRU stamp, lookup counts, expert map, and hit counters for an all-VRAM-hit device-planned layer.
+    void note_dev_all_hits(int layer, const int32_t* ids, int n_entries);
+    /// Adds `distinct_hits` from a zero-sync `layer_all_on_main` device-planned layer to the tier's hit counter.
+    void note_dev_hit_count(int64_t distinct_hits) { hits_ += distinct_hits; }
+
     void report(const char* tag) const;
     /// The routed experts so far: hits of the main card's slots, those plus the CPU's, a bus copy's or the second card's.
     int64_t hits() const { return hits_; }
@@ -749,6 +775,12 @@ private:
     int32_t* held_pin_ = nullptr;            ///< its staging (pinned host)
     std::vector<int32_t> held_pub_;          ///< what was published last
     cudaEvent_t held_ev_ = nullptr;          ///< behind the last publish's copies
+    uint64_t* dev_ptab_ = nullptr;           ///< [layer * n_expert + e] main-card blob address or 0 (device)
+    uint64_t* ptab_pin_ = nullptr;           ///< its staging (pinned host)
+    std::vector<uint64_t> ptab_pub_;         ///< exact snapshot last published to dev_ptab_
+    std::vector<uint8_t> layer_all_main_;    ///< [layer] 1 iff all n_expert_ blobs are resident in dev_ptab_ with no in-flight copies
+    cudaEvent_t ptab_ev_ = nullptr;          ///< behind the last dev_ptab_ publish copy
+    bool ptab_ev_recorded_ = false;
     unsigned long long* route_counts_ = nullptr;
     float* zero_row_ = nullptr;
 

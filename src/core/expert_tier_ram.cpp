@@ -5,6 +5,7 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/dma_batch.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 
@@ -12,6 +13,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
@@ -431,6 +433,123 @@ kernels::ResidentTabs ExpertTier::held_tabs(int layer) const {
     kernels::ResidentTabs t;
     if (held_dev_ != nullptr) t.add(held_dev_ + (size_t) layer * n_expert_);
     return t;
+}
+
+bool ExpertTier::ensure_dev_ptab() {
+    if (dev_ptab_ != nullptr) return true;
+    if (device_ < 0 || n_layers_ <= 0 || n_expert_ <= 0) return false;
+    core::OnDevice here(device_);
+    const size_t n = (size_t) n_layers_ * (size_t) n_expert_;
+    if (cudaMalloc((void**) &dev_ptab_, n * sizeof(uint64_t)) != cudaSuccess ||
+        cudaHostAlloc((void**) &ptab_pin_, n * sizeof(uint64_t), cudaHostAllocPortable) != cudaSuccess ||
+        cudaMemset(dev_ptab_, 0, n * sizeof(uint64_t)) != cudaSuccess ||
+        cudaEventCreateWithFlags(&ptab_ev_, cudaEventDisableTiming) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (ptab_ev_) { cudaEventDestroy(ptab_ev_); ptab_ev_ = nullptr; }
+        if (dev_ptab_) { cudaFree(dev_ptab_); dev_ptab_ = nullptr; }
+        if (ptab_pin_) { cudaFreeHost(ptab_pin_); ptab_pin_ = nullptr; }
+        return false;
+    }
+    std::memset(ptab_pin_, 0, n * sizeof(uint64_t));
+    ptab_pub_.assign(n, 0ull);
+    layer_all_main_.assign((size_t) n_layers_, 0);
+    ptab_ev_recorded_ = false;
+    return true;
+}
+
+void ExpertTier::reap_and_publish_dev_ptab(cudaStream_t stream) {
+    if (dev_ptab_ == nullptr) return;
+    finish_bulk();
+    // Non-blockingly reap any completed promotions across all layers so newly landed experts become visible in
+    // dev_ptab_ at the start of the window without stalling the host thread (including when file spill is open).
+    if (!tier_failed_ && !pending_.empty()) {
+        size_t keep = 0;
+        for (size_t i = 0; i < pending_.size(); ++i) {
+            const Pending p = pending_[i];
+            const cudaError_t ce = cudaEventQuery(events_[(size_t) p.event]);
+            if (ce == cudaSuccess) apply(p);
+            else if (ce == cudaErrorNotReady) pending_[keep++] = p;
+            else {
+                basalt::log::error(s_.area.c_str(), "tier ptab reap layer %d query: %s", p.layer, cudaGetErrorString(ce));
+                if (p.out >= 0) tier_failed_ = true;
+                else {
+                    owner_[(size_t) p.slot] = -1;
+                    busy_[(size_t) p.slot] = 0;
+                    inflight_[(size_t) p.layer * (size_t) n_expert_ + (size_t) p.expert] = 0;
+                    free_events_.push_back(p.event);
+                }
+            }
+        }
+        pending_.resize(keep);
+    }
+    const size_t ne = (size_t) n_expert_;
+    const auto live_ptr = [&](int layer, int e) -> uint64_t {
+        if (tier_failed_) return 0ull;
+        const int32_t s = res_[(size_t) layer * ne + (size_t) e];
+        return s >= 0 ? (uint64_t) (uintptr_t) slot_ptr(s) : 0ull;
+    };
+    bool any_changed = false;
+    for (int l = 0; l < n_layers_ && !any_changed; ++l) {
+        const uint64_t* pub = ptab_pub_.data() + (size_t) l * ne;
+        for (int e = 0; e < n_expert_; ++e) {
+            if (live_ptr(l, e) != pub[e]) { any_changed = true; break; }
+        }
+    }
+    if (any_changed) {
+        if (ptab_ev_recorded_) {
+            (void) cudaEventSynchronize(ptab_ev_);
+            ptab_ev_recorded_ = false;
+        }
+        for (int l = 0; l < n_layers_;) {
+            const auto fill_if_changed = [&](int layer) {
+                bool c = false;
+                uint64_t* pin = ptab_pin_ + (size_t) layer * ne;
+                uint64_t* pub = ptab_pub_.data() + (size_t) layer * ne;
+                for (int e = 0; e < n_expert_; ++e) {
+                    const uint64_t v = live_ptr(layer, e);
+                    c |= (v != pub[e]);
+                    pin[e] = pub[e] = v;
+                }
+                return c;
+            };
+            if (!fill_if_changed(l)) { ++l; continue; }
+            int hi = l + 1;
+            while (hi < n_layers_ && fill_if_changed(hi)) ++hi;
+            const cudaError_t ce = cudaMemcpyAsync(dev_ptab_ + (size_t) l * ne, ptab_pin_ + (size_t) l * ne,
+                                                   (size_t) (hi - l) * ne * sizeof(uint64_t), cudaMemcpyHostToDevice, stream);
+            if (ce != cudaSuccess) {
+                basalt::log::error(s_.area.c_str(), "tier ptab publish layer %d..%d: %s", l, hi - 1, cudaGetErrorString(ce));
+                // Drain earlier dirty-run copies reading ptab_pin_ and zero dev_ptab_ so device & host snapshots agree.
+                (void) cudaStreamSynchronize(stream);
+                (void) cudaMemset(dev_ptab_, 0, (size_t) n_layers_ * ne * sizeof(uint64_t));
+                std::fill(ptab_pub_.begin(), ptab_pub_.end(), 0ull);
+                std::fill(layer_all_main_.begin(), layer_all_main_.end(), (uint8_t) 0);
+                return;
+            }
+            l = hi + 1;
+        }
+        ptab_ev_recorded_ = (cudaEventRecord(ptab_ev_, stream) == cudaSuccess);
+    }
+    // Recompute per-layer all-on-main mask from the exact published snapshot.
+    const bool bulk_clean = !tier_failed_ && bulk_pending_.empty() && !ext_zero_pending_;
+    for (int l = 0; l < n_layers_; ++l) {
+        bool all = bulk_clean;
+        if (all) {
+            const uint64_t* pub = ptab_pub_.data() + (size_t) l * ne;
+            for (int e = 0; e < n_expert_; ++e) {
+                if (pub[e] == 0ull) { all = false; break; }
+            }
+        }
+        if (all) {
+            for (const Pending& p : pending_)
+                if (p.layer == l) { all = false; break; }
+        }
+        if (all) {
+            for (const Queued& q : queue_)
+                if (q.p.layer == l) { all = false; break; }
+        }
+        layer_all_main_[(size_t) l] = all ? 1 : 0;
+    }
 }
 
 // The RAM tier's experts have landed (the pass's pinned staging is freed by then): its spans are pinned.
