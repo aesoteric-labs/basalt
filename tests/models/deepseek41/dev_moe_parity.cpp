@@ -503,6 +503,149 @@ int main() {
         CHECK(max_cpu_rel < 2e-3);
     }
 
+    // 3. Fused GU+SwiGLU epilogue parity against independent unfused `exl3_expert_grouped` oracle (bit-exact):
+    //    covers both `exl3_expert_grouped_v8` and `exl3_expert_grouped_v8_dev`, clamped (7.0f) and unclamped (0.0f),
+    //    narrow-only (max_group_rows=4), multi-chunk wide + narrow tail (nc=0..17), multi-group striding (grid_groups < ng),
+    //    and all four warp layouts NWARP in {4, 5, 6, 8} (n_embd = 512, 640, 768, 896 with n_ff = 2304 -> 18*15 = 270 >= 256).
+    {
+        constexpr int kNWEmbd[4] = {512, 640, 768, 896};
+        constexpr int kNG = 20;
+        constexpr int kStridedGrid = 15;
+        constexpr int kMaxTok = 17;
+        for (int wi = 0; wi < 4; ++wi) {
+            const int ne_dim = kNWEmbd[wi];
+            const float lim = (wi & 1) ? 0.0f : kSwigluClamp;
+            const bool narrow_only = (wi == 1);
+            std::vector<k::NativeExpertLayout> lays(kNG);
+            std::vector<k::Exl3ExpertDesc> descs(kNG);
+            std::vector<uint8_t*> blobs(kNG, nullptr);
+            std::vector<unsigned long long> ptrs(kNG);
+            std::vector<int32_t> gstart(kNG + 1), edst, etok, eeid, gui(kNG), di(kNG);
+            std::vector<uint32_t> vo(kNG), doff(kNG);
+            std::vector<int> gu_t(kNG), d_t(kNG);
+            const size_t vbytes = cpu::exl3_vec_bytes(ne_dim, kNFf);
+            int ne_tot = 0, max_r = 0;
+            for (int g = 0; g < kNG; ++g) {
+                const int gn = kPoolRates[g % n_rates];
+                const int dn = kPoolRates[(g * 3 + 2) % n_rates];
+                gu_t[g] = cpu::kStqPairTypeBase + (gn - 24) / 2;
+                d_t[g] = cpu::kStqPairTypeBase + (dn - 24) / 2;
+                lays[g] = k::exl3_expert_layout(gu_t[g], d_t[g], ne_dim, kNFf);
+                descs[g] = k::exl3_expert_desc_pair1(gu_t[g], d_t[g], ne_dim, kNFf);
+                std::vector<uint8_t> hb(lays[g].bytes);
+                const size_t tr = lays[g].bytes - vbytes;
+                for (size_t i = 0; i < tr; ++i) hb[i] = (uint8_t) rng();
+                std::uniform_real_distribution<float> su(0.004f, 0.02f), sv(0.6f, 1.5f);
+                uint8_t* vp = hb.data() + tr;
+                const int dims[6] = {ne_dim, kNFf, ne_dim, kNFf, kNFf, ne_dim};
+                for (int m = 0; m < 6; ++m)
+                    for (int i = 0; i < dims[m]; ++i, vp += 2)
+                        put_f16(vp, ((rng() & 1u) ? -1.f : 1.f) * ((m & 1) ? sv(rng) : su(rng)));
+                CUDA_OK(cudaMalloc(&blobs[g], lays[g].bytes));
+                CUDA_OK(cudaMemcpy(blobs[g], hb.data(), lays[g].bytes, cudaMemcpyHostToDevice));
+                ptrs[g] = (unsigned long long) blobs[g];
+                vo[g] = (uint32_t) (lays[g].bytes - vbytes);
+                doff[g] = (uint32_t) lays[g].down_off;
+                gstart[g] = ne_tot;
+                const int cnt = (g == kNG - 1) ? 0 : (narrow_only ? (1 + (g % 4)) : (1 + (g % kMaxTok)));
+                max_r = std::max(max_r, cnt);
+                for (int j = 0; j < cnt; ++j) {
+                    edst.push_back(ne_tot);
+                    etok.push_back(j);
+                    eeid.push_back(g);
+                    ++ne_tot;
+                }
+            }
+            gstart[kNG] = ne_tot;
+            std::vector<k::Exl3RateBucket> gu_b, d_b;
+            std::vector<uint8_t> gd(kNG, 0), dd(kNG, 0);
+            for (int g0 = 0, gp = 0, dp = 0; g0 < kNG; ++g0) {
+                if (!gd[g0]) {
+                    const int off = gp;
+                    for (int g = g0; g < kNG; ++g)
+                        if (!gd[g] && gu_t[g] == gu_t[g0]) { gd[g] = 1; gui[gp++] = g; }
+                    gu_b.push_back({gu_t[g0], off, gp - off, lays[g0].up_off});
+                }
+                if (!dd[g0]) {
+                    const int off = dp;
+                    for (int g = g0; g < kNG; ++g)
+                        if (!dd[g] && d_t[g] == d_t[g0]) { dd[g] = 1; di[dp++] = g; }
+                    d_b.push_back({d_t[g0], off, dp - off, 0});
+                }
+            }
+            std::vector<float> hx((size_t) kMaxTok * ne_dim);
+            for (float& v : hx) v = nd(rng);
+            float *fx = nullptr, *fy_ref = nullptr, *fy_v8 = nullptr, *fy_dev = nullptr;
+            void* fscr = nullptr;
+            unsigned long long* fptr = nullptr;
+            int32_t *fst = nullptr, *fng = nullptr, *fdst = nullptr, *ftok = nullptr, *feid = nullptr, *fgui = nullptr, *fdi = nullptr;
+            uint32_t *fvo = nullptr, *fdo = nullptr;
+            k::Exl3ExpertDesc* fdescs = nullptr;
+            CUDA_OK(cudaMalloc(&fx, hx.size() * sizeof(float)));
+            CUDA_OK(cudaMalloc(&fy_ref, (size_t) ne_tot * ne_dim * sizeof(float)));
+            CUDA_OK(cudaMalloc(&fy_v8, (size_t) ne_tot * ne_dim * sizeof(float)));
+            CUDA_OK(cudaMalloc(&fy_dev, (size_t) ne_tot * ne_dim * sizeof(float)));
+            CUDA_OK(cudaMalloc(&fscr, k::exl3_expert_scratch_bytes(ne_tot, ne_dim, kNFf)));
+            CUDA_OK(cudaMalloc(&fptr, (size_t) kNG * sizeof(unsigned long long)));
+            CUDA_OK(cudaMalloc(&fst, (size_t) (kNG + 1) * sizeof(int32_t)));
+            CUDA_OK(cudaMalloc(&fng, sizeof(int32_t)));
+            CUDA_OK(cudaMalloc(&fdst, (size_t) ne_tot * sizeof(int32_t)));
+            CUDA_OK(cudaMalloc(&ftok, (size_t) ne_tot * sizeof(int32_t)));
+            CUDA_OK(cudaMalloc(&feid, (size_t) ne_tot * sizeof(int32_t)));
+            CUDA_OK(cudaMalloc(&fgui, (size_t) kNG * sizeof(int32_t)));
+            CUDA_OK(cudaMalloc(&fdi, (size_t) kNG * sizeof(int32_t)));
+            CUDA_OK(cudaMalloc(&fvo, (size_t) kNG * sizeof(uint32_t)));
+            CUDA_OK(cudaMalloc(&fdo, (size_t) kNG * sizeof(uint32_t)));
+            CUDA_OK(cudaMalloc(&fdescs, (size_t) kNG * sizeof(k::Exl3ExpertDesc)));
+            CUDA_OK(cudaMemcpy(fx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice));
+            CUDA_OK(cudaMemset(fy_ref, 0, (size_t) ne_tot * ne_dim * sizeof(float)));
+            CUDA_OK(cudaMemset(fy_v8, 0, (size_t) ne_tot * ne_dim * sizeof(float)));
+            CUDA_OK(cudaMemset(fy_dev, 0, (size_t) ne_tot * ne_dim * sizeof(float)));
+            for (int g = 0; g < kNG; ++g) {
+                const int cnt = gstart[g + 1] - gstart[g];
+                if (cnt == 0) continue;
+                const int32_t st1[2] = {0, cnt}, ng1 = 1;
+                CUDA_OK(cudaMemcpy(fptr, &ptrs[g], sizeof(unsigned long long), cudaMemcpyHostToDevice));
+                CUDA_OK(cudaMemcpy(fst, st1, 2 * sizeof(int32_t), cudaMemcpyHostToDevice));
+                CUDA_OK(cudaMemcpy(fng, &ng1, sizeof(int32_t), cudaMemcpyHostToDevice));
+                CUDA_OK(cudaMemcpy(fdst, edst.data() + gstart[g], (size_t) cnt * sizeof(int32_t), cudaMemcpyHostToDevice));
+                CUDA_OK(cudaMemcpy(ftok, etok.data() + gstart[g], (size_t) cnt * sizeof(int32_t), cudaMemcpyHostToDevice));
+                k::exl3_expert_grouped(lays[g], fptr, fst, fng, fdst, ftok, 1, cnt, fx, fscr, fy_ref, st, 1, lim);
+            }
+            const int32_t ng_all = kNG;
+            CUDA_OK(cudaMemcpy(fptr, ptrs.data(), (size_t) kNG * sizeof(unsigned long long), cudaMemcpyHostToDevice));
+            CUDA_OK(cudaMemcpy(fst, gstart.data(), (size_t) (kNG + 1) * sizeof(int32_t), cudaMemcpyHostToDevice));
+            CUDA_OK(cudaMemcpy(fng, &ng_all, sizeof(int32_t), cudaMemcpyHostToDevice));
+            CUDA_OK(cudaMemcpy(fdst, edst.data(), (size_t) ne_tot * sizeof(int32_t), cudaMemcpyHostToDevice));
+            CUDA_OK(cudaMemcpy(ftok, etok.data(), (size_t) ne_tot * sizeof(int32_t), cudaMemcpyHostToDevice));
+            CUDA_OK(cudaMemcpy(feid, eeid.data(), (size_t) ne_tot * sizeof(int32_t), cudaMemcpyHostToDevice));
+            CUDA_OK(cudaMemcpy(fgui, gui.data(), (size_t) kNG * sizeof(int32_t), cudaMemcpyHostToDevice));
+            CUDA_OK(cudaMemcpy(fdi, di.data(), (size_t) kNG * sizeof(int32_t), cudaMemcpyHostToDevice));
+            CUDA_OK(cudaMemcpy(fvo, vo.data(), (size_t) kNG * sizeof(uint32_t), cudaMemcpyHostToDevice));
+            CUDA_OK(cudaMemcpy(fdo, doff.data(), (size_t) kNG * sizeof(uint32_t), cudaMemcpyHostToDevice));
+            CUDA_OK(cudaMemcpy(fdescs, descs.data(), (size_t) kNG * sizeof(k::Exl3ExpertDesc), cudaMemcpyHostToDevice));
+            k::exl3_expert_grouped_v8(ne_dim, kNFf, fptr, fst, fng, fdst, ftok, fvo, fdo, fgui, gu_b.data(),
+                                      (int) gu_b.size(), fdi, d_b.data(), (int) d_b.size(), ne_tot, fx, fscr, fy_v8,
+                                      st, lim, max_r);
+            {
+                k::PdlScope pdl(true);
+                k::exl3_expert_grouped_v8_dev(ne_dim, kNFf, fdescs, feid, fptr, fst, fng, fdst, ftok, kNG, ne_tot, fx,
+                                              fscr, fy_dev, st, (wi & 1) ? kStridedGrid : kNG, lim, max_r);
+            }
+            std::vector<float> hy_ref((size_t) ne_tot * ne_dim), hy_v8((size_t) ne_tot * ne_dim), hy_dev((size_t) ne_tot * ne_dim);
+            CUDA_OK(cudaMemcpyAsync(hy_ref.data(), fy_ref, hy_ref.size() * sizeof(float), cudaMemcpyDeviceToHost, st));
+            CUDA_OK(cudaMemcpyAsync(hy_v8.data(), fy_v8, hy_v8.size() * sizeof(float), cudaMemcpyDeviceToHost, st));
+            CUDA_OK(cudaMemcpyAsync(hy_dev.data(), fy_dev, hy_dev.size() * sizeof(float), cudaMemcpyDeviceToHost, st));
+            CUDA_OK(cudaStreamSynchronize(st));
+            CHECK(std::memcmp(hy_ref.data(), hy_v8.data(), hy_ref.size() * sizeof(float)) == 0);
+            CHECK(std::memcmp(hy_ref.data(), hy_dev.data(), hy_ref.size() * sizeof(float)) == 0);
+            for (uint8_t* p : blobs) cudaFree(p);
+            cudaFree(fx); cudaFree(fy_ref); cudaFree(fy_v8); cudaFree(fy_dev); cudaFree(fscr);
+            cudaFree(fptr); cudaFree(fst); cudaFree(fng); cudaFree(fdst); cudaFree(ftok);
+            cudaFree(feid); cudaFree(fgui); cudaFree(fdi); cudaFree(fvo); cudaFree(fdo); cudaFree(fdescs);
+        }
+    }
+
     for (PoolExpert& pe : pool) cudaFree(pe.dev_blob);
     cudaFreeHost(h_ids_map);
     cudaFreeHost(h_status_map);

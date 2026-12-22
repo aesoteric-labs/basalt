@@ -4,6 +4,7 @@
 
 #include "exl3_band_pair.cuh"
 #include "exl3_dequant.cuh"
+#include "exl3_gu_swiglu.cuh"
 #include "exl3_rows.cuh"
 
 #include "basalt/kernels/exl3_kernels.hpp"
@@ -76,6 +77,65 @@ void launch_pair_v8_dev_w(const dim3& grid, cudaStream_t s, const PairV8DevArgs&
     } else {
         launch_pdl(exl3_pair_rows_v8_dev_kernel<NWARP>, grid, dim3(32 * NWARP), 0, s, a);
     }
+}
+
+template<int NWARP>
+void launch_pair_gu_mid_v8_w(const dim3& grid, cudaStream_t s, const PairV8GuMidArgs& a, bool need_wide) {
+    launch_pdl(exl3_pair_gu_mid_v8_narrow_kernel<NWARP>, grid, dim3(32 * NWARP), 0, s, a, need_wide);
+    if (need_wide) launch_pdl(exl3_pair_gu_mid_v8_wide_kernel<NWARP>, grid, dim3(32 * NWARP), 0, s, a);
+}
+
+template<int NWARP>
+void launch_pair_gu_mid_v8_dev_w(const dim3& grid, cudaStream_t s, const PairV8DevGuMidArgs& a, bool need_wide) {
+    launch_pdl(exl3_pair_gu_mid_v8_dev_narrow_kernel<NWARP>, grid, dim3(32 * NWARP), 0, s, a, need_wide);
+    if (need_wide) launch_pdl(exl3_pair_gu_mid_v8_dev_wide_kernel<NWARP>, grid, dim3(32 * NWARP), 0, s, a);
+}
+
+bool try_launch_pair_v8_gu_mid(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* grp_idx,
+                               const uint32_t* grp_vec_off, const Exl3RateBucket* buckets, int n_buckets,
+                               const ActRef& x, const ActRef& ha, long long cap, int n_in, int n_out,
+                               float swiglu_limit, cudaStream_t s, int max_group_rows = 0) {
+    if (n_out % kHad != 0 || !grp_vec_off) return false;
+    int n_active = 0, total = 0;
+    for (int bi = 0; bi < n_buckets; ++bi) {
+        if (buckets[bi].count <= 0) continue;
+        if (!cpu::stq_pair_supported(buckets[bi].type)) return false;
+        ++n_active;
+        total += buckets[bi].count;
+    }
+    if (n_active < 1 || n_active > kMaxPairV8Buckets || total <= 0) return false;
+    const int gy = total > 65535 ? 65535 : total;
+    if ((long long) (n_out / kHad) * gy < 256) return false;
+    PairV8GuMidArgs a{};
+    a.grp_ptr = grp_ptr;
+    a.grp_start = grp_start;
+    a.grp_idx = grp_idx;
+    a.grp_vec_off = grp_vec_off;
+    a.x = x;
+    a.ha = ha;
+    a.cap = cap;
+    a.n_in = n_in;
+    a.n_out = n_out;
+    a.swiglu_limit = swiglu_limit;
+    a.total_groups = total;
+    int pos = 0, out_bi = 0;
+    for (int bi = 0; bi < n_buckets; ++bi) {
+        const Exl3RateBucket& b = buckets[bi];
+        if (b.count <= 0) continue;
+        const int n = cpu::stq_pair_n(b.type);
+        const PairRow pr = kPairRows[(n - 24) / 2];
+        a.buckets[out_bi++] = {pos, pos + b.count, b.off, n, b.up_off, pr.mult, pr.mask0, pair_mask1_rot3(pr)};
+        pos += b.count;
+    }
+    a.n_buckets = out_bi;
+    const bool need_wide = (max_group_rows > 4) || (max_group_rows <= 0 && cap > 4);
+    const dim3 grid((unsigned) (n_out / kHad), (unsigned) gy);
+    const int nb = n_in / kHad;
+    if (nb % 4 == 0) launch_pair_gu_mid_v8_w<4>(grid, s, a, need_wide);
+    else if (nb % 5 == 0) launch_pair_gu_mid_v8_w<5>(grid, s, a, need_wide);
+    else if (nb % 6 == 0) launch_pair_gu_mid_v8_w<6>(grid, s, a, need_wide);
+    else launch_pair_gu_mid_v8_w<8>(grid, s, a, need_wide);
+    return true;
 }
 
 bool try_launch_pair_v8(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* grp_idx,

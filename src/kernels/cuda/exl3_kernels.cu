@@ -24,6 +24,7 @@
 #include "exl3_in_out.cuh"
 #include "exl3_rows.cuh"
 #include "exl3_band_pair.cuh"
+#include "exl3_gu_swiglu.cuh"
 #include "exl3_dequant.cuh"
 #include "exl3_launch.cuh"
 
@@ -164,20 +165,23 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
     exl3_in_kernel<<<dim3((unsigned) (2 * ne / kHad), ce), kHad, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, x, xa,
                                                                          0, grp_vec_off, ne, nf, (long long) cap_entries);
     PdlScope pdl(true);
-    if (!try_launch_pair_v8(grp_ptr, grp_start, gu_grp_idx, nullptr, gu_buckets, n_gu_buckets, xa, gu,
-                            (long long) cap_entries, 2, ne, nf, s, max_group_rows)) {
-        for (int bi = 0; bi < n_gu_buckets; ++bi) {
-            const Exl3RateBucket& b = gu_buckets[bi];
-            if (b.count <= 0) continue;
-            RowsArgs a{grp_ptr, grp_start, n_groups, xa, gu, 0, b.up_off, (long long) cap_entries, 2, ne, nf,
-                       gu_grp_idx + b.off, nullptr, b.count};
-            const dim3 grid((unsigned) (2 * nf / 16), (unsigned) b.count);
-            if (cpu::stq_pair_supported(b.type)) launch_pair_rows(cpu::stq_pair_n(b.type), grid, s, a);
-            else launch_rows(cpu::exl3_k2(b.type), grid, s, a);
+    if (!try_launch_pair_v8_gu_mid(grp_ptr, grp_start, gu_grp_idx, grp_vec_off, gu_buckets, n_gu_buckets, xa, ha,
+                                   (long long) cap_entries, ne, nf, swiglu_limit, s, max_group_rows)) {
+        if (!try_launch_pair_v8(grp_ptr, grp_start, gu_grp_idx, nullptr, gu_buckets, n_gu_buckets, xa, gu,
+                                (long long) cap_entries, 2, ne, nf, s, max_group_rows)) {
+            for (int bi = 0; bi < n_gu_buckets; ++bi) {
+                const Exl3RateBucket& b = gu_buckets[bi];
+                if (b.count <= 0) continue;
+                RowsArgs a{grp_ptr, grp_start, n_groups, xa, gu, 0, b.up_off, (long long) cap_entries, 2, ne, nf,
+                           gu_grp_idx + b.off, nullptr, b.count};
+                const dim3 grid((unsigned) (2 * nf / 16), (unsigned) b.count);
+                if (cpu::stq_pair_supported(b.type)) launch_pair_rows(cpu::stq_pair_n(b.type), grid, s, a);
+                else launch_rows(cpu::exl3_k2(b.type), grid, s, a);
+            }
         }
+        launch_pdl(exl3_mid_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
+                   (const float*) gu, ha, (size_t) 0, grp_vec_off, ne, nf, (long long) cap_entries, swiglu_limit);
     }
-    launch_pdl(exl3_mid_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
-               (const float*) gu, ha, (size_t) 0, grp_vec_off, ne, nf, (long long) cap_entries, swiglu_limit);
     if (!try_launch_pair_v8(grp_ptr, grp_start, d_grp_idx, grp_down_off, d_buckets, n_d_buckets, ha, dn,
                             (long long) cap_entries, 1, nf, ne, s, max_group_rows)) {
         for (int bi = 0; bi < n_d_buckets; ++bi) {
@@ -263,20 +267,31 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
         else if (nb % 6 == 0) launch_pair_v8_dev_w<6>(grid, s, a, use_band_pair, need_wide);
         else launch_pair_v8_dev_w<8>(grid, s, a, use_band_pair, need_wide);
     };
-    // Plain launch: exl3_in_stage has no pdl_wait and reads the plan arrays written before this call; the four
+    // Plain launch: exl3_in_stage has no pdl_wait and reads the plan arrays written before this call; the
     // dependent stages below use launch_pdl inside the caller's PdlScope (and prefetch weights ahead of pdl_wait).
     exl3_in_v8_dev_kernel<<<dim3((unsigned) (2 * ne / kHad), ce), kHad, 0, s>>>(
         grp_ptr, grp_start, n_groups, ent_tok, ent_dst, ent_expert_ids, expert_descs, x, xa, ne, nf,
         (long long) cap_entries);
     pdl_state().plain = 0;   // plain exl3_in above already broke any incoming PDL chain; dependent stages chain via PDL
-    {
-        PairV8DevArgs a{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, xa, gu,
-                        (long long) cap_entries, 2, ne, nf, 0};
-        launch_dev_mat(a);
+    if ((long long) (nf / kHad) * gg >= 256) {
+        PairV8DevGuMidArgs a{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, xa, ha,
+                             (long long) cap_entries, ne, nf, swiglu_limit};
+        const dim3 grid((unsigned) (nf / kHad), gg);
+        const int nb = ne / kHad;
+        if (nb % 4 == 0) launch_pair_gu_mid_v8_dev_w<4>(grid, s, a, need_wide);
+        else if (nb % 5 == 0) launch_pair_gu_mid_v8_dev_w<5>(grid, s, a, need_wide);
+        else if (nb % 6 == 0) launch_pair_gu_mid_v8_dev_w<6>(grid, s, a, need_wide);
+        else launch_pair_gu_mid_v8_dev_w<8>(grid, s, a, need_wide);
+    } else {
+        {
+            PairV8DevArgs a{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, xa, gu,
+                            (long long) cap_entries, 2, ne, nf, 0};
+            launch_dev_mat(a);
+        }
+        launch_pdl(exl3_mid_v8_dev_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start,
+                   n_groups, ent_dst, ent_expert_ids, expert_descs, (const float*) gu, ha, ne, nf,
+                   (long long) cap_entries, swiglu_limit);
     }
-    launch_pdl(exl3_mid_v8_dev_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
-               ent_dst, ent_expert_ids, expert_descs, (const float*) gu, ha, ne, nf, (long long) cap_entries,
-               swiglu_limit);
     {
         PairV8DevArgs d{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, ha, dn,
                         (long long) cap_entries, 1, nf, ne, 1};
