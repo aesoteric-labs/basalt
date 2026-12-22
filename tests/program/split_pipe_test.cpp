@@ -62,6 +62,7 @@ struct SharedPipeModel {
     std::atomic<int> draft_calls{0};
     std::atomic<int> draft_overlapped_with_stage0{0};
     std::atomic<int> lookup_counter{0};
+    std::atomic<int64_t> total_work_us{0};
 
     // Double-buffer handoff parity simulation matching batch_driver.hpp + deepseek41 hand_off_out/in:
     // handoff_reading[cut][parity] is 1 while stage cut+1 is consuming cut's buffer `parity`;
@@ -92,6 +93,7 @@ struct SharedPipeModel {
         draft_calls.store(0);
         draft_overlapped_with_stage0.store(0);
         lookup_counter.store(0);
+        total_work_us.store(0);
         handoff_seq.store(0);
         std::lock_guard<std::mutex> lk(log_mu);
         stage0_batch_sizes.clear();
@@ -186,7 +188,12 @@ struct FakeSplitSession final : basalt::model::ModelSession {
 
         if (m->stage_delay_us) {
             const int us = m->stage_delay_us(stage, n);
-            if (us > 0) std::this_thread::sleep_for(std::chrono::microseconds(us));
+            if (us > 0) {
+                const auto w0 = Clock::now();
+                std::this_thread::sleep_for(std::chrono::microseconds(us));
+                const int64_t got = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - w0).count();
+                m->total_work_us.fetch_add(got, std::memory_order_relaxed);
+            }
         }
         if (m->report_parts && m->stage_offload_us[stage] > 0.0) {
             basalt::core::window_clock::add(basalt::core::window_clock::Part::cpu_offload,
@@ -246,7 +253,12 @@ struct FakeSplitSession final : basalt::model::ModelSession {
         }
         if (m->draft_delay_us) {
             const int us = m->draft_delay_us(count);
-            if (us > 0) std::this_thread::sleep_for(std::chrono::microseconds(us));
+            if (us > 0) {
+                const auto w0 = Clock::now();
+                std::this_thread::sleep_for(std::chrono::microseconds(us));
+                const int64_t got = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - w0).count();
+                m->total_work_us.fetch_add(got, std::memory_order_relaxed);
+            }
         }
         if (m->fail_draft) return {basalt::model::Status::Error, "injected draft_batch error"};
         for (int i = 0; i < count; ++i) {
@@ -450,10 +462,14 @@ void test_bubble_elimination_and_adaptation() {
         CHECK(mdl.stage_overlap_violations.load() == 0);
         CHECK(mdl.slot_overlap_violations.load() == 0);
         CHECK(mdl.handoff_parity_violations.load() == 0);
-        // Serial execution would take 32 * (4+4+3+1) = 384 ms; lockstep (2,1,1) >= 168 ms.
-        CHECK(wall_ms < 230.0);
-        std::printf("  C=4 async ring wall=%.1f ms (max_concurrent=%d, draft_overlap=%d)\n", wall_ms,
-                    mdl.max_concurrent_stages.load(), mdl.draft_overlapped_with_stage0.load());
+        // Compare against measured serial work (OS-timer-resolution invariant across Linux/Windows 15.6 ms ticks):
+        // 3-stage parallel overlap achieves ~0.35-0.42x of serial work (vs 1.0x serial).
+        const double serial_ms = (double) mdl.total_work_us.load(std::memory_order_relaxed) / 1000.0;
+        CHECK(serial_ms > 0.0);
+        CHECK(wall_ms < serial_ms * 0.60);
+        std::printf("  C=4 async ring wall=%.1f ms vs serial=%.1f ms (%.2fx speedup, max_concurrent=%d, draft_overlap=%d)\n",
+                    wall_ms, serial_ms, serial_ms / std::max(wall_ms, 1e-3), mdl.max_concurrent_stages.load(),
+                    mdl.draft_overlapped_with_stage0.load());
     }
 
     // 2b. dstage == 0 (drafter on Stage 0): verify Stage 0 is cleanly paused during draft_batch (zero race).
