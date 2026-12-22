@@ -94,7 +94,10 @@ bool Runtime::batch_round() {
                 slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], per_slot_cap);
                 rows[(size_t) i] = wins[(size_t) i].T;
             }
-            const std::vector<int> share = batch_fair_shares(rows, std::max(n_local, cap * n_local / std::max(1, total_act)));
+            const int fair_cap =
+                share_slots <= n_local ? std::max(n_local, cap * ((n_local + std::max(1, share_slots) - 1) / std::max(1, share_slots)))
+                                       : std::max(n_local, cap * n_local / std::max(1, total_act));
+            const std::vector<int> share = batch_fair_shares(rows, fair_cap);
             for (int i = 0; i < n_local; ++i)
                 if (share[(size_t) i] < rows[(size_t) i]) {
                     slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], share[(size_t) i]);
@@ -161,14 +164,27 @@ bool Runtime::batch_round() {
     };
     // Steady-state split-pipeline continuation: earlier microbatches are already in flight across the split stages.
     if (split_pipe_ && split_pipe_->has_inflight()) {
+        if (split_pipe_->n_stages >= 3 && split_pipe_->has_ring_error()) {
+            split_pipe_->abort_ring(/*print_err=*/true);
+            return false;
+        }
         std::vector<int> avail;
         bool any_reading = false;
         bool any_unready = false;
         for (int b = 0; b < (int) bs.size(); ++b) {
             if (split_pipe_->slot_inflight(b)) continue;
             if (bs[(size_t) b].active && bs[(size_t) b].stop) {
+                const bool paused = pipeline_async_active();
+                if (paused) {
+                    const Clock::time_point q0 = Clock::now();
+                    pipeline_quiesce_begin();
+                    const double qms = std::chrono::duration<double, std::milli>(Clock::now() - q0).count();
+                    gap_work_ms += qms;
+                    decode_busy_s += qms / 1000.0;
+                }
                 end_slot(b, "cancel");
                 std::fflush(stdout);
+                if (paused) pipeline_quiesce_end();
                 continue;
             }
             if (bs[(size_t) b].active) {
@@ -185,53 +201,55 @@ bool Runtime::batch_round() {
         };
         if (split_pipe_->n_stages >= 3) {
             if (avail.empty() && !any_reading && !any_unready) {
-                while (split_pipe_->has_inflight()) {
-                    bool finished = false;
-                    if (!run_nstage_pipe_tick(*this, *split_pipe_, nullptr, &finished)) return false;
-                    if (finished) return true;
-                }
-                return true;
+                return step_nstage_ring(*this, *split_pipe_);
             }
             const int cap = !avail.empty() ? slot_session(avail[0]).batch_rows() : 0;
             if (!avail.empty() && !any_reading && all_pipe_ok(avail)) {
                 if (cap <= 0) {
-                    int next_b = avail[0];
+                    std::vector<int> ord;
+                    ord.reserve(avail.size());
                     for (int b : avail)
-                        if (b > split_pipe_->last_nonbatch_slot) {
-                            next_b = b;
-                            break;
-                        }
-                    std::vector<int> one_slot{next_b};
-                    std::vector<SlotWin> one_win(1);
-                    slot_window_begin(next_b, one_win[0], 1 << 20);
-                    auto next_job = make_job(one_slot, one_win, {0}, 1 << 20, 1 << 20, 1, false);
-                    split_pipe_->last_nonbatch_slot = next_b;
-                    bool finished = false;
-                    if (!run_nstage_pipe_tick(*this, *split_pipe_, std::move(next_job), &finished)) return false;
-                    while (!finished && avail.size() == 1 && !any_unready && split_pipe_->has_inflight()) {
-                        if (!run_nstage_pipe_tick(*this, *split_pipe_, nullptr, &finished)) return false;
+                        if (b > split_pipe_->last_nonbatch_slot) ord.push_back(b);
+                    for (int b : avail)
+                        if (b <= split_pipe_->last_nonbatch_slot) ord.push_back(b);
+                    std::vector<std::unique_ptr<SplitPipeJob>> jobs;
+                    jobs.reserve(ord.size());
+                    for (int next_b : ord) {
+                        std::vector<int> one_slot{next_b};
+                        std::vector<SlotWin> one_win(1);
+                        slot_window_begin(next_b, one_win[0], 1 << 20);
+                        jobs.push_back(make_job(one_slot, one_win, {0}, 1 << 20, 1 << 20, 1, false));
+                        split_pipe_->last_nonbatch_slot = next_b;
                     }
-                    return true;
+                    return step_nstage_ring(*this, *split_pipe_, std::move(jobs));
                 }
                 const int total_act = (int) avail.size() + split_pipe_->inflight_slot_count();
+                const int inflight_jobs = split_pipe_->inflight_job_count();
+                const int max_win = std::max(1, slot_session(avail[0]).max_window());
+                const int max_slots_per_grp = std::max(1, cap / max_win);
+                const int target_k = split_pipeline_ring_groups_count(
+                    total_act, split_pipe_->n_stages, split_pipe_->stage_cost(), max_slots_per_grp);
+                const int make_k = std::clamp(target_k - inflight_jobs, 1, (int) avail.size());
                 std::vector<SlotWin> wins;
                 std::vector<int> rows;
                 int spec_cap = 0, per_slot_cap = 0;
                 bool confident = false;
                 const bool full = slot_session(avail[0]).full_draft_windows();
                 const int micro_cap = pipeline_job_cap(cap, (int) avail.size(), total_act, full);
-                const int share = pipeline_share_slots((int) avail.size(), total_act, full);
-                plan_windows(avail, total_act, micro_cap, wins, rows, spec_cap, per_slot_cap, confident, share);
-                const std::vector<std::vector<size_t>> groups = batch_groups(rows, cap);
-                if (groups.size() == 1) {
-                    auto next_job = make_job(avail, wins, groups[0], spec_cap, per_slot_cap, total_act, confident);
-                    next_job->share = share;
-                    bool finished = false;
-                    if (!run_nstage_pipe_tick(*this, *split_pipe_, std::move(next_job), &finished)) return false;
-                    while (!finished && !any_unready && split_pipe_->has_inflight()) {
-                        if (!run_nstage_pipe_tick(*this, *split_pipe_, nullptr, &finished)) return false;
+                const int plan_share =
+                    full ? std::max(1, ((int) avail.size() + make_k - 1) / make_k) : total_act;
+                plan_windows(avail, total_act, micro_cap, wins, rows, spec_cap, per_slot_cap, confident, plan_share);
+                const std::vector<std::vector<size_t>> groups =
+                    make_k > 1 ? split_pipeline_groups(rows, cap, make_k) : batch_groups(rows, cap);
+                if (!groups.empty()) {
+                    std::vector<std::unique_ptr<SplitPipeJob>> jobs;
+                    jobs.reserve(groups.size());
+                    for (const auto& grp : groups) {
+                        auto job = make_job(avail, wins, grp, spec_cap, per_slot_cap, total_act, confident);
+                        job->share = pipeline_share_slots((int) grp.size(), total_act, full);
+                        jobs.push_back(std::move(job));
                     }
-                    return true;
+                    return step_nstage_ring(*this, *split_pipe_, std::move(jobs));
                 }
             }
             if (!drain_split_pipeline()) return false;
@@ -308,20 +326,16 @@ bool Runtime::batch_round() {
             if (!split_pipe_) split_pipe_.reset(new SplitPipe());
             split_pipe_->configure(pstages);
             if (pstages >= 3) {
-                const int k = std::min((int) act.size(), pstages);
-                bool finished = false;
-                for (int i = 0; i < k; ++i) {
-                    std::vector<int> s{act[(size_t) i]};
+                std::vector<std::unique_ptr<SplitPipeJob>> jobs;
+                jobs.reserve(act.size());
+                for (int b : act) {
+                    std::vector<int> s{b};
                     std::vector<SlotWin> w(1);
-                    slot_window_begin(act[(size_t) i], w[0], 1 << 20);
-                    auto job = make_job(s, w, {0}, 1 << 20, 1 << 20, 1, false);
-                    split_pipe_->last_nonbatch_slot = act[(size_t) i];
-                    if (!run_nstage_pipe_tick(*this, *split_pipe_, std::move(job), &finished)) return false;
+                    slot_window_begin(b, w[0], 1 << 20);
+                    jobs.push_back(make_job(s, w, {0}, 1 << 20, 1 << 20, 1, false));
+                    split_pipe_->last_nonbatch_slot = b;
                 }
-                while (!finished && split_pipe_->has_inflight()) {
-                    if (!run_nstage_pipe_tick(*this, *split_pipe_, nullptr, &finished)) return false;
-                }
-                return true;
+                return step_nstage_ring(*this, *split_pipe_, std::move(jobs));
             }
             std::vector<int> sa{act[0]}, sb{act[1]};
             std::vector<SlotWin> wa(1), wb(1);
@@ -400,35 +414,41 @@ bool Runtime::batch_round() {
 
     // Prime the N-stage split pipeline when >= 2 decoding slots split into balanced microbatches.
     if (n_act >= 2 && !any_reading && all_act_pipe_ok()) {
-        const int want_groups = std::min(n_act, std::max(2, pstages));
-        const std::vector<std::vector<size_t>> pgroups = split_pipeline_groups(rows, batch_cap, want_groups);
-        if (pstages >= 3 && (int) pgroups.size() == want_groups) {
+        if (pstages >= 3) {
             if (!split_pipe_) split_pipe_.reset(new SplitPipe());
             split_pipe_->configure(pstages);
-            const bool full = slot_session(act[0]).full_draft_windows();
-            bool finished = false;
-            for (int g = 0; g < want_groups; ++g) {
-                auto job = make_job(act, wins, pgroups[(size_t) g], spec_cap, per_slot_cap, n_act, confident);
-                job->share = pipeline_share_slots((int) pgroups[(size_t) g].size(), n_act, full);
-                if (!run_nstage_pipe_tick(*this, *split_pipe_, std::move(job), &finished)) return false;
+            int max_row = 1;
+            for (int r : rows) max_row = std::max(max_row, r);
+            const int max_slots_per_grp = std::max(1, batch_cap / max_row);
+            const int want_groups =
+                split_pipeline_ring_groups_count(n_act, pstages, split_pipe_->stage_cost(), max_slots_per_grp);
+            const std::vector<std::vector<size_t>> pgroups = split_pipeline_groups(rows, batch_cap, want_groups);
+            if (pgroups.size() >= 2) {
+                const bool full = slot_session(act[0]).full_draft_windows();
+                std::vector<std::unique_ptr<SplitPipeJob>> jobs;
+                jobs.reserve(pgroups.size());
+                for (const auto& grp : pgroups) {
+                    auto job = make_job(act, wins, grp, spec_cap, per_slot_cap, n_act, confident);
+                    job->share = pipeline_share_slots((int) grp.size(), n_act, full);
+                    jobs.push_back(std::move(job));
+                }
+                return step_nstage_ring(*this, *split_pipe_, std::move(jobs));
             }
-            while (!finished && split_pipe_->has_inflight()) {
-                if (!run_nstage_pipe_tick(*this, *split_pipe_, nullptr, &finished)) return false;
+        } else {
+            const std::vector<std::vector<size_t>> pgroups = split_pipeline_groups(rows, batch_cap, 2);
+            if (pstages == 2 && pgroups.size() == 2) {
+                if (!split_pipe_) split_pipe_.reset(new SplitPipe());
+                split_pipe_->configure(2);
+                auto job_a = make_job(act, wins, pgroups[0], spec_cap, per_slot_cap, n_act, confident);
+                auto job_b = make_job(act, wins, pgroups[1], spec_cap, per_slot_cap, n_act, confident);
+                stats_lookups_begin();
+                run_pipe_stage(*job_a, 0, /*trace_scope=*/true);
+                record_pipe_tick(*this, split_pipe_tick_metrics(job_a->last_stage_ms, job_a->last_stage_ms, job_a->last_stage_offload_ms),
+                                 job_has_decoding(*job_a));
+                if (!job_a->res.ok()) return failed(job_a->res.message);
+                split_pipe_->launch(std::move(job_a), gap_work_ms, gap_emit_ms);
+                return step_2stage_pipe(*this, *split_pipe_, std::move(job_b));
             }
-            return true;
-        }
-        if (pstages == 2 && pgroups.size() == 2) {
-            if (!split_pipe_) split_pipe_.reset(new SplitPipe());
-            split_pipe_->configure(2);
-            auto job_a = make_job(act, wins, pgroups[0], spec_cap, per_slot_cap, n_act, confident);
-            auto job_b = make_job(act, wins, pgroups[1], spec_cap, per_slot_cap, n_act, confident);
-            stats_lookups_begin();
-            run_pipe_stage(*job_a, 0, /*trace_scope=*/true);
-            record_pipe_tick(*this, split_pipe_tick_metrics(job_a->last_stage_ms, job_a->last_stage_ms, job_a->last_stage_offload_ms),
-                             job_has_decoding(*job_a));
-            if (!job_a->res.ok()) return failed(job_a->res.message);
-            split_pipe_->launch(std::move(job_a), gap_work_ms, gap_emit_ms);
-            return step_2stage_pipe(*this, *split_pipe_, std::move(job_b));
         }
     }
 

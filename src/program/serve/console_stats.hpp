@@ -17,6 +17,7 @@
 // several slots share (a batch round) counts its lookups for each of them.
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <string>
@@ -73,8 +74,10 @@ public:
     }
     /// It ended: the lookups since lookups_begin go to every slot that had a window in it.
     void lookups_end(const LookupCounts& c) {
-        const LookupCounts d{c.hits - look0_.hits, c.lookups - look0_.lookups, c.offloaded - look0_.offloaded,
-                             c.files - look0_.files};
+        const LookupCounts next{std::max(look0_.hits, c.hits), std::max(look0_.lookups, c.lookups),
+                                std::max(look0_.offloaded, c.offloaded), std::max(look0_.files, c.files)};
+        const LookupCounts d{next.hits - look0_.hits, next.lookups - look0_.lookups, next.offloaded - look0_.offloaded,
+                             next.files - look0_.files};
         for (const int b : round_) {
             LookupCounts& l = at(b).look;
             l.hits += d.hits;
@@ -83,7 +86,7 @@ public:
             l.files += d.files;
         }
         round_.clear();
-        look0_ = c;
+        look0_ = next;
     }
     /// Whether the lines are due now (half a second since the last ones), or `force`d.
     bool due(Clock::time_point now, bool force) {

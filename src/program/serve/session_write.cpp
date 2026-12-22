@@ -162,6 +162,7 @@ bool SessionRuntime::write_beside(basalt::core::ConversationSource& src, std::st
                 ++windows;
                 return next_batch_window();
             });
+            if (!failed && !drain_split_pipeline()) failed = true;
         } catch (const std::bad_alloc&) {
             failed = true;
         }

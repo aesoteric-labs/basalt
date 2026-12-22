@@ -90,6 +90,11 @@ public:
         (void) positions; (void) err;
         return true;
     }
+    /// Pure host check: true when `positions` are already backed without growing KV or touching GPU/tiers.
+    virtual bool positions_backed(int64_t positions) const {
+        (void) positions;
+        return false;
+    }
     /// The last ensure_positions failed because the model's KV pool had no room (nothing changed).
     virtual bool kv_pool_short() const { return false; }
     /// Clears any stale kv_pool_short flag before a new multi-card operation.

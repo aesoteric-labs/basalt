@@ -125,7 +125,8 @@ public:
     /// buffers stay untouched until finish returns. One driver holds the pool from start to finish; another driver's
     /// batch waits for finish.
     bool start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n);
-    void finish_split_multi_native();
+    /// Finishes the started split batch, returns its elapsed ms (captured before releasing the batch gate), and releases the gate.
+    double finish_split_multi_native();
     /// True worker execution duration (ms) of the last finished `start_split_multi_native` batch, measured from publish
     /// until the last worker completed the final task (excludes host GPU-launch / overlap callback time).
     double last_batch_ms() const { return last_batch_ms_; }

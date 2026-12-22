@@ -106,6 +106,13 @@ void SessionRuntime::sched_note() {
     std::fflush(stdout);
 }
 
+bool SessionRuntime::has_ripe_idle_slot(int b, bool solo) const {
+    const double now = busy_now();
+    for (const auto& it : pool_idle(b, solo))
+        if (now - it.first >= kParkAfterBusy || idle_expired(it.second)) return true;
+    return false;
+}
+
 // Every active slot's next window backed from the KV pool, the longest running first. Preempted slots resume first, oldest
 // first, as the pool has room. A slot the pool cannot back preempts the newest running slot (its cells to RAM) and asks
 // again; when nothing newer is left to preempt it sits out the round. When none can run, the newest such request ends
@@ -118,8 +125,16 @@ bool SessionRuntime::next_batch_window() {
     } in_window{in_window_, in_window_};
     in_window_ = true;
     std::vector<int> order;
-    for (int b = 0; b < (int) bs.size(); ++b)
-        if (bs[(size_t) b].active) order.push_back(b);
+    bool any_swapped = false;
+    for (int b = 0; b < (int) bs.size(); ++b) {
+        if (bs[(size_t) b].active) {
+            order.push_back(b);
+            if (bs[(size_t) b].swapped) any_swapped = true;
+        }
+    }
+    if (any_swapped && pipeline_async_active()) {
+        if (!drain_split_pipeline()) return false;
+    }
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return bs[(size_t) a].t0 < bs[(size_t) b].t0; });
     for (const int b : order) {   // preempted slots resume oldest first; a younger one waits behind an older one
         BSlot& sl = bs[(size_t) b];
@@ -131,54 +146,78 @@ bool SessionRuntime::next_batch_window() {
         if (!swap_in(b)) break;
     }
     std::vector<uint8_t> was = std::move(pool_ready_);
-    pool_ready_.assign(bs.size(), 1);
     int ready = 0, newest = -1;
-    for (const int b : order) {
-        if (pipeline_slot_inflight(b)) {   // already backed before stage 0 and currently running on card 1
-            ++ready;
-            continue;
-        }
-        const BSlot& sl = bs[(size_t) b];
-        if (!sl.active) continue;
-        if (sl.swapped) {
-            pool_ready_[(size_t) b] = 0;
-            continue;
-        }
-        const int64_t want = std::min<int64_t>(sl.p + sessions_[(size_t) b]->max_window(), o.max_context);
-        basalt::model::Result r = pool_back(b, want, true);
-        // swap preemption: the newest running slot (younger than this one) gives its pages back, until this one fits
-        for (auto it = order.rbegin(); r.status == basalt::model::Status::Refused && it != order.rend() && *it != b; ++it) {
-            const BSlot& y = bs[(size_t) *it];
-            if (!y.active || y.swapped) continue;
-            // a job in flight on the split pipeline lands before a running slot gives its pages up: the job may hold that slot
-            bool job_in_flight = false;
-            for (int s = 0; s < (int) bs.size() && !job_in_flight; ++s) job_in_flight = pipeline_slot_inflight(s);
-            if (!drain_split_pipeline()) return false;
-            if (job_in_flight) {   // the landed job may have freed the room: ask again before a running slot is swapped out
-                r = pool_back(b, want, true);
-                if (r.status != basalt::model::Status::Refused) continue;
+    bool retry_backing = true;
+    while (retry_backing) {
+        retry_backing = false;
+        pool_ready_.assign(bs.size(), 1);
+        ready = 0;
+        newest = -1;
+        bool skipped_inflight = false;
+        for (const int b : order) {
+            if (pipeline_slot_inflight(b)) {   // already backed before stage 0 and currently in flight in SplitPipe
+                skipped_inflight = true;
+                ++ready;
+                continue;
             }
-            if (!y.active || !swap_out(*it)) continue;   // the drain may have ended this slot
-            r = pool_back(b, want, true);
+            const BSlot& sl = bs[(size_t) b];
+            if (!sl.active) continue;
+            if (sl.swapped) {
+                pool_ready_[(size_t) b] = 0;
+                continue;
+            }
+            const int64_t want = std::min<int64_t>(sl.p + sessions_[(size_t) b]->max_window(), o.max_context);
+            // Keep the N-stage async ring flowing whenever `want` is already backed and no ripe idle slot needs parking;
+            // drain cleanly before any KV granule growth or idle-slot eviction touches shared pools/expert tiers.
+            if (pipeline_async_active() && (!sessions_[(size_t) b]->kv_backed(want) || has_ripe_idle_slot(b, true))) {
+                if (!drain_split_pipeline()) return false;
+                if (skipped_inflight) {
+                    retry_backing = true;   // earlier in-flight slots advanced their positions on drain; re-back them
+                    break;
+                }
+                if (!sl.active) continue;
+            }
+            basalt::model::Result r = pool_back(b, want, true);
+            // swap preemption: the newest running slot (younger than this one) gives its pages back, until this one fits
+            bool drained_preempt = false;
+            for (auto it = order.rbegin(); r.status == basalt::model::Status::Refused && it != order.rend() && *it != b; ++it) {
+                const BSlot& y = bs[(size_t) *it];
+                if (!y.active || y.swapped) continue;
+                // a job in flight on the split pipeline lands before a running slot gives its pages up: the job may hold that slot
+                bool job_in_flight = false;
+                for (int s = 0; s < (int) bs.size() && !job_in_flight; ++s) job_in_flight = pipeline_slot_inflight(s);
+                if (!drain_split_pipeline()) return false;
+                if (job_in_flight) {   // the landed job may have freed the room: ask again before a running slot is swapped out
+                    drained_preempt = true;
+                    r = pool_back(b, want, true);
+                    if (r.status != basalt::model::Status::Refused) continue;
+                }
+                if (!y.active || !swap_out(*it)) continue;   // the drain may have ended this slot
+                r = pool_back(b, want, true);
+            }
+            if (drained_preempt && skipped_inflight) {
+                retry_backing = true;   // re-back earlier slots that landed during preemption drain
+                break;
+            }
+            const bool waited = (size_t) b < was.size() && !was[(size_t) b];
+            if (r.ok()) {
+                if (waited) basalt::log::info("basalt serve", "KV pool: slot %d goes on at %lld positions", b, (long long) sl.p);
+                ++ready;
+                continue;
+            }
+            if (r.status != basalt::model::Status::Refused) {
+                std::printf("ERR %s\n", r.message.c_str());
+                return false;
+            }
+            if (sl.stop) {   // a stopped request that cannot run its window ends here
+                end_slot(b, "cancel");
+                continue;
+            }
+            pool_ready_[(size_t) b] = 0;
+            newest = b;
+            if (!waited) basalt::log::info("basalt serve", "KV pool: slot %d waits at %lld positions for room (%s)", b, (long long) sl.p,
+                                           r.message.c_str());
         }
-        const bool waited = (size_t) b < was.size() && !was[(size_t) b];
-        if (r.ok()) {
-            if (waited) basalt::log::info("basalt serve", "KV pool: slot %d goes on at %lld positions", b, (long long) sl.p);
-            ++ready;
-            continue;
-        }
-        if (r.status != basalt::model::Status::Refused) {
-            std::printf("ERR %s\n", r.message.c_str());
-            return false;
-        }
-        if (sl.stop) {   // a stopped request that cannot run its window ends here
-            end_slot(b, "cancel");
-            continue;
-        }
-        pool_ready_[(size_t) b] = 0;
-        newest = b;
-        if (!waited) basalt::log::info("basalt serve", "KV pool: slot %d waits at %lld positions for room (%s)", b, (long long) sl.p,
-                                       r.message.c_str());
     }
     if (ready == 0 && newest >= 0 && disk.writing_here()) return true;   // beside a write: its end may make room
     if (ready == 0 && newest >= 0) {

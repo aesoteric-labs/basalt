@@ -150,6 +150,7 @@ public:
         return b >= 0 ? bs[(size_t) b].park_noted == bs[(size_t) b].idle_busy : solo_park_noted == solo_idle_busy;
     }
     bool pool_park(int b, bool yield, bool* failed = nullptr);
+    bool has_ripe_idle_slot(int b, bool solo) const;
     basalt::model::Result pool_back(int b, int64_t positions, bool solo);
     bool pool_yield(int b, int64_t positions, bool solo, bool& failed);
     bool expire_idle_conversations() override;

@@ -139,6 +139,16 @@ void Runtime::stats_tick(bool force) {
     gaps_flush();   // after every solo window and every batch round, never inside one
     if (!stats.due(Clock::now(), force)) return;
     std::string out = stats.slot_lines();
+    struct QuiesceGuard {
+        Runtime& rt;
+        bool on = false;
+        explicit QuiesceGuard(Runtime& r) : rt(r), on(r.pipeline_async_active()) {
+            if (on) rt.pipeline_quiesce_begin();
+        }
+        ~QuiesceGuard() {
+            if (on) rt.pipeline_quiesce_end();
+        }
+    } const quiesce{*this};
     int64_t total = 0;
     std::vector<uint8_t> homes;
     std::vector<uint32_t> routed;

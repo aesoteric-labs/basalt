@@ -167,8 +167,8 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
             }
         }
         lk.fetched[i] = true;
-        --cpu_;
-        ++fetched_;
+        add_counter(cpu_, -1);
+        add_counter(fetched_, 1);
     }
     fetch_scratch_used_ = scratch_off > 0;
     if (n_h2d > 0) {
@@ -204,8 +204,8 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                 lk.fetched[it.lk_idx] = false;
                 lk.fetch_wave[it.lk_idx] = 0;
                 lk.scratch[it.lk_idx] = false;
-                ++cpu_;
-                --fetched_;
+                add_counter(cpu_, 1);
+                add_counter(fetched_, -1);
                 --started;
                 if (it.slot >= 0) {
                     if (it.event >= 0) {
@@ -248,8 +248,8 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                     lk.host[it.lk_idx] = it.orig_host;
                     lk.fetched[it.lk_idx] = false;
                     lk.fetch_wave[it.lk_idx] = 0;
-                    ++cpu_;
-                    --fetched_;
+                    add_counter(cpu_, 1);
+                    add_counter(fetched_, -1);
                     --started;
                     tier_failed_ = true;
                 }

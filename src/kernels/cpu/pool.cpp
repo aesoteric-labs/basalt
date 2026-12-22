@@ -914,11 +914,11 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
     return true;
 }
 
-void ExpertPool::finish_split_multi_native() {
+double ExpertPool::finish_split_multi_native() {
     // Only the driver whose start_split_multi_native returned true should call finish: pend_tasks_ is read under that
     // hold, and batch_held_ guards against a stray unshared finish releasing nothing.  The timer sits below that
     // check: a stray finish holds nothing and must time nothing.
-    if (!batch_held_.load(std::memory_order_acquire)) return;
+    if (!batch_held_.load(std::memory_order_acquire)) return 0.0;
     core::window_clock::Timer t(core::window_clock::Part::cpu_offload);
     if (pend_tasks_ > 0) {
         drain(-1, pend_epoch_);
@@ -940,7 +940,9 @@ void ExpertPool::finish_split_multi_native() {
     } else {
         last_batch_ms_ = 0.0;
     }
+    const double batch_ms = last_batch_ms_;
     if (batch_held_.exchange(false, std::memory_order_acq_rel)) batch_gate_.release();
+    return batch_ms;
 }
 
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, bool decode) {

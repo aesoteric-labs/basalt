@@ -109,6 +109,7 @@ Flow SessionRequest::read_to(int64_t to) {
         if (!prompt_first_windows(rt_.bs, [&] { return runtime_.halted(); },
                                   [&] { return rt_.prompt_window_ready(); },
                                   [&] { return rt_.next_batch_window(); })) return Flow::error;
+        if (!rt_.drain_split_pipeline()) return Flow::error;
         if (runtime_.halted()) { cancelled = true; return Flow::quit; }
     }
     if (at == read_from)
@@ -415,6 +416,7 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     }
     worker.join();
     credit.store(0);
+    if (!failed && !rt_.drain_split_pipeline()) failed = true;
     if (const int64_t k = reached.load(); k >= 0) runtime_.pp_reached = std::max(runtime_.pp_reached, k);
     return res;
 }

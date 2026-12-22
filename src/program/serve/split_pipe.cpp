@@ -1,4 +1,4 @@
-// src/program/serve/split_pipe.cpp - multi-card SplitPipe worker pool, stage execution, and decode-gap telemetry.
+// src/program/serve/split_pipe.cpp - multi-card SplitPipe worker pool, async N-stage ring-queue, and telemetry.
 #include "split_pipe.hpp"
 
 #include "basalt/core/trace.hpp"
@@ -27,6 +27,7 @@ void run_pipe_stage(SplitPipeJob& j, int st, bool trace_scope) {
         if (have_parts) j.ss[0]->window_parts(wp1);
     }
     j.last_stage_ms = stage_ms;
+    j.max_stage_ms = std::max(j.max_stage_ms, stage_ms);
     j.win_ms += stage_ms;
     if (have_parts) {
         const basalt::core::WindowParts dp = parts_diff(wp1, wp0);
@@ -120,9 +121,258 @@ void Runtime::SplitPipe::StageWorker::shutdown() {
     th.join();
 }
 
+bool Runtime::SplitPipe::has_ring_work_locked() const {
+    for (int s = 0; s < n_stages; ++s) {
+        if (!ring_q_[s].empty()) return true;
+        if (s < n_stages - 1 && ring_active_[s]) return true;
+    }
+    return false;
+}
+
+bool Runtime::SplitPipe::has_inflight() const {
+    if (cur) return true;
+    if (n_stages < 3) return false;
+    std::lock_guard<std::mutex> lk(ring_mu_);
+    return ring_err_ || has_ring_work_locked();
+}
+
+bool Runtime::SplitPipe::has_ring_error() const {
+    if (n_stages < 3) return false;
+    std::lock_guard<std::mutex> lk(ring_mu_);
+    return ring_err_;
+}
+
+int Runtime::SplitPipe::inflight_slot_count() const {
+    if (n_stages < 3) return cur ? (int) cur->slots.size() : 0;
+    std::lock_guard<std::mutex> lk(ring_mu_);
+    int n = 0;
+    for (int s = 0; s < n_stages; ++s) {
+        for (const auto& j : ring_q_[s]) n += (int) j->slots.size();
+        if (s < n_stages - 1 && ring_active_[s]) n += (int) ring_active_[s]->slots.size();
+    }
+    return n;
+}
+
+int Runtime::SplitPipe::inflight_job_count() const {
+    if (n_stages < 3) return cur ? 1 : 0;
+    std::lock_guard<std::mutex> lk(ring_mu_);
+    int n = 0;
+    for (int s = 0; s < n_stages; ++s) {
+        n += (int) ring_q_[s].size();
+        if (s < n_stages - 1 && ring_active_[s]) ++n;
+    }
+    return n;
+}
+
+bool Runtime::SplitPipe::slot_inflight(int b) const {
+    const auto has = [b](const std::unique_ptr<SplitPipeJob>& j) {
+        return j && std::find(j->slots.begin(), j->slots.end(), b) != j->slots.end();
+    };
+    if (has(cur)) return true;
+    if (n_stages < 3) return false;
+    std::lock_guard<std::mutex> lk(ring_mu_);
+    for (int s = 0; s < n_stages; ++s) {
+        for (const auto& j : ring_q_[s])
+            if (has(j)) return true;
+        if (s < n_stages - 1 && has(ring_active_[s])) return true;
+    }
+    return false;
+}
+
+void Runtime::SplitPipe::ring_worker_loop(int s) {
+    for (;;) {
+        SplitPipeJob* j = nullptr;
+        {
+            std::unique_lock<std::mutex> lk(ring_mu_);
+            ring_cv_.wait(lk, [&] {
+                if (ring_stop_) return true;
+                if (ring_err_ || ring_pause_[s]) return false;
+                return !ring_q_[s].empty() && ring_q_[s + 1].empty();
+            });
+            if (ring_stop_) return;
+            ring_active_[s] = std::move(ring_q_[s].front());
+            ring_q_[s].pop_front();
+            j = ring_active_[s].get();
+            ring_cv_.notify_all();
+        }
+        run_pipe_stage(*j, s, /*trace_scope=*/false);
+        {
+            std::lock_guard<std::mutex> lk(ring_mu_);
+            std::unique_ptr<SplitPipeJob> done_job = std::move(ring_active_[s]);
+            ring_offload_ms_[s] = std::max(ring_offload_ms_[s], done_job->last_stage_offload_ms);
+            if (!done_job->res.ok()) {
+                ring_err_ = true;
+                if (ring_err_msg_.empty()) ring_err_msg_ = done_job->res.message;
+            } else if (!ring_err_ && !ring_stop_) {
+                ring_q_[s + 1].push_back(std::move(done_job));
+            }
+        }
+        ring_cv_.notify_all();
+    }
+}
+
+void Runtime::SplitPipe::ensure_ring_workers() {
+    if (n_stages < 3) return;
+    if (ring_started_stages_ == n_stages) return;
+    shutdown_ring();
+    ring_stop_ = false;
+    ring_err_ = false;
+    ring_err_msg_.clear();
+    for (int s = 0; s < kMaxStages; ++s) {
+        ring_pause_[s] = false;
+        ring_offload_ms_[s] = 0.0;
+    }
+    for (int s = 0; s < n_stages - 1; ++s) {
+        ring_th_[s] = std::thread([this, s] { ring_worker_loop(s); });
+    }
+    ring_started_stages_ = n_stages;
+}
+
+void Runtime::SplitPipe::enqueue_ring_jobs(std::vector<std::unique_ptr<SplitPipeJob>> jobs) {
+    if (jobs.empty()) return;
+    {
+        std::lock_guard<std::mutex> lk(ring_mu_);
+        if (ring_err_ || ring_stop_) return;
+        for (auto& j : jobs)
+            if (j) ring_q_[0].push_back(std::move(j));
+    }
+    ring_cv_.notify_all();
+}
+
+bool Runtime::SplitPipe::pop_final_stage(std::unique_ptr<SplitPipeJob>& out) {
+    out.reset();
+    const int last = n_stages - 1;
+    bool err = false;
+    {
+        std::unique_lock<std::mutex> lk(ring_mu_);
+        ring_cv_.wait(lk, [&] {
+            return ring_err_ || !ring_q_[last].empty() || !has_ring_work_locked();
+        });
+        if (ring_err_) {
+            err = true;
+        } else if (!ring_q_[last].empty()) {
+            out = std::move(ring_q_[last].front());
+            ring_q_[last].pop_front();
+        }
+    }
+    if (err) {
+        abort_ring(/*print_err=*/true);
+        return false;
+    }
+    if (out) ring_cv_.notify_all();
+    return true;
+}
+
+double Runtime::SplitPipe::take_max_worker_offload_ms() {
+    std::lock_guard<std::mutex> lk(ring_mu_);
+    double m = 0.0;
+    for (int s = 0; s < n_stages - 1; ++s) {
+        m = std::max(m, ring_offload_ms_[s]);
+        ring_offload_ms_[s] = 0.0;
+    }
+    return m;
+}
+
+void Runtime::SplitPipe::pause_stage(int s) {
+    if (s < 0 || s >= n_stages - 1) return;
+    std::unique_lock<std::mutex> lk(ring_mu_);
+    ring_pause_[s] = true;
+    ring_cv_.wait(lk, [&] { return ring_active_[s] == nullptr; });
+}
+
+void Runtime::SplitPipe::resume_stage(int s) {
+    if (s < 0 || s >= n_stages - 1) return;
+    {
+        std::lock_guard<std::mutex> lk(ring_mu_);
+        ring_pause_[s] = false;
+    }
+    ring_cv_.notify_all();
+}
+
+void Runtime::SplitPipe::pause_all_workers() {
+    if (n_stages < 3) return;
+    std::unique_lock<std::mutex> lk(ring_mu_);
+    for (int s = 0; s < n_stages - 1; ++s) ring_pause_[s] = true;
+    ring_cv_.wait(lk, [&] {
+        for (int s = 0; s < n_stages - 1; ++s)
+            if (ring_active_[s] != nullptr) return false;
+        return true;
+    });
+}
+
+void Runtime::SplitPipe::resume_all_workers() {
+    if (n_stages < 3) return;
+    {
+        std::lock_guard<std::mutex> lk(ring_mu_);
+        for (int s = 0; s < n_stages - 1; ++s) ring_pause_[s] = false;
+    }
+    ring_cv_.notify_all();
+}
+
+void Runtime::SplitPipe::abort_ring(bool print_err) {
+    std::string msg;
+    {
+        std::unique_lock<std::mutex> lk(ring_mu_);
+        ring_err_ = true;
+        for (int s = 0; s < kMaxStages; ++s) ring_q_[s].clear();
+        ring_cv_.notify_all();
+        ring_cv_.wait(lk, [&] {
+            for (int s = 0; s < n_stages - 1; ++s)
+                if (ring_active_[s] != nullptr) return false;
+            return true;
+        });
+        for (int s = 0; s < kMaxStages; ++s) {
+            ring_q_[s].clear();
+            ring_pause_[s] = false;
+            ring_offload_ms_[s] = 0.0;
+        }
+        msg = std::move(ring_err_msg_);
+        ring_err_msg_.clear();
+        ring_err_ = false;
+        ring_lookups_open_ = false;
+    }
+    ring_cv_.notify_all();
+    if (print_err && !msg.empty()) std::printf("ERR %s\n", msg.c_str());
+}
+
+void Runtime::SplitPipe::shutdown_ring() {
+    {
+        std::lock_guard<std::mutex> lk(ring_mu_);
+        ring_stop_ = true;
+        for (int s = 0; s < kMaxStages; ++s) ring_q_[s].clear();
+    }
+    ring_cv_.notify_all();
+    for (int s = 0; s < kMaxStages; ++s) {
+        if (ring_th_[s].joinable()) ring_th_[s].join();
+    }
+    for (int s = 0; s < kMaxStages; ++s) {
+        ring_q_[s].clear();
+        ring_active_[s].reset();
+        ring_pause_[s] = false;
+        ring_offload_ms_[s] = 0.0;
+    }
+    ring_stop_ = false;
+    ring_err_ = false;
+    ring_err_msg_.clear();
+    ring_started_stages_ = 0;
+    ring_lookups_open_ = false;
+}
+
 void Runtime::SplitPipeDeleter::operator()(SplitPipe* p) const { delete p; }
 
 bool Runtime::pipeline_slot_inflight(int b) const { return split_pipe_ && split_pipe_->slot_inflight(b); }
+
+bool Runtime::pipeline_async_active() const {
+    return split_pipe_ && split_pipe_->n_stages >= 3 && split_pipe_->has_inflight();
+}
+
+void Runtime::pipeline_quiesce_begin() {
+    if (split_pipe_ && split_pipe_->n_stages >= 3) split_pipe_->pause_all_workers();
+}
+
+void Runtime::pipeline_quiesce_end() {
+    if (split_pipe_ && split_pipe_->n_stages >= 3) split_pipe_->resume_all_workers();
+}
 
 void Runtime::stop_split_pipeline() {
     if (split_pipe_) {
@@ -140,9 +390,8 @@ struct DraftPlan {
     std::vector<int> dn;
 };
 
-// Phase A of completing a finished final-stage job (runs while the head card is idle on this thread).
-// `end_lookups` is false when earlier pipeline stages are still running concurrently on other cards, so
-// non-atomic per-card lookup counters are only sampled after those workers join.
+// Phase A of completing a finished final-stage job (runs on the head card's thread).
+// `end_lookups` is false when lookup sampling is performed at the end of the step.
 bool accept_pipe_job(Runtime& rt, SplitPipeJob& job, DraftPlan& dp, bool end_lookups = true, bool account_work = true) {
     if (!job.res.ok()) {
         std::printf("ERR %s\n", job.res.message.c_str());
@@ -213,6 +462,29 @@ bool draft_and_end_pipe_job(Runtime& rt, SplitPipeJob& job, DraftPlan& dp, uint3
     return draft_pipe_job(rt, job, dp, busy_mask, /*account_work=*/true) && end_pipe_job(rt, job);
 }
 
+struct RingPauseGuard {
+    Runtime::SplitPipe& pipe;
+    bool all = false;
+    int stage = -1;
+
+    explicit RingPauseGuard(Runtime::SplitPipe& p) : pipe(p) {}
+    void pause_one(int s) {
+        if (all || stage == s) return;
+        pipe.pause_stage(s);
+        stage = s;
+    }
+    void pause_all() {
+        if (all) return;
+        pipe.pause_all_workers();
+        all = true;
+        stage = -1;
+    }
+    ~RingPauseGuard() {
+        if (all) pipe.resume_all_workers();
+        else if (stage >= 0) pipe.resume_stage(stage);
+    }
+};
+
 }  // namespace
 
 bool step_2stage_pipe(Runtime& rt, Runtime::SplitPipe& pipe, std::unique_ptr<SplitPipeJob> next_job) {
@@ -237,7 +509,13 @@ bool step_2stage_pipe(Runtime& rt, Runtime::SplitPipe& pipe, std::unique_ptr<Spl
     }
     DraftPlan dp;
     if (!accept_pipe_job(rt, *prev, dp, /*end_lookups=*/true, /*account_work=*/true)) return false;
-    if (prev->ss[0]->split_pipeline_draft_on_stage1()) {
+    bool prev_any_fin = false;
+    for (const SlotWin& w : prev->wins)
+        if (w.fin != nullptr) {
+            prev_any_fin = true;
+            break;
+        }
+    if (prev->ss[0]->split_pipeline_draft_on_stage1() || prev_any_fin) {
         if (!draft_and_end_pipe_job(rt, *prev, dp, /*busy_mask=*/0u)) return false;
         rt.stats_lookups_begin();
         pipe.launch(std::move(next_job), rt.gap_work_ms, rt.gap_emit_ms);
@@ -248,83 +526,90 @@ bool step_2stage_pipe(Runtime& rt, Runtime::SplitPipe& pipe, std::unique_ptr<Spl
     return draft_and_end_pipe_job(rt, *prev, dp, /*busy_mask=*/1u << 1);
 }
 
-bool run_nstage_pipe_tick(Runtime& rt, Runtime::SplitPipe& pipe, std::unique_ptr<SplitPipeJob> job0, bool* finished_any) {
+bool step_nstage_ring(Runtime& rt, Runtime::SplitPipe& pipe,
+                      std::vector<std::unique_ptr<SplitPipeJob>> new_jobs) {
     const int S = pipe.n_stages;
-    std::unique_ptr<SplitPipeJob> launched[Runtime::SplitPipe::kMaxStages];
-    std::unique_ptr<SplitPipeJob> fin = std::move(pipe.waiting[S - 1]);
-    if (finished_any) *finished_any = (fin != nullptr);
-    launched[0] = std::move(job0);
-    for (int s = 1; s < S - 1; ++s) launched[s] = std::move(pipe.waiting[s]);
+    pipe.ensure_ring_workers();
+    if (!pipe.ring_lookups_open_) {
+        rt.stats_lookups_begin();
+        pipe.ring_lookups_open_ = true;
+    }
+    if (!new_jobs.empty()) pipe.enqueue_ring_jobs(std::move(new_jobs));
 
-    if (fin) rt.stats_lookups_begin();
     const Clock::time_point tick0 = Clock::now();
     const double emit0 = rt.gap_emit_ms;
-    uint32_t busy_mask = 0;
-    bool tick_busy = fin && job_has_decoding(*fin);
-    for (int s = 0; s < S - 1; ++s) {
-        if (launched[s]) {
-            busy_mask |= (1u << s);
-            tick_busy = tick_busy || job_has_decoding(*launched[s]);
-            pipe.workers[s].launch(s, launched[s].get());
-        }
+
+    std::unique_ptr<SplitPipeJob> fin;
+    if (!pipe.pop_final_stage(fin)) return false;
+    if (!fin) {
+        pipe.ring_lookups_open_ = false;
+        return true;
     }
 
-    bool ok = true;
-    bool defer_finish = false;
-    Clock::time_point stage_end = tick0;
-    double max_off = 0.0;
-    if (fin) {
-        run_pipe_stage(*fin, S - 1, /*trace_scope=*/true);
-        stage_end = std::max(stage_end, fin->stage_end);
-        max_off = std::max(max_off, fin->last_stage_offload_ms);
-        const int dstage = fin->ss[0]->split_pipeline_draft_stage();
-        defer_finish = dstage >= 0 && dstage < S - 1 && (busy_mask & (1u << dstage)) != 0;
-        if (!defer_finish) {
-            DraftPlan dp;
-            ok = accept_pipe_job(rt, *fin, dp, /*end_lookups=*/false, /*account_work=*/false) &&
-                 draft_pipe_job(rt, *fin, dp, busy_mask, /*account_work=*/false);
-        }
+    run_pipe_stage(*fin, S - 1, /*trace_scope=*/true);
+    const Clock::time_point stage_end = fin->stage_end;
+
+    if (!fin->ss.empty() && !fin->ss[0]->window_cold() && fin->max_stage_ms > 0.0) {
+        pipe.observe_stage_ms((int) fin->slots.size(), fin->max_stage_ms);
     }
 
-    for (int s = 0; s < S - 1; ++s) {
-        if (launched[s]) {
-            pipe.workers[s].wait();
-            stage_end = std::max(stage_end, launched[s]->stage_end);
-            max_off = std::max(max_off, launched[s]->last_stage_offload_ms);
-        }
+    if (!fin->res.ok()) {
+        std::printf("ERR %s\n", fin->res.message.c_str());
+        pipe.abort_ring(/*print_err=*/false);
+        return false;
     }
+
+    const bool any_other_inflight = pipe.has_inflight();
+    const int dstage = fin->ss[0]->split_pipeline_draft_stage();
+    const bool need_pause_draft = dstage >= 0 && dstage < S - 1;
+    uint32_t busy_mask = any_other_inflight ? ((1u << (S - 1)) - 1u) : 0u;
+
+    DraftPlan dp;
+    if (!accept_pipe_job(rt, *fin, dp, /*end_lookups=*/false, /*account_work=*/false)) {
+        pipe.abort_ring(/*print_err=*/false);
+        return false;
+    }
+
+    bool any_fin = false;
+    for (const SlotWin& w : fin->wins)
+        if (w.fin != nullptr) {
+            any_fin = true;
+            break;
+        }
+
+    RingPauseGuard pause_guard(pipe);
+    if (need_pause_draft && any_other_inflight) {
+        pause_guard.pause_one(dstage);
+        busy_mask &= ~(1u << dstage);
+    }
+
+    const bool draft_ok = draft_pipe_job(rt, *fin, dp, busy_mask, /*account_work=*/false);
+
     const Clock::time_point tick1 = Clock::now();
     const double stage_wall_ms = std::chrono::duration<double, std::milli>(std::min(stage_end, tick1) - tick0).count();
     const double tick_wall_ms = std::chrono::duration<double, std::milli>(tick1 - tick0).count();
-    record_pipe_tick(rt, split_pipe_tick_metrics(stage_wall_ms, tick_wall_ms, max_off, rt.gap_emit_ms - emit0), tick_busy);
-    if (!ok) {
-        pipe.clear_waiting();
+    const double max_off = std::max(fin->last_stage_offload_ms, pipe.take_max_worker_offload_ms());
+    record_pipe_tick(rt, split_pipe_tick_metrics(stage_wall_ms, tick_wall_ms, max_off, rt.gap_emit_ms - emit0),
+                     job_has_decoding(*fin) || any_other_inflight);
+    rt.stats_lookups_end();
+    if (!any_other_inflight) pipe.ring_lookups_open_ = false;
+
+    if (!draft_ok) {
+        pipe.abort_ring(/*print_err=*/false);
         return false;
     }
-    if (fin) {
-        if (defer_finish) {
-            DraftPlan dp;
-            if (!accept_pipe_job(rt, *fin, dp, /*end_lookups=*/true, /*account_work=*/true) ||
-                !draft_and_end_pipe_job(rt, *fin, dp, /*busy_mask=*/0u)) {
-                pipe.clear_waiting();
-                return false;
-            }
-        } else {
-            rt.stats_lookups_end();
-            if (!end_pipe_job(rt, *fin)) {
-                pipe.clear_waiting();
-                return false;
-            }
-        }
+
+    if (any_fin && any_other_inflight) {
+        const Clock::time_point q0 = Clock::now();
+        pause_guard.pause_all();
+        const double pause_ms = std::chrono::duration<double, std::milli>(Clock::now() - q0).count();
+        rt.gap_work_ms += pause_ms;
+        rt.decode_busy_s += pause_ms / 1000.0;
     }
-    for (int s = 0; s < S - 1; ++s) {
-        if (launched[s] && !launched[s]->res.ok()) {
-            std::printf("ERR %s\n", launched[s]->res.message.c_str());
-            pipe.clear_waiting();
-            return false;
-        }
+    if (!end_pipe_job(rt, *fin)) {
+        pipe.abort_ring(/*print_err=*/false);
+        return false;
     }
-    for (int s = S - 2; s >= 0; --s) pipe.waiting[s + 1] = std::move(launched[s]);
     return true;
 }
 
@@ -332,7 +617,7 @@ bool Runtime::drain_split_pipeline() {
     if (!split_pipe_ || !split_pipe_->has_inflight()) return true;
     if (split_pipe_->n_stages >= 3) {
         while (split_pipe_->has_inflight()) {
-            if (!run_nstage_pipe_tick(*this, *split_pipe_, nullptr)) return false;
+            if (!step_nstage_ring(*this, *split_pipe_)) return false;
         }
         return true;
     }

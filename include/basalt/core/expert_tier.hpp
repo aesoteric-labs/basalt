@@ -457,15 +457,15 @@ public:
     /// Updates LRU stamp, lookup counts, expert map, and hit counters for an all-VRAM-hit device-planned layer.
     void note_dev_all_hits(int layer, const int32_t* ids, int n_entries);
     /// Adds `distinct_hits` from a zero-sync `layer_all_on_main` device-planned layer to the tier's hit counter.
-    void note_dev_hit_count(int64_t distinct_hits) { hits_ += distinct_hits; }
+    void note_dev_hit_count(int64_t distinct_hits) { add_counter(hits_, distinct_hits); }
 
     void report(const char* tag) const;
     /// The routed experts so far: hits of the main card's slots, those plus the CPU's, a bus copy's or the second card's.
-    int64_t hits() const { return hits_; }
-    int64_t lookups() const { return hits_ + cpu_; }
-    int64_t offloaded() const { return fetched_ + peer_hits_; }
+    int64_t hits() const { return hits_.load(std::memory_order_relaxed); }
+    int64_t lookups() const { return hits_.load(std::memory_order_relaxed) + cpu_.load(std::memory_order_relaxed); }
+    int64_t offloaded() const { return fetched_.load(std::memory_order_relaxed) + peer_hits_.load(std::memory_order_relaxed); }
     /// Of the CPU's, those read from the file.
-    int64_t file_lookups() const { return file_hits_; }
+    int64_t file_lookups() const { return file_hits_.load(std::memory_order_relaxed); }
     /// True when every expert of every layer in this tier currently resides on the main card.
     bool all_on_main() const;
     /// The experts only the file holds.
@@ -790,8 +790,13 @@ private:
     unsigned long long* route_counts_ = nullptr;
     float* zero_row_ = nullptr;
 
+    static void add_counter(std::atomic<int64_t>& c, int64_t delta) {
+        c.store(c.load(std::memory_order_relaxed) + delta, std::memory_order_relaxed);
+    }
+
     core::ExpertMapTally map_;              ///< the expert map's cells, counted from the first expert_pairs()
-    int64_t hits_ = 0, cpu_ = 0, ram_hits_ = 0, promoted_ = 0, fetched_ = 0, dropped_ = 0, peer_hits_ = 0, file_hits_ = 0;
+    std::atomic<int64_t> hits_{0}, cpu_{0}, fetched_{0}, peer_hits_{0}, file_hits_{0};
+    int64_t ram_hits_ = 0, promoted_ = 0, dropped_ = 0;
 };
 
 // (inline: the models that do not link the tier's other code call it too)

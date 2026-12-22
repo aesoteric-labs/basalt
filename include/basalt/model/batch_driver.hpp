@@ -333,8 +333,10 @@ public:
         for (int i = 0; i < n; ++i) {
             split_stage_.ss[(size_t) i]->batch_take(vs, i);
             if (split_stage_.head[(size_t) i] > 0 &&
-                (picks[(size_t) i] = split_stage_.ss[(size_t) i]->batch_draw(vs, i, err)) == nullptr)
+                (picks[(size_t) i] = split_stage_.ss[(size_t) i]->batch_draw(vs, i, err)) == nullptr) {
+                cudaStreamSynchronize(sts);
                 return {Status::Error, who + ": " + err};
+            }
         }
         const cudaError_t synced = cudaStreamSynchronize(sts);
         end.open = false;

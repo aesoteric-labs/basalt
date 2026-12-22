@@ -168,6 +168,7 @@ public:
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count) override;
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) override;
+    model::Result decode_kept(ModelSession* const* sessions, const int* kept, int n) override;
 
     // The lossy routing flags apply to decode windows only, solo and batched alike: prompts route as the model does (each
     // card's own tier carries its layers' held tables). Set for one window, cleared on every way out.
@@ -228,6 +229,12 @@ public:
     void images_done() override;
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid) override;
     model::Result kv_back(int64_t positions) override;
+    bool kv_backed(int64_t positions) const override {
+        if (positions > m_.context()) return false;
+        for (int c = 0; c < nc_; ++c)
+            if (!op_[(size_t) c] || !op_[(size_t) c]->positions_backed(positions)) return false;
+        return true;
+    }
     // session_state.cpp
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;

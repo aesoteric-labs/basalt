@@ -207,19 +207,20 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         if (s >= 0) {
             lk.dev[i] = slot_ptr(s);
             lk.host[i] = nullptr;
-            ++hits_;
+            add_counter(hits_, 1);
         } else if (!peers_.empty() && (lk.peer[i] = peer_for(layer)->slot_ptr(layer, e))) {
             lk.dev[i] = nullptr;
             lk.host[i] = nullptr;
-            ++peer_hits_;
+            add_counter(peer_hits_, 1);
         } else {
             lk.dev[i] = nullptr;
             lk.host[i] = blob_of(layer, e);
             lk.again[i] = s_.admit_uses > 0 ? core::policy::count_use(uses_[idx], s_.admit_uses)
                                             : core::policy::repeat_miss(last_miss_[idx], token_, core::policy::kPromoteWindow);
-            ++(core::policy::file_lookup(pinned(layer, e), lk.reading[i]) ? file_hits_ : ram_hits_);
+            if (core::policy::file_lookup(pinned(layer, e), lk.reading[i])) add_counter(file_hits_, 1);
+            else ++ram_hits_;
             last_miss_[idx] = token_ + 1;
-            ++cpu_;
+            add_counter(cpu_, 1);
         }
     }
     return true;
@@ -310,7 +311,7 @@ void ExpertTier::note_dev_all_hits(int layer, const int32_t* ids, int n_entries)
         stamp_[idx] = now;
         map_.note(layer, e);
         if (!looks_.empty()) core::policy::count_look(looks_[idx]);
-        ++hits_;
+        add_counter(hits_, 1);
     }
 }
 
@@ -455,8 +456,7 @@ void ExpertTier::finish_cpu() {
     double worker_ms = 0.0;
     if (cpu_batch_active_) {
         cpu_batch_active_ = false;
-        pool_->finish_split_multi_native();
-        worker_ms = pool_->last_batch_ms();
+        worker_ms = pool_->finish_split_multi_native();
     }
     note_cpu_finish(had_cpu, worker_ms);
 }

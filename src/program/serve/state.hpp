@@ -519,9 +519,14 @@ public:
     /// One window of every ready active slot: the windows share batch_rows() rows, each group runs as one batch
     /// (decode_batch) or a lone window (decode_window), then every slot takes its tokens and drafts its next window.
     bool batch_round();
-    /// True while active slot `b` is currently executing card-1 stage 1 in the split-pipeline worker thread.
+    /// True while active slot `b` is currently executing or queued in the split pipeline.
     bool pipeline_slot_inflight(int b) const;
-    /// Completes any in-flight card-1 stage-1 microbatch (accept, kept, draft, emit) before control boundaries.
+    /// True while an N-stage (`N >= 3`) async ring-queue split pipeline has background workers running.
+    bool pipeline_async_active() const;
+    /// Pauses background async ring workers at their next stage boundary (no-op when inactive); pair with end().
+    void pipeline_quiesce_begin();
+    void pipeline_quiesce_end();
+    /// Completes any in-flight split-pipeline microbatches (accept, kept, draft, emit) before control boundaries.
     bool drain_split_pipeline();
     /// Drains and joins the background split-pipeline worker thread (shutdown / teardown).
     void stop_split_pipeline();

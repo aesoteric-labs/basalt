@@ -299,6 +299,10 @@ bool SessionRuntime::pool_yield(int b, int64_t positions, bool solo, bool& faile
     for (const auto& it : pool_idle(b, solo))
         if (now - it.first >= kParkAfterBusy || idle_expired(it.second)) idle.push_back(it);
     if (idle.empty()) return false;
+    if (pipeline_async_active() && !drain_split_pipeline()) {
+        failed = true;
+        return false;
+    }
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
     int parked = 0;
     for (const auto& it : idle) {

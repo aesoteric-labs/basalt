@@ -79,7 +79,11 @@ bool Session::batch_reserve_stage(int stage, const model::DecodeRequest& r, std:
     core::OnDevice ons(cs_[(size_t) stage].dev);
     if (r.pos == 0) {
         op_[(size_t) stage]->reset();
-        if (drafter_ && drafter_card_ == stage) drafter_->reset(dwin_);
+        if (drafter_ && drafter_card_ == stage) {
+            drafter_->reset(dwin_);
+            feat_n_ = 0;
+            staged_ = false;
+        }
     }
     if (drafter_ && drafter_card_ == stage && !flush_features(r.pos, err)) return false;
     if (stage == head_ && !prepare_draw(r, err)) return false;
@@ -262,6 +266,20 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
         return nullptr;
     }
     return h_next_;
+}
+
+model::Result Session::decode_kept(ModelSession* const* sessions, const int* kept, int n) {
+    // When the drafter lives on head_ in a multi-card split, flush each slot's kept target features immediately after
+    // accept so slots that skip drafting (want == 0) never re-enter stage 0 with stale unflushed feat_n_.
+    if (!split_ || !drafter_ || drafter_card_ != head_) return {};
+    std::string err;
+    for (int i = 0; i < n; ++i) {
+        auto* s = dynamic_cast<Session*>(sessions[i]);
+        if (!s || !s->drafter_ || s->drafter_card_ != s->head_ || !s->feat_n_) continue;
+        if (!s->flush_features(s->feat_pos0_ + std::max(0, kept[i]), err))
+            return {model::Status::Error, err};
+    }
+    return {};
 }
 
 // The batch leaves its leader on the head card, where its last layers ran: end every batch back on the first,

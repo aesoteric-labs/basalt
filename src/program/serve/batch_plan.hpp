@@ -566,4 +566,101 @@ inline std::vector<std::vector<size_t>> split_pipeline_groups(const std::vector<
     return g;
 }
 
+/// Online per-stage duration estimator for N-stage SplitPipe microbatches indexed by slot count `m`.
+/// Uses a smooth analytical prior `1.0 + 0.5 * (m - 1)` before observations arrive and refines each observed
+/// slot count via EWMA from warm non-cold stage timings.
+struct SplitPipeStageCost {
+    static constexpr int kMaxSlots = 16;
+    static constexpr double kAlpha = 0.25;
+    static constexpr double kPriorSlope = 0.50;
+
+    double ewma[kMaxSlots + 1] = {};
+    int seen[kMaxSlots + 1] = {};
+
+    static double prior_scale(int slots) {
+        const int m = std::max(1, slots);
+        return 1.0 + kPriorSlope * (double) (m - 1);
+    }
+
+    void reset() {
+        for (int i = 0; i <= kMaxSlots; ++i) {
+            ewma[i] = 0.0;
+            seen[i] = 0;
+        }
+    }
+
+    void observe(int slots, double stage_ms) {
+        if (slots < 1 || slots > kMaxSlots || !(stage_ms > 0.0) || !std::isfinite(stage_ms)) return;
+        ewma[slots] = seen[slots] == 0 ? stage_ms : ewma[slots] + kAlpha * (stage_ms - ewma[slots]);
+        if (seen[slots] < (1 << 20)) ++seen[slots];
+    }
+
+    double estimate(int slots) const {
+        const int m = std::max(1, slots);
+        if (m <= kMaxSlots && seen[m] > 0) return ewma[m];
+        // Scale from the closest observed slot count (preferring 1-slot anchor when available), else unit prior.
+        int anchor = 0;
+        if (seen[1] > 0) {
+            anchor = 1;
+        } else {
+            for (int i = 2; i <= kMaxSlots; ++i) {
+                if (seen[i] > 0 && (anchor == 0 || std::abs(i - m) < std::abs(anchor - m))) anchor = i;
+            }
+        }
+        const double base = anchor > 0 ? (ewma[anchor] / prior_scale(anchor)) : 1.0;
+        return base * prior_scale(m);
+    }
+};
+
+/// Closed-ring cycle time for partitioning `total_slots` slots into `k_groups` balanced microbatches circulating
+/// asynchronously across `n_stages` pipeline stages: max(sum of group stage times, n_stages * max group stage time).
+inline double split_pipe_ring_cycle_cost(int total_slots, int n_stages, int k_groups, const SplitPipeStageCost& cost) {
+    if (total_slots <= 0 || n_stages <= 0 || k_groups <= 0) return 0.0;
+    const int k = std::clamp(k_groups, 1, total_slots);
+    const int lo = total_slots / k;
+    const int rem = total_slots % k;
+    const int hi = rem > 0 ? lo + 1 : lo;
+    const double t_lo = cost.estimate(lo);
+    const double t_hi = cost.estimate(hi);
+    const double sum_t = (double) rem * t_hi + (double) (k - rem) * t_lo;
+    const double rt_t = (double) n_stages * t_hi;
+    return std::max(sum_t, rt_t);
+}
+
+/// Optimal number of microbatches `K` in `[n_stages, total_slots]` for an N-stage (`N >= 3`) async ring-queue
+/// SplitPipe. For `N == 2` returns `min(total_slots, 2)` to preserve 2-stage alternation. For `N >= 3` and
+/// `total_slots > N`, minimizes the exact closed-ring cycle time (eliminating uneven `(2,1,1)` / `(3,2,2)` bubbles
+/// by circulating `K = 4` uniform/near-uniform microbatches across 3 stages), preferring smaller `max_group_size`
+/// on near-ties (within 2%) for better graph-bucket reuse and lower per-stage latency.
+inline int split_pipeline_ring_groups_count(int total_slots, int n_stages, const SplitPipeStageCost& cost = {},
+                                            int max_slots_per_group = 0) {
+    if (total_slots < 2 || n_stages < 2) return 1;
+    if (n_stages == 2) return 2;
+    if (total_slots <= n_stages) return total_slots;
+    int k_min = n_stages;
+    if (max_slots_per_group > 0) {
+        const int cap_k = (total_slots + max_slots_per_group - 1) / max_slots_per_group;
+        k_min = std::max(k_min, cap_k);
+    }
+    k_min = std::min(k_min, total_slots);
+    int best_k = k_min;
+    double best_cycle = split_pipe_ring_cycle_cost(total_slots, n_stages, best_k, cost);
+    int best_max_sz = (total_slots + best_k - 1) / best_k;
+    constexpr double kTieRel = 0.02;
+    for (int k = k_min + 1; k <= total_slots; ++k) {
+        const double cyc = split_pipe_ring_cycle_cost(total_slots, n_stages, k, cost);
+        const int max_sz = (total_slots + k - 1) / k;
+        if (cyc < best_cycle * (1.0 - kTieRel)) {
+            best_k = k;
+            best_cycle = cyc;
+            best_max_sz = max_sz;
+        } else if (cyc <= best_cycle * (1.0 + kTieRel) && max_sz < best_max_sz) {
+            best_k = k;
+            best_cycle = std::min(best_cycle, cyc);
+            best_max_sz = max_sz;
+        }
+    }
+    return best_k;
+}
+
 }  // namespace basalt::program::serve

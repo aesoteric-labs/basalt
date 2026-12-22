@@ -497,6 +497,46 @@ int run_batch_plan_test() {
         const std::vector<std::vector<double>> half = {{0.8, 0.7, 0.35, 0.2}, {0.8, 0.7, 0.35, 0.2}};
         check(batch_confident_shares(half, 4, 8, 4) == Rows({3, 3}),
               "batch_confident_shares: active_slots preserves full-round theta (0.50 vs 0.25)");
+
+        // N-stage ring microbatch sizing: eliminates uneven (2,1,1) / (3,2,2) bubbles and adapts to stage-cost slope
+        using basalt::program::serve::SplitPipeStageCost;
+        using basalt::program::serve::split_pipe_ring_cycle_cost;
+        using basalt::program::serve::split_pipeline_ring_groups_count;
+        SplitPipeStageCost prior{};
+        check(split_pipeline_ring_groups_count(1, 3, prior) == 1, "ring_groups_count: C=1 S=3 -> 1");
+        check(split_pipeline_ring_groups_count(2, 3, prior) == 2, "ring_groups_count: C=2 S=3 -> 2 (1,1)");
+        check(split_pipeline_ring_groups_count(3, 3, prior) == 3, "ring_groups_count: C=3 S=3 -> 3 (1,1,1)");
+        check(split_pipeline_ring_groups_count(4, 3, prior) == 4, "ring_groups_count: C=4 S=3 -> 4 (1,1,1,1)");
+        check(split_pipeline_ring_groups_count(6, 3, prior) == 3, "ring_groups_count: C=6 S=3 -> 3 (2,2,2)");
+        check(split_pipeline_ring_groups_count(7, 3, prior) == 4, "ring_groups_count: C=7 S=3 -> 4 (2,2,2,1)");
+        check(split_pipeline_ring_groups_count(8, 3, prior) == 4, "ring_groups_count: C=8 S=3 -> 4 (2,2,2,2)");
+        check(split_pipeline_ring_groups_count(9, 3, prior) == 3, "ring_groups_count: C=9 S=3 -> 3 (3,3,3)");
+        check(split_pipeline_ring_groups_count(5, 4, prior) == 5, "ring_groups_count: C=5 S=4 -> 5 (1,1,1,1,1)");
+        check(split_pipeline_ring_groups_count(8, 4, prior) == 4, "ring_groups_count: C=8 S=4 -> 4 (2,2,2,2)");
+        check(split_pipeline_ring_groups_count(9, 4, prior) == 5, "ring_groups_count: C=9 S=4 -> 5 (2,2,2,2,1)");
+        check(split_pipeline_ring_groups_count(6, 3, prior, /*max_slots_per_group=*/1) == 6,
+              "ring_groups_count: respects max_slots_per_group cap");
+
+        // Sublinear 2-slot scaling (18 ms vs 26.5 ms): C=4 picks 4x1 (72 ms < 79.5 ms), C=5 picks (2,2,1) (79.5 ms < 90 ms)
+        SplitPipeStageCost sublin{};
+        sublin.observe(1, 18.0);
+        sublin.observe(2, 26.5);
+        sublin.observe(3, 34.0);
+        check(split_pipe_ring_cycle_cost(4, 3, 4, sublin) < split_pipe_ring_cycle_cost(4, 3, 3, sublin),
+              "ring_cycle_cost: C=4 uniform 4x1 beats lockstep (2,1,1)");
+        check(split_pipeline_ring_groups_count(4, 3, sublin) == 4, "ring_groups_count(sublin): C=4 -> 4");
+        check(split_pipeline_ring_groups_count(5, 3, sublin) == 3, "ring_groups_count(sublin): C=5 -> 3 (2,2,1)");
+        check(split_pipeline_ring_groups_count(6, 3, sublin) == 3, "ring_groups_count(sublin): C=6 -> 3 (2,2,2)");
+        check(split_pipeline_ring_groups_count(7, 3, sublin) == 4, "ring_groups_count(sublin): C=7 -> 4 (2,2,2,1)");
+
+        // Steeper 2-slot scaling (18 ms vs 31.5 ms): C=5 automatically switches to 5x1 (90 ms < 94.5 ms)
+        SplitPipeStageCost steep{};
+        steep.observe(1, 18.0);
+        steep.observe(2, 31.5);
+        steep.observe(3, 44.0);
+        check(split_pipeline_ring_groups_count(4, 3, steep) == 4, "ring_groups_count(steep): C=4 -> 4");
+        check(split_pipeline_ring_groups_count(5, 3, steep) == 5, "ring_groups_count(steep): C=5 -> 5 (1,1,1,1,1)");
+        check(split_pipeline_ring_groups_count(8, 3, steep) == 4, "ring_groups_count(steep): C=8 -> 4 (2,2,2,2)");
     }
 
     {   // GroupPolicy: the groups a round takes follow what the rounds measured
