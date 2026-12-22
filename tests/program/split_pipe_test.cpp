@@ -195,7 +195,8 @@ struct FakeSplitSession final : basalt::model::ModelSession {
             const int us = m->stage_delay_us(stage, n);
             if (us > 0) {
                 const auto w0 = Clock::now();
-                std::this_thread::sleep_for(std::chrono::microseconds(us));
+                const auto end = w0 + std::chrono::microseconds(us);
+                while (Clock::now() < end) std::this_thread::yield();
                 const int64_t got = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - w0).count();
                 m->total_work_us.fetch_add(got, std::memory_order_relaxed);
             }
@@ -268,7 +269,8 @@ struct FakeSplitSession final : basalt::model::ModelSession {
             const int us = m->draft_delay_us(count);
             if (us > 0) {
                 const auto w0 = Clock::now();
-                std::this_thread::sleep_for(std::chrono::microseconds(us));
+                const auto end = w0 + std::chrono::microseconds(us);
+                while (Clock::now() < end) std::this_thread::yield();
                 const int64_t got = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - w0).count();
                 m->total_work_us.fetch_add(got, std::memory_order_relaxed);
             }
