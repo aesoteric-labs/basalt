@@ -456,13 +456,15 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         for line in cfg["start_lines"]:
             print(line, flush=True)
         disable_vision_cache = effective_disable_vision_cache(a)
+        cache_ttl_seconds = effective_cache_ttl_seconds(a, engine_args(cfg))
         if cfg.get("vision"):
             mode = cfg["vision"].get("mode")
             if mode == "dynamic":
                 vision = EngineVision({**cfg["vision"], "media_cache": a.media_cache and not disable_vision_cache,
-                                       "disable_cache": disable_vision_cache})
+                                       "disable_cache": disable_vision_cache, "cache_ttl_seconds": cache_ttl_seconds})
             else:
-                vision = Vision({**cfg["vision"], "disable_cache": disable_vision_cache},
+                vision = Vision({**cfg["vision"], "disable_cache": disable_vision_cache,
+                                 "cache_ttl_seconds": cache_ttl_seconds},
                                 log=cfg.get("log"), env=vision_env(env, mode), start=not multi)
         if a.lazy and not multi:
             print(tagged("model", "unloaded, the first request loads it"), flush=True)
