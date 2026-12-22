@@ -224,8 +224,10 @@ class EngineBatch:
                     # batch of one.
                     any_slot = bool(self.info.get("solo_any_slot"))
                     # a continuous engine runs every request in a slot (a lone one's window is the solo window)
-                    alone = not any(self.slot_busy) and self.waiting == 0 and (any_slot or not self.info.get("slot0_solo")) \
-                        and not self.info.get("continuous")
+                    alone = (not any(self.slot_busy) and self.waiting == 0
+                             and getattr(self, "encode_waiting", 0) == 0
+                             and (any_slot or not self.info.get("slot0_solo"))
+                             and not self.info.get("continuous"))
                     if alone and left > 1 and any_slot:
                         solo_meets = meets()
                         solo_slot = pick(solo_meets)   # the slot holding the longest start, else a free one
@@ -258,7 +260,7 @@ class EngineBatch:
                     self._ctl_erred = False
                     def others():       # a request waiting moves this one into a slot, if one can ever hold it
                         with self.slot_cv:
-                            return self.waiting > 0
+                            return self.waiting > 0 or getattr(self, "encode_waiting", 0) > 0
 
                     def ask_solo_yield():
                         nonlocal yield_sent, reserved, reserved_gen

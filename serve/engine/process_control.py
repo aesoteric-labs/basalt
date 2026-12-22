@@ -467,7 +467,7 @@ class EngineControl:
         have_ctl = False
         if self.batch:
             ev = cancel if cancel is not None else threading.Event()
-            turn = self._take_control(ev, max(1, replies * 512))
+            turn = self._take_control(ev, max(1, replies * 512), count_waiting=False)
             try:
                 while True:
                     next(turn)

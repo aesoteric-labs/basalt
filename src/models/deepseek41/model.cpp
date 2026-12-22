@@ -736,6 +736,17 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     set_diag_dump(req.diag_dump);
     set_diag_tier(req.diag_tier_ram, req.diag_tier_vram);
     set_tiers(req);
+    vision_plan_word_.clear();
+    if (tiers_.vision && !pack_.vision.empty() && pack_.vision.bytes > 0) {
+        vision::Hparams vhp;
+        std::string verr;
+        if (vision::Mmproj::read_hparams(pack_.vision, vhp, verr, "deepseek41v") &&
+            vhp.patch == kVisionPatch && vhp.merge == 3) {
+            vision_plan_word_ = "vision_plan=deepseek41:" + std::to_string(kVisionPatch) + ":" +
+                                std::to_string(vhp.merge) + ":" + std::to_string(vhp.min_pixels) + ":" +
+                                std::to_string(kVisionMaxTokens);
+        }
+    }
     {
         const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kDeepseek41Reserve.mib, 0);
         program::log_vram_reserve("basalt deepseek41", reserve);

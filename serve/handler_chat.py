@@ -14,7 +14,7 @@ from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
 from serve.config import checked_sampling
-from serve.frontend import anthropic_to_messages, forced_call, openai_to_messages
+from serve.frontend import anthropic_to_messages, forced_call, media_of, openai_to_messages
 from serve.api.openai import checked_n, checked_return_progress, checked_stream_options, openai_chunks, openai_collect
 from serve.api.responses import ResponsesError
 from serve.prompt import primed
@@ -86,7 +86,9 @@ class ChatRoutes:
         """POST /v1/chat/completions/input_tokens: exact prompt token count without storing KV or vision state."""
         messages, tools, kw = openai_to_messages(req)
         tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)
-        n = self.svc.count_input_tokens(messages, tools, kw, force=force, image_access=self._image_access())
+        cancel = self._client_cancel() if media_of(messages) else None
+        n = self.svc.count_input_tokens(messages, tools, kw, force=force, image_access=self._image_access(),
+                                        cancel=cancel)
         self._json(200, {"input_tokens": n})
 
     def _responses(self, req):

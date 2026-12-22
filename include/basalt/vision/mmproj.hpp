@@ -43,6 +43,10 @@ public:
     /// with `err` otherwise.
     bool open(const core::FileRange& range, std::string& err, const char* projector = "qwen3vl_merger");
 
+    /// Reads only the projector GGUF header and hyper-parameters at `range` without loading tensor data.
+    static bool read_hparams(const core::FileRange& range, Hparams& hp, std::string& err,
+                             const char* projector = "qwen3vl_merger");
+
     /// Drops the file's bytes: tensor pointers are invalid afterwards, hp() stays.  For callers that copied the weights.
     void release();
 

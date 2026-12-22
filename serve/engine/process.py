@@ -454,7 +454,8 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         self.slot_thread: list[int | None] = [None] * self.batch
         # admission state outlives engine processes: restart() re-runs this while requests wait on it
         if "ctl" not in self.__dict__:
-            self.waiting = 0                            # requests waiting for ctl
+            self.waiting = 0                            # generation requests waiting for ctl
+            self.encode_waiting = 0                     # media encode requests waiting for ctl
             self.admitting = 0
             self.wait_lens: list[list] = []             # their prompt lengths and arrival metadata
             self.ctl_epoch = 0                          # times ctl was taken

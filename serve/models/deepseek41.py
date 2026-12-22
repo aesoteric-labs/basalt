@@ -8,6 +8,7 @@ block), the answer, then `<｜DSML｜ calls>` holding `<｜DSML｜ invoke name="
 from __future__ import annotations
 
 import json
+import math
 import re
 from json.encoder import encode_basestring as _encode_str
 
@@ -325,3 +326,62 @@ class DeepSeek41(Dialect):
     def forced_opening(self, name):
         head = f"{CALLS_START}\n{INVOKE_START} name=\""
         return head + (f'{name}">\n' if name else "")
+
+
+def plan_image_tokens(w: int, h: int, patch: int = 14, merge: int = 3, min_pixels: int = 3136,
+                      max_tokens: int = 1024) -> int:
+    """Exact visual token count for a `w` x `h` image, matching `src/models/deepseek41/vision/plan.cpp`."""
+    p = max(int(patch), 1)
+    r = max(int(merge), 1)
+    max_tokens = max(int(max_tokens), 4)
+    w, h = int(w), int(h)
+    if min_pixels > 0 and w > 0 and h > 0 and w * h < min_pixels:
+        ratio = math.sqrt(min_pixels / (w * h))
+        w = int(w * ratio)
+        h = int(h * ratio)
+    w = max(w, 1)
+    h = max(h, 1)
+    bw = ((w + p - 1) // p) * p
+    bh = ((h + p - 1) // p) * p
+
+    def block_tokens(ch: int, cw: int) -> int:
+        lh = ((ch // p) + r - 1) // r
+        lw = ((cw // p) + r - 1) // r
+        return lh * (lw + 1) + 2
+
+    if block_tokens(bh, bw) > max_tokens:
+        ratio = h / w
+        max_w = math.sqrt((max_tokens - 2) / ratio + 0.25) - 0.5
+        max_h = max_w * ratio
+        cell = p * r
+        if max_w < 1.0:
+            bh = ((max_tokens - 2) // 2) * cell
+            bw = cell
+        elif max_h < 1.0:
+            bh = cell
+            bw = (max_tokens - 3) * cell
+        else:
+            beta = min(math.floor(max_w) * cell / w, math.floor(max_h) * cell / h)
+            bh = int(math.floor(h * beta / p)) * p
+            bw = int(math.floor(w * beta / p)) * p
+    bw = max(bw, p)
+    bh = max(bh, p)
+    gx = bw // p
+    gy = bh // p
+    lw = (gx + r - 1) // r
+    lh = (gy + r - 1) // r
+    return lh * (lw + 1) + 2
+
+
+def parse_vision_plan(spec: str):
+    """Parse `<patch>:<merge>:<min_pixels>:<max_tokens>` into a `(w, h) -> int` counter, or None."""
+    parts = spec.split(":")
+    if len(parts) != 4:
+        return None
+    try:
+        patch, merge, min_pixels, max_tokens = (int(x) for x in parts)
+    except ValueError:
+        return None
+    if patch <= 0 or merge <= 0 or min_pixels < 0 or max_tokens < 4:
+        return None
+    return lambda w, h: plan_image_tokens(w, h, patch, merge, min_pixels, max_tokens)

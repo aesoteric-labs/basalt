@@ -117,3 +117,14 @@ def dialect_for(arch: str | None, template: str | None = None, protocol: str | N
             return Qwen4()
         return Qwen()
     raise ValueError(f"no dialect for architecture {arch!r}")
+
+
+def parse_vision_plan(plan: str | None):
+    """Parse an engine `INFO vision_plan=<scheme>:<params>` string into a `(width, height) -> int` counter, or None."""
+    if not isinstance(plan, str) or ":" not in plan:
+        return None
+    scheme, _, spec = plan.partition(":")
+    if scheme == "deepseek41":
+        from serve.models.deepseek41 import parse_vision_plan as parse_ds41
+        return parse_ds41(spec)
+    return None

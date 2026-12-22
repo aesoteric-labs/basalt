@@ -95,6 +95,96 @@ Value read_value(Cursor& c, uint32_t t, int depth = 0) {
     return v;
 }
 
+bool parse_header(Cursor& c, const std::string& path, const char* projector, uint64_t& n_tensors, uint32_t& align,
+                  Hparams& hp, std::string& err) {
+    hp = {};
+    n_tensors = 0;
+    align = 32;
+    err.clear();
+    const std::string want_proj = projector ? projector : "";
+    if (c.get<uint32_t>() != 0x46554747u) { err = path + " is not a GGUF file"; return false; }
+    if (c.get<uint32_t>() != 3) { err = "unsupported GGUF version"; return false; }
+    n_tensors = c.get<uint64_t>();
+    const uint64_t n_kv = c.get<uint64_t>();
+    if (!c.ok || n_kv > (uint64_t) (c.end - c.p) / 12) { err = "truncated GGUF metadata"; return false; }
+    std::map<std::string, Value> kv;
+    std::string arch, proj_type;
+    for (uint64_t i = 0; c.ok && i < n_kv; ++i) {
+        const std::string key = c.str();
+        const uint32_t t = c.get<uint32_t>();
+        if (t == 8) {
+            const std::string s = c.str();
+            if (key == "general.architecture") arch = s;
+            else if (key == "clip.projector_type" || key == "clip.vision.projector_type") proj_type = s;
+            continue;
+        }
+        kv[key] = read_value(c, t);
+    }
+    if (!c.ok) { err = "truncated GGUF metadata"; return false; }
+    if (arch != "clip" || proj_type != want_proj) {
+        err = "not a " + want_proj + " projector (architecture '" + arch + "', projector '" + proj_type + "')";
+        return false;
+    }
+    auto num = [&](const char* k, double def, bool must = true) {
+        auto it = kv.find(k);
+        if (it == kv.end() || !it->second.num || !std::isfinite(it->second.d)) {
+            if (must && err.empty()) err = std::string("missing or invalid metadata ") + k;
+            return def;
+        }
+        return it->second.d;
+    };
+    auto int_param = [&](const char* k, int def, bool must = true) {
+        const double d = num(k, (double) def, must);
+        if (!std::isfinite(d) || d < (double) INT_MIN || d > (double) INT_MAX) {
+            if (err.empty()) err = std::string("out-of-range metadata ") + k;
+            return def;
+        }
+        return (int) d;
+    };
+    Hparams parsed{};
+    parsed.image_size = int_param("clip.vision.image_size", 0);
+    parsed.patch = int_param("clip.vision.patch_size", 0);
+    parsed.embd = int_param("clip.vision.embedding_length", 0);
+    parsed.ffn = int_param("clip.vision.feed_forward_length", 0);
+    parsed.layers = int_param("clip.vision.block_count", 0);
+    parsed.heads = int_param("clip.vision.attention.head_count", 0);
+    parsed.merge = int_param("clip.vision.spatial_merge_size",
+                             kv.count("clip.vision.projector.scale_factor") ? int_param("clip.vision.projector.scale_factor", 2, false) : 2,
+                             false);
+    parsed.min_pixels = int_param("clip.vision.image_min_pixels", 0, false);
+    parsed.proj = int_param("clip.vision.projection_dim", 0);
+    parsed.eps = (float) num("clip.vision.attention.layer_norm_epsilon", 1e-6, false);
+    parsed.rope_theta = (float) num("clip.vision.rope.freq_base", 0, false);
+    if (!err.empty()) return false;
+    if (parsed.patch <= 0 || parsed.embd <= 0 || parsed.ffn <= 0 || parsed.layers <= 0 || parsed.heads <= 0 || parsed.merge <= 0 ||
+        parsed.proj <= 0 || parsed.embd % parsed.heads != 0 || parsed.image_size < 0 || parsed.min_pixels < 0 ||
+        !std::isfinite(parsed.eps) || parsed.eps < 0.f || !std::isfinite(parsed.rope_theta) || parsed.rope_theta < 0.f) {
+        err = "invalid projector hyper-parameters";
+        return false;
+    }
+    for (const char* k : {"clip.vision.image_mean", "clip.vision.image_std"}) {
+        auto it = kv.find(k);
+        if (it == kv.end() || it->second.arr.size() != 3) { err = std::string("missing metadata ") + k; return false; }
+        const bool is_std = k[18] != 'm';
+        for (int i = 0; i < 3; ++i) {
+            const float val = (float) it->second.arr[i];
+            if (!std::isfinite(val) || (is_std && !(val > 0.f))) { err = std::string("invalid metadata ") + k; return false; }
+            (is_std ? parsed.std : parsed.mean)[i] = val;
+        }
+    }
+    if (auto it = kv.find("general.alignment"); it != kv.end()) {
+        const double a = it->second.d;
+        if (!it->second.num || !std::isfinite(a) || a < 1.0 || a > (double) (1u << 24) || std::floor(a) != a) {
+            err = "invalid general.alignment";
+            return false;
+        }
+        align = (uint32_t) a;
+        if ((align & (align - 1u)) != 0) { err = "general.alignment must be a power of two"; return false; }
+    }
+    hp = parsed;
+    return true;
+}
+
 }  // namespace
 
 void Mmproj::release() {
@@ -106,6 +196,30 @@ void Mmproj::release() {
 }
 
 Mmproj::~Mmproj() { release(); }
+
+bool Mmproj::read_hparams(const core::FileRange& range, Hparams& hp, std::string& err, const char* projector) {
+    hp = {};
+    err.clear();
+    const std::string& path = range.path;
+    const uint64_t offset = range.offset, file_bytes = range.size();
+    uint64_t whole = 0;
+    if (!platform::file_size(path, whole)) { err = "cannot open " + path; return false; }
+    if (file_bytes < 32 || offset > whole || file_bytes > whole - offset || (uint64_t) (size_t) file_bytes != file_bytes) {
+        err = "cannot read " + path;
+        return false;
+    }
+    std::string why;
+    platform::MapOptions window;
+    window.offset = offset;
+    window.bytes = file_bytes;
+    auto m = platform::MappedFile::open_ro(path, &why, window);
+    if (!m) { err = "cannot map " + path; return false; }
+    const uint8_t* base = m->data();
+    Cursor c{base, base + (size_t) file_bytes};
+    uint64_t n_tensors = 0;
+    uint32_t align = 32;
+    return parse_header(c, path, projector, n_tensors, align, hp, err);
+}
 
 bool Mmproj::open(const core::FileRange& range, std::string& err, const char* projector) {
     release();
@@ -159,83 +273,13 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
     }
     const uint8_t* base = (const uint8_t*) map_;
     Cursor c{base, base + size_};
-    if (c.get<uint32_t>() != 0x46554747u) return fail(path + " is not a GGUF file");
-    if (c.get<uint32_t>() != 3) return fail("unsupported GGUF version");
-    const uint64_t n_tensors = c.get<uint64_t>(), n_kv = c.get<uint64_t>();
-    if (!c.ok || n_kv > (uint64_t) (c.end - c.p) / 12) return fail("truncated GGUF metadata");
-    std::map<std::string, Value> kv;
-    std::string arch, proj_type;
+    uint64_t n_tensors = 0;
     uint32_t align = 32;
-    for (uint64_t i = 0; c.ok && i < n_kv; ++i) {
-        const std::string key = c.str();
-        const uint32_t t = c.get<uint32_t>();
-        if (t == 8) {
-            const std::string s = c.str();
-            if (key == "general.architecture") arch = s;
-            else if (key == "clip.projector_type" || key == "clip.vision.projector_type") proj_type = s;
-            continue;
-        }
-        kv[key] = read_value(c, t);
-    }
-    if (!c.ok) return fail("truncated GGUF metadata");
-    if (arch != "clip" || proj_type != projector)
-        return fail(std::string("not a ") + projector + " projector (architecture '" + arch + "', projector '" + proj_type + "')");
-    auto num = [&](const char* k, double def, bool must = true) {
-        auto it = kv.find(k);
-        if (it == kv.end() || !it->second.num || !std::isfinite(it->second.d)) {
-            if (must && err.empty()) err = std::string("missing or invalid metadata ") + k;
-            return def;
-        }
-        return it->second.d;
-    };
-    auto int_param = [&](const char* k, int def, bool must = true) {
-        const double d = num(k, (double) def, must);
-        if (!std::isfinite(d) || d < (double) INT_MIN || d > (double) INT_MAX) {
-            if (err.empty()) err = std::string("out-of-range metadata ") + k;
-            return def;
-        }
-        return (int) d;
-    };
-    hp_.image_size = int_param("clip.vision.image_size", 0);
-    hp_.patch = int_param("clip.vision.patch_size", 0);
-    hp_.embd = int_param("clip.vision.embedding_length", 0);
-    hp_.ffn = int_param("clip.vision.feed_forward_length", 0);
-    hp_.layers = int_param("clip.vision.block_count", 0);
-    hp_.heads = int_param("clip.vision.attention.head_count", 0);
-    hp_.merge = int_param("clip.vision.spatial_merge_size",
-                          kv.count("clip.vision.projector.scale_factor") ? int_param("clip.vision.projector.scale_factor", 2, false) : 2,
-                          false);
-    hp_.min_pixels = int_param("clip.vision.image_min_pixels", 0, false);
-    projector_ = projector;
-    hp_.proj = int_param("clip.vision.projection_dim", 0);
-    hp_.eps = (float) num("clip.vision.attention.layer_norm_epsilon", 1e-6, false);
-    hp_.rope_theta = (float) num("clip.vision.rope.freq_base", 0, false);
-    if (!err.empty()) {
+    if (!parse_header(c, path, projector, n_tensors, align, hp_, err)) {
         release();
         return false;
     }
-    if (hp_.patch <= 0 || hp_.embd <= 0 || hp_.ffn <= 0 || hp_.layers <= 0 || hp_.heads <= 0 || hp_.merge <= 0 ||
-        hp_.proj <= 0 || hp_.embd % hp_.heads != 0 || hp_.image_size < 0 || hp_.min_pixels < 0 ||
-        !std::isfinite(hp_.eps) || hp_.eps < 0.f || !std::isfinite(hp_.rope_theta) || hp_.rope_theta < 0.f) {
-        return fail("invalid projector hyper-parameters");
-    }
-    for (const char* k : {"clip.vision.image_mean", "clip.vision.image_std"}) {
-        auto it = kv.find(k);
-        if (it == kv.end() || it->second.arr.size() != 3) return fail(std::string("missing metadata ") + k);
-        const bool is_std = k[18] != 'm';
-        for (int i = 0; i < 3; ++i) {
-            const float val = (float) it->second.arr[i];
-            if (!std::isfinite(val) || (is_std && !(val > 0.f))) return fail(std::string("invalid metadata ") + k);
-            (is_std ? hp_.std : hp_.mean)[i] = val;
-        }
-    }
-    if (auto it = kv.find("general.alignment"); it != kv.end()) {
-        const double a = it->second.d;
-        if (!it->second.num || !std::isfinite(a) || a < 1.0 || a > (double) (1u << 24) || std::floor(a) != a)
-            return fail("invalid general.alignment");
-        align = (uint32_t) a;
-        if ((align & (align - 1u)) != 0) return fail("general.alignment must be a power of two");
-    }
+    projector_ = projector;
     if (n_tensors > (uint64_t) (c.end - c.p) / 24) return fail("truncated GGUF tensor directory");
     struct Info { std::string name; uint32_t type; std::vector<int64_t> ne; uint64_t off; };
     std::vector<Info> infos;

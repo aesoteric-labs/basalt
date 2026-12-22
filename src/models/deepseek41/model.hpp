@@ -222,6 +222,8 @@ public:
     /// Opens the image projector: the diagnostic standalone file when set, else the pack's vision section.
     /// False with `err` set when neither exists.
     bool open_mmproj(vision::Mmproj& mp, std::string& err) const;
+    /// Deterministic vision token-plan INFO word when `--vision` is active and the pack holds a valid projector.
+    const std::string& vision_plan_word() const { return vision_plan_word_; }
     /// The dry run of a start (memory_plan.hpp).
     static void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
     /// The device bytes a card's sessions take before its expert tier opens: the tier's expert staging.
@@ -332,6 +334,7 @@ private:
     mutable model::BatchShared batch_;
     mutable std::array<core::SharedKvPool, kMaxSplitCards> kv_pool_;
     mutable VisionBlas vision_blas_;
+    std::string vision_plan_word_;
     int64_t ctx_ = 0;
     uint64_t context_room_ = 0;
     static int64_t ctxp_default();

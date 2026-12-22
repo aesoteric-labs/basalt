@@ -8,8 +8,10 @@ from pathlib import Path
 from serve.engine.errors import ClientGone, EngineStarting, ModelBusy
 from serve.frontend import EFFORT_TIERS, effort_kwargs, images_of, mark_think_literals, media_of, unmark_think_literals
 from serve.prompt import CTX_SLACK, PromptText, overflow_error, room_error
+from serve.engine.image_size import can_measure_images, measure_image
 from serve.engine.image_source import USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused
 from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_REQUEST_BYTES
+from serve.models import parse_vision_plan
 from serve.service_core import EFFORT_TEXT, LIVE_EVERY_S, LIVE_MIN_S, READ_PRINT_EVERY, _refuse_images, slot_tag
 
 
@@ -264,12 +266,51 @@ class ServicePrompt:
         if not all(images):
             _refuse_images(IMAGE_USAGE)
 
-    def count_media_tokens(self, messages, tools, kwargs, force, image_access, media):
+    def _count_images_fast(self, images, image_access, cancel=None) -> list[int] | None:
+        """Exact image token counts on the CPU when the engine advertises a deterministic `vision_plan` and Pillow is
+        installed; returns None to fall back to `_encode_media`."""
+        plan = parse_vision_plan((getattr(self.engine, "info", None) or {}).get("vision_plan"))
+        if plan is None or not can_measure_images():
+            return None
+        if cancel is not None and cancel.is_set():
+            raise ClientGone
+        try:
+            datas = self._call_vision(self.vision.read, images, image_access, bypass=True, cancel=cancel)
+            measured: dict[int, int] = {}
+            counts: list[int] = []
+            for data in datas:
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone
+                tok = measured.get(id(data))
+                if tok is None:
+                    w, h = measure_image(data)
+                    tok = plan(w, h)
+                    measured[id(data)] = tok
+                counts.append(tok)
+        except ImageRefused as e:
+            print(f"[server] error: {e.log_line}", flush=True)
+            raise
+        except ValueError as e:
+            print(f"[server] error: {e}", flush=True)
+            raise
+        return counts
+
+    def count_media_tokens(self, messages, tools, kwargs, force, image_access, media, cancel=None):
         """Count even an over-context prompt. No generation will consume the embeddings."""
         self.embeddings.path = None
+        kwargs = self.thinking_kwargs(kwargs)
+        access = image_access or self.image_sources
         try:
-            return len(self._prompt_ids(messages, tools, self.thinking_kwargs(kwargs), force, image_access, media,
-                                        no_cache=True))
+            images = [item["source"] for item in media if item["type"] == "image"]
+            videos = [item for item in media if item["type"] == "video"]
+            if images and not videos:
+                self._check_images(messages, images)
+                counts = self._count_images_fast(images, access, cancel=cancel)
+                if counts is not None:
+                    ids = self.encode_prompt(messages, tools, kwargs, None, force)
+                    return len(self._expand_images(ids, counts))
+            return len(self._prompt_ids(messages, tools, kwargs, force, access, media,
+                                        no_cache=True, cancel=cancel))
         finally:
             if self.embeddings.path:
                 Path(self.embeddings.path).unlink(missing_ok=True)
@@ -299,7 +340,7 @@ class ServicePrompt:
             ids = self._expand_images(ids, [r for r in results if isinstance(r, int)])
         return ids
 
-    def count_input_tokens(self, messages, tools, kwargs, force=None, image_access=None) -> int:
+    def count_input_tokens(self, messages, tools, kwargs, force=None, image_access=None, cancel=None) -> int:
         """Exact input token count for /v1/chat/completions/input_tokens: renders and tokenizes identically to
         prepare() (including image token expansion and video splicing) without storing KV or vision cache state."""
         self.embeddings.path = None
@@ -317,11 +358,14 @@ class ServicePrompt:
                 text, plain, cuts = self.render_text(messages, tools, kwargs)
                 tail = self.dialect.nothink_lead + force if force and kwargs.get("enable_thinking", True) is False else ""
                 return len(PromptText(self.tok, text + tail, plain, tail, cuts=cuts).ids())
-            results = self._encode_media(media, images, videos, access, no_cache=True)
+            if images and not videos:
+                counts = self._count_images_fast(images, access, cancel=cancel)
+                if counts is not None:
+                    ids = self.encode_prompt(messages, tools, kwargs, None, force)
+                    return len(self._expand_images(ids, counts))
+            results = self._encode_media(media, images, videos, access, no_cache=True, cancel=cancel)
             spliced = [self.dialect.video_text(r.times, r.rows) for r in results if not isinstance(r, int)] if videos else None
-            ids = self.encode_prompt(messages, tools, kwargs, spliced)
-            if force and kwargs.get("enable_thinking", True) is False:
-                ids = ids + self.tok.encode(self.dialect.nothink_lead + force, parse_special=True)
+            ids = self.encode_prompt(messages, tools, kwargs, spliced, force)
             if images:
                 ids = self._expand_images(ids, [r for r in results if isinstance(r, int)])
             return len(ids)

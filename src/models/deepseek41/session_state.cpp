@@ -127,7 +127,8 @@ std::string Session::info_words() const {
     // the caches grow with the conversation: a whole context's bytes beyond what the load reported
     const std::string room = m_.context_room() > 0
         ? " " + core::kv_room_word(core::LoadProgress::cuda(0), m_.context_room(), m_.context()) : std::string();
-    return (words.empty() ? kv : words) + room;
+    const std::string vplan = m_.vision_plan_word().empty() ? std::string() : " " + m_.vision_plan_word();
+    return (words.empty() ? kv : words) + room + vplan;
 }
 
 size_t Session::cells_bytes(int64_t positions) const {

@@ -209,6 +209,22 @@ int main() {
         err.clear();
         check(!mp.open(basalt::core::FileRange(tmp), err) && !err.empty(), "mmproj refuses zero image_std");
     }
+    {
+        // Case 5: header-only read_hparams parses merge and min_pixels without tensor data, and rejects mismatches
+        auto b = make_base_gguf(0, 2);
+        append_str(b, "clip.vision.spatial_merge_size"); append_u32(b, 4u); append_u32(b, 3u);
+        append_str(b, "clip.vision.image_min_pixels"); append_u32(b, 4u); append_u32(b, 3136u);
+        b.resize(b.size() + 64, 0);
+        check(write_gguf(tmp, b), "wrote valid hparams fixture");
+        basalt::vision::Hparams hp;
+        err.clear();
+        check(Mmproj::read_hparams(basalt::core::FileRange(tmp), hp, err, "qwen3vl_merger") &&
+                  hp.patch == 16 && hp.merge == 3 && hp.min_pixels == 3136,
+              "read_hparams reads projector hyper-parameters from header");
+        err.clear();
+        check(!Mmproj::read_hparams(basalt::core::FileRange(tmp), hp, err, "other_proj") && !err.empty(),
+              "read_hparams refuses mismatched projector type");
+    }
     std::remove(tmp.c_str());
 
     // CpuEncoder must refuse uninitialized or odd/zero canvas grids cleanly.

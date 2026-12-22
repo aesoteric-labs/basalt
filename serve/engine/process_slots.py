@@ -248,11 +248,12 @@ class EngineSlots:
         return (self.ctl_epoch - self._wait_base_epoch(entry) >= limit or
                 now - self._wait_enqueued_at(entry, now) >= self.WAIT_URGENT_S)
 
-    def _take_control(self, cancel, plen: int, after_epoch: int | None = None):
+    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, *, count_waiting: bool = True):
         """Wait for the control lines, yielding None heartbeats; False when cancelled. `after_epoch`: this read gave
         way. Shorter requests may pass a waiter up to `pass_limit` admissions or `WAIT_URGENT_S` seconds, after which
         any waiter (first-time or yielded) becomes urgent and drains strictly FIFO so continuous short arrivals cannot
-        starve longer prompts."""
+        starve longer prompts. `count_waiting` false tracks pre-generation media encodes in `encode_waiting` rather
+        than generation `waiting` so slot_stats() does not confuse them with live generation requests."""
         plen = max(1, int(plen))
         pass_limit = self._wait_pass_limit()
 
@@ -276,7 +277,10 @@ class EngineSlots:
             seq = getattr(self, "_wait_seq", 0) + 1
             self._wait_seq = seq
             entry = [plen, after_epoch, self.ctl_epoch, enq_at, seq]
-            self.waiting += 1
+            if count_waiting:
+                self.waiting += 1
+            else:
+                self.encode_waiting = getattr(self, "encode_waiting", 0) + 1
             self.wait_lens.append(entry)
             if getattr(self, "admitting", 0) > 0:
                 lines = getattr(self, "lines", None)
@@ -318,7 +322,10 @@ class EngineSlots:
                     yield None
         finally:
             with self.slot_cv:
-                self.waiting = max(0, self.waiting - 1)
+                if count_waiting:
+                    self.waiting = max(0, self.waiting - 1)
+                else:
+                    self.encode_waiting = max(0, getattr(self, "encode_waiting", 0) - 1)
                 if entry in self.wait_lens:
                     self.wait_lens.remove(entry)
                 if acquired:
@@ -346,6 +353,7 @@ class EngineSlots:
             return False
         with self.slot_cv:
             return (sum(1 for b in self.slot_busy if b) == 1 and self.waiting == 0
+                    and getattr(self, "encode_waiting", 0) == 0
                     and getattr(self, "admitting", 0) == 0 and len(self.admission) == 0
                     and not getattr(self.admission, "room", None))
 
