@@ -59,6 +59,7 @@ struct SharedPipeModel {
     std::atomic<int> draft_race_violations{0};
     std::atomic<int> busy_mask_violations{0};
     std::atomic<int> max_concurrent_stages{0};
+    std::atomic<int> draft_active{0};
     std::atomic<int> draft_calls{0};
     std::atomic<int> draft_overlapped_with_stage0{0};
     std::atomic<int> lookup_counter{0};
@@ -90,6 +91,7 @@ struct SharedPipeModel {
         draft_race_violations.store(0);
         busy_mask_violations.store(0);
         max_concurrent_stages.store(0);
+        draft_active.store(0);
         draft_calls.store(0);
         draft_overlapped_with_stage0.store(0);
         lookup_counter.store(0);
@@ -186,6 +188,9 @@ struct FakeSplitSession final : basalt::model::ModelSession {
             }
         } read_guard{m, stage, cur_parity};
 
+        if (stage == 0 && m->draft_active.load(std::memory_order_acquire) > 0) {
+            m->draft_overlapped_with_stage0.fetch_add(1, std::memory_order_relaxed);
+        }
         if (m->stage_delay_us) {
             const int us = m->stage_delay_us(stage, n);
             if (us > 0) {
@@ -194,6 +199,9 @@ struct FakeSplitSession final : basalt::model::ModelSession {
                 const int64_t got = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - w0).count();
                 m->total_work_us.fetch_add(got, std::memory_order_relaxed);
             }
+        }
+        if (stage == 0 && m->draft_active.load(std::memory_order_acquire) > 0) {
+            m->draft_overlapped_with_stage0.fetch_add(1, std::memory_order_relaxed);
         }
         if (m->report_parts && m->stage_offload_us[stage] > 0.0) {
             basalt::core::window_clock::add(basalt::core::window_clock::Part::cpu_offload,
@@ -235,6 +243,11 @@ struct FakeSplitSession final : basalt::model::ModelSession {
     basalt::model::Result draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t*,
                                       const int* n, int count) override {
         m->draft_calls.fetch_add(1, std::memory_order_relaxed);
+        m->draft_active.fetch_add(1, std::memory_order_acq_rel);
+        struct DraftActiveGuard {
+            SharedPipeModel* m;
+            ~DraftActiveGuard() { m->draft_active.fetch_sub(1, std::memory_order_acq_rel); }
+        } draft_guard{m};
         {
             std::lock_guard<std::mutex> lk(m->log_mu);
             m->observed_busy_masks.push_back(busy_mask);
@@ -259,6 +272,9 @@ struct FakeSplitSession final : basalt::model::ModelSession {
                 const int64_t got = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - w0).count();
                 m->total_work_us.fetch_add(got, std::memory_order_relaxed);
             }
+        }
+        if (m->stage_active[0].load(std::memory_order_acquire) > 0) {
+            m->draft_overlapped_with_stage0.fetch_add(1, std::memory_order_relaxed);
         }
         if (m->fail_draft) return {basalt::model::Status::Error, "injected draft_batch error"};
         for (int i = 0; i < count; ++i) {
