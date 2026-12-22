@@ -9,9 +9,9 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from serve.engine.errors import EngineError  # noqa: E402
+from serve.engine.errors import EngineError, KvRoomRefused  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
-from serve.engine.process import request_err  # noqa: E402
+from serve.engine.process import ProcessEngine, request_err  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.handler import serve  # noqa: E402
 from serve.service import Service  # noqa: E402
@@ -105,6 +105,75 @@ class EngineErrStatus(unittest.TestCase):
             self.assertIn(KV_WHY, error["message"], path)
             if path == "/v1/responses":
                 self.assertEqual(error["code"], "context_length_exceeded")
+
+    def test_a_mid_read_kv_mapping_refusal_is_a_400_not_a_500(self):
+        why = ("deepseek41: not enough free device memory for a context of 614400 tokens "
+               "(the KV cells could not be mapped (the VRAM reserve of 1024 MiB stays free)); "
+               "a smaller --max-context leaves more for the expert tier")
+        coded = f"context_kv_room prompt=700000: prompt (700000 tokens) exceeds the context the KV pool has room for ({why})"
+        self.assertIs(type(request_err(coded)), KvRoomRefused)
+        for path, code, text in self.statuses(coded):
+            self.assertEqual(code, 400, (path, text))
+            error = json.loads(text)["error"]
+            self.assertEqual(error["type"], "invalid_request_error", path)
+            self.assertIn("614400 tokens", error["message"], path)
+            self.assertIn("the KV cells could not be mapped", error["message"], path)
+            if path == "/v1/responses":
+                self.assertEqual(error["code"], "context_length_exceeded")
+
+    def test_mid_read_bwait_after_resume_and_pp_retries_cleanly(self):
+        import subprocess
+        import tempfile
+        import threading
+        from unittest import mock
+
+        fake = r'''
+import sys
+print("INFO engine=fake context=4096 batch_slots=2 continuous=1", flush=True)
+print("READY 4096 stop", flush=True)
+waited = False
+held = {}
+nh = 0
+for raw in sys.stdin:
+    line = raw.strip()
+    if line.startswith("PROMPTI "):
+        nh += 1
+        toks = line.split()[-1].split(",")
+        held[nh] = len(toks)
+        print(f"PROMPT {nh} {len(toks)}", flush=True)
+    elif line.startswith("PMATCH "):
+        h = line.split()[1]
+        print(f"PMATCH {h} 0:0 0:0", flush=True)
+    elif line.startswith("PFREE "):
+        continue
+    elif line.startswith("BGEN "):
+        f = line.split()
+        slot = int(f[1])
+        if not waited:
+            waited = True
+            print("RESUME 0 3 16", flush=True)
+            print("PP 2 3 10 200.0", flush=True)
+            print(f"BWAIT {slot}", flush=True)
+        else:
+            print("RESUME 0 3 16", flush=True)
+            print("PP 3 3 12 250.0", flush=True)
+            print("REUSED 0", flush=True)
+            print("T 65", flush=True)
+            print("DONE 1 3 12.0 1.0 stop 0 0 0 0 0 0 0 0.0 3 0 1 12.0", flush=True)
+            print(f"BADM {slot} 0", flush=True)
+    elif line.startswith("QUIT"):
+        break
+'''
+        with tempfile.TemporaryDirectory() as d:
+            script = Path(d) / "fake_bwait.py"
+            script.write_text(fake, encoding="utf-8")
+            real = subprocess.Popen
+            with mock.patch.object(
+                    subprocess, "Popen", lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
+                eng = ProcessEngine("basalt", ["--max-running", "2"], log=str(Path(d) / "engine.log"))
+                self.addCleanup(eng.close)
+                tokens = [t for t in eng.generate([1, 2, 3], 16, {}, threading.Event()) if t is not None]
+                self.assertEqual(tokens, [65])
 
 
 if __name__ == "__main__":

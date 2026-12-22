@@ -95,15 +95,19 @@ public:
         (void) positions;
         return false;
     }
+    /// Positions currently backed by this card's compressed caches.
+    virtual int64_t backed_positions() const { return 0; }
     /// The last ensure_positions failed because the model's KV pool had no room (nothing changed).
     virtual bool kv_pool_short() const { return false; }
     /// Clears any stale kv_pool_short flag before a new multi-card operation.
     virtual void clear_kv_pool_short() {}
-    /// A new sequence starts: gives back the cache memory a long earlier one left mapped (`ensure_positions` maps it
-    /// again as positions arrive).
-    virtual void trim_positions() {}
+    /// A new sequence starts: gives back the cache memory a long earlier one left mapped above `min_keep`
+    /// (`ensure_positions` maps it again as positions arrive).
+    virtual void trim_positions(int64_t min_keep = 0) { (void) min_keep; }
     /// Gives the KV pool back the caches past `positions` (0: every row).
     virtual void trim_to(int64_t positions) { (void) positions; }
+    /// Reclaims any expert-tier slots lent during a failed ensure_positions attempt on this card.
+    virtual void reclaim_kv_loan() {}
     /// The device bytes the caches map now.
     virtual uint64_t kv_backing() const { return 0; }
     /// The compressed caches below `positions`, to and from the host; ensure_positions backs them first.

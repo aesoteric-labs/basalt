@@ -177,6 +177,8 @@ Flow SessionRequest::read_to(int64_t to) {
     const bool cap_span = can_yield || blocks_.size() > 64;
     const bool one_part = to - at < rt_.session().prefill_between_min_rows();
     while (at < to) {
+        const int64_t chunk_at = at;
+        const size_t chunk_block = next_block_;
         const bool has_block_in_span = next_block_ < blocks_.size() && blocks_[next_block_].at < to &&
                                        blocks_[next_block_].at + blocks_[next_block_].n_rows <= to;
         const bool coalesce_mixed = mixed_capable && has_block_in_span &&
@@ -237,11 +239,11 @@ Flow SessionRequest::read_to(int64_t to) {
                 const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
                 r = rt_.session().prefill_chunk(pr);
             }
-            if (!runtime_.halted()) at = end;
+            if (r.ok() && !runtime_.halted()) at = end;
         } else if (image) {
             const Block& b = blocks_[next_block_++];
             r = rt_.session().prefill_embeddings(b.rows->data(), b.n_rows, at, b.grid);
-            at += b.n_rows;
+            if (r.ok()) at += b.n_rows;
         } else {
             const int64_t text_end = next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
             // a batch admission of a model that reads beside the windows reads one chunk of the canonical grid at a time (it
@@ -308,15 +310,15 @@ Flow SessionRequest::read_to(int64_t to) {
                 return park_prompt(give_way.chunk_rows);
             }
             if (beside && r.ok()) progress_line("PP", end);
-            if (!runtime_.halted()) {
+            if (r.ok() && !runtime_.halted()) {
                 at = end;
                 resumed_chunk = 0;
                 // a shorter request waits (BYIELD): the read gives way at this chunk's end, its part kept in its slot
                 // A lone grid can be withdrawn after its part (for example, if a room check succeeded but the
                 // prompt had to borrow expert slots). In that case finish the read without giving way.
-                if (r.ok() && grid > 0 && at < text_end &&
+                if (grid > 0 && at < text_end &&
                     (batch_running || rt_.session().prefill_alone_rows() > 0) && yield_admission()) return Flow::quit;
-                if (r.ok() && at < text_end && !beside) {
+                if (at < text_end && !beside) {
                     int active_decoders = 0;
                     for (const BSlot& sl : rt_.bs)
                         if (sl.active && !sl.swapped) ++active_decoders;
@@ -331,17 +333,26 @@ Flow SessionRequest::read_to(int64_t to) {
         }
         if (r.status == basalt::model::Status::Refused) {   // no room for this prompt: the engine serves on
             rt_.session().end_prompt();
-            // beside running slots the room comes back when one ends: the admission waits for it (BWAIT, as admit_room's)
-            if (runtime_.admit_slot >= 0 && rt_.batch_running()) {
-                basalt::log::info("basalt serve", "a request of %lld tokens waits for room at %lld (%s)", (long long) n,
-                                  (long long) at, r.message.c_str());
-                std::printf("BWAIT %d\n", runtime_.admit_slot);
-                runtime_.admit_slot = -1;
-                return Flow::next;
+            next_block_ = chunk_block;
+            if (runtime_.halted()) {
+                basalt::log::info("basalt serve", "a prompt read was halted: stop %d, stdin lost %d, ram %d",
+                                  (int) runtime_.stop_req.load(), (int) runtime_.stdin_lost.load(), (int) runtime_.ram_stop.load());
+                cancelled = true;
+                return Flow::quit;
             }
-            basalt::log::warn("basalt serve", "%s", r.message.c_str());
-            std::printf("ERR %s\n", r.message.c_str());
-            return Flow::next;
+            const int cur = rt_.active_slot();
+            const auto idle = rt_.pool_idle(cur, cur != 0);
+            if (plan_read_refusal(!idle.empty(), runtime_.admit_slot, rt_.batch_running()) == ReadRefusalAction::EvictIdle) {
+                if (rt_.pipeline_async_active() && !rt_.drain_split_pipeline()) return Flow::error;
+                basalt::log::info("basalt serve",
+                                  "KV pool short during read at %lld of %lld tokens; evicting idle conversation (%s)",
+                                  (long long) chunk_at, (long long) n, rt_.session().kv_pool_line().c_str());
+                bool beside_failed = false;
+                rt_.pool_park(idle.front().second, false, &beside_failed);
+                if (beside_failed) return Flow::error;
+                continue;
+            }
+            return refuse_read_room(chunk_at, r.message);
         }
         if (!r.ok()) {
             basalt::log::error("basalt serve", "%s", r.message.c_str());
@@ -493,6 +504,32 @@ Flow SessionRequest::complete_begin() {
     return Flow::proceed;
 }
 
+Flow SessionRequest::refuse_read_room(int64_t at_pos, const std::string& message) {
+    rt_.ckd_finish();
+    rt_.session().end_prompt();
+    rt_.session().kv_trim(0);
+    rt_.session().kv_room_take();
+    if (!in_slot) {
+        runtime_.live.clear();
+        runtime_.live_imgs.clear();
+        runtime_.live_scope.clear();
+        runtime_.live_ts = 0;
+        runtime_.live_ok = false;
+        runtime_.checks.clear();
+    }
+    if (plan_read_refusal(false, runtime_.admit_slot, rt_.batch_running()) == ReadRefusalAction::WaitBatch) {
+        basalt::log::info("basalt serve", "a request of %lld tokens waits for room at %lld (%s)", (long long) n,
+                          (long long) at_pos, message.c_str());
+        std::printf("BWAIT %d\n", runtime_.admit_slot);
+        runtime_.admit_slot = -1;
+        return Flow::next;
+    }
+    basalt::log::warn("basalt serve", "%s", message.c_str());
+    basalt::protocol::emit_text(basalt::protocol::context_kv_room_line((long long) n, message));
+    runtime_.admit_slot = -1;
+    return Flow::next;
+}
+
 // Positions at..to as decode windows of up to `fw` rows, every row a prompt token: the rows a batch slot reads for the
 // same prompt (BSlot::pend), so the cells are the same either way.
 Flow SessionRequest::read_windows(int64_t to, int fw) {
@@ -510,6 +547,22 @@ Flow SessionRequest::read_windows(int64_t to, int fw) {
         d.next_token = &pick;
         basalt::model::Result r = s->decode_window(d);
         if (r.ok()) r = s->decode_kept(&s, &keep, 1);
+        if (r.status == basalt::model::Status::Refused) {
+            if (runtime_.halted()) { cancelled = true; return Flow::quit; }
+            const int cur = rt_.active_slot();
+            const auto idle = rt_.pool_idle(cur, cur != 0);
+            if (plan_read_refusal(!idle.empty(), runtime_.admit_slot, rt_.batch_running()) == ReadRefusalAction::EvictIdle) {
+                if (rt_.pipeline_async_active() && !rt_.drain_split_pipeline()) return Flow::error;
+                basalt::log::info("basalt serve",
+                                  "KV pool short during read at %lld of %lld tokens; evicting idle conversation (%s)",
+                                  (long long) at, (long long) n, rt_.session().kv_pool_line().c_str());
+                bool beside_failed = false;
+                rt_.pool_park(idle.front().second, false, &beside_failed);
+                if (beside_failed) return Flow::error;
+                continue;
+            }
+            return refuse_read_room(at, r.message);
+        }
         if (!r.ok()) {
             basalt::log::error("basalt serve", "%s", r.message.c_str());
             std::printf("ERR %s\n", r.message.c_str());

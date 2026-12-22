@@ -198,6 +198,7 @@ model::Result Session::set_history(const int32_t* tokens, int64_t n) {
 
 void Session::kv_trim(int64_t positions) {
     const int64_t keep = std::max<int64_t>(0, positions);
+    kv_reserved_ = std::min(kv_reserved_, keep);
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         op_[(size_t) c]->trim_to(keep);

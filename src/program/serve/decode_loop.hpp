@@ -98,7 +98,10 @@ Flow Request::decode_loop(B& b) {
         const Clock::time_point kv0 = Clock::now();
         const int room_verdict = b.before_window(T, p);   // 0 go on, 1 the reply ends here (kv_stop), 2 failed
         const double kv_ms = std::chrono::duration<double, std::milli>(Clock::now() - kv0).count();
-        if (room_verdict == 1) break;
+        if (room_verdict == 1) {
+            if (produced_n == 0) return b.refuse_read_room(p, kv_stop);
+            break;
+        }
         if (room_verdict == 2) { std::printf("ERR %s\n", runtime_.err.c_str()); return Flow::error; }
         if (hist_n > 0) {
             // the tails the penalties count over, one per row: the tokens the state has consumed, the fed-back
@@ -128,6 +131,7 @@ Flow Request::decode_loop(B& b) {
         bool held_run = false;
         if constexpr (kSpec) held_run = b.take_held(T);
         if (!ran || b.window_failed()) {
+            if (b.window_refused() && produced_n == 0) return b.refuse_read_room(p, b.window_error());
             std::printf("ERR %s\n", b.window_error());
             return b.window_refused() ? Flow::next : Flow::error;   // refused: the session holds what it held, the engine serves on
         }

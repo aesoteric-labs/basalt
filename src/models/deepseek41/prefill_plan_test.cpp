@@ -96,6 +96,18 @@ int main() {
     CHECK(keep_positions(kKeepPositions + 4096, ratios, basalt::models::deepseek41::CacheFormat::Fp8) == kKeepPositions + 4096);   // too little to free
     CHECK(keep_positions(700000, ratios, basalt::models::deepseek41::CacheFormat::Fp8) == kKeepPositions);
     CHECK(keep_positions(1048576, ratios, basalt::models::deepseek41::CacheFormat::Fp8) == kKeepPositions);
+    // rewind at pos == 0 preserves admitted/planned prompt backing while still trimming
+    // leftover KV from a longer earlier sequence when the incoming prompt is short
+    CHECK(rewind_keep_positions(780008, 780008, ratios, basalt::models::deepseek41::CacheFormat::Fp8) == 780008);
+    CHECK(rewind_keep_positions(641008, 641000, ratios, basalt::models::deepseek41::CacheFormat::Fp8) == 641000);
+    CHECK(rewind_keep_positions(780008, 256, ratios, basalt::models::deepseek41::CacheFormat::Fp8) == kKeepPositions);
+    CHECK(rewind_keep_positions(32768, 700000, ratios, basalt::models::deepseek41::CacheFormat::Fp8) == 32768);
+    CHECK(prompt_keep_positions(0, kHomeChunk, 779999, 771807) == 779999);
+    CHECK(prompt_keep_positions(0, 641000, 0, 128) == 641128);
+    CHECK(prompt_keep_positions(0, 100, 0, 0) == 100);
+    CHECK(prompt_keep_positions(16384, kHomeChunk, 640000, 0) == 16384 + 640000);
+    CHECK(prompt_keep_positions(-5, -10, -20, 128) == 128);
+    CHECK(prompt_keep_positions(std::numeric_limits<int64_t>::max() - 10, 100, 0, 0) == std::numeric_limits<int64_t>::max());
 
     // Engram layer ordering: picture rows skip Engram completely (nothing staged or timed); text rows sort & filter by n_run
     {

@@ -315,6 +315,7 @@ public:
     }
     void shed_low() { rt_.shed_if_low(); }
     void stamp_loop_end() {}
+    Flow refuse_read_room(int64_t at_pos, const std::string& message);
     void decode_end() {
         if (draft_log_ != nullptr) std::fflush(draft_log_);   // the lines of this request reach the file when it ends
     }

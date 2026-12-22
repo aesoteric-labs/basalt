@@ -176,6 +176,22 @@ void prompt_windows() {
         check(halt_sticky(true, false, ram_stop, false) && !ram_stop.load(), "stop_req halts without setting ram_stop");
         check(halt_sticky(false, true, ram_stop, false) && !ram_stop.load(), "stdin_lost halts without setting ram_stop");
     }
+    {
+        using basalt::program::serve::ReadRefusalAction;
+        using basalt::program::serve::plan_read_refusal;
+        check(plan_read_refusal(true, 1, true) == ReadRefusalAction::EvictIdle,
+              "read refusal evicts idle conversations before waiting in batch");
+        check(plan_read_refusal(true, -1, false) == ReadRefusalAction::EvictIdle,
+              "read refusal evicts idle conversations before refusing solo");
+        check(plan_read_refusal(false, 1, true) == ReadRefusalAction::WaitBatch,
+              "read refusal beside running slots with no idle conversations waits (BWAIT)");
+        check(plan_read_refusal(false, 1, false) == ReadRefusalAction::RefuseContext,
+              "read refusal in batch slot with nothing else running emits coded context_kv_room");
+        check(plan_read_refusal(false, -1, false) == ReadRefusalAction::RefuseContext,
+              "read refusal solo with no idle conversations emits coded context_kv_room");
+        check(plan_read_refusal(false, -1, true) == ReadRefusalAction::RefuseContext,
+              "read refusal without an admit slot never emits BWAIT");
+    }
 }
 
 void prompt_yield() {

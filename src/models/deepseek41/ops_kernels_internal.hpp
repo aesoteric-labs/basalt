@@ -297,11 +297,15 @@ public:
     bool graph_capable() const override { return true; }
     bool ensure_positions(int64_t positions, std::string& err) override;
     bool positions_backed(int64_t positions) const override { return positions <= backed_positions_; }
+    int64_t backed_positions() const override { return backed_positions_; }
     bool kv_pool_short() const override { return pool_short_; }
     void clear_kv_pool_short() override { pool_short_ = false; }
 
-    void trim_positions() override { trim_to(m_.keep_positions(backed_positions_, card_)); }
+    void trim_positions(int64_t min_keep = 0) override {
+        trim_to(m_.rewind_keep_positions(backed_positions_, min_keep, card_));
+    }
     void trim_to(int64_t keep) override;
+    void reclaim_kv_loan() override;
     uint64_t kv_backing() const override;
     bool stage_positions(int64_t pos0, int T, void* stream);
     bool attention(int il, int64_t pos, int32_t token, const float* x, float* out, void* stream,

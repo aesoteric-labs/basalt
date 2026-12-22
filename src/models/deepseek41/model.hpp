@@ -219,6 +219,8 @@ public:
     int64_t keep_positions(int64_t backed) const;
     /// ... of card `card`'s caches.
     int64_t keep_positions(int64_t backed, int card) const;
+    /// Per-card rewind variant preserving at least `min_keep` positions (prefill_plan.hpp's rewind_keep_positions).
+    int64_t rewind_keep_positions(int64_t backed, int64_t min_keep, int card) const;
     /// Opens the image projector: the diagnostic standalone file when set, else the pack's vision section.
     /// False with `err` set when neither exists.
     bool open_mmproj(vision::Mmproj& mp, std::string& err) const;

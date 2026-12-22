@@ -324,6 +324,7 @@ private:
     uint64_t prefill_lend_bytes(int tokens) const;
     void lend_tiers(uint64_t need_bytes = 0);
     bool ensure_positions(int64_t positions, std::string& err);
+    bool ensure_positions_for_prompt(int64_t positions, std::string& err);
     model::Result prompt_failed(const std::string& err, model::Status status = model::Status::Error);
     void clear_kv_pool_short() {
         for (int c = 0; c < nc_; ++c)
@@ -512,7 +513,7 @@ private:
     bool step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, const std::function<void(int)>& progress,
                             const std::function<bool()>& stop, std::string& err);
     bool step(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, std::string& err);
-    void sync_rewind(int64_t pos);
+    void sync_rewind(int64_t pos, int64_t min_keep = 0);
     // session_batch.cpp
     bool compute_batch_use_vhead(const model::BatchView& v, int R) const;
     bool run_batch_head_body(int R, bool use_vhead, void* st);
@@ -634,6 +635,7 @@ private:
     std::string dump_dir_, err_;
     int64_t whole_from_ = 0;   ///< the first position to save at or go back to, after a read that left rows short (prefillp::whole_from)
     int64_t kv_valid_ = 0;     ///< upper bound on valid KV cells in VRAM (zeroed by kv_trim(0) so stale checkpoints cannot mount past it)
+    int64_t kv_reserved_ = 0;  ///< positions reserved via kv_back for the active request (preserved across pos == 0 rewind)
     prefillp::RunningGuard running_guard_;
     static constexpr const char* kSkippedRows = "deepseek41: that position's rows were left short by a prompt read: state is saved or resumed only at a read's stop";
     static constexpr const char* kStoppedState = "deepseek41: a mid-chunk stop left partial GPU state: rewind to a checkpoint or start from position 0";

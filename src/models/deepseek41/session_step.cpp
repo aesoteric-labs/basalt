@@ -263,7 +263,7 @@ bool Session::step(const int32_t* tokens, int T, int64_t pos, bool want_out, int
 
 // Rows of a window past `pos` were not accepted: the compressor state keeps only the ones before it. A later position
 // than `pos` drops out of the n-gram history.
-void Session::sync_rewind(int64_t pos) {
+void Session::sync_rewind(int64_t pos, int64_t min_keep) {
     last_drawn_.drawn = false;
     if (pos == 0) {
         whole_from_ = 0;
@@ -271,11 +271,12 @@ void Session::sync_rewind(int64_t pos) {
         has_sampling_ = false;
     }
     if (prefill_ && (pos == 0 || (int64_t) hist_.size() > pos)) prefill_->cancel_ahead();
+    const int64_t keep = std::max(min_keep, kv_reserved_);
     for (int c = 0; c < nc_; ++c) {   // the window bookkeeping runs on the card whose caches it commits
         ToCard there(*this, c);
         if (!op_[(size_t) c]) continue;
         op_[(size_t) c]->commit_window(pos, stream_);
-        if (pos == 0) op_[(size_t) c]->trim_positions();
+        if (pos == 0) op_[(size_t) c]->trim_positions(keep);
     }
     if (pos == 0 && drafter_) drafter_->reset(dwin_);
     if (pos > 0 && (int64_t) hist_.size() > pos) hist_.resize((size_t) pos);

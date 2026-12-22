@@ -473,13 +473,7 @@ bool KernelOps::ensure_positions(int64_t positions, std::string& err) {
             if (!pk_[(size_t) il].empty())
                 pk_[(size_t) il].trim(backed_positions_ > 0 ? rows_of(il, backed_positions_) : 0, pool);
         if (backed_positions_ <= 0) fixed_.trim(0, pool);
-        if (lent_here_ && tier_) {
-            std::string r;
-            if (!tier_->reclaim(r))
-                basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed after KV refusal: %s", r.c_str());
-            lent_here_ = false;
-        }
-        if (tier_) tier_->grow();
+        reclaim_kv_loan();
         pool_short_ = true;
         err = "deepseek41: not enough free device memory for a context of " + std::to_string(positions) +
               " tokens (" + e + "); a smaller --max-context leaves more for the expert tier";
@@ -531,6 +525,17 @@ void KernelOps::trim_to(int64_t keep) {
         if (!pk_[(size_t) il].empty()) pk_[(size_t) il].trim(keep > 0 ? rows_of(il, keep) : 0, m_.kv_pool(card_));
     if (keep <= 0) fixed_.trim(0, m_.kv_pool(card_));
     backed_positions_ = keep;
+}
+
+void KernelOps::reclaim_kv_loan() {
+    core::OnDevice here(dev_);
+    if (lent_here_ && tier_) {
+        std::string r;
+        if (!tier_->reclaim(r))
+            basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed after KV refusal: %s", r.c_str());
+        lent_here_ = false;
+    }
+    if (tier_) tier_->grow();
 }
 
 uint64_t KernelOps::kv_backing() const {

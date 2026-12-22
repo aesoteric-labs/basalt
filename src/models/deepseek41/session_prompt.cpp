@@ -7,7 +7,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     invalidate_dfly_tap();
     if (!running_guard_.begin_pos(r.pos)) return {model::Status::Error, kStoppedState};
     if (!prefillp::may_resume(r.pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
-    sync_rewind(r.pos);
+    sync_rewind(r.pos, prefillp::prompt_keep_positions(r.pos, r.n_tokens, r.total_tokens, r.rows_after));
     settle_tier();
     {
         std::string fe;
@@ -56,7 +56,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             open_prompt_path(plan_tokens);
             if (plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens));
             // the caches take their memory before the prompt workspaces do
-            if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
+            if (!ensure_positions_for_prompt(r.pos + r.n_tokens, err)) return positions_failed(err);
             if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
                 // a long context's caches left no room: a short prompt/tail runs decode windows
                 // beside the hot VRAM tier without lending it or wiping cached batch CUDA graphs;
@@ -99,7 +99,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             tap_features();
             if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r.next_tokens, r.next_n)) {
                 tap_rows_ = 0;
-                return prompt_failed(err);
+                running_guard_.mark_invalid();
+                return positions_failed(err);
             }
             kv_valid_ = (int64_t) hist_.size();
             if (prefill_->stopped()) {
@@ -136,6 +137,15 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     {
         std::string err;
         if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
+            if (any_kv_pool_short() && prefill_) {
+                m_.held_prompt().clear_if(this);
+                for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
+                prefill_.reset();
+                short_prompt_ = false;
+                between_hold_ = false;
+                err.clear();
+                if (step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) return {};
+            }
             in_prompt_ = false;
             return {any_kv_pool_short() ? model::Status::Refused : model::Status::Error, err};
         }
@@ -267,7 +277,7 @@ void Session::images_done() {
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid) {
     if (!running_guard_.begin_pos(pos)) return {model::Status::Error, kStoppedState};
     if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
-    sync_rewind(pos);
+    sync_rewind(pos, pos + n_rows);
     settle_tier();
     std::string err;
     if (n_rows > prefillp::kShortPrompt) release_held_prompt();
@@ -278,7 +288,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     reopen_plan_ = 0;
     in_prompt_ = true;   // keep prompt state across text -> image -> text so trailing text chunks do not forget mid-prompt
     open_prompt_path(n_rows);
-    if (!ensure_positions(pos + n_rows, err)) return positions_failed(err);
+    if (!ensure_positions_for_prompt(pos + n_rows, err)) return positions_failed(err);
     if (!prefill_ && !make_prefill_fit(n_rows, err)) {
         err.clear();
         short_prompt_ = false;
@@ -303,7 +313,8 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     tap_features();
     if (!prefill_->run_embeddings(rows, n_rows, pos, hist_, err)) {
         tap_rows_ = 0;
-        return prompt_failed(err);
+        running_guard_.mark_invalid();
+        return positions_failed(err);
     }
     kv_valid_ = (int64_t) hist_.size();
     close_prompt_path(/*reset_prompt=*/false, /*warm_for_decode=*/false, /*restore_lent=*/!short_prompt_);
@@ -314,7 +325,10 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
 model::Result Session::kv_back(int64_t positions) {
     if (positions > m_.context()) return {model::Status::Refused, "deepseek41: positions past the context"};
     std::string e;
-    if (ensure_positions(positions, e)) return {};
+    if (ensure_positions(positions, e)) {
+        kv_reserved_ = std::max<int64_t>(0, positions);
+        return {};
+    }
     return {any_kv_pool_short() ? model::Status::Refused : model::Status::Error, e};
 }
 
@@ -405,10 +419,44 @@ void Session::lend_tiers(uint64_t need_bytes) {
 }
 
 bool Session::ensure_positions(int64_t positions, std::string& err) {
-    clear_kv_pool_short();
+    std::array<int64_t, kMaxSplitCards> prev{};
     for (int c = 0; c < nc_; ++c)
-        if (!op_[(size_t) c]->ensure_positions(positions, err)) return false;
-    return true;
+        prev[(size_t) c] = op_[(size_t) c] ? op_[(size_t) c]->backed_positions() : 0;
+    const auto run_all = [&] {
+        clear_kv_pool_short();
+        for (int c = 0; c < nc_; ++c) {
+            if (!op_[(size_t) c]->ensure_positions(positions, err)) {
+                for (int i = 0; i < c; ++i) {
+                    core::OnDevice here(cs_[(size_t) i].dev);
+                    op_[(size_t) i]->trim_to(prev[(size_t) i]);
+                    op_[(size_t) i]->reclaim_kv_loan();
+                }
+                return false;
+            }
+        }
+        return true;
+    };
+    if (run_all()) return true;
+    if (any_kv_pool_short() && m_.solo_graph_owner().current != nullptr) {
+        release_any_solo_graphs();
+        err.clear();
+        if (run_all()) return true;
+    }
+    return false;
+}
+
+bool Session::ensure_positions_for_prompt(int64_t positions, std::string& err) {
+    if (ensure_positions(positions, err)) return true;
+    if (!any_kv_pool_short() || !prefill_) return false;
+    // The caches take their memory before the prompt workspaces do: release an existing workspace and retry
+    // so KV grows first and make_prefill_fit re-sizes the workspace to the remaining room.
+    m_.held_prompt().clear_if(this);
+    for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
+    prefill_.reset();
+    short_prompt_ = false;
+    between_hold_ = false;
+    err.clear();
+    return ensure_positions(positions, err);
 }
 
 // A prompt that cannot run gives its workspaces back and lets the tier take the memory again, so the engine holds

@@ -124,8 +124,9 @@ std::vector<std::pair<double, int>> SessionRuntime::pool_idle(int keep, bool sol
         const BSlot& sl = bs[(size_t) b];
         if (b != keep && sl.cached && !sl.active && !sl.partial) idle.emplace_back(sl.idle_busy, b);
     }
-    if (solo && keep != 0 && !solo_busy && solo_out == nullptr && live_ok && !live.empty() &&
-        (bs.empty() || (!bs[0].cached && !bs[0].active)))
+    const bool solo_idle = solo_out != nullptr ? solo_out->live_ok && !solo_out->live.empty()
+                                               : !solo_busy && live_ok && !live.empty();
+    if (solo && keep != 0 && solo_idle && (bs.empty() || (!bs[0].cached && !bs[0].active)))
         idle.emplace_back(solo_idle_busy, -1);
     std::sort(idle.begin(), idle.end());
     return idle;
@@ -141,12 +142,12 @@ std::vector<std::pair<double, int>> SessionRuntime::pool_idle(int keep, bool sol
 bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     ckd_finish();   // a turn checkpoint's state may still be on its way to the host
     const auto t0 = Clock::now();
-    std::vector<int32_t>& ids = b >= 0 ? bs[(size_t) b].ids : live;
-    std::vector<ImgKey>& imgs = b >= 0 ? bs[(size_t) b].imgs : live_imgs;
-    std::vector<ConvCheckpoint>& cks = b >= 0 ? bs[(size_t) b].checks : checks;
-    const bool cvec = b >= 0 ? bs[(size_t) b].cvec : cvec_cached;
-    const std::string scope = b >= 0 ? bs[(size_t) b].scope : live_scope;
-    const uint64_t ts = b >= 0 ? bs[(size_t) b].last_used_ns : live_ts;
+    std::vector<int32_t>& ids = b >= 0 ? bs[(size_t) b].ids : solo_out != nullptr ? solo_out->live : live;
+    std::vector<ImgKey>& imgs = b >= 0 ? bs[(size_t) b].imgs : solo_out != nullptr ? solo_out->live_imgs : live_imgs;
+    std::vector<ConvCheckpoint>& cks = b >= 0 ? bs[(size_t) b].checks : solo_out != nullptr ? solo_out->checks : checks;
+    const bool cvec = b >= 0 ? bs[(size_t) b].cvec : solo_out != nullptr ? solo_out->cvec : cvec_cached;
+    const std::string scope = b >= 0 ? bs[(size_t) b].scope : solo_out != nullptr ? solo_out->scope : live_scope;
+    const uint64_t ts = b >= 0 ? bs[(size_t) b].last_used_ns : solo_out != nullptr ? solo_out->ts : live_ts;
     const bool no_store = b >= 0 && bs[(size_t) b].no_store;
     const std::string who = b >= 0 ? "slot " + std::to_string(b) : std::string("the solo session");
     const int active = active_;
@@ -234,6 +235,10 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
         bs[(size_t) b].scope.clear();
         bs[(size_t) b].last_used_ns = 0;
         bs[(size_t) b].no_store = false;
+    } else if (solo_out != nullptr) {
+        solo_out->live_ok = false;
+        solo_out->scope.clear();
+        solo_out->ts = 0;
     } else {
         live_ok = false;
         live_scope.clear();

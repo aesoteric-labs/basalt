@@ -337,6 +337,10 @@ int64_t DsModel::keep_positions(int64_t backed, int card) const {
     return prefillp::keep_positions(backed, card_cache_ratios(card), cache_format_);
 }
 
+int64_t DsModel::rewind_keep_positions(int64_t backed, int64_t min_keep, int card) const {
+    return prefillp::rewind_keep_positions(backed, min_keep, card_cache_ratios(card), cache_format_);
+}
+
 core::ExpertTierSpec DsModel::tier_spec(int card, bool for_plan) const {
     const Geometry& g = pack_.geo;
     const int lo = tier_lo_[(size_t) card], n = tier_n_[(size_t) card];

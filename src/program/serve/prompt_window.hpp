@@ -136,4 +136,16 @@ inline PromptGridSlice plan_prompt_grid(int64_t at, int64_t text_end, bool gridd
     return s;
 }
 
+/// Decision when a prompt read (`read_to` / `read_windows`) hits `Status::Refused`:
+/// 1. Evict an idle cached conversation in VRAM and retry the chunk.
+/// 2. If another batch slot is running, emit `BWAIT` so admission waits until a slot finishes.
+/// 3. Otherwise the prompt cannot fit even alone: emit coded `ERR context_kv_room`.
+enum class ReadRefusalAction { EvictIdle, WaitBatch, RefuseContext };
+
+inline ReadRefusalAction plan_read_refusal(bool has_idle, int admit_slot, bool batch_running) {
+    if (has_idle) return ReadRefusalAction::EvictIdle;
+    if (admit_slot >= 0 && batch_running) return ReadRefusalAction::WaitBatch;
+    return ReadRefusalAction::RefuseContext;
+}
+
 }  // namespace basalt::program::serve

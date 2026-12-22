@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -164,6 +165,26 @@ inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int t
 inline int64_t keep_positions(int64_t backed, const std::vector<int>& ratios, CacheFormat f) {
     if (backed <= kKeepPositions) return backed;
     return ctxp::cache_bytes(backed, ratios, f) - ctxp::cache_bytes(kKeepPositions, ratios, f) >= kTrimBytes ? kKeepPositions : backed;
+}
+
+/// Positions kept when rewinding to position 0 for a prompt that already reserved or expects `min_keep` positions:
+/// preserves at least `min_keep` so admission KV backing survives into chunk 0, while still trimming leftover KV
+/// from a longer earlier sequence down to `keep_positions(backed, ...)` when `min_keep` is smaller.
+inline int64_t rewind_keep_positions(int64_t backed, int64_t min_keep, const std::vector<int>& ratios, CacheFormat f) {
+    return std::min(backed, std::max(keep_positions(backed, ratios, f), min_keep));
+}
+
+/// Prompt position horizon implied by a chunk request at `pos` (`serve` sets `total_tokens`; CLI sets `n_tokens` and
+/// `rows_after`), so a `pos == 0` rewind never trims away KV backing already reserved for the prompt being read.
+inline int64_t prompt_keep_positions(int64_t pos, int n_tokens, int total_tokens, int64_t rows_after) {
+    constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+    const auto sat_add = [](int64_t a, int64_t b) -> int64_t { return a > kMax - b ? kMax : a + b; };
+    const int64_t p = std::max<int64_t>(0, pos);
+    const int64_t nt = std::max<int64_t>(0, n_tokens);
+    const int64_t tt = std::max<int64_t>(0, total_tokens);
+    const int64_t tail = std::max<int64_t>(0, rows_after);
+    const int64_t span = std::max<int64_t>({nt, tt, sat_add(nt, tail)});
+    return sat_add(p, span);
 }
 
 /// FNV-1a hash of one chunk's Engram token window (pos0, T, preceding n_gram-1 history ids, and chunk tokens).
