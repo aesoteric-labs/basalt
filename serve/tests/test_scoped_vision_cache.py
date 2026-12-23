@@ -595,6 +595,21 @@ class TestScopedVisionHTTPEndToEnd(unittest.TestCase):
         self.httpd.server_close()
         self.vision.close()
 
+    def test_capabilities_advertises_scoped_multimodal_cache(self):
+        status, body = _http_json(f"{self.base}/basalt/private/capabilities", "GET")
+        self.assertEqual(status, 200)
+        self.assertIs(body["multimodal_cache_scoped"], True)
+        self.assertIs(body["multimodal_cache_disabled"], False)
+
+        self.svc.disable_vision_cache = True
+        try:
+            status2, body2 = _http_json(f"{self.base}/basalt/private/capabilities", "GET")
+            self.assertEqual(status2, 200)
+            self.assertIs(body2["multimodal_cache_scoped"], True)
+            self.assertIs(body2["multimodal_cache_disabled"], True)
+        finally:
+            self.svc.disable_vision_cache = False
+
     def test_multi_image_chat_responses_anthropic_count_tokens_and_no_scope_leak(self):
         imgs = [_make_png((i * 40, 10, 20)) for i in range(5)]
         urls = [_data_url(p) for p in imgs]

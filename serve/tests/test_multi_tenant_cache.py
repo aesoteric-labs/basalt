@@ -403,10 +403,27 @@ class TestEndToEndMultiTenantHTTP(unittest.TestCase):
             "no_store": True,
             "prefix_cache_enabled": True,
             "multimodal_cache_disabled": True,
+            "multimodal_cache_scoped": True,
             "max_num_seqs": 1,
             "max_model_len": 8192,
             "model_id": "test-qwen",
         })
+
+        self.svc.disable_vision_cache = False
+        self.vision.disable_cache = False
+        status2, body2 = _http_json(f"{self.base}/basalt/private/capabilities")
+        self.assertEqual(status2, 200)
+        self.assertEqual(body2["multimodal_cache_disabled"], False)
+        self.assertEqual(body2["multimodal_cache_scoped"], True)
+
+        self.vision.disable_cache = True
+        try:
+            status3, body3 = _http_json(f"{self.base}/basalt/private/capabilities")
+            self.assertEqual(status3, 200)
+            self.assertEqual(body3["multimodal_cache_disabled"], True)
+            self.assertEqual(body3["multimodal_cache_scoped"], True)
+        finally:
+            self.vision.disable_cache = False
 
     def test_scope_isolation_no_store_ttl_and_completions_usage(self):
         shared_prefix = "Shared system context " * 25

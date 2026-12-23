@@ -82,6 +82,7 @@ def page_routes(router, shared):
                 "no_store": True,
                 "prefix_cache_enabled": bool(prefix_cache_enabled),
                 "multimodal_cache_disabled": multimodal_disabled,
+                "multimodal_cache_scoped": True,
                 "max_num_seqs": max_seqs,
                 "max_model_len": max_ctx,
                 "model_id": svc.model,
