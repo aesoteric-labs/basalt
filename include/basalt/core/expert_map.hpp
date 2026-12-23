@@ -16,7 +16,9 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace basalt::core {
@@ -100,32 +102,44 @@ inline void weight_map_build(const std::vector<uint64_t>& bytes, const std::vect
     }
 }
 
-/// The lookups of every pair since the last take().
+/// The lookups of every pair since the last take(). Safe for concurrent note() and take() once opened.
+/// open() must not be called concurrently with note() or take() with changed dimensions.
 class ExpertMapTally {
 public:
     /// Starts counting the pairs of n_layers * n_expert (again from zero).
     void open(int n_layers, int n_expert) {
-        n_expert_ = n_expert;
-        total_ = n_layers > 0 && n_expert > 0 ? (int64_t) n_layers * n_expert : 0;
-        n_.assign((size_t) total_, 0);
+        const int64_t total = n_layers > 0 && n_expert > 0 ? (int64_t) n_layers * n_expert : 0;
+        if (total != total_ || n_expert != n_expert_ || !n_) {
+            open_.store(false, std::memory_order_release);
+            n_expert_ = n_expert;
+            total_ = total;
+            n_ = total > 0 ? std::make_unique<std::atomic<uint32_t>[]>(static_cast<size_t>(total)) : nullptr;
+        }
+        for (int64_t i = 0; i < total_; ++i) n_[(size_t) i].store(0u, std::memory_order_relaxed);
+        open_.store(total_ > 0, std::memory_order_release);
     }
-    bool is_open() const { return !n_.empty(); }
+    bool is_open() const { return open_.load(std::memory_order_acquire); }
     int64_t total() const { return total_; }
     /// One lookup of (layer, e); nothing before open().
     void note(int layer, int e) {
-        if (n_.empty()) return;
-        ++n_[(size_t) layer * (size_t) n_expert_ + (size_t) e];
+        if (!open_.load(std::memory_order_acquire)) return;
+        n_[(size_t) layer * (size_t) n_expert_ + (size_t) e].fetch_add(1u, std::memory_order_relaxed);
     }
     /// The counts since the last take, per pair; they start again from zero.
     void take(std::vector<uint32_t>& lookups) {
-        lookups.assign(n_.begin(), n_.end());
-        std::fill(n_.begin(), n_.end(), 0u);
+        if (!open_.load(std::memory_order_acquire)) {
+            lookups.clear();
+            return;
+        }
+        lookups.resize((size_t) total_);
+        for (int64_t i = 0; i < total_; ++i) lookups[(size_t) i] = n_[(size_t) i].exchange(0u, std::memory_order_relaxed);
     }
 
 private:
     int n_expert_ = 0;
     int64_t total_ = 0;
-    std::vector<uint32_t> n_;
+    std::unique_ptr<std::atomic<uint32_t>[]> n_;
+    std::atomic<bool> open_{false};
 };
 
 }  // namespace basalt::core

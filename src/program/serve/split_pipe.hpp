@@ -15,10 +15,23 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 namespace basalt::program::serve {
+
+/// True when stdin command `line` received while batch slots are actively decoding requires draining the
+/// split pipeline before dispatch. Lightweight host/control commands (BSTOP, BYIELD, PFREE, PMATCH, TRACE,
+/// STATS, ERR_GENT, CACHE CLEAR, and commands refused while batching such as VRAM/SLEEP/WAKE) keep all
+/// pipeline stages running continuously with zero drain stall.
+inline bool command_needs_pipeline_drain(std::string_view line) {
+    if (line.rfind("BSTOP ", 0) == 0 || line.rfind("BYIELD", 0) == 0 || line.rfind("PFREE ", 0) == 0 ||
+        line.rfind("PMATCH ", 0) == 0 || line == "TRACE" || line == "STATS" || line.rfind("ERR_GENT ", 0) == 0 ||
+        line == "CACHE CLEAR" || line.rfind("VRAM", 0) == 0 || line == "SLEEP" || line == "WAKE")
+        return false;
+    return true;
+}
 
 struct SplitPipeJob {
     std::vector<int> slots;
@@ -76,8 +89,11 @@ struct Runtime::SplitPipe {
     // - Background worker `ring_th_[s]` owns stage `s` for `0 <= s < n_stages - 1`.
     // - Main thread owns stage `n_stages - 1` (head), accept, emit, draft, end, and Runtime state.
     // - `ring_q_[0]` holds ready microbatches feeding stage 0; `ring_q_[s]` (1 <= s < n_stages) is a
-    //   1-slot handoff queue from stage s-1 to stage s. Checking `ring_q_[s+1].empty()` before stage s
-    //   starts guarantees double-buffered `handoff_slot` parity (0/1) never collides across cuts.
+    //   depth-2 handoff queue from stage s-1 to stage s (`kRingQueueDepth = 2`) so upstream stages stay
+    //   fed while the head stage runs DSpark drafting. Checking `ring_q_[s+1].size() < kRingQueueDepth`
+    //   guarantees at most 3 jobs span any cut simultaneously, matching triple-buffered `handoff_slot`
+    //   (`BatchShared::kHandoffSlots == 3`) with zero aliasing across cuts.
+    static constexpr size_t kRingQueueDepth = 2;
     mutable std::mutex ring_mu_;
     std::condition_variable ring_cv_;
     std::thread ring_th_[kMaxStages];

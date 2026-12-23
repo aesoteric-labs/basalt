@@ -4,9 +4,11 @@
 #include "console_stats.hpp"
 #include "basalt/core/expert_map.hpp"
 
+#include <atomic>
 #include <cstdio>
 #include <set>
 #include <string>
+#include <thread>
 
 using namespace basalt::program::serve;
 
@@ -164,6 +166,31 @@ void weight_slices() {
     CHECK(h.empty() && r.empty());
 }
 
+void concurrent_map_tally() {
+    basalt::core::ExpertMapTally t;
+    constexpr int kLayers = 14, kExperts = 384, kWriters = 2, kIters = 2000;
+    t.open(kLayers, kExperts);
+    std::vector<std::thread> writers;
+    for (int w = 0; w < kWriters; ++w) {
+        writers.emplace_back([&, w] {
+            for (int i = 0; i < kIters; ++i) {
+                t.note((i + w) % kLayers, (i * 7 + w) % kExperts);
+            }
+        });
+    }
+    uint64_t total_seen = 0;
+    std::vector<uint32_t> sample;
+    for (int p = 0; p < 50; ++p) {
+        t.take(sample);
+        for (uint32_t v : sample) total_seen += v;
+        std::this_thread::yield();
+    }
+    for (auto& th : writers) th.join();
+    t.take(sample);
+    for (uint32_t v : sample) total_seen += v;
+    CHECK(total_seen == (uint64_t) kWriters * (uint64_t) kIters);
+}
+
 }  // namespace
 
 int main() {
@@ -172,6 +199,7 @@ int main() {
     map_line();
     clusters();
     weight_slices();
+    concurrent_map_tally();
     if (g_fail) return 1;
     std::printf("console_stats_test: ok\n");
     return 0;

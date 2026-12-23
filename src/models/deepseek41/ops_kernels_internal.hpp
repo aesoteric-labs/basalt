@@ -296,7 +296,7 @@ public:
     }
     bool graph_capable() const override { return true; }
     bool ensure_positions(int64_t positions, std::string& err) override;
-    bool positions_backed(int64_t positions) const override { return positions <= backed_positions_; }
+    bool positions_backed(int64_t positions) const override;
     int64_t backed_positions() const override { return backed_positions_; }
     bool kv_pool_short() const override { return pool_short_; }
     void clear_kv_pool_short() override { pool_short_ = false; }

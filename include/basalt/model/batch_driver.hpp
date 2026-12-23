@@ -45,7 +45,7 @@ struct BatchView {
     const int* head;
     int n;
     cudaStream_t stream;
-    int handoff_slot = 0;   ///< double-buffer parity (0 or 1) for race-free per-cut SplitPipe handoff staging
+    int handoff_slot = 0;   ///< triple-buffer slot (0..BatchShared::kHandoffSlots-1) for race-free SplitPipe handoffs
 };
 
 /// What every session of one model shares for its batch windows: the graphs by composition. A model keeps one beside its
@@ -63,7 +63,9 @@ struct BatchShared {
     static constexpr uint8_t kSeenOnce = 1, kGraphless = 2;
     GraphLru<uint8_t> seen{kSeen};
     bool graph_short_noted = false;
-    std::atomic<uint32_t> handoff_seq{0};   ///< monotonic per-microbatch sequence for double-buffered SplitPipe handoffs
+    /// Triple-buffered per-cut SplitPipe handoff slots (supports depth-2 inter-stage ring queues without aliasing).
+    static constexpr int kHandoffSlots = 3;
+    std::atomic<uint64_t> handoff_seq{0};   ///< monotonic per-microbatch sequence for triple-buffered SplitPipe handoffs
 };
 
 class BatchSession : public ModelSession {
@@ -262,7 +264,8 @@ public:
                 const DecodeRequest& r = reqs[i];
                 head[(size_t) i] = r.row_tokens ? r.n_tokens : (r.next_token || r.logits) ? 1 : 0;
             }
-            const int slot = (int) (batch_shared().handoff_seq.fetch_add(1u, std::memory_order_relaxed) & 1u);
+            const int slot = (int) (batch_shared().handoff_seq.fetch_add(1ull, std::memory_order_relaxed) %
+                                    (uint64_t) BatchShared::kHandoffSlots);
             const BatchView v0{w, ss.data(), reqs, head.data(), n, st0, slot};
             GraphLru<core::CapturedGraph>::Key key;
             if (!batch_stage(v0, key, err)) return {Status::Error, who + ": " + err};

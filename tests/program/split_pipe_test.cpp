@@ -1,7 +1,8 @@
 // tests/program/split_pipe_test.cpp - Async N-stage ring-queue SplitPipe unit & concurrency tests (CPU only):
-// verifies uniform ring circulation for C=1..8, zero same-slot overlap, double-buffered handoff parity safety,
+// verifies uniform ring circulation for C=1..8, zero same-slot overlap, triple-buffered handoff safety,
 // decoupled/paused drafting (dstage == S-1 and dstage == 0), mid-flight BSTOP, self-healing on slot completion,
 // drain_split_pipeline(), deadlock-free error propagation on any stage, and exact gaps/decode_busy_s accounting.
+#include "session_runtime.hpp"
 #include "split_pipe.hpp"
 #include "state.hpp"
 
@@ -65,11 +66,12 @@ struct SharedPipeModel {
     std::atomic<int> lookup_counter{0};
     std::atomic<int64_t> total_work_us{0};
 
-    // Double-buffer handoff parity simulation matching batch_driver.hpp + deepseek41 hand_off_out/in:
-    // handoff_reading[cut][parity] is 1 while stage cut+1 is consuming cut's buffer `parity`;
-    // stage cut asserts handoff_reading[cut][parity] == 0 before writing `parity`.
+    // Triple-buffer handoff slot simulation matching batch_driver.hpp (BatchShared::kHandoffSlots == 3) +
+    // deepseek41 hand_off_out/in: handoff_reading[cut][slot] is 1 while stage cut+1 consumes cut's `slot`;
+    // stage cut asserts handoff_reading[cut][slot] == 0 before writing `slot`.
+    static constexpr int kHandoffSlots = basalt::model::BatchShared::kHandoffSlots;
     std::atomic<uint32_t> handoff_seq{0};
-    std::atomic<int> handoff_reading[kMaxTestStages][2]{};
+    std::atomic<int> handoff_reading[kMaxTestStages][kHandoffSlots]{};
 
     // Recorded microbatch slot counts at stage 0 for distribution verification.
     std::mutex log_mu;
@@ -80,8 +82,7 @@ struct SharedPipeModel {
         for (int s = 0; s < kMaxTestStages; ++s) {
             stage_calls[s].store(0);
             stage_active[s].store(0);
-            handoff_reading[s][0].store(0);
-            handoff_reading[s][1].store(0);
+            for (int sl = 0; sl < kHandoffSlots; ++sl) handoff_reading[s][sl].store(0);
         }
         for (int b = 0; b < kMaxTestSlots; ++b) slot_in_flight[b].store(0);
         stage_overlap_violations.store(0);
@@ -160,7 +161,8 @@ struct FakeSplitSession final : basalt::model::ModelSession {
 
         const int call_no = m->stage_calls[stage].fetch_add(1, std::memory_order_relaxed);
         if (stage == 0) {
-            cur_parity = (int) (m->handoff_seq.fetch_add(1u, std::memory_order_relaxed) & 1u);
+            cur_parity = (int) (m->handoff_seq.fetch_add(1u, std::memory_order_relaxed) %
+                                (uint32_t) SharedPipeModel::kHandoffSlots);
             next_stage = 1;
             {
                 std::lock_guard<std::mutex> lk(m->log_mu);
@@ -664,6 +666,297 @@ void test_telemetry_and_gaps() {
     CHECK(t != nullptr && t->look.lookups == 5 && t->look.hits == 5 && t->look.offloaded == 8);
 }
 
+// 6. Depth-2 inter-stage ring queue & triple-buffered handoff safety under slower head stage + DSpark.
+void test_depth2_ring_queue_and_handoff_safety() {
+    SharedPipeModel mdl;
+    mdl.n_stages = 3;
+    mdl.draft_stage = 2;
+    std::atomic<int> max_stage1_ahead{0};
+    // Stage 0 & 1 take 1.5 ms, Stage 2 takes 2.0 ms + 1.5 ms DSpark: Stage 1 runs ahead of Stage 2 so
+    // ring_q_[2] fills to depth 2 while Stage 2 executes a 3rd job (all 3 triple-buffered handoff slots
+    // live across cut 1 -> 2 simultaneously), and Stage 0 overlaps Stage 2's DSpark pass.
+    mdl.stage_delay_us = [&](int st, int) {
+        if (st == 1) {
+            const int ahead = mdl.stage_calls[1].load(std::memory_order_relaxed) -
+                              mdl.stage_calls[2].load(std::memory_order_relaxed);
+            int cur = max_stage1_ahead.load(std::memory_order_relaxed);
+            while (ahead > cur && !max_stage1_ahead.compare_exchange_weak(cur, ahead)) {}
+        }
+        return st == 2 ? 2000 : 1500;
+    };
+    mdl.draft_delay_us = [](int) { return 1500; };
+
+    basalt::program::CommonOptions opts{};
+    basalt::core::ModelFile mf{};
+    std::string err_s;
+    int64_t nv = 32000;
+    std::optional<basalt::program::grammar::PackVocab> pv{};
+    TestSplitRuntime rt(mdl, 7, opts, mf, err_s, nv, pv);
+    for (int b = 0; b < 7; ++b) rt.activate_slot(b, 36, 100 + b * 1000);
+
+    CHECK(run_to_completion(rt));
+    CHECK(rt.drain_split_pipeline());
+    CHECK(mdl.stage_overlap_violations.load() == 0);
+    CHECK(mdl.slot_overlap_violations.load() == 0);
+    CHECK(mdl.handoff_parity_violations.load() == 0);
+    CHECK(mdl.stage_order_violations.load() == 0);
+    CHECK(mdl.draft_race_violations.load() == 0);
+    CHECK(mdl.max_concurrent_stages.load() == 3);
+    CHECK(max_stage1_ahead.load() >= 2);
+    CHECK(mdl.draft_overlapped_with_stage0.load() > 0);
+    for (int b = 0; b < 7; ++b) CHECK(rt.bs[(size_t) b].produced == 36);
+}
+
+// 7. Zero-drain host/control commands, lock-free stats_tick(), and drain_split_pipeline() gap attribution.
+void test_zero_drain_commands_and_stats_tick() {
+    // Pure predicate coverage across every protocol command.
+    for (const char* no_drain : {"BSTOP 0", "BSTOP 7", "BYIELD 0", "BYIELD", "PFREE 12", "PMATCH 12",
+                                 "PMATCH 12 scope=abcd", "TRACE", "STATS", "ERR_GENT bad", "CACHE CLEAR",
+                                 "VRAM", "VRAM 4096", "SLEEP", "WAKE"}) {
+        CHECK(!command_needs_pipeline_drain(no_drain));
+    }
+    for (const char* must_drain : {"BGEN 0 16 1,2", "BGENI 0 16 a.bin 1,2", "SGEN 0 16 1,2",
+                                   "SGENI 0 16 a.bin 1,2", "GEN 16 1,2", "GENI 16 a.bin 1,2",
+                                   "ENC a.jpg a.bin", "ENCM a.jpg a.bin", "ENCV v.mp4 v.bin",
+                                   "QUIT", "UNKNOWN_CMD"}) {
+        CHECK(command_needs_pipeline_drain(must_drain));
+    }
+
+    // Live dispatch with active 3-stage async ring: non-draining commands keep pipeline_async_active() == true,
+    // stats_tick(true) does not block on workers, and drain_split_pipeline() does not misattribute decode work to command_ms.
+    SharedPipeModel mdl;
+    mdl.n_stages = 3;
+    mdl.draft_stage = 2;
+    mdl.stage_delay_us = [](int, int) { return 2000; };
+    mdl.draft_delay_us = [](int) { return 400; };
+
+    basalt::program::CommonOptions opts{};
+    basalt::core::ModelFile mf{};
+    std::string err_s;
+    int64_t nv = 32000;
+    std::optional<basalt::program::grammar::PackVocab> pv{};
+    TestSplitRuntime rt(mdl, 4, opts, mf, err_s, nv, pv);
+    rt.stats.on = true;
+    for (int b = 0; b < 4; ++b) rt.activate_slot(b, 48, 100 + b * 1000);
+
+    // Prime the 3-stage ring via one dispatch window.
+    CHECK(rt.dispatch() == Flow::next);
+    sync_completed_slot_flags(rt);
+    CHECK(rt.pipeline_async_active());
+
+    // Queue lightweight commands while decoding: none may drain the pipeline.
+    const uint64_t h = rt.hold_prompt({{1, 2, 3, 4}, false});
+    rt.in_lines.push_back("PMATCH " + std::to_string((unsigned long long) h));
+    rt.in_lines.push_back("PFREE " + std::to_string((unsigned long long) h));
+    rt.in_lines.push_back("BYIELD 0");
+    rt.in_lines.push_back("TRACE");
+    rt.in_lines.push_back("STATS");
+    rt.in_lines.push_back("VRAM");
+    rt.in_lines.push_back("BSTOP 3");
+    for (int i = 0; i < 7; ++i) {
+        CHECK(rt.dispatch() == Flow::next);
+        CHECK(rt.pipeline_async_active());
+    }
+    CHECK(rt.bs[3].stop);
+
+    // stats_tick(true) while async ring is active must succeed without pausing/draining.
+    rt.stats_tick(true);
+    CHECK(rt.pipeline_async_active());
+
+    // drain_split_pipeline() advances round_end_ so subsequent batch_round() does NOT add drain wall time
+    // into gap_between_ms (command_ms).
+    const double between_before = rt.gap_between_ms;
+    CHECK(rt.drain_split_pipeline());
+    sync_completed_slot_flags(rt);
+    CHECK(!rt.pipeline_async_active());
+    const double between_after_drain = rt.gap_between_ms;
+    CHECK(rt.batch_round());
+    sync_completed_slot_flags(rt);
+    // Any delta between drain exit and immediate batch_round() entry is sub-millisecond host overhead,
+    // NOT the multi-millisecond drain duration itself.
+    CHECK((rt.gap_between_ms - between_after_drain) < 5.0);
+    CHECK(between_after_drain >= between_before);
+
+    CHECK(run_to_completion(rt));
+    CHECK(rt.drain_split_pipeline());
+    CHECK(!rt.bs[3].active);
+    CHECK(rt.bs[3].produced < 48);
+    CHECK(mdl.stage_overlap_violations.load() == 0);
+    CHECK(mdl.slot_overlap_violations.load() == 0);
+    CHECK(mdl.handoff_parity_violations.load() == 0);
+}
+
+// 8. SessionRuntime::next_batch_window() zero-drain invariants for granule-backed KV and non-actionable idle slots.
+void test_session_runtime_kv_and_ripe_idle_drains() {
+    struct GranuleFakeModel final : basalt::model::LoadedModel {
+        basalt::model::ModelDesc d{};
+        GranuleFakeModel() {
+            d.arch = "fake";
+            d.n_vocab = 32000;
+            d.n_embd = 4;
+        }
+        const basalt::model::ModelDesc& desc() const override { return d; }
+        basalt::model::Result plan(const basalt::model::LoadRequest&, basalt::core::LoadPlan&,
+                                   std::vector<std::unique_ptr<basalt::model::ModelSession>>&) override {
+            return {};
+        }
+        basalt::model::Result attach(const basalt::model::LoadRequest&,
+                                     std::vector<std::unique_ptr<basalt::model::ModelSession>>&) override {
+            return {};
+        }
+    };
+    struct GranuleFakeSession final : basalt::model::ModelSession {
+        SharedPipeModel* m = nullptr;
+        int slot_id = 0;
+        int64_t mapped_until = 64;   // simulates one mapped VMM granule covering positions 0..64
+        uint64_t* room_wanted = nullptr;
+        int kv_trim_calls = 0;
+        int cur_slot = 0;
+        int next_stage = 0;
+        int pending_draft_n = 0;
+        int32_t pending_anchor = 0;
+
+        basalt::model::Result decode_window(const basalt::model::DecodeRequest& r) override {
+            if (r.row_tokens)
+                for (int i = 0; i < r.n_tokens; ++i) r.row_tokens[i] = r.tokens[i] + 1;
+            else if (r.next_token) *r.next_token = r.tokens[r.n_tokens - 1] + 1;
+            return {};
+        }
+        basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest&) override { return {}; }
+        int max_window() const override { return m->max_win; }
+        int batch_rows() const override { return m->batch_cap; }
+        bool split_pipeline_capable() const override { return true; }
+        int split_pipeline_stages() const override { return m->n_stages; }
+        int split_pipeline_draft_stage() const override { return m->n_stages - 1; }
+        bool split_pipeline_draft_on_stage1() const override { return true; }
+        bool kv_backed(int64_t positions) const override { return positions <= mapped_until; }
+        basalt::model::Result kv_back(int64_t positions) override {
+            if (positions > mapped_until) mapped_until = ((positions + 63) / 64) * 64;
+            return {};
+        }
+        void kv_trim(int64_t pos) override {
+            ++kv_trim_calls;
+            if (pos == 0) mapped_until = 0;
+        }
+        uint64_t kv_room_wanted(int64_t) override { return room_wanted ? *room_wanted : 0; }
+
+        basalt::model::Result decode_batch_stage(int stage, ModelSession* const* peers,
+                                                 const basalt::model::DecodeRequest* reqs, int n) override {
+            if (stage == 0) {
+                cur_slot = (int) (m->handoff_seq.fetch_add(1u, std::memory_order_relaxed) % 3u);
+                next_stage = 1;
+            } else {
+                if (next_stage != stage) m->stage_order_violations.fetch_add(1);
+                next_stage = (stage == m->n_stages - 1) ? 0 : stage + 1;
+            }
+            if (stage == m->n_stages - 1) {
+                for (int i = 0; i < n; ++i) {
+                    const auto& r = reqs[i];
+                    if (r.row_tokens)
+                        for (int t = 0; t < r.n_tokens; ++t) r.row_tokens[t] = r.tokens[t] + 1;
+                    else if (r.next_token) *r.next_token = r.tokens[r.n_tokens - 1] + 1;
+                }
+            }
+            (void) peers;
+            return {};
+        }
+        basalt::model::Result draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t*,
+                                          const int* n, int count) override {
+            for (int i = 0; i < count; ++i) {
+                auto* s = static_cast<GranuleFakeSession*>(peers[i]);
+                s->pending_anchor = anchors[i];
+                s->pending_draft_n = std::min(n[i], m->max_win - 1);
+            }
+            return {};
+        }
+        basalt::model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) override {
+            n = std::min(max_n, pending_draft_n);
+            for (int i = 0; i < n; ++i) {
+                ids[i] = pending_anchor + 1 + i;
+                conf[i] = 0.95f;
+            }
+            pending_draft_n = 0;
+            return {};
+        }
+    };
+
+    SharedPipeModel mdl;
+    mdl.n_stages = 3;
+    mdl.draft_stage = 2;
+    uint64_t room_wanted = 0;
+    basalt::model::Started started;
+    started.model = std::make_unique<GranuleFakeModel>();
+    std::vector<GranuleFakeSession*> raw_sess;
+    for (int b = 0; b < 5; ++b) {
+        auto s = std::make_unique<GranuleFakeSession>();
+        s->m = &mdl;
+        s->slot_id = b;
+        s->room_wanted = &room_wanted;
+        raw_sess.push_back(s.get());
+        started.sessions.push_back(std::move(s));
+    }
+
+    basalt::program::CommonOptions opts{};
+    opts.batch = 5;
+    opts.max_context = 4096;
+    opts.prompt_cache = 4;
+    basalt::core::ModelFile mf{};
+    std::string err_s;
+    SessionRuntime rt(opts, mf, err_s, started);
+    rt.bs.resize(5);
+    rt.slot_sampling.resize(5);
+    rt.bpolicy.emplace(mdl.max_win);
+    for (int b = 0; b < 4; ++b) {
+        rt.slot_sampling[(size_t) b].greedy = true;
+        auto& sl = rt.bs[(size_t) b];
+        sl.active = true;
+        sl.x = 100 + b * 1000;
+        sl.p = 4;
+        sl.max_new = 96;
+        sl.t0 = Clock::now();
+        sl.ids = {1, 2, 3, 4};
+        sl.n_dr = mdl.max_win - 1;
+        for (int k = 0; k < sl.n_dr; ++k) {
+            sl.dr[k] = sl.x + 1 + k;
+            sl.dprob[k] = 0.95f;
+        }
+    }
+    // Slot 4 is an idle cached conversation that is already past kParkAfterBusy (ripe!).
+    rt.busy_s = 100.0;
+    rt.bs[4].active = false;
+    rt.bs[4].cached = true;
+    rt.bs[4].idle_busy = 10.0;
+    rt.bs[4].ids = {10, 11, 12, 13};
+
+    // 1. Prime 3-stage ring, then run 4 steady-state windows within the mapped 64-token granule:
+    //    because kv_room_wanted == 0, ripe idle slot 4 MUST NOT trigger a pipeline drain!
+    CHECK(rt.next_batch_window());
+    CHECK(rt.pipeline_async_active());
+    for (int i = 0; i < 4; ++i) {
+        CHECK(rt.next_batch_window());
+        CHECK(rt.pipeline_async_active());
+        CHECK(rt.bs[4].cached);
+    }
+
+    // 2. If slot 4 was already park_refused (cannot park to RAM/disk), even with kv_room_wanted > 0
+    //    it MUST NOT trigger repeated pipeline drains.
+    room_wanted = 16ull << 20;
+    rt.bs[4].park_noted = rt.bs[4].idle_busy;
+    CHECK(!rt.has_ripe_idle_slot(0, 32, true));
+    CHECK(rt.next_batch_window());
+    CHECK(rt.pipeline_async_active());
+    CHECK(rt.bs[4].cached);
+
+    // 3. When slot 4 is NOT park_refused and kv_room_wanted > 0, has_ripe_idle_slot returns true.
+    rt.bs[4].park_noted = -1.0;
+    CHECK(rt.has_ripe_idle_slot(0, 32, true));
+
+    // Cleanly finish remaining pipeline work.
+    room_wanted = 0;
+    CHECK(rt.drain_split_pipeline());
+    CHECK(mdl.stage_order_violations.load() == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -672,6 +965,9 @@ int main() {
     test_bstop_self_heal_and_drain();
     test_error_propagation();
     test_telemetry_and_gaps();
+    test_depth2_ring_queue_and_handoff_safety();
+    test_zero_drain_commands_and_stats_tick();
+    test_session_runtime_kv_and_ripe_idle_drains();
     if (g_fail) {
         std::printf("split_pipe_test: %d failure(s)\n", g_fail);
         return 1;

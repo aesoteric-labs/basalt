@@ -301,14 +301,18 @@ bool SessionRuntime::pool_yield(int b, int64_t positions, bool solo, bool& faile
     // before the expert cache, as the design says; one no tier keeps stays (pool_park's yield).
     const double now = busy_now();
     std::vector<std::pair<double, int>> idle;
-    for (const auto& it : pool_idle(b, solo))
-        if (now - it.first >= kParkAfterBusy || idle_expired(it.second)) idle.push_back(it);
+    for (const auto& it : pool_idle(b, solo)) {
+        const bool expired = idle_expired(it.second);
+        if ((now - it.first >= kParkAfterBusy || expired) && (!park_refused(it.second) || expired))
+            idle.push_back(it);
+    }
     if (idle.empty()) return false;
+    basalt::model::ModelSession& s = *sessions_[(size_t) b];
+    if (s.kv_room_wanted(positions) == 0) return false;
     if (pipeline_async_active() && !drain_split_pipeline()) {
         failed = true;
         return false;
     }
-    basalt::model::ModelSession& s = *sessions_[(size_t) b];
     int parked = 0;
     for (const auto& it : idle) {
         if (s.kv_room_wanted(positions) == 0) break;

@@ -166,7 +166,7 @@ bool Session::init(std::string& err) {
         }
         set_card(0);
     }
-    // Shared host staging on card 0 (drafter features) and per-cut double-buffered hand-off buffers on each producer card.
+    // Shared host staging on card 0 (drafter features) and per-cut triple-buffered hand-off buffers on each producer card.
     WindowRows& wr0 = *rows_[0];
     if (drafter_ && !wr0.h_dfeat && !wr0.host(wr0.h_dfeat, (size_t) drafter_->feature_floats() * kDsparkWindow)) {
         err = "out of memory for the drafter's feature rows";
@@ -187,7 +187,7 @@ bool Session::init(std::string& err) {
             const bool has_rep = m_.replicated_kv_layer(c + 1) >= 0;
             const bool need_host = !peer_[c] && cs_[(size_t) c].dev != cs_[(size_t) c + 1].dev;
             core::OnDevice here(cs_[(size_t) c].dev);
-            for (int slot = 0; slot < 2; ++slot) {
+            for (int slot = 0; slot < WindowRows::kHandoffSlots; ++slot) {
                 if (!wrc.handoff_x[slot]) {
                     if (!wrc.buf(wrc.handoff_x[slot], B * kHcMult * n) || !wrc.buf(wrc.handoff_coef[slot], B * kHcCoef)) {
                         err = "out of device memory for the split hand-off staging";
@@ -441,11 +441,11 @@ void Session::set_card(int to) {
 
 // Producer half of a split hand-off across cut `cut` (`cut -> cut + 1`, called with card `cut` current):
 // copies x_, coef_f_ (and L20 Level1 cand_/cand_n_ when card `cut + 1` replicates L20) into card `cut`'s dedicated
-// double-buffered staging slot `slot & 1` so concurrent SplitPipe stages never race WindowRows::x / CardScratch::cand.
+// triple-buffered staging slot `slot % kHandoffSlots` so concurrent SplitPipe stages never race WindowRows::x / CardScratch::cand.
 // When there is no P2P link between `cut` and `cut + 1`, also stages to pinned host memory (including per-segment
 // replicated L20 comp_kv / comp_ik rows), then syncs card `cut`'s stream.
 bool Session::hand_off_out(int cut, int R, int slot, int n_segs, Session* const* segs, const int64_t* pos, const int* nr) {
-    slot &= 1;
+    slot = (int) ((unsigned) slot % (unsigned) WindowRows::kHandoffSlots);
     const size_t n = (size_t) g_.n_embd;
     const size_t xb = (size_t) R * kHcMult * n * sizeof(float), czb = (size_t) R * kHcCoef * sizeof(float);
     const int pf = (m_.split_at(cut + 1) - 1) & 1;
@@ -490,10 +490,10 @@ bool Session::hand_off_out(int cut, int R, int slot, int n_segs, Session* const*
 }
 
 // Consumer half of a split hand-off across cut `cut` (`cut -> cut + 1`, called with card `cut + 1` current):
-// pulls card `cut`'s double-buffered hand-off slot `slot & 1` (and per-segment L20 comp_kv/comp_ik rows when
+// pulls card `cut`'s triple-buffered hand-off slot `slot % kHandoffSlots` (and per-segment L20 comp_kv/comp_ik rows when
 // replicated) onto card `cut + 1`'s own stream without touching card `cut`'s stream.
 bool Session::hand_off_in(int cut, int R, int slot, int n_segs, Session* const* segs, const int64_t* pos, const int* nr) {
-    slot &= 1;
+    slot = (int) ((unsigned) slot % (unsigned) WindowRows::kHandoffSlots);
     const size_t n = (size_t) g_.n_embd;
     const size_t xb = (size_t) R * kHcMult * n * sizeof(float), czb = (size_t) R * kHcCoef * sizeof(float);
     const int pf = (m_.split_at(cut + 1) - 1) & 1;

@@ -673,6 +673,9 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     }
     // the RAM the tier took emptied the file cache; with no expert read from the file, it takes the token embedding back
     if (homes_.file == 0 && s_.host.ram_only) s_.host.ram_only();
+    const size_t total_pairs = (size_t) n_layers_ * (size_t) n_expert_;
+    home_snap_ = total_pairs > 0 ? std::make_unique<std::atomic<uint8_t>[]>(total_pairs) : nullptr;
+    refresh_home_snap();
     return true;
 }
 

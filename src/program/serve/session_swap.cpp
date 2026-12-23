@@ -106,11 +106,17 @@ void SessionRuntime::sched_note() {
     std::fflush(stdout);
 }
 
-bool SessionRuntime::has_ripe_idle_slot(int b, bool solo) const {
+bool SessionRuntime::has_ripe_idle_slot(int b, int64_t positions, bool solo) {
     const double now = busy_now();
-    for (const auto& it : pool_idle(b, solo))
-        if (now - it.first >= kParkAfterBusy || idle_expired(it.second)) return true;
-    return false;
+    bool any = false;
+    for (const auto& it : pool_idle(b, solo)) {
+        const bool expired = idle_expired(it.second);
+        if ((now - it.first >= kParkAfterBusy || expired) && (!park_refused(it.second) || expired)) {
+            any = true;
+            break;
+        }
+    }
+    return any && sessions_[(size_t) b]->kv_room_wanted(positions) > 0;
 }
 
 // Every active slot's next window backed from the KV pool, the longest running first. Preempted slots resume first, oldest
@@ -169,7 +175,7 @@ bool SessionRuntime::next_batch_window() {
             const int64_t want = std::min<int64_t>(sl.p + sessions_[(size_t) b]->max_window(), o.max_context);
             // Keep the N-stage async ring flowing whenever `want` is already backed and no ripe idle slot needs parking;
             // drain cleanly before any KV granule growth or idle-slot eviction touches shared pools/expert tiers.
-            if (pipeline_async_active() && (!sessions_[(size_t) b]->kv_backed(want) || has_ripe_idle_slot(b, true))) {
+            if (pipeline_async_active() && (!sessions_[(size_t) b]->kv_backed(want) || has_ripe_idle_slot(b, want, true))) {
                 if (!drain_split_pipeline()) return false;
                 if (skipped_inflight) {
                     retry_backing = true;   // earlier in-flight slots advanced their positions on drain; re-back them
@@ -177,7 +183,12 @@ bool SessionRuntime::next_batch_window() {
                 }
                 if (!sl.active) continue;
             }
+            const bool was_async = pipeline_async_active();
             basalt::model::Result r = pool_back(b, want, true);
+            if (skipped_inflight && was_async && !pipeline_async_active()) {
+                retry_backing = true;   // pool_back() drained SplitPipe; re-back earlier in-flight slots
+                break;
+            }
             // swap preemption: the newest running slot (younger than this one) gives its pages back, until this one fits
             bool drained_preempt = false;
             for (auto it = order.rbegin(); r.status == basalt::model::Status::Refused && it != order.rend() && *it != b; ++it) {

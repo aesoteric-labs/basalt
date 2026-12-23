@@ -103,14 +103,15 @@ struct WindowRows {
     void *am_ws = nullptr, *q8 = nullptr;
     std::vector<float*> ekv;
     std::vector<void*> eq8;
-    // Per-cut double-buffered device handoff staging (owned by producer card c for cut c -> c+1) so concurrent
-    // SplitPipe stages never race WindowRows::x / coef_f / CardScratch::cand.
-    float *handoff_x[2] = {nullptr, nullptr}, *handoff_coef[2] = {nullptr, nullptr};
-    int32_t *handoff_cand[2] = {nullptr, nullptr}, *handoff_cand_n[2] = {nullptr, nullptr};
-    // Non-P2P host fallback staging (double-buffered per cut on producer card c), plus feature staging on card 0.
-    float *h_handoff[2] = {nullptr, nullptr}, *h_coef[2] = {nullptr, nullptr};
-    int32_t *h_cand[2] = {nullptr, nullptr}, *h_cand_n[2] = {nullptr, nullptr};
-    uint8_t *h_kv_rep[2] = {nullptr, nullptr}, *h_ik_rep[2] = {nullptr, nullptr};
+    // Per-cut triple-buffered device handoff staging (owned by producer card c for cut c -> c+1) so concurrent
+    // SplitPipe stages with depth-2 inter-stage ring queues never race WindowRows::x / coef_f / CardScratch::cand.
+    static constexpr int kHandoffSlots = model::BatchShared::kHandoffSlots;
+    float *handoff_x[kHandoffSlots] = {}, *handoff_coef[kHandoffSlots] = {};
+    int32_t *handoff_cand[kHandoffSlots] = {}, *handoff_cand_n[kHandoffSlots] = {};
+    // Non-P2P host fallback staging (triple-buffered per cut on producer card c), plus feature staging on card 0.
+    float *h_handoff[kHandoffSlots] = {}, *h_coef[kHandoffSlots] = {};
+    int32_t *h_cand[kHandoffSlots] = {}, *h_cand_n[kHandoffSlots] = {};
+    uint8_t *h_kv_rep[kHandoffSlots] = {}, *h_ik_rep[kHandoffSlots] = {};
     float *h_feat = nullptr, *h_dfeat = nullptr;
     ~WindowRows() {
         core::OnDevice here(dev);

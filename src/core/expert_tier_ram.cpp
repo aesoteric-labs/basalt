@@ -479,7 +479,7 @@ void ExpertTier::reap_and_publish_dev_ptab(cudaStream_t stream) {
             else if (ce == cudaErrorNotReady) pending_[keep++] = p;
             else {
                 basalt::log::error(s_.area.c_str(), "tier ptab reap layer %d query: %s", p.layer, cudaGetErrorString(ce));
-                if (p.out >= 0) tier_failed_ = true;
+                if (p.out >= 0) mark_tier_failed();
                 else {
                     owner_[(size_t) p.slot] = -1;
                     busy_[(size_t) p.slot] = 0;

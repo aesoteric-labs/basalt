@@ -85,6 +85,15 @@ public:
     void trim(int64_t positions, SharedKvPool& shared);
     bool empty() const { return arrays_.empty(); }
     int64_t backed() const { return backed_; }
+    /// True when `positions` already fits inside the currently mapped pages with zero new allocation/growth.
+    bool fits_backed(int64_t positions) const {
+        if (arrays_.empty() || positions <= backed_) return true;
+        return backed_ > 0 && usable() && growth(positions) == 0;
+    }
+    /// Advances logical `backed_` within already-mapped pages (no-op unless `fits_backed(positions)` holds).
+    void advance_within_backed(int64_t positions) {
+        if (positions > backed_ && fits_backed(positions)) backed_ = positions;
+    }
     /// The device bytes the caches map now.
     uint64_t backing() const;
     /// ... of them the per-position caches (the fixed regions left out).

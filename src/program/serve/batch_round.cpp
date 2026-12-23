@@ -45,8 +45,10 @@ bool Runtime::batch_round() {
     }
     // the command thread's work between two rounds (decode_gaps.hpp): the span from the last round's end to here;
     // counted here rather than in dispatch(), so the prompt reads' next_batch_window rounds are counted too
-    if (round_end_.time_since_epoch().count() != 0)
+    if (round_end_.time_since_epoch().count() != 0) {
         gap_between_ms += std::chrono::duration<double, std::milli>(Clock::now() - round_end_).count();
+        round_end_ = {};   // consumed here so any fallback drain_split_pipeline() inside this round does not double-count it
+    }
     struct RoundOut {
         Runtime& rt;
         ~RoundOut() { rt.round_end_ = Clock::now(); }   // the round ends on the way out, at any return point

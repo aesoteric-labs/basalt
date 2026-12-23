@@ -33,6 +33,7 @@ void ExpertTier::shrink() {
     ext_.close();
     ext_cap_.clear();
     ext_per_layer_ = 0;
+    refresh_home_snap();
 }
 
 void ExpertTier::lend_all() {
@@ -57,6 +58,7 @@ void ExpertTier::lend_all() {
     base_cap_.clear();
     cache_.close();
     close_fetch_scratch();
+    refresh_home_snap();
 }
 
 bool ExpertTier::reopen_base(int64_t n, std::string& err) {
@@ -331,6 +333,7 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
     }
     if (const cudaError_t ce = cudaStreamSynchronize(copy_stream_); ce != cudaSuccess)
         basalt::log::error(s_.area.c_str(), "tier keep sync: %s", cudaGetErrorString(ce));
+    refresh_home_snap();
 }
 
 bool ExpertTier::lend(uint64_t bytes) {
@@ -606,6 +609,8 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
         ram_idx_[base + e] = ram_idx_[base + v];
         ram_idx_[base + v] = -1;
+        sync_home_snap(layer, e);
+        sync_home_snap(layer, v);
         blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e),
                           ram_[(size_t) layer] + (size_t) ram_idx_[base + e] * el.blob_bytes});
         reading[i] = true;

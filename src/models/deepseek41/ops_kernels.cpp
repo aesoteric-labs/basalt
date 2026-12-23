@@ -371,6 +371,14 @@ bool KernelOps::attention_window(int il, int T, const float* x, float* out, void
     return attn_impl(il, T, x, out, stream, err);
 }
 
+bool KernelOps::positions_backed(int64_t positions) const {
+    if (positions <= backed_positions_) return true;
+    if (positions > ctx_ || fixed_.backed() < 1) return false;
+    for (int il = 0; il < g_.n_layers; ++il)
+        if (!pk_[(size_t) il].empty() && !pk_[(size_t) il].fits_backed(rows_of(il, positions))) return false;
+    return true;
+}
+
 // Backs the compressed caches up to `positions` from the model's KV pool: refused, with nothing changed, when the pool
 // is short (kv_pool_short). When the card is full the expert tier gives back its loan of spare slots and the mapping is
 // tried again; when that is not enough (a step maps a granule on every layer at once) it lends all its slots, as a long
@@ -381,6 +389,13 @@ bool KernelOps::ensure_positions(int64_t positions, std::string& err) {
     if (positions > ctx_) {
         err = "deepseek41: the position exceeds the context (" + std::to_string(ctx_) + " tokens)";
         return false;
+    }
+    // Fast path: physical VMM granules already mapped cover `positions` with zero new allocation or CUDA work.
+    if (positions_backed(positions)) {
+        for (int il = 0; il < g_.n_layers; ++il)
+            if (!pk_[(size_t) il].empty()) pk_[(size_t) il].advance_within_backed(rows_of(il, positions));
+        backed_positions_ = positions;
+        return true;
     }
     core::OnDevice here(dev_);   // the mappings and the tier's slots are the card's own
     core::SharedKvPool& pool = m_.kv_pool(card_);

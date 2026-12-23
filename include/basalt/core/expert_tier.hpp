@@ -793,8 +793,15 @@ private:
     static void add_counter(std::atomic<int64_t>& c, int64_t delta) {
         c.store(c.load(std::memory_order_relaxed) + delta, std::memory_order_relaxed);
     }
+    void sync_home_snap(int layer, int e);
+    void refresh_home_snap();
+    void mark_tier_failed() {
+        tier_failed_ = true;
+        refresh_home_snap();
+    }
 
     core::ExpertMapTally map_;              ///< the expert map's cells, counted from the first expert_pairs()
+    std::unique_ptr<std::atomic<uint8_t>[]> home_snap_;   ///< lock-free ExpertHome snapshot for concurrent XMAP reads
     std::atomic<int64_t> hits_{0}, cpu_{0}, fetched_{0}, peer_hits_{0}, file_hits_{0};
     int64_t ram_hits_ = 0, promoted_ = 0, dropped_ = 0;
 };

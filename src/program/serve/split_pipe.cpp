@@ -187,7 +187,7 @@ void Runtime::SplitPipe::ring_worker_loop(int s) {
             ring_cv_.wait(lk, [&] {
                 if (ring_stop_) return true;
                 if (ring_err_ || ring_pause_[s]) return false;
-                return !ring_q_[s].empty() && ring_q_[s + 1].empty();
+                return !ring_q_[s].empty() && ring_q_[s + 1].size() < kRingQueueDepth;
             });
             if (ring_stop_) return;
             ring_active_[s] = std::move(ring_q_[s].front());
@@ -615,6 +615,16 @@ bool step_nstage_ring(Runtime& rt, Runtime::SplitPipe& pipe,
 
 bool Runtime::drain_split_pipeline() {
     if (!split_pipe_ || !split_pipe_->has_inflight()) return true;
+    // Account only the time before the drain as between-rounds command work; the drain's own ticks are
+    // GPU decode work (`gap_work_ms`) and advance `round_end_` on exit so they are never double-counted.
+    if (round_end_.time_since_epoch().count() != 0)
+        gap_between_ms += std::chrono::duration<double, std::milli>(Clock::now() - round_end_).count();
+    struct DrainRoundOut {
+        Runtime& rt;
+        ~DrainRoundOut() {
+            if (rt.round_end_.time_since_epoch().count() != 0) rt.round_end_ = Clock::now();
+        }
+    } const drain_out{*this};
     if (split_pipe_->n_stages >= 3) {
         while (split_pipe_->has_inflight()) {
             if (!step_nstage_ring(*this, *split_pipe_)) return false;

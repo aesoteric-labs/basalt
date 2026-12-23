@@ -220,13 +220,13 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                     if (const cudaError_t zero = cudaMemsetAsync(const_cast<uint8_t*>(slot_ptr(it.slot)), 0,
                             (size_t) slot_cap(layer, it.slot), fetch_stream_); zero != cudaSuccess) {
                         basalt::log::error(s_.area.c_str(), "tier fetch rollback zero: %s", cudaGetErrorString(zero));
-                        tier_failed_ = true;
+                        mark_tier_failed();
                     }
                 }
             }
             if (const cudaError_t drain = cudaStreamSynchronize(fetch_stream_); drain != cudaSuccess) {
                 basalt::log::error(s_.area.c_str(), "tier fetch rollback sync: %s", cudaGetErrorString(drain));
-                tier_failed_ = true;
+                mark_tier_failed();
             }
             fetch_scratch_used_ = false;
         } else {
@@ -251,7 +251,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                     add_counter(cpu_, 1);
                     add_counter(fetched_, -1);
                     --started;
-                    tier_failed_ = true;
+                    mark_tier_failed();
                 }
             }
             if (started > 0) {

@@ -50,7 +50,9 @@ void ExpertTier::apply(const Pending& p) {
             spare_[(size_t) p.layer] = in_place;
         }
         ram_idx_[in] = -1;
+        sync_home_snap(p.layer, p.out);
     }
+    sync_home_snap(p.layer, p.expert);
 }
 
 void ExpertTier::apply(const PeerMove& m) {
@@ -69,6 +71,8 @@ void ExpertTier::apply(const PeerMove& m) {
         spare_[(size_t) m.layer] = in_place;
     }
     ram_idx_[base + m.in] = -1;
+    sync_home_snap(m.layer, m.out);
+    sync_home_snap(m.layer, m.in);
 }
 
 // Reaps completed promotions (both H2D-only and home-swaps) for `layer` without stalling the CPU (`cudaEventQuery`).
@@ -100,7 +104,7 @@ void ExpertTier::land(int layer, const int32_t* ids, int k) {
             else if (ce == cudaErrorNotReady) pending_[keep++] = p;
             else {
                 basalt::log::error(s_.area.c_str(), "tier land layer %d query: %s", layer, cudaGetErrorString(ce));
-                if (p.out >= 0) tier_failed_ = true;
+                if (p.out >= 0) mark_tier_failed();
                 else {
                     owner_[(size_t) p.slot] = -1;
                     busy_[(size_t) p.slot] = 0;
@@ -252,14 +256,34 @@ int64_t ExpertTier::gpu_slots() const {
     return n;
 }
 
+void ExpertTier::sync_home_snap(int layer, int e) {
+    if (!home_snap_ || layer < 0 || layer >= n_layers_ || e < 0 || e >= n_expert_) return;
+    const Source s = locate(layer, e);
+    const uint8_t h =
+        (uint8_t) (s.dev ? ExpertHome::Vram : s.peer ? ExpertHome::Peer : s.pinned ? ExpertHome::Ram : ExpertHome::File);
+    home_snap_[(size_t) layer * (size_t) n_expert_ + (size_t) e].store(h, std::memory_order_relaxed);
+}
+
+void ExpertTier::refresh_home_snap() {
+    if (!home_snap_) return;
+    for (int l = 0; l < n_layers_; ++l)
+        for (int e = 0; e < n_expert_; ++e) sync_home_snap(l, e);
+}
+
 void ExpertTier::expert_pairs(std::vector<uint8_t>& pair_home, std::vector<uint32_t>& lookups) {
     if (!map_.is_open()) map_.open(n_layers_, n_expert_);
-    pair_home.clear();
-    for (int l = 0; l < n_layers_; ++l)
-        for (int e = 0; e < n_expert_; ++e) {
-            const Source s = locate(l, e);
-            pair_home.push_back((uint8_t) (s.dev ? ExpertHome::Vram : s.peer ? ExpertHome::Peer : s.pinned ? ExpertHome::Ram : ExpertHome::File));
-        }
+    const size_t total = (size_t) n_layers_ * (size_t) n_expert_;
+    pair_home.resize(total);
+    if (home_snap_) {
+        for (size_t i = 0; i < total; ++i) pair_home[i] = home_snap_[i].load(std::memory_order_relaxed);
+    } else {
+        for (int l = 0; l < n_layers_; ++l)
+            for (int e = 0; e < n_expert_; ++e) {
+                const Source s = locate(l, e);
+                pair_home[(size_t) l * (size_t) n_expert_ + (size_t) e] =
+                    (uint8_t) (s.dev ? ExpertHome::Vram : s.peer ? ExpertHome::Peer : s.pinned ? ExpertHome::Ram : ExpertHome::File);
+            }
+    }
     map_.take(lookups);
 }
 
@@ -611,7 +635,10 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
             if (in_place < 0 || home_bytes > ram_place_cap(layer, in_place)) return -1;
         }
     }
-    if (o >= 0) res_[(size_t) layer * n_expert_ + o] = -1;
+    if (o >= 0) {
+        res_[(size_t) layer * n_expert_ + o] = -1;
+        sync_home_snap(layer, o);
+    }
     owner_[(size_t) slot] = e;
     busy_[(size_t) slot] = 1;
     inflight_[in] = 1;

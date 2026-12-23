@@ -1,5 +1,6 @@
 // src/program/serve/commands.cpp - scheduling and protocol command dispatch.
 #include "park_due.hpp"
+#include "split_pipe.hpp"
 #include "state.hpp"
 #include "sleep_order.hpp"
 #include "trace_reply.hpp"
@@ -139,16 +140,6 @@ void Runtime::stats_tick(bool force) {
     gaps_flush();   // after every solo window and every batch round, never inside one
     if (!stats.due(Clock::now(), force)) return;
     std::string out = stats.slot_lines();
-    struct QuiesceGuard {
-        Runtime& rt;
-        bool on = false;
-        explicit QuiesceGuard(Runtime& r) : rt(r), on(r.pipeline_async_active()) {
-            if (on) rt.pipeline_quiesce_begin();
-        }
-        ~QuiesceGuard() {
-            if (on) rt.pipeline_quiesce_end();
-        }
-    } const quiesce{*this};
     int64_t total = 0;
     std::vector<uint8_t> homes;
     std::vector<uint32_t> routed;
@@ -211,8 +202,10 @@ Flow Runtime::dispatch() {
             }
             return Flow::next;
         }
-        if (!drain_split_pipeline()) return Flow::error;
-        if (!batch_on() && line != "QUIT" && !is_request_line(line)) slot_session(0).between_requests();
+        if (command_needs_pipeline_drain(line)) {
+            if (!drain_split_pipeline()) return Flow::error;
+            if (!batch_on() && line != "QUIT" && !is_request_line(line)) slot_session(0).between_requests();
+        }
     } else {
         if (trace_state_.load() != 0) trace_reply(true);   // a TRACE taken while slots decoded, its dump not
                                                            // finished then: idle now, so wait for it here
@@ -264,7 +257,7 @@ Flow Runtime::dispatch() {
         }
         if (!got && next_idle_line(-1) < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
     }
-    finish_park_prefault(true);
+    if (!batch_on() || command_needs_pipeline_drain(line)) finish_park_prefault(true);
     // the slots: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
     // request's prompt and first token as a GEN 1, then continues it in that slot
     if (line.rfind("BSTOP ", 0) == 0) {

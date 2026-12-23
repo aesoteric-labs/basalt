@@ -70,7 +70,7 @@ bool ExpertTier::base_ready() {
     if (base_zero_pending_) {
         if (const cudaError_t ce = cudaDeviceSynchronize(); ce != cudaSuccess) {
             basalt::log::error(s_.area.c_str(), "tier base zero sync: %s", cudaGetErrorString(ce));
-            tier_failed_ = true;
+            mark_tier_failed();
         }
         base_zero_pending_ = false;
     }
@@ -91,6 +91,7 @@ bool ExpertTier::finish_bulk() {
             res_[idx] = b.slot;
             busy_[(size_t) b.slot] = 0;
             inflight_[idx] = 0;
+            sync_home_snap(b.layer, b.expert);
         }
     } else {
         // A submitted copy need not have landed. Keep the host source and recall entry, and retire the reservation.
@@ -106,13 +107,13 @@ bool ExpertTier::finish_bulk() {
                 if (const cudaError_t zero = cudaMemsetAsync(const_cast<uint8_t*>(slot_ptr(b.slot)), 0,
                         (size_t) slot_cap(b.layer, b.slot), copy_stream_); zero != cudaSuccess) {
                     basalt::log::error(s_.area.c_str(), "tier restore rollback zero: %s", cudaGetErrorString(zero));
-                    tier_failed_ = true;
+                    mark_tier_failed();
                 }
             }
         }
         if (const cudaError_t drain = cudaStreamSynchronize(copy_stream_); drain != cudaSuccess) {
             basalt::log::error(s_.area.c_str(), "tier restore rollback sync: %s", cudaGetErrorString(drain));
-            tier_failed_ = true;
+            mark_tier_failed();
         }
         if (ext_zero_pending_) {   // its zeroing was part of the failed batch; a later grow opens it again
             ext_.close();
@@ -236,6 +237,7 @@ void ExpertTier::warm_from_hist(const float* hist, int64_t len, bool async_swaps
             for (const WarmItem& it : items) {
                 const size_t base = (size_t) it.layer * (size_t) n_expert_;
                 res_[base + (size_t) it.expert] = -1;
+                sync_home_snap(it.layer, it.expert);
                 owner_[(size_t) it.slot] = -1;
                 busy_[(size_t) it.slot] = 0;
                 inflight_[base + (size_t) it.expert] = 0;
@@ -248,12 +250,12 @@ void ExpertTier::warm_from_hist(const float* hist, int64_t len, bool async_swaps
                 if (const cudaError_t zero = cudaMemsetAsync(const_cast<uint8_t*>(slot_ptr(it.slot)), 0,
                         (size_t) slot_cap(it.layer, it.slot), copy_stream_); zero != cudaSuccess) {
                     basalt::log::error(s_.area.c_str(), "tier warm rollback zero: %s", cudaGetErrorString(zero));
-                    tier_failed_ = true;
+                    mark_tier_failed();
                 }
             }
             if (const cudaError_t drain = cudaStreamSynchronize(copy_stream_); drain != cudaSuccess) {
                 basalt::log::error(s_.area.c_str(), "tier warm rollback sync: %s", cudaGetErrorString(drain));
-                tier_failed_ = true;
+                mark_tier_failed();
             }
         };
         auto flush = [&] {
@@ -346,6 +348,7 @@ void ExpertTier::warm_from_hist(const float* hist, int64_t len, bool async_swaps
                 if (best_s < 0) continue;
                 const int32_t o = owner_[(size_t) best_s];
                 res_[base + (size_t) o] = -1;
+                sync_home_snap(l, o);
                 owner_[(size_t) best_s] = e;
                 busy_[(size_t) best_s] = 1;
                 inflight_[base + (size_t) e] = 1;
@@ -380,6 +383,7 @@ void ExpertTier::warm_from_hist(const float* hist, int64_t len, bool async_swaps
                     res_[base + (size_t) it.expert] = it.slot;
                     busy_[(size_t) it.slot] = 0;
                     inflight_[base + (size_t) it.expert] = 0;
+                    sync_home_snap(it.layer, it.expert);
                 }
             } else {
                 rollback_items(sync_batch);
