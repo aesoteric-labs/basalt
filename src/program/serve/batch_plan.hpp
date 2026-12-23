@@ -327,11 +327,12 @@ public:
     bool first(int slots) {
         if (slots < 2) {
             key_ = -1;
+            retry_ = false;
             return true;
         }
         const int key = GroupPolicy::klass(slots);
         if (key != key_ || ++run_ >= kRun) {
-            if (retry_) {   // the retried arm's run ended: clearly behind, the next retry waits longer
+            if (retry_ && key_ >= 0) {   // the retried arm's run ended: clearly behind, the next retry waits longer
                 const double best = value_[key_][1 - arm_];
                 wait_[key_] = best > 0.0 && value_[key_][arm_] < best * (1.0 - kClear) ? std::min<int64_t>(2 * wait_[key_], kRefreshRuns * kBackoffMax)
                                                                                        : kRefreshRuns;
