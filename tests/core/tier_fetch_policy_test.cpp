@@ -206,6 +206,33 @@ int main() {
         CHECK(minimax_bus_count(10, 0, true, 120 * MiB, 0, 0.021, 2.0) == 0);
         CHECK(minimax_bus_count(4, 0, true, 48 * MiB, 8 * MiB, 0.021, 2.0) == 0);
 
+        // Multi-chunk double-buffered PCIe streaming (`multi_chunk=true`):
+        // Wide batched miss bursts (np=30..90, 360..1080 MiB >> 312 MiB or 80 MiB bank) stay on fast PCIe
+        // instead of spilling overflow experts onto slow CPU workers.
+        for (uint64_t bank_cap : {old_cap, new_cap}) {
+            for (int np : {30, 48, 64, 90}) {
+                const uint64_t bytes = (uint64_t) np * 11 * MiB;
+                // Fast PCIe (0.020 ms/MiB = 0.22 ms/exp) vs 12-core CPU (1.8 ms/exp): all-bus streams all np misses!
+                CHECK(all_bus_faster(np, 0, true, bytes, bank_cap, 0.020, 1.8, /*multi_chunk=*/true, 11 * MiB));
+                CHECK(minimax_bus_count(np, 0, true, bytes, bank_cap, 0.020, 1.8, /*multi_chunk=*/true, 11 * MiB) == np);
+            }
+        }
+        // Fast PCIe (0.020 ms/MiB = 0.22 ms/exp) + fast many-core CPU (0.40 ms/exp) at np=64 (704 MiB > 312 MiB bank):
+        // multi-chunk uncaps k_max past 28 so GPU takes its minimax-optimal 41 experts across 2 chunks while CPU runs 23.
+        CHECK(!all_bus_faster(64, 0, true, 64 * 11 * MiB, new_cap, 0.020, 0.40, /*multi_chunk=*/true, 11 * MiB));
+        CHECK(minimax_bus_count(64, 0, true, 64 * 11 * MiB, new_cap, 0.020, 0.40, /*multi_chunk=*/true, 11 * MiB) == 41);
+        // Slower PCIe (0.087 ms/MiB = 1.04 ms/exp) + fast CPU (0.80 ms/exp) at np=40 (480 MiB):
+        // multi-chunk still respects minimax split (17 PCIe + 23 CPU), never forcing all-bus.
+        CHECK(!all_bus_faster(40, 0, true, 40 * 12 * MiB, old_cap, 0.087, 0.80, /*multi_chunk=*/true, 12 * MiB));
+        CHECK(minimax_bus_count(40, 0, true, 40 * 12 * MiB, old_cap, 0.087, 0.80, /*multi_chunk=*/true, 12 * MiB) == 17);
+        // Multi-chunk edge cases: file misses disable all_bus_faster; scratch_cap == 0 or max_blob > scratch_cap caps to 0.
+        CHECK(!all_bus_faster(40, 2, true, 40 * 11 * MiB, new_cap, 0.020, 1.8, /*multi_chunk=*/true, 11 * MiB));
+        CHECK(minimax_bus_count(40, 2, true, 40 * 11 * MiB, new_cap, 0.020, 1.8, /*multi_chunk=*/true, 11 * MiB) == 38);
+        CHECK(!all_bus_faster(40, 0, true, 40 * 11 * MiB, 0, 0.020, 1.8, /*multi_chunk=*/true, 11 * MiB));
+        CHECK(minimax_bus_count(40, 0, true, 40 * 11 * MiB, 0, 0.020, 1.8, /*multi_chunk=*/true, 11 * MiB) == 0);
+        CHECK(!all_bus_faster(40, 0, true, 40 * 11 * MiB, 10 * MiB, 0.020, 1.8, /*multi_chunk=*/true, 11 * MiB));
+        CHECK(minimax_bus_count(40, 0, true, 40 * 11 * MiB, 10 * MiB, 0.020, 1.8, /*multi_chunk=*/true, 11 * MiB) == 0);
+
         // Equilibrium share helper tracks true PCIe-vs-CPU ratio and clamps cleanly to [kBusShareMin, kBusShareMax].
         const float eq_fast = measured_bus_share(12.0, 0.021, 2.0);
         const float eq_slow = measured_bus_share(12.0, 0.087, 0.8);

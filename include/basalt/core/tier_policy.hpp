@@ -484,10 +484,18 @@ constexpr double kAllBusHysteresis = 1.15;
 
 /// True when H2D-fetching all `pinned` misses into non-evicting fetch scratch finishes within `kAllBusHysteresis`
 /// of the best minimax bus+CPU split over `1..pinned` CPU experts. Requires measured H2D rate (ms/MiB, backlog-free),
-/// measured CPU time per expert (ms), zero file misses, and total miss bytes fitting inside one scratch bank.
+/// measured CPU time per expert (ms), zero file misses, and miss bytes fitting inside one scratch bank (or each blob
+/// fitting inside one bank when `multi_chunk` streams overflow misses across double-buffered banks).
 inline bool all_bus_faster(int pinned, int file, bool use_scratch, uint64_t total_bytes, uint64_t scratch_cap,
-                           double bus_ms_per_mib, double cpu_ms_per_exp) {
-    if (file > 0 || pinned <= 0 || !use_scratch || total_bytes == 0 || total_bytes > scratch_cap) return false;
+                           double bus_ms_per_mib, double cpu_ms_per_exp, bool multi_chunk = false,
+                           uint64_t max_blob = 0) {
+    if (file > 0 || pinned <= 0 || !use_scratch || total_bytes == 0 || scratch_cap == 0) return false;
+    if (multi_chunk) {
+        const double avg_bytes = (double) total_bytes / (double) pinned;
+        if ((max_blob > 0 && max_blob > scratch_cap) || avg_bytes > (double) scratch_cap) return false;
+    } else if (total_bytes > scratch_cap) {
+        return false;
+    }
     if (bus_ms_per_mib <= 0.0 || cpu_ms_per_exp <= 0.0) return false;
     const double bus_ms = ((double) total_bytes / (1024.0 * 1024.0)) * bus_ms_per_mib;
     const double t_bus = bus_ms / (double) pinned;
@@ -504,18 +512,26 @@ inline bool all_bus_faster(int pinned, int file, bool use_scratch, uint64_t tota
 
 /// Minimax-optimal count of `pinned` misses to fetch over PCIe H2D given measured per-MiB bus time and per-expert
 /// CPU time (leaving `file + pinned - k` misses on CPU). Prefers all-bus when `all_bus_faster` holds, respects
-/// non-evicting scratch bank capacity when `use_scratch` is true, and returns `-1` when timing is not yet measured.
+/// non-evicting scratch bank capacity when `use_scratch` is true (uncapped across banks when `multi_chunk` is true
+/// and every miss fits in one bank), and returns `-1` when timing is not yet measured.
 inline int minimax_bus_count(int pinned, int file, bool use_scratch, uint64_t total_bytes, uint64_t scratch_cap,
-                             double bus_ms_per_mib, double cpu_ms_per_exp) {
+                             double bus_ms_per_mib, double cpu_ms_per_exp, bool multi_chunk = false,
+                             uint64_t max_blob = 0) {
     if (pinned <= 0 || total_bytes == 0 || bus_ms_per_mib <= 0.0 || cpu_ms_per_exp <= 0.0) return -1;
-    if (all_bus_faster(pinned, file, use_scratch, total_bytes, scratch_cap, bus_ms_per_mib, cpu_ms_per_exp))
+    if (all_bus_faster(pinned, file, use_scratch, total_bytes, scratch_cap, bus_ms_per_mib, cpu_ms_per_exp,
+                       multi_chunk, max_blob))
         return pinned;
     const double avg_bytes = (double) total_bytes / (double) pinned;
     const double t_bus = (avg_bytes / (1024.0 * 1024.0)) * bus_ms_per_mib;
     const double t_cpu = cpu_ms_per_exp;
     int k_max = pinned;
-    if (use_scratch && total_bytes > scratch_cap)
-        k_max = std::min(pinned, (int) ((double) scratch_cap / avg_bytes));
+    if (use_scratch) {
+        if (scratch_cap == 0 || (max_blob > 0 && max_blob > scratch_cap) || avg_bytes > (double) scratch_cap) {
+            k_max = 0;
+        } else if (!multi_chunk && total_bytes > scratch_cap) {
+            k_max = std::min(pinned, (int) ((double) scratch_cap / avg_bytes));
+        }
+    }
     const int m = pinned + file;
     const double k_opt = (double) m * t_cpu / (t_bus + t_cpu);
     const int cands[3] = {

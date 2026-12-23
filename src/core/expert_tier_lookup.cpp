@@ -191,6 +191,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         lk.experts[i] = e;
         lk.again[i] = false;
         lk.fetched[i] = false;
+        lk.fetch_queued[i] = false;
         lk.fetch_wave[i] = 0;
         lk.scratch[i] = false;
         lk.dropped[i] = e == -1 && route_tail_skip_ > 0;
@@ -344,10 +345,12 @@ void ExpertTier::start_cpu(int layer, const float* x, const Lookup& lk, float* r
         cpu_start_grouped(layer, x, lk, nullptr, nullptr, nullptr, rows, reading);
         return;
     }
+    cpu_sync_ran_ = false;
+    cpu_sync_ms_ = 0.0;
     const kernels::cpu::NativeFmt& f = fmt_[(size_t) layer];
     int n = 0;
     for (int i = 0; i < lk.k; ++i) {
-        if (lk.dev[i] || lk.peer[i] || lk.dropped[i] || lk.reading[i] != reading) continue;
+        if (lk.dev[i] || lk.peer[i] || lk.fetch_queued[i] || lk.dropped[i] || lk.reading[i] != reading) continue;
         cpu_jobs_[n] = kernels::cpu::ExpertJobMulti{};
         cpu_jobs_[n].blob = lk.host[i];
         cpu_jobs_[n].nt = 1;
@@ -361,7 +364,12 @@ void ExpertTier::start_cpu(int layer, const float* x, const Lookup& lk, float* r
     }
     kernels::cpu::native_quant_act(f, x, act_);
     note_cpu_start(n, reading);
+    const auto t0 = std::chrono::steady_clock::now();
     cpu_batch_active_ = pool_->start_split_multi_native(f, cpu_jobs_, n);
+    if (!cpu_batch_active_ && !reading) {
+        cpu_sync_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        cpu_sync_ran_ = true;
+    }
 }
 
 void ExpertTier::start_cpu_window(int layer, const float* x, const Lookup& lk, const Use* use, float* rows, bool reading) {
@@ -384,12 +392,14 @@ void ExpertTier::start_cpu_rows(int layer, const float* x, const Lookup& lk, con
         cpu_start_grouped(layer, x, lk, start, tok, row, rows, reading);
         return;
     }
+    cpu_sync_ran_ = false;
+    cpu_sync_ms_ = 0.0;
     const kernels::cpu::NativeFmt& f = fmt_[(size_t) layer];
     const size_t n_embd = (size_t) s_.n_embd;
     bool quantized[kMaxRows] = {};
     int n = 0;
     for (int i = 0; i < lk.k; ++i) {
-        if (lk.dev[i] || lk.peer[i] || lk.dropped[i] || lk.reading[i] != reading) continue;
+        if (lk.dev[i] || lk.peer[i] || lk.fetch_queued[i] || lk.dropped[i] || lk.reading[i] != reading) continue;
         for (int j = start[i]; j < start[i + 1]; ++j) {
             if ((j - start[i]) % kernels::cpu::MAXT == 0) {   // a job takes MAXT rows: the expert's next rows start another
                 if (n == kMaxJobs) break;
@@ -409,7 +419,16 @@ void ExpertTier::start_cpu_rows(int layer, const float* x, const Lookup& lk, con
         }
     }
     note_cpu_start(n, reading);
-    cpu_batch_active_ = n > 0 && pool_->start_split_multi_native(f, cpu_jobs_, n);
+    if (n > 0) {
+        const auto t0 = std::chrono::steady_clock::now();
+        cpu_batch_active_ = pool_->start_split_multi_native(f, cpu_jobs_, n);
+        if (!cpu_batch_active_ && !reading) {
+            cpu_sync_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            cpu_sync_ran_ = true;
+        }
+    } else {
+        cpu_batch_active_ = false;
+    }
 }
 
 // v8: a layer whose experts have types of their own.  Experts that share the same activation format and kernel family
@@ -421,20 +440,29 @@ void ExpertTier::cpu_start_grouped(int layer, const float* x, const Lookup& lk, 
     const size_t base = (size_t) layer * (size_t) n_expert_;
     bool done[kMaxK] = {};
     cpu_batch_active_ = false;
+    cpu_sync_ran_ = false;
+    cpu_sync_ms_ = 0.0;
+    int total_jobs = 0;
     auto is_exl3_fam = [](int t) { return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t); };
     for (int i0 = 0; i0 < lk.k; ++i0) {
-        if (done[i0] || lk.dev[i0] || lk.peer[i0] || lk.dropped[i0] || lk.reading[i0] != reading) continue;
+        if (done[i0] || lk.dev[i0] || lk.peer[i0] || lk.fetch_queued[i0] || lk.dropped[i0] || lk.reading[i0] != reading)
+            continue;
         // Only if a layer genuinely mixes incompatible activation formats (e.g. GGUF + STQ) do we finish the previous batch.
         if (cpu_batch_active_) {
             cpu_batch_active_ = false;
-            pool_->finish_split_multi_native();
+            const double prev_ms = pool_->finish_split_multi_native();
+            if (!reading && prev_ms > 0.0) {
+                cpu_sync_ms_ += prev_ms;
+                cpu_sync_ran_ = true;
+            }
         }
         const kernels::cpu::NativeFmt& f = fmt_at_[base + (size_t) lk.experts[i0]];
         const bool fam0 = is_exl3_fam(f.gu_type);
         bool quantized[kMaxRows] = {};
         int n = 0;
         for (int i = i0; i < lk.k; ++i) {
-            if (done[i] || lk.dev[i] || lk.peer[i] || lk.dropped[i] || lk.reading[i] != reading) continue;
+            if (done[i] || lk.dev[i] || lk.peer[i] || lk.fetch_queued[i] || lk.dropped[i] || lk.reading[i] != reading)
+                continue;
             const kernels::cpu::NativeFmt& fi = fmt_at_[base + (size_t) lk.experts[i]];
             if (fi.gu_act != f.gu_act || is_exl3_fam(fi.gu_type) != fam0) continue;
             done[i] = true;
@@ -469,18 +497,29 @@ void ExpertTier::cpu_start_grouped(int layer, const float* x, const Lookup& lk, 
         }
         if (start == nullptr && n > 0) kernels::cpu::native_quant_act(f, x, act_);
         if (n > 0) {
-            note_cpu_start(n, reading);
+            total_jobs += n;
+            note_cpu_start(total_jobs, reading);
+            const auto t0 = std::chrono::steady_clock::now();
             cpu_batch_active_ = pool_->start_split_multi_native(f, cpu_jobs_, n);
+            if (!cpu_batch_active_ && !reading) {
+                cpu_sync_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                cpu_sync_ran_ = true;
+            }
         }
     }
 }
 
 void ExpertTier::finish_cpu() {
-    const bool had_cpu = cpu_batch_active_;
+    const bool had_cpu = cpu_batch_active_ || cpu_sync_ran_;
     double worker_ms = 0.0;
     if (cpu_batch_active_) {
         cpu_batch_active_ = false;
-        worker_ms = pool_->finish_split_multi_native();
+        worker_ms += pool_->finish_split_multi_native();
+    }
+    if (cpu_sync_ran_) {
+        worker_ms += cpu_sync_ms_;
+        cpu_sync_ran_ = false;
+        cpu_sync_ms_ = 0.0;
     }
     note_cpu_finish(had_cpu, worker_ms);
 }

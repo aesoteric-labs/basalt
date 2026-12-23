@@ -796,6 +796,73 @@ int run_batch_plan_test() {
               "should_use_draft_cost: model opting out of measured/full-draft stays untouched");
         check(should_use_draft_cost(false, 6, false, true, false, 0, 0.0, /*force_full_draft=*/true),
               "should_use_draft_cost: explicit full-draft override still works");
+
+        // Same-slot temporal expert locality + exact active-set NNLS:
+        // High-acceptance (84-91% conditional) drafts at C=6 must NOT be over-pruned when same-slot drafts share
+        // expert locality (rho < 1) across mixed concurrencies or a C=2 -> C=6 ramp.
+        {
+            const Joint high_acc_c6(6, {0.907, 0.907 * 0.882, 0.907 * 0.882 * 0.874,
+                                        0.907 * 0.882 * 0.874 * 0.855, 0.907 * 0.882 * 0.874 * 0.855 * 0.843});
+            const Joint high_acc_c2(2, high_acc_c6[0]);
+            const auto corr_ms = [](int n_slots, int rows, double rho) {
+                const double eff = (double) n_slots + rho * (double) (rows - n_slots);
+                const double u = 384.0 * (1.0 - std::pow(1.0 - 8.0 / 384.0, eff));
+                return 12.0 + 0.25 * (double) rows + 4.5 * u;
+            };
+
+            // 1. Mixed concurrencies C=2..6 with rho=0.35: recovers rho and keeps all 30/30 draft rows at C=6.
+            basalt::program::serve::DraftCost mixed;
+            mixed.set_experts(384, 8);
+            mixed.observe_draft(4.0);
+            for (int n = 2; n <= 6; ++n) {
+                for (int frac = 0; frac <= 3; ++frac) {
+                    const int d = (5 * n * frac) / 3;
+                    for (int rep = 0; rep < 3; ++rep) mixed.observe(n, n + d, corr_ms(n, n + d, 0.35));
+                }
+            }
+            check(mixed.ready(), "DraftCost: calibrated across mixed concurrencies");
+            check(mixed.rho() <= 0.50, "DraftCost: selects correlated rho <= 0.50 for same-slot locality");
+            check(std::fabs(mixed.predict(6, 36) - corr_ms(6, 36, 0.35)) / corr_ms(6, 36, 0.35) < 0.03,
+                  "DraftCost: correlated prediction at C=6 R=36 within 3%");
+            const Rows sh6 = mixed.shares(high_acc_c6, 6, 64);
+            int sum6 = 0;
+            for (int r : sh6) sum6 += r;
+            check(sum6 == 36, "DraftCost: keeps full 36 rows (all pos 1..5 drafts) for 84-91% accepted C=6");
+
+            // 2. C=2 -> C=6 online transition: avoids the 1D linear-slope over-pruning death spiral and converges
+            //    to full 36 rows (all 30 drafts) at C=6.
+            basalt::program::serve::DraftCost ramp;
+            ramp.set_experts(384, 8);
+            ramp.observe_draft(4.0);
+            for (int rd = 0; rd < 60; ++rd) {
+                const Rows sh = ramp.shares(high_acc_c2, 6, 64);
+                int total = 0;
+                for (int r : sh) total += r;
+                ramp.observe(2, total, corr_ms(2, total, 0.35));
+            }
+            check(ramp.ready(), "DraftCost: calibrated at C=2 before C=6 ramp");
+            int final_c6_rows = 0;
+            for (int rd = 0; rd < 60; ++rd) {
+                const Rows sh = ramp.shares(high_acc_c6, 6, 64);
+                int total = 0;
+                for (int r : sh) total += r;
+                ramp.observe(6, total, corr_ms(6, total, 0.35));
+                final_c6_rows = total;
+            }
+            check(final_c6_rows == 36, "DraftCost: C=2 -> C=6 transition keeps all 36 rows instead of over-pruning");
+            check(ramp.rho() <= 0.50, "DraftCost: C=2 -> C=6 transition learns same-slot locality rho");
+
+            // 3. Exact active-set NNLS recovers saturating U(R) without inflating linear slope b on collinear R in {2..12}.
+            basalt::program::serve::DraftCost exact;
+            exact.set_experts(384, 8);
+            const auto indep_ms = [&](int r) { return 12.0 + 0.25 * (double) r + 4.5 * exact.uniq(r); };
+            for (int rep = 0; rep < 8; ++rep) {
+                for (int r : {2, 5, 8, 12}) exact.observe(r, indep_ms(r));
+            }
+            check(exact.ready(), "DraftCost: collinear R in {2,5,8,12} calibrates");
+            check(std::fabs(exact.predict(36) - indep_ms(36)) / indep_ms(36) < 0.05,
+                  "DraftCost: exact active-set NNLS extrapolates saturating U(36) within 5% from R<=12");
+        }
     }
 
     std::printf("%s\n", failures ? "FAILED" : "all passed");

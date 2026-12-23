@@ -408,10 +408,11 @@ inline bool should_use_draft_cost(bool reproducible, int max_window, bool split_
 }
 
 /// How many draft rows a batch round takes (for full_draft_windows or measured MoE models), from a calibrated cost of a
-/// window of R rows: t(R) = a + b R + c U(R), U(R) = E (1 - (1 - k / E)^R) the experts R rows of different sequences
-/// route to (E experts, k a row). Past a few slots U saturates, so a draft row costs little more than its dense share
-/// and the round keeps drafting. a, b, c are fitted (non-negative, relative error) over the windows measured, older ones
-/// fading; the drafter's pass is a measured constant a round. Until the fit holds across distinct widths, rounds take
+/// window of `n` active slots and `R = n + d` total rows: t(n, R) = a + b R + c U(n + rho d), where
+/// U(x) = E (1 - (1 - k / E)^x) is the expected unique experts routed by `x` effective independent rows (E experts, k
+/// a row) and `rho` in (0, 1] models same-slot temporal expert locality across the `d` draft rows. (a, b, c) are fitted
+/// by exact active-set non-negative least squares (relative error, older windows fading) profiled over candidate `rho`
+/// values; the drafter's pass is a measured constant a round. Until the fit holds across distinct widths, rounds take
 /// full windows with paired structured probes at 0, 1/3, and 2/3 of available draft room so cached graph buckets warm and
 /// produce clean multi-width observations.
 /// Adapted from NInfer (Apache-2.0), src/models/common/speculative/cost_model.cpp and controller.cpp.
@@ -421,25 +422,38 @@ public:
         e_ = n_expert;
         k_ = k;
     }
-    double uniq(int rows) const {
+    double uniq_eff(int n_slots, int rows, double rho) const {
         if (e_ <= 0 || k_ <= 0) return 0.0;
-        return (double) e_ * (1.0 - std::pow(1.0 - (double) k_ / (double) e_, (double) rows));
+        const int ns = std::clamp(n_slots, 1, std::max(1, rows));
+        const double eff = (double) ns + rho * (double) std::max(0, rows - ns);
+        return (double) e_ * (1.0 - std::pow(1.0 - (double) k_ / (double) e_, eff));
     }
-    /// A window of `rows` rows took `ms`.
-    void observe(int rows, double ms) {
+    double uniq(int rows) const { return uniq_eff(rows, rows, 1.0); }
+    /// A window of `n_slots` active slots and `rows` total rows took `ms`.
+    void observe(int n_slots, int rows, double ms) {
         if (rows < 1 || !(ms > 0.0) || !std::isfinite(ms)) return;
+        const int ns = std::clamp(n_slots, 1, rows);
         if (rows < min_rows_) min_rows_ = rows;
         if (rows > max_rows_) max_rows_ = rows;
+        if (obs_max_n_ == 0) obs_min_n_ = obs_max_n_ = ns;
+        else {
+            obs_min_n_ = std::min(obs_min_n_, ns);
+            obs_max_n_ = std::max(obs_max_n_, ns);
+        }
         // relative rows (features / ms against 1): every window weighs the same whatever its cost
-        const double f[3] = {1.0 / ms, (double) rows / ms, uniq(rows) / ms};
-        for (int i = 0; i < 3; ++i) {
-            for (int j = 0; j < 3; ++j) m_[i][j] = kKeep * m_[i][j] + f[i] * f[j];
-            v_[i] = kKeep * v_[i] + f[i];
+        for (int c = 0; c < kNumRhos; ++c) {
+            const double f[3] = {1.0 / ms, (double) rows / ms, uniq_eff(ns, rows, kRhos[c]) / ms};
+            for (int i = 0; i < 3; ++i) {
+                for (int j = 0; j < 3; ++j) m_[c][i][j] = kKeep * m_[c][i][j] + f[i] * f[j];
+                v_[c][i] = kKeep * v_[c][i] + f[i];
+            }
         }
         w_ = kKeep * w_ + 1.0;
         ++n_;
         fit();
     }
+    /// Independent-row convenience overload (`n_slots == rows`).
+    void observe(int rows, double ms) { observe(rows, rows, ms); }
     /// The drafter's pass of a round took `ms`.
     void observe_draft(double ms) {
         if (ms <= 0.0) return;
@@ -447,7 +461,11 @@ public:
         ++nd_;
     }
     bool ready() const { return ok_; }
-    double predict(int rows) const { return std::max(1e-3, p_[0] + p_[1] * rows + p_[2] * uniq(rows)); }
+    double rho() const { return kRhos[best_rho_]; }
+    double predict(int n_slots, int rows) const {
+        return std::max(1e-3, p_[0] + p_[1] * rows + p_[2] * uniq_eff(n_slots, rows, kRhos[best_rho_]));
+    }
+    double predict(int rows) const { return predict(rows, rows); }
     /// Every slot's rows (one at least, `most` at most) from each slot's chances that its drafts 1.. are all accepted
     /// (joint[i][j], falling in j): the drafts taken in order of their chance while the expected tokens a ms grow.
     /// rounds_: the calls so far, for the paired calibration probes before the fit holds.
@@ -468,65 +486,156 @@ public:
                 take = (room * slot) / 3;
             }
         } else {
-            double tok = n, best = n / (predict(n) + draft_ms_);
+            bool new_n = false;
+            if (n > 0 && room > 0) {
+                const int lo_n = probed_max_n_ > 0 ? std::min(obs_min_n_, probed_min_n_) : obs_min_n_;
+                const int hi_n = probed_max_n_ > 0 ? std::max(obs_max_n_, probed_max_n_) : obs_max_n_;
+                if (hi_n > 0 && (n > hi_n || n < lo_n)) {
+                    probed_min_n_ = probed_max_n_ == 0 ? std::min(lo_n, n) : std::min(probed_min_n_, n);
+                    probed_max_n_ = probed_max_n_ == 0 ? std::max(hi_n, n) : std::max(probed_max_n_, n);
+                    probe_n_ = n;
+                    n_probe_left_ = 4;
+                    new_n = true;
+                }
+            }
+            double tok = n, best = n / (predict(n, n) + draft_ms_);
             take = 0;
             for (int m = 1; m <= room; ++m) {
                 tok += marg[(size_t) m - 1].first;
-                const double v = tok / (predict(n + m) + draft_ms_);
+                const double v = tok / (predict(n, n + m) + draft_ms_);
                 if (v > best) {
                     best = v;
                     take = m;
                 }
+            }
+            if (!new_n && n_probe_left_ > 0 && n == probe_n_ && room > 0 && marg[0].first >= 0.5 && rounds_ % 2 == 0) {
+                take = n_probe_left_ > 2 ? room : room / 3;
+                --n_probe_left_;
             }
         }
         for (int m = 0; m < take; ++m) ++out[(size_t) marg[(size_t) m].second];
         return out;
     }
     std::string describe() const {
-        char b[160];
-        std::snprintf(b, sizeof b, "t(R) = %.3f + %.4f R + %.4f U(R) ms, drafter %.3f ms (%s, %lld windows)", p_[0], p_[1], p_[2],
-                      draft_ms_, ok_ ? "fitted" : "calibrating", (long long) n_);
+        char b[192];
+        std::snprintf(b, sizeof b, "t(n, R) = %.3f + %.4f R + %.4f U(n + %.2f d) ms, drafter %.3f ms (%s, %lld windows)",
+                      p_[0], p_[1], p_[2], kRhos[best_rho_], draft_ms_, ok_ ? "fitted" : "calibrating", (long long) n_);
         return b;
     }
 private:
     static constexpr double kKeep = 0.995;   // an old window's weight fades by this a window
-    // Non-negative least squares by coordinate descent on the columns scaled to unit RMS, a small ridge on the scaled
-    // coefficients (NInfer's SpeculativeCostModel::fit)
+    static constexpr int kNumRhos = 5;
+    static constexpr double kRhos[kNumRhos] = {0.20, 0.35, 0.50, 0.70, 1.00};
+    // Exact active-set 3-variable NNLS on unit-RMS scaled columns with a tiny scale-invariant relative ridge,
+    // enumerating all 7 non-empty active subsets so highly correlated (R, U) columns converge exactly.
+    bool solve_nnls(const double m[3][3], const double v[3], double out_p[3], double& out_mse) const {
+        double norm[3], g[3][3], r[3];
+        for (int i = 0; i < 3; ++i) norm[i] = m[i][i] > 0.0 ? std::sqrt(m[i][i] / w_) : 0.0;
+        for (int i = 0; i < 3; ++i) {
+            r[i] = norm[i] > 0.0 ? v[i] / norm[i] : 0.0;
+            for (int j = 0; j < 3; ++j)
+                g[i][j] = norm[i] > 0.0 && norm[j] > 0.0 ? m[i][j] / (norm[i] * norm[j]) : 0.0;
+        }
+        double best_obj = 1e300;
+        bool found = false;
+        double best_p[3] = {0.0, 0.0, 0.0};
+        for (int mask = 1; mask < 8; ++mask) {
+            int idx[3], ks = 0;
+            bool valid = true;
+            for (int i = 0; i < 3; ++i) {
+                if ((mask >> i) & 1) {
+                    if (norm[i] <= 0.0) { valid = false; break; }
+                    idx[ks++] = i;
+                }
+            }
+            if (!valid || ks == 0) continue;
+            double a[3][3] = {}, b[3] = {};
+            for (int row = 0; row < ks; ++row) {
+                b[row] = r[idx[row]];
+                for (int col = 0; col < ks; ++col) {
+                    a[row][col] = g[idx[row]][idx[col]];
+                    if (row == col) a[row][col] += w_ * (idx[row] == 0 ? 1e-6 : 1e-5);
+                }
+            }
+            bool singular = false;
+            for (int col = 0; col < ks; ++col) {
+                int piv = col;
+                for (int row = col + 1; row < ks; ++row)
+                    if (std::fabs(a[row][col]) > std::fabs(a[piv][col])) piv = row;
+                if (std::fabs(a[piv][col]) < 1e-15) { singular = true; break; }
+                if (piv != col) {
+                    for (int c = col; c < ks; ++c) std::swap(a[col][c], a[piv][c]);
+                    std::swap(b[col], b[piv]);
+                }
+                for (int row = col + 1; row < ks; ++row) {
+                    const double fac = a[row][col] / a[col][col];
+                    for (int c = col; c < ks; ++c) a[row][c] -= fac * a[col][c];
+                    b[row] -= fac * b[col];
+                }
+            }
+            if (singular) continue;
+            double sol[3] = {};
+            bool nonneg = true;
+            for (int row = ks - 1; row >= 0; --row) {
+                double s = b[row];
+                for (int c = row + 1; c < ks; ++c) s -= a[row][c] * sol[c];
+                sol[row] = s / a[row][row];
+                if (sol[row] < 0.0 || !std::isfinite(sol[row])) { nonneg = false; break; }
+            }
+            if (!nonneg) continue;
+            double x[3] = {0.0, 0.0, 0.0};
+            for (int row = 0; row < ks; ++row) x[idx[row]] = sol[row];
+            double obj = w_;
+            for (int i = 0; i < 3; ++i) {
+                obj -= 2.0 * x[i] * r[i];
+                obj += w_ * (i == 0 ? 1e-6 : 1e-5) * x[i] * x[i];
+                for (int j = 0; j < 3; ++j) obj += x[i] * g[i][j] * x[j];
+            }
+            if (!found || obj < best_obj) {
+                best_obj = obj;
+                found = true;
+                for (int i = 0; i < 3; ++i) best_p[i] = norm[i] > 0.0 ? x[i] / norm[i] : 0.0;
+            }
+        }
+        if (!found || !(best_p[0] + best_p[1] + best_p[2] * uniq(1) > 0.0)) return false;
+        double mse = w_;
+        for (int i = 0; i < 3; ++i) {
+            mse -= 2.0 * best_p[i] * v[i];
+            for (int j = 0; j < 3; ++j) mse += best_p[i] * m[i][j] * best_p[j];
+        }
+        for (int i = 0; i < 3; ++i) out_p[i] = best_p[i];
+        out_mse = mse;
+        return true;
+    }
     void fit() {
         if (n_ < kMinWindows || w_ <= 0.0 || min_rows_ >= max_rows_) return;
         if (max_rows_ - min_rows_ < 2 && max_rows_ > 3) return;
-        double norm[3], g[3][3], r[3], x[3] = {0.0, 0.0, 0.0};
-        for (int i = 0; i < 3; ++i) norm[i] = std::sqrt(m_[i][i] / w_);
-        for (int i = 0; i < 3; ++i) {
-            r[i] = norm[i] > 0.0 ? v_[i] / norm[i] : 0.0;
-            for (int j = 0; j < 3; ++j) g[i][j] = norm[i] > 0.0 && norm[j] > 0.0 ? m_[i][j] / (norm[i] * norm[j]) : 0.0;
-        }
-        for (int sweep = 0; sweep < 400; ++sweep) {
-            double change = 0.0;
-            for (int j = 0; j < 3; ++j) {
-                if (norm[j] <= 0.0) continue;
-                double off = 0.0;
-                for (int k = 0; k < 3; ++k)
-                    if (k != j) off += g[j][k] * x[k];
-                const double ridge = j == 0 ? 1e-6 : 0.015;
-                const double nx = std::max(0.0, (r[j] - off) / (g[j][j] + ridge));
-                change = std::max(change, std::fabs(nx - x[j]));
-                x[j] = nx;
+        double best_mse = 1e300;
+        double best_p[3] = {};
+        int best_c = -1;
+        // Iterate from largest rho (independent rows) downward so exact ties keep rho = 1.0.
+        for (int c = kNumRhos - 1; c >= 0; --c) {
+            double p[3] = {}, mse = 0.0;
+            if (!solve_nnls(m_[c], v_[c], p, mse)) continue;
+            if (best_c < 0 || mse < best_mse - 1e-12) {
+                best_mse = mse;
+                best_c = c;
+                for (int i = 0; i < 3; ++i) best_p[i] = p[i];
             }
-            if (change <= 1e-10) break;
         }
-        double p[3];
-        for (int i = 0; i < 3; ++i) p[i] = norm[i] > 0.0 ? x[i] / norm[i] : 0.0;
-        if (!(p[0] + p[1] + p[2] * uniq(1) > 0.0)) return;
-        for (int i = 0; i < 3; ++i) p_[i] = p[i];
+        if (best_c < 0) return;
+        for (int i = 0; i < 3; ++i) p_[i] = best_p[i];
+        best_rho_ = best_c;
         ok_ = true;
     }
     static constexpr int64_t kMinWindows = 24;
     int e_ = 0, k_ = 0;
-    double m_[3][3] = {}, v_[3] = {}, p_[3] = {}, w_ = 0.0;
+    double m_[kNumRhos][3][3] = {}, v_[kNumRhos][3] = {}, p_[3] = {}, w_ = 0.0;
     double draft_ms_ = 0.0;
     int64_t n_ = 0, nd_ = 0, rounds_ = 0, probes_ = 0;
     int min_rows_ = 1 << 30, max_rows_ = 0;
+    int obs_min_n_ = 0, obs_max_n_ = 0, probed_min_n_ = 0, probed_max_n_ = 0, probe_n_ = 0, n_probe_left_ = 0;
+    int best_rho_ = kNumRhos - 1;
     bool ok_ = false;
 };
 

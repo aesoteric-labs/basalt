@@ -260,7 +260,7 @@ bool KernelOps::routed_shared_window_impl(int il, int T, const float* w, float* 
     }
     core::ExpertTier::Lookup lk;
     if (!tier_->lookup(tl, uniq, nu, lk, err)) return false;
-    const int n_fetched = tier_->fetch_rows(tl, lk, start, /*pipeline_waves=*/true);
+    int n_fetched = tier_->fetch_rows(tl, lk, start, /*pipeline_waves=*/true, /*multi_chunk=*/true);
     // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
     // experts it fetched over its own link are planned beside the ones it holds
     core::JoinWord jw;
@@ -275,10 +275,10 @@ bool KernelOps::routed_shared_window_impl(int il, int T, const float* w, float* 
     // the experts still being read from the file follow it
     bool cpu = false, reading = false, on_peer = false, scratch = false;
     for (int i = 0; i < nu; ++i) {
-        cpu = cpu || (!lk.dev[i] && !lk.peer[i] && !lk.reading[i] && !lk.dropped[i]);
+        cpu = cpu || (!lk.dev[i] && !lk.peer[i] && !lk.fetch_queued[i] && !lk.reading[i] && !lk.dropped[i]);
         reading = reading || lk.reading[i];
         on_peer = on_peer || lk.peer[i];
-        scratch = scratch || lk.scratch[i];
+        scratch = scratch || lk.scratch[i] || lk.fetch_queued[i];
     }
     CpuJoin join;
     if (cpu) {
@@ -430,7 +430,7 @@ bool KernelOps::routed_shared_window_impl(int il, int T, const float* w, float* 
             if (n_fetched) tier_->release_fetch(st);
             return false;
         }
-        if (n_fetched) {
+        while (n_fetched > 0) {
             bool ok = true;
             if (tier_->fetch_waves() == 2) {
                 tier_->await_fetch_wave(st, 1);
@@ -444,10 +444,13 @@ bool KernelOps::routed_shared_window_impl(int il, int T, const float* w, float* 
             } else {
                 tier_->await_fetch(st);
                 kernels::pdl_state().plain = 1;
-                ok = dispatch_v8(true, ex_plan2_);
+                ok = dispatch_v8(true, ex_plan2_, 1);
             }
             tier_->release_fetch(st);
             if (!ok) return false;
+            if (!tier_->fetch_has_more()) break;
+            n_fetched = tier_->fetch_next_chunk(tl, lk, /*pipeline_waves=*/true, &err);
+            if (n_fetched < 0) return false;
         }
     } else {
         const auto make_plan = [&](WindowPlan& pl, bool fetched, int& entries, uint8_t wave_filter = 0) {
@@ -474,7 +477,7 @@ bool KernelOps::routed_shared_window_impl(int il, int T, const float* w, float* 
         int entries = 0;
         const int nhits = make_plan(plan, false, entries);
         if (nhits) gpu_share_L(L, plan, ex_plan_, nhits, entries);
-        if (n_fetched) {
+        while (n_fetched > 0) {
             if (tier_->fetch_waves() == 2) {
                 const int ng1 = make_plan(plan, true, entries, 1);
                 if (ng1) {
@@ -489,12 +492,17 @@ bool KernelOps::routed_shared_window_impl(int il, int T, const float* w, float* 
                     gpu_share_L(L, plan, ex_plan2_, ng2, entries);
                 }
             } else {
-                const int ng = make_plan(plan, true, entries);
-                tier_->await_fetch(st);
-                kernels::pdl_state().plain = 1;
-                gpu_share_L(L, plan, ex_plan2_, ng, entries);
+                const int ng = make_plan(plan, true, entries, 1);
+                if (ng) {
+                    tier_->await_fetch(st);
+                    kernels::pdl_state().plain = 1;
+                    gpu_share_L(L, plan, ex_plan2_, ng, entries);
+                }
             }
             tier_->release_fetch(st);
+            if (!tier_->fetch_has_more()) break;
+            n_fetched = tier_->fetch_next_chunk(tl, lk, /*pipeline_waves=*/true, &err);
+            if (n_fetched < 0) return false;
         }
     }
     // the second card's fetched experts run once their copies land, long after these launches

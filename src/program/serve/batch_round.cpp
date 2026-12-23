@@ -544,7 +544,7 @@ bool Runtime::batch_round() {
         round_win_rows += group_rows;
         if (dcost_on && n_act > 1 && group.size() > 1 && !group_busy_reading(group) && !ss[0]->window_cold()) {
             const double obs_ms = win_ms - ss[0]->window_capture_ms();
-            if (obs_ms > 0.0) dcost.observe(group_rows, obs_ms);
+            if (obs_ms > 0.0) dcost.observe((int) group.size(), group_rows, obs_ms);
         }
         // every slot's tokens and the rows each keeps, then the group's drafts as one pass, then each slot's tokens out
         // and drafts read

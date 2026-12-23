@@ -328,11 +328,18 @@ void ExpertTier::begin_fetch_h2d(int bank) {
                    cudaEventRecord(fetch_t0_, fetch_stream_) == cudaSuccess;
 }
 
-void ExpertTier::end_fetch_h2d(size_t bytes, int count, cudaError_t ce) {
+void ExpertTier::end_fetch_h2d(size_t bytes, int count, cudaError_t ce, bool accumulate) {
     const bool t0_ok = fetch_t0_ok_;
     fetch_t0_ok_ = false;
-    fetch_main_bytes_ = ce == cudaSuccess ? bytes : 0;
-    fetch_main_count_ = ce == cudaSuccess ? count : 0;
+    if (accumulate) {
+        if (ce == cudaSuccess) {
+            fetch_main_bytes_ += bytes;
+            fetch_main_count_ += count;
+        }
+    } else {
+        fetch_main_bytes_ = ce == cudaSuccess ? bytes : 0;
+        fetch_main_count_ = ce == cudaSuccess ? count : 0;
+    }
     if (ce == cudaSuccess && t0_ok && !fetch_timing_pending_ && fetch_t0_ && fetch_t1_ && bytes > 0 &&
         cudaEventRecord(fetch_t1_, fetch_stream_) == cudaSuccess) {
         fetch_timing_bytes_ = bytes;
