@@ -488,6 +488,146 @@ int main() {
         CHECK(fixed_bytes(ds_2304_mixed, kShortPrompt) - fixed_bytes(ds_2304, kShortPrompt) > (300ull << 20));
     }
 
+    // Concurrent STQ chunk sizing, anti-halving floor, workspace reuse, and split StqPeerPrefill headroom
+    {
+        Dims mmq = d;
+        mmq.stq_dq_bytes = 0;
+        Dims stq = d;
+        stq.n_used = 8;
+        stq.n_expert = 384;
+        stq.n_ff_exp = 2304;
+        stq.n_shared = 1;
+        stq.expert_blob_bytes = 15ull << 20;
+        stq.attn_fixed_bytes = 524ull << 20;
+        stq.attn_token_bytes = 10268;
+        stq.stq_dq_bytes = 2ull * (3ull * 5120ull * 2304ull * 2ull) + (32ull << 20);
+        stq.all_stq = true;
+
+        // target_chunk picks the smallest power of two holding tokens in [kMinChunk, kMaxChunk]
+        CHECK(target_chunk(1) == kMinChunk);
+        CHECK(target_chunk(256) == 256);
+        CHECK(target_chunk(257) == 512);
+        CHECK(target_chunk(1024) == 1024);
+        CHECK(target_chunk(1500) == 2048);
+        CHECK(target_chunk(2048) == 2048);
+        CHECK(target_chunk(2800) == 4096);
+        CHECK(target_chunk(4096) == 4096);
+        CHECK(target_chunk(8192) == 8192);
+        CHECK(target_chunk(50000) == kMaxChunk);
+
+        // Concurrent chunk size: 4096 for STQ with bounded lending (without changing resting short_chunk=2048);
+        // falls back to short_chunk without bounded lending, and MMQ stays at 1024.
+        CHECK(short_chunk(stq) == kShortPrompt);
+        CHECK(concurrent_chunk(stq, /*can_bounded_lend=*/true) == kGridChunk);
+        CHECK(concurrent_chunk(stq, /*can_bounded_lend=*/false) == kShortPrompt);
+        CHECK(concurrent_chunk(mmq, /*can_bounded_lend=*/true) == kShortChunk);
+        CHECK(concurrent_chunk(mmq, /*can_bounded_lend=*/false) == kShortChunk);
+
+        // Anti-halving floor: prevents silent 2048->1024 and 2800/4096->1024/256 halving on STQ when bounded lend is on;
+        // keeps MMQ capped at kShortChunk (1024) so 1025..2048-token MMQ prompts stay on the standing 1024 workspace.
+        CHECK(min_prefill_chunk(stq, 1500, true) == 2048);
+        CHECK(min_prefill_chunk(stq, 2048, true) == 2048);
+        CHECK(min_prefill_chunk(stq, 2800, true) == 4096);
+        CHECK(min_prefill_chunk(stq, 4096, true) == 4096);
+        CHECK(min_prefill_chunk(stq, 8192, true) == kGridChunk);
+        CHECK(min_prefill_chunk(stq, 30000, true) == kGridChunk);
+        CHECK(min_prefill_chunk(stq, 4096, false) == kMinChunk);
+        CHECK(min_prefill_chunk(mmq, 500, true) == 512);
+        CHECK(min_prefill_chunk(mmq, 1500, true) == kShortChunk);
+        CHECK(min_prefill_chunk(mmq, 2048, true) == kShortChunk);
+        CHECK(min_prefill_chunk(mmq, 4096, true) == kShortChunk);
+        CHECK(min_prefill_chunk(mmq, 4096, false) == kMinChunk);
+
+        // Tight free VRAM (fits 1024 + 512 MiB floor, ~200 MiB short of 2048 + 512 MiB):
+        // without min_prefill_chunk it silently halved to 1024; with min_prefill_chunk it refuses so partial lend runs.
+        const uint64_t floor_512 = 512ull << 20;
+        const uint64_t tight_free = workspace_bytes(stq, 2048) + floor_512 - (200ull << 20);
+        CHECK(plan_chunk(stq, tight_free, floor_512, 2048).chunk == 1024);
+        CHECK(plan_chunk(stq, tight_free, floor_512, 2048, kMaxChunk, min_prefill_chunk(stq, 2048, true)).chunk == 0);
+        // Same for a 2800-token prompt against kMargin: refuses instead of silently halving to 256/512/1024.
+        const uint64_t mid_free = workspace_bytes(stq, 1024) + kMargin + (64ull << 20);
+        CHECK(plan_chunk(stq, mid_free, kMargin, 2800).chunk == 1024);
+        CHECK(plan_chunk(stq, mid_free, kMargin, 2800, kMaxChunk, min_prefill_chunk(stq, 2800, true)).chunk == 0);
+
+        // Workspace reuse:
+        // - Solo workspaces (!short_prompt && !between_hold) always reuse so multi-chunk solo reads never thrash.
+        CHECK(reuse_prompt_workspace(stq, 8192, 30000, /*short_prompt=*/false, /*between_hold=*/false, /*between=*/false));
+        CHECK(reuse_prompt_workspace(stq, 4096, 30000, /*short_prompt=*/false, /*between_hold=*/false, /*between=*/false));
+        // - between_hold stays open across consecutive between chunks (even on tight-VRAM fallback cap=1024) and
+        //   trailing <= kShortPrompt chunks (never leaking lent tier segments into short_prompt).
+        CHECK(reuse_prompt_workspace(stq, 4096, 4096, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/true));
+        CHECK(reuse_prompt_workspace(stq, 1024, 4096, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/true));
+        CHECK(reuse_prompt_workspace(stq, 4096, 1200, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/false));
+        CHECK(reuse_prompt_workspace(stq, 1024, 1500, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/false));
+        // - between_hold drops only when transitioning back to solo (!between && plan_tokens > kShortPrompt) for a wider chunk.
+        CHECK(!reuse_prompt_workspace(stq, 4096, 8192, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/false));
+        CHECK(!reuse_prompt_workspace(stq, 4096, 30000, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/false));
+        CHECK(reuse_prompt_workspace(stq, 4096, 3200, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/false));
+        // - short_prompt: STQ requires >= min(target, 2048); MMQ stays at standing 1024 for 1025..2048 tokens.
+        CHECK(reuse_prompt_workspace(stq, 2048, 1500, /*short_prompt=*/true, /*between_hold=*/false, /*between=*/false));
+        CHECK(!reuse_prompt_workspace(stq, 1024, 1500, /*short_prompt=*/true, /*between_hold=*/false, /*between=*/false));
+        CHECK(!reuse_prompt_workspace(stq, 2048, 2800, /*short_prompt=*/true, /*between_hold=*/false, /*between=*/false));
+        CHECK(reuse_prompt_workspace(mmq, 1024, 1500, /*short_prompt=*/true, /*between_hold=*/false, /*between=*/false));
+        CHECK(reuse_prompt_workspace(mmq, 1024, 2048, /*short_prompt=*/true, /*between_hold=*/false, /*between=*/false));
+        CHECK(!reuse_prompt_workspace(mmq, 512, 1500, /*short_prompt=*/true, /*between_hold=*/false, /*between=*/false));
+        CHECK(!reuse_prompt_workspace(stq, 0, 1024, /*short_prompt=*/false, /*between_hold=*/false, /*between=*/false));
+
+        // Split StqPeerPrefill headroom + lend_bytes(split_peer=true): leaves every card with enough free VRAM after
+        // workspace allocation to open StqPeerPrefill at full active+reduce + FP32 + 2048 chunk_rows AND keep shares
+        // open across pause_between_chunks() across vram-reserve-mib = 0, 512, 2048 MiB.
+        CHECK(split_stq_peer_headroom(mmq, 4096) == 0);
+        CHECK(split_stq_peer_headroom(stq, 0) == 0);
+        // Verify exact match with exl3_expert_scratch_bytes(kStqPeerFusedRows=24, 5120, 2304) using kExl3Had=128:
+        // split(48, 5120) = 2*491520 + 7680 = 990720; gu = 442368; split(24, 2304) = 2*110592 + 1792 = 222976; out = 491520.
+        {
+            const uint64_t exact_fused_scr = 990720ull + 442368ull + 222976ull + 491520ull;
+            StqPeerDims sp_ref;
+            sp_ref.n_embd = stq.n_embd;
+            sp_ref.n_ff = stq.n_ff_exp;
+            sp_ref.max_tokens = 4096;
+            sp_ref.max_rows = 4096ll * stq.n_used;
+            sp_ref.max_blob_bytes = stq.expert_blob_bytes;
+            sp_ref.fused_scratch_bytes = exact_fused_scr;
+            sp_ref.fused_plan_bytes = 64;
+            CHECK(split_stq_peer_headroom(stq, 4096) ==
+                  kSplitShareHeadroom + stq_peer_footprint(sp_ref, 2048, /*with_acc=*/true, /*fp16_x=*/false) +
+                      kStqPeerSlackBytes);
+        }
+        for (int T : {2048, 2800, 4096, 8192, 16384}) {
+            const int cap = target_chunk(T);
+            const uint64_t peer_hr = split_stq_peer_headroom(stq, std::min(cap, T));
+            const uint64_t lb_single = lend_bytes(stq, T, /*split_peer=*/false);
+            const uint64_t lb_split = lend_bytes(stq, T, /*split_peer=*/true);
+            CHECK(peer_hr > kSplitShareHeadroom + kStqPeerSlackBytes);
+            CHECK(lb_split >= lb_single);
+            for (uint64_t floor_b : {0ull, 512ull << 20, 2048ull << 20}) {
+                // ExpertTier::lend(lb_split) guarantees free_b >= lb_split + floor_b before make_prefill_fit
+                const uint64_t free_after_lend = lb_split + floor_b;
+                const uint64_t margin = std::max(kMargin, floor_b);
+                CHECK(plan_chunk(stq, free_after_lend, margin, T, kMaxChunk, cap).chunk == cap);
+                const uint64_t free_after_ws = free_after_lend - workspace_bytes(stq, cap);
+                CHECK(free_after_ws >= margin);
+                // Partner StqPeerPrefill::open() sees avail = free_after_ws - (floor_b + kSplitShareHeadroom)
+                const uint64_t peer_reserve = floor_b + kSplitShareHeadroom;
+                CHECK(free_after_ws > peer_reserve);
+                const uint64_t avail = free_after_ws - peer_reserve;
+                StqPeerDims sp;
+                sp.n_embd = stq.n_embd;
+                sp.n_ff = stq.n_ff_exp;
+                sp.max_tokens = std::min(cap, T);
+                sp.max_rows = (int64_t) sp.max_tokens * stq.n_used;
+                sp.max_blob_bytes = stq.expert_blob_bytes;
+                sp.fused_scratch_bytes = 3ull << 20;
+                sp.fused_plan_bytes = 64;
+                const StqPeerConfig cfg = stq_peer_pick_config(sp, avail, /*enable_reduce=*/true, /*allow_fp16_x=*/true);
+                CHECK(cfg.chunk_rows == 2048 && cfg.with_acc && !cfg.fp16_x);
+                // After StqPeerPrefill allocates its footprint, pause_between_chunks() keeps shares open
+                const uint64_t fp = stq_peer_footprint(sp, cfg.chunk_rows, cfg.with_acc, cfg.fp16_x);
+                CHECK(free_after_ws - fp >= floor_b + kSplitShareHeadroom);
+            }
+        }
+    }
+
     if (g_fail) return 1;
     std::printf("prefill_plan_test: ok\n");
     return 0;

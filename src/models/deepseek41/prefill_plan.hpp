@@ -20,6 +20,7 @@ constexpr int kGridChunk = 4096;                   // the canonical grid of a sl
 constexpr uint64_t kMargin = 1ull << 30;           // left free after a long prompt's workspaces
 constexpr uint64_t kShortMargin = 1ull << 28;      // ... and after a short one's, whose memory the tier plans for
 constexpr uint64_t kSplitShareHeadroom = 384ull << 20;   // partner VRAM headroom kept beside free_floor for split prefill shares
+constexpr int kMinSplitShareTokens = 128;                // minimum tokens to open split-mode PeerShare / StqPeerPrefill helpers
 constexpr int64_t kKeepPositions = 32768;          // a new sequence keeps the caches of this many positions
 constexpr uint64_t kTrimBytes = 256ull << 20;      // ... and gives back the rest only when it is at least this much
 constexpr int64_t kStageRows = 16384;              // (token, slot) rows one expert launch handles
@@ -60,9 +61,57 @@ struct Dims {
     bool all_stq = false;             // true when every routed layer is STQ/EXL3 (xq1_/xq2_ drop MMQ stage_rows sizing)
 };
 
-/// Standing short/concurrent chunk size: STQ/EXL3 packs use kShortPrompt (2048) because their staging ring holds
-/// one expert instead of 32, doubling concurrent prefill throughput at bounded VRAM headroom; MMQ keeps kShortChunk.
+/// Standing short-prompt chunk size reserved beside the VRAM expert tier: STQ/EXL3 packs use kShortPrompt (2048)
+/// because their staging ring holds one expert instead of 32; MMQ keeps kShortChunk (1024).
 inline int short_chunk(const Dims& d) { return d.stq_dq_bytes > 0 ? kShortPrompt : kShortChunk; }
+
+/// Smallest power-of-two chunk in `[min_chunk, max_chunk]` holding `tokens` in one pass (capped at `max_chunk`).
+inline int target_chunk(int tokens, int max_chunk = kMaxChunk, int min_chunk = kMinChunk) {
+    int c = max_chunk;
+    while (c / 2 >= tokens && c / 2 >= min_chunk) c /= 2;
+    return c;
+}
+
+/// Concurrent (`between`-windows) slice size returned by `prefill_window_rows()`: STQ/EXL3 packs use kGridChunk (4096)
+/// when bounded tier lending (VMM partial lend or permanent homes) is available so a single PCIe RAM-expert sweep
+/// amortizes over 4096 tokens without reducing the resting decode tier; otherwise fall back to `short_chunk(d)`.
+inline int concurrent_chunk(const Dims& d, bool can_bounded_lend) {
+    return (d.stq_dq_bytes > 0 && can_bounded_lend) ? kGridChunk : short_chunk(d);
+}
+
+/// Minimum acceptable chunk for pre-emergency `make_prefill_fit()` attempts.
+/// On STQ/EXL3 packs with bounded tier lending, prevents silent halving below `min(target_chunk(tokens), kGridChunk)`
+/// (capped at `short_chunk(d)` for `tokens <= kShortPrompt` and `kGridChunk` above) so the caller borrows a bounded
+/// VMM slice instead of paying repeated RAM-expert sweeps. On MMQ packs, keeps `short_chunk(d)` (1024) as the ceiling
+/// so 1025..2048-token prompts stay on the standing 1024-token workspace beside the full VRAM tier.
+inline int min_prefill_chunk(const Dims& d, int tokens, bool can_bounded_lend) {
+    if (!can_bounded_lend) return kMinChunk;
+    const int cap_ceil = tokens <= kShortPrompt ? short_chunk(d) : (d.stq_dq_bytes > 0 ? kGridChunk : kShortChunk);
+    return std::min(target_chunk(tokens), cap_ceil);
+}
+
+/// Whether an existing open prefill workspace of capacity `current_cap` can be reused for a chunk planned for
+/// `plan_tokens` without teardown and reallocation.
+/// - Solo workspaces (`!short_prompt && !between_hold`) were already sized to the largest chunk that fits: always
+///   reuse them so multi-chunk solo prompts never thrash teardown/reallocation or discard prefetched Engram reads.
+/// - `between_hold` workspaces stay open across consecutive `between` chunks and trailing `<= kShortPrompt` chunks
+///   (never dropping without reclaiming into a `short_prompt` chunk, which would leak lent tier segments); only drop
+///   them when transitioning back to solo (`!between && plan_tokens > kShortPrompt`) for a wider chunk.
+/// - Standing `short_prompt` workspaces drop when `plan_tokens > kShortPrompt` or when `current_cap` is smaller than
+///   `min(target_chunk(plan_tokens), short_chunk(d))`.
+inline bool reuse_prompt_workspace(const Dims& d, int current_cap, int plan_tokens, bool short_prompt,
+                                   bool between_hold, bool between) {
+    if (current_cap <= 0) return false;
+    if (short_prompt) {
+        if (plan_tokens > kShortPrompt) return false;
+        return current_cap >= std::min(target_chunk(plan_tokens), short_chunk(d));
+    }
+    if (between_hold) {
+        if (between || plan_tokens <= kShortPrompt) return true;
+        return current_cap >= target_chunk(plan_tokens);
+    }
+    return true;
+}
 
 /// Whether restricting STQ peer execution to large experts (> kStqPeerFusedRows) to unlock half-size FP16 x_copy
 /// pays for itself. Always true when peer only allocated FP16 d_x_. Otherwise true only when pulling small peer
@@ -280,10 +329,13 @@ inline int plan_chunk_tokens(int reopen_plan, int total_tokens, int n_tokens, bo
 }
 
 /// Device bytes to lend from the expert tier to fit workspaces for a prompt planned for `tokens`.
-inline uint64_t lend_bytes(const Dims& d, int tokens) {
-    int c = kMaxChunk;
-    while (c / 2 >= tokens && c / 2 >= kMinChunk) c /= 2;
-    return chunk_bytes(d, c, tokens) + kMargin + (256ull << 20);
+/// Defined after `split_stq_peer_headroom()` below so split STQ runs include partner peer headroom.
+inline uint64_t split_stq_peer_headroom(const Dims& d, int max_tokens, int64_t chunk_rows = 2048);
+
+inline uint64_t lend_bytes(const Dims& d, int tokens, bool split_peer = false) {
+    const int c = target_chunk(tokens);
+    const uint64_t peer = split_peer ? split_stq_peer_headroom(d, std::min(c, tokens)) : 0;
+    return chunk_bytes(d, c, tokens) + std::max<uint64_t>(kMargin, peer) + (256ull << 20);
 }
 
 /// Whether a concurrent (`between`) chunk may keep its prompt workspace allocated across decode windows instead of
@@ -542,6 +594,30 @@ inline StqPeerConfig stq_peer_pick_config(const StqPeerDims& d, uint64_t avail, 
 inline uint64_t stq_peer_reserve_bytes(const StqPeerDims& d) {
     const uint64_t fp = stq_peer_footprint(d, kStqPeerMinChunkRows);
     return fp > 0 ? fp + kStqPeerSlackBytes + kStqPeerTierSlackBytes : 0;
+}
+
+/// Free VRAM above `free_floor` needed on a split partner card so `StqPeerPrefill::open()` opens with peer-side
+/// reduction and full FP32 activations (`with_acc = true`, `fp16_x = false`) at `max_tokens`, including
+/// `kSplitShareHeadroom` and `kStqPeerSlackBytes`.
+inline uint64_t split_stq_peer_headroom(const Dims& d, int max_tokens, int64_t chunk_rows) {
+    if (d.stq_dq_bytes == 0 || max_tokens <= 0 || d.n_embd <= 0 || d.n_ff_exp <= 0) return 0;
+    constexpr uint64_t kExl3Had = 128;   // Hadamard block width matching cpu::kExl3Had / exl3_kernels.cu
+    auto al256 = [](uint64_t x) -> uint64_t { return (x + 255ull) & ~255ull; };
+    auto split_scr = [&](uint64_t rows, uint64_t dim) -> uint64_t {
+        return 2 * al256(rows * dim * 2) + al256(rows * (dim / kExl3Had) * 4);
+    };
+    const uint64_t c = (uint64_t) kStqPeerFusedRows;
+    StqPeerDims sp;
+    sp.n_embd = d.n_embd;
+    sp.n_ff = d.n_ff_exp;
+    sp.max_tokens = max_tokens;
+    sp.max_rows = (int64_t) max_tokens * std::max<int64_t>(d.n_used, 1);
+    sp.max_blob_bytes = d.expert_blob_bytes;
+    sp.fused_scratch_bytes = split_scr(2 * c, (uint64_t) d.n_embd) + al256(2 * c * (uint64_t) d.n_ff_exp * 4) +
+                             split_scr(c, (uint64_t) d.n_ff_exp) + al256(c * (uint64_t) d.n_embd * 4);
+    sp.fused_plan_bytes = 64;
+    const uint64_t fp = stq_peer_footprint(sp, chunk_rows, /*with_acc=*/true, /*fp16_x=*/false);
+    return fp > 0 ? kSplitShareHeadroom + fp + kStqPeerSlackBytes : 0;
 }
 
 }  // namespace basalt::models::deepseek41::prefillp

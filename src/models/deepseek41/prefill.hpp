@@ -48,6 +48,16 @@ public:
     virtual void open_split_shares(int total_tokens) { (void) total_tokens; }
     /// Closes any temporary split-mode PeerShare helpers so decode keeps 100% of VRAM.
     virtual void close_split_shares() {}
+    /// Maximum tokens per chunk this workspace was allocated for (0 if unknown).
+    virtual int capacity() const { return 0; }
+    /// True when split-mode peer prefill helpers are currently open on at least one card.
+    virtual bool split_shares_open() const { return false; }
+    /// True when every eligible split card already has an open STQ peer helper covering `total_tokens`.
+    virtual bool split_stq_ready(int total_tokens) const { (void) total_tokens; return false; }
+    /// True when open STQ split helpers are sized below `min(capacity(), total_tokens)` and must reopen.
+    virtual bool split_stq_need_reopen(int total_tokens) const { (void) total_tokens; return false; }
+    /// True when card `card` already hosts an open split `StqPeerPrefill` helper for a partner stage.
+    virtual bool split_stq_partner_open(int card) const { (void) card; return false; }
     /// Recency-decayed per-layer expert routing histogram ([tier_layers * n_expert]) accumulated by card `card`.
     virtual const std::vector<float>& route_hist(int card = 0) const {
         (void) card;

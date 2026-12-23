@@ -261,6 +261,18 @@ public:
         split_shares_.close(nc_, ffns);
     }
 
+    int capacity() const override { return cap_; }
+    bool split_shares_open() const override { return split_shares_.any_open(nc_); }
+    bool split_stq_ready(int total_tokens) const override {
+        return split_shares_.stq_all_ready(nc_, std::min(cap_, total_tokens), dev_, peer_mat_, op_);
+    }
+    bool split_stq_need_reopen(int total_tokens) const override {
+        return split_shares_.stq_need_reopen(nc_, std::min(cap_, total_tokens));
+    }
+    bool split_stq_partner_open(int card) const override {
+        return split_shares_.stq_partner_open(card, nc_, dev_, peer_mat_);
+    }
+
     const std::vector<float>& route_hist(int card = 0) const override {
         static const std::vector<float> empty;
         if (card < 0 || card >= nc_ || !cd_[card].ffn) return empty;

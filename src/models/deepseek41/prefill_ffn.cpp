@@ -129,9 +129,14 @@ bool PrefillFfnImpl::init(std::string& err) {
                 const uint64_t per_extra = 2ull * (3ull * (uint64_t) ff * (uint64_t) n * sizeof(uint16_t) +
                                                    (all_stq_ ? (uint64_t) slot_ : 0ull));
                 const uint64_t floor_b = tier_ ? tier_->free_floor() : 0;
-                // Keep headroom above the remaining prefill workspaces and make_prefill_fit's margin/free_floor check
-                // so opportunistic batching never triggers chunk halving or extra tier lending.
-                const uint64_t headroom = std::max<uint64_t>(prefillp::kMargin, floor_b) + (128ull << 20);
+                // Keep headroom above remaining prefill workspaces, make_prefill_fit's margin/free_floor check, and
+                // (in split mode without external peers) the partner StqPeerPrefill footprint so opportunistic
+                // dequant batching never triggers chunk halving, extra tier lending, or disabled split peer links.
+                const uint64_t peer_room =
+                    (m_.cards() > 1 && !(tier_ && tier_->peer()))
+                        ? floor_b + prefillp::split_stq_peer_headroom(m_.prompt_dims(), cap_)
+                        : 0ull;
+                const uint64_t headroom = std::max<uint64_t>({prefillp::kMargin, floor_b, peer_room}) + (128ull << 20);
                 int want_batch = 1;
                 for (int cand : {kStqDqBatch, 2}) {
                     const uint64_t need =

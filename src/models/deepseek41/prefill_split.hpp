@@ -30,7 +30,7 @@ namespace basalt::models::deepseek41 {
 /// Temporary split-mode prompt PeerShare / StqPeerPrefill helpers borrowing an idle partner compute card while each
 /// stage's FFN runs sequentially during prefill.
 struct PrefillSplitShares {
-    static constexpr int kMinSplitShareTokens = 128;
+    static constexpr int kMinSplitShareTokens = prefillp::kMinSplitShareTokens;
     static constexpr uint64_t kSplitShareHeadroom = prefillp::kSplitShareHeadroom;
 
     std::array<std::unique_ptr<prefill::PeerShare>, kMaxSplitCards> mmq;
@@ -40,6 +40,30 @@ struct PrefillSplitShares {
         for (int c = 0; c < nc; ++c)
             if (mmq[(size_t) c] || stq[(size_t) c]) return true;
         return false;
+    }
+
+    bool stq_need_reopen(int nc, int want_t) const {
+        for (int c = 0; c < nc; ++c)
+            if (stq[(size_t) c] && stq[(size_t) c]->max_tokens() < want_t) return true;
+        return false;
+    }
+
+    bool stq_partner_open(int p, int nc, const int dev[kMaxSplitCards],
+                          const bool peer_mat[kMaxSplitCards][kMaxSplitCards]) const {
+        for (int c = 0; c < nc; ++c)
+            if (stq[(size_t) c] && pick_partner(c, nc, dev, peer_mat) == p) return true;
+        return false;
+    }
+
+    bool stq_all_ready(int nc, int want_t, const int dev[kMaxSplitCards],
+                       const bool peer_mat[kMaxSplitCards][kMaxSplitCards], LayerOps* const op[kMaxSplitCards]) const {
+        for (int c = 0; c < nc; ++c) {
+            if (pick_partner(c, nc, dev, peer_mat) < 0) continue;
+            std::string te;
+            if (const core::ExpertTier* t = op[c] ? op[c]->expert_tier(te) : nullptr; t && t->peer()) continue;
+            if (!stq[(size_t) c] || stq[(size_t) c]->max_tokens() < want_t) return false;
+        }
+        return true;
     }
 
     void close(int nc, const std::array<PrefillFfn*, kMaxSplitCards>& ffns) {

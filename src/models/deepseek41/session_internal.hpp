@@ -242,10 +242,11 @@ public:
     void kv_room_take() override;
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
-    // While other slots decode, read in short_chunk slices (2048 for STQ/EXL3, 1024 for MMQ) so concurrent prefill
-    // keeps high throughput in the standing workspace reserved beside the full VRAM expert tier (zero tier
-    // lend/reclaim thrashing). While no other slot is decoding, keep the wider kHomeChunk grid (8192).
-    int prefill_window_rows() const override { return prefillp::short_chunk(m_.prompt_dims()); }
+    // While other slots decode, STQ/EXL3 packs with bounded tier lending (VMM partial lend or permanent homes) read in
+    // kGridChunk (4096) slices so a single RAM-expert sweep amortizes over 4K tokens without taking resting decode
+    // VRAM slots; otherwise fall back to short_chunk (2048 for STQ/EXL3, 1024 for MMQ). While no other slot is
+    // decoding, keep the wider kHomeChunk grid (8192).
+    int prefill_window_rows() const override { return prefillp::concurrent_chunk(m_.prompt_dims(), can_bounded_lend()); }
     int prefill_alone_rows() const override { return prefillp::kHomeChunk; }
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
 
@@ -320,9 +321,13 @@ protected:
 public:
 private:
     // session_prompt.cpp
-    bool make_prefill_fit(int tokens, std::string& err);
+    bool can_bounded_lend() const;
+    bool split_stq_peer_eligible() const;
+    bool make_prefill_fit(int tokens, std::string& err, int min_chunk = prefillp::kMinChunk);
     uint64_t prefill_lend_bytes(int tokens) const;
     void lend_tiers(uint64_t need_bytes = 0);
+    bool partial_lend_card(int c, uint64_t need_bytes);
+    bool ensure_split_stq_headroom(int plan_tokens);
     bool ensure_positions(int64_t positions, std::string& err);
     bool ensure_positions_for_prompt(int64_t positions, std::string& err);
     model::Result prompt_failed(const std::string& err, model::Status status = model::Status::Error);
