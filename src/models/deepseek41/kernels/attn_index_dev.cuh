@@ -110,7 +110,7 @@ __global__ void compress_batch_dev_kernel(const float* ckv, const float* csc, co
     if (nr == 1) {
         const int slot = p % ratio;
         seg_state_kv[seg][slot * kLatent + c] = cur_kv;
-        if (ratio > 1 && csc) seg_state_score[seg][slot * kLatent + c] = cur_sc;
+        seg_state_score[seg][slot * kLatent + c] = cur_sc;
     }
 }
 
