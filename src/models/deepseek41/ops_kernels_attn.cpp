@@ -94,6 +94,7 @@ bool KernelOps::stage_batch_attn(int n_segs, LayerOps* const* segs, const int* r
     auto** rings = reinterpret_cast<void**>(sc_->h_attn_meta + sizeof(BatchAttnMetaHeader));
     for (int i = 0; i < n_segs; ++i) {
         hdr->dpos_base[i] = ops[i]->dpos_;
+        hdr->seg_nr[i] = (uint8_t) nr[i];
         for (int t = 0; t < nr[i]; ++t) {
             const int r = row0[i] + t;
             hdr->row_seg[r] = (uint8_t) i;
@@ -103,7 +104,30 @@ bool KernelOps::stage_batch_attn(int n_segs, LayerOps* const* segs, const int* r
     }
     for (int s = 0; s < sc_->n_kv_src; ++s) {
         const int ks = sc_->kv_src_layers[s];
-        for (int i = 0; i < n_segs; ++i) hdr->comp_kv[s][i] = ops[i]->comp_kv_[(size_t) ks];
+        for (int i = 0; i < n_segs; ++i) {
+            hdr->comp_kv[s][i] = ops[i]->comp_kv_[(size_t) ks];
+            hdr->comp_ik[s][i] = ops[i]->comp_ik_[(size_t) ks];
+            hdr->st_kv[s][i] = ops[i]->st_kv_[(size_t) ks];
+            hdr->st_sc[s][i] = ops[i]->st_sc_[(size_t) ks];
+            hdr->cws_l[s][i] = ops[i]->cws_l_[(size_t) ks];
+        }
+    }
+    if (sc_->has_dfly_tap) {
+        for (int s = 0; s < sc_->n_idx_src; ++s) {
+            const int il = sc_->idx_src_layers[s];
+            for (int i = 0; i < n_segs; ++i) {
+                int32_t* dst = nullptr;
+                if (ops[i]->dfly_sel_) {
+                    for (size_t d = 0; d < ops[i]->dfly_idx_layers_.size(); ++d) {
+                        if (ops[i]->dfly_idx_layers_[d] == il) {
+                            dst = ops[i]->dfly_sel_ + d * (size_t) kMaxT * kTopK;
+                            break;
+                        }
+                    }
+                }
+                hdr->dfly_sel[s][i] = dst;
+            }
+        }
     }
     for (int li = 0; li < sc_->nl_card; ++li) {
         const int il = sc_->il_lo + li;
@@ -122,7 +146,13 @@ bool KernelOps::attn_layer_capturable(int il) const {
     const int ratio = g_.compress_ratio[(size_t) il];
     const bool compressing = ratio && kv_source(il) == il;
     const bool indexing = ratio && index_source(il) == il;
-    return !compressing && !indexing;
+    if (!compressing && !indexing) return true;
+    if (fmt_ != CacheFormat::Fp8 || !sc_) return false;
+    const int li = il - sc_->il_lo;
+    if (li < 0 || li >= sc_->nl_card) return false;
+    if (sc_->layer_kv_slot[(size_t) li] < 0) return false;
+    if (indexing && sc_->layer_idx_slot[(size_t) li] < 0) return false;
+    return true;
 }
 
 bool KernelOps::attention_rows_full_graph(int il, int R, const float* x, float* out, void* stream, std::string& err) {
@@ -133,12 +163,29 @@ bool KernelOps::attention_rows_full_graph(int il, int R, const float* x, float* 
     }
     const int ratio = g_.compress_ratio[(size_t) il];
     const int kind = ratio ? 1 : 0;
+    const bool compressing = ratio && kv_source(il) == il;
+    const bool indexing = ratio && index_source(il) == il;
     auto W = [&](const char* s) { return m_.tensor(il, s); };
     const DevTensor *wkv = W("attn_kv.weight"), *kvn = W("attn_kv_a_norm.weight"), *qa = W("attn_q_a.weight"),
                     *qan = W("attn_q_a_norm.weight"), *qb = W("attn_q_b.weight"), *oa = W("attn_output_a.weight"),
                     *ob = W("attn_output_b.weight"), *sk = W("attn_sinks.weight");
     if (!wkv || !kvn || !qa || !qan || !qb || !oa || !ob || !sk) {
         err = "deepseek41: layer " + std::to_string(il) + " lacks attention tensors";
+        return false;
+    }
+    const DevTensor *wc = compressing ? W("attn_compressor_kv.weight") : nullptr;
+    const DevTensor *cn = compressing ? W("attn_compressor_norm.weight") : nullptr;
+    const DevTensor *wg = (compressing && ratio == 2) ? W("attn_compressor_gate.weight") : nullptr;
+    const DevTensor *ik = compressing ? W("indexer.attn_k.weight") : nullptr;
+    const DevTensor *ikn = compressing ? W("indexer.k_norm.weight") : nullptr;
+    if (compressing && (!wc || !cn || (ratio == 2 && !wg))) {
+        err = "deepseek41: layer " + std::to_string(il) + " lacks compressor tensors";
+        return false;
+    }
+    const DevTensor *iqb = indexing ? W("indexer.attn_q_b.weight") : nullptr;
+    const DevTensor *ipj = indexing ? W("indexer.proj.weight") : nullptr;
+    if (indexing && (!iqb || !ipj)) {
+        err = "deepseek41: layer " + std::to_string(il) + " lacks indexer tensors";
         return false;
     }
     cudaStream_t ms = (cudaStream_t) stream;
@@ -149,18 +196,75 @@ bool KernelOps::attention_rows_full_graph(int il, int R, const float* x, float* 
     const auto* d_hdr = reinterpret_cast<const BatchAttnMetaHeader*>(sc_->d_attn_meta);
     void* const* d_rings =
         reinterpret_cast<void* const*>(sc_->d_attn_meta + sizeof(BatchAttnMetaHeader)) + (size_t) li * kMaxRows;
+    const int kv_slot = sc_->layer_kv_slot[(size_t) li];
+    const int idx_slot = sc_->layer_idx_slot[(size_t) li];
+
     kernels::native_quantize_q8_1(x, xq_, kAttnEmbd, R, stream);
     if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
     kernels::pdl_state().plain = 1;
     kernels::native_mmvq(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
     kv_window_batch_dev(kvraw_, (const float*) kvn->ptr, d_hdr->wpos, R, g_.rms_eps, sc_->freq[kind], d_rings,
                         d_hdr->row_seg, fmt_, br_[0]);
+
+    if (compressing || indexing) {
+        if (!after(ms, br_[1], br_ev_[1])) return failed("attention branch");
+        kernels::pdl_state().plain = 1;
+    }
+    if (compressing) {
+        CompressBatchDevArgs ca;
+        ca.ratio = ratio;
+        ca.rms_eps = g_.rms_eps;
+        ca.n_embd = kAttnEmbd;
+        ca.w_kv = (const uint16_t*) wc->ptr;
+        ca.w_gate = wg ? (const uint16_t*) wg->ptr : nullptr;
+        ca.norm_w = (const float*) cn->ptr;
+        ca.w_idx_k = ik ? (const uint16_t*) ik->ptr : nullptr;
+        ca.idx_k_norm_w = ikn ? (const float*) ikn->ptr : nullptr;
+        ca.rope_freq = sc_->freq[1];
+        ca.format = fmt_;
+        ca.row_seg = d_hdr->row_seg;
+        ca.row_local = d_hdr->row_local;
+        ca.seg_nr = d_hdr->seg_nr;
+        ca.seg_state_kv = d_hdr->st_kv[kv_slot];
+        ca.seg_state_score = d_hdr->st_sc[kv_slot];
+        ca.seg_comp_kv = d_hdr->comp_kv[kv_slot];
+        ca.seg_comp_ik = d_hdr->comp_ik[kv_slot];
+        ca.seg_cws = d_hdr->cws_l[kv_slot];
+        compress_batch_dev(ca, x, d_hdr->wpos, R, cws_, br_[1]);
+    }
+    if (indexing) {
+        gemv_bf16((const uint16_t*) ipj->ptr, x, R, kAttnEmbd, kIdxHeads, idx_iw_, br_[1]);
+    }
+
     QPathWeights qw{qa->ptr, qa->type, (const float*) qan->ptr, qb->ptr, qb->type, g_.rms_eps};
     q_latent(xq_, qw, R, qr_, xq2_, stream);
+    if (indexing) {
+        if (!after(ms, br_[1], br_ev_[2])) return failed("attention branch");
+        kernels::pdl_state().plain = 1;
+        IndexerBatchDevArgs iba;
+        iba.mode = index_mode(il);
+        iba.ratio = ratio;
+        iba.n_embd = kAttnEmbd;
+        iba.max_n_comp = ctx_ / ratio + 1;
+        iba.format = fmt_;
+        iba.w_q = (const uint16_t*) iqb->ptr;
+        iba.rope_freq = sc_->freq[1];
+        iba.n_rows = R;
+        iba.seg_comp_ik = reinterpret_cast<const void* const*>(d_hdr->comp_ik[kv_slot]);
+        iba.row_seg = d_hdr->row_seg;
+        iba.row_local = d_hdr->row_local;
+        iba.seg_dfly_sel = sc_->has_dfly_tap ? d_hdr->dfly_sel[idx_slot] : nullptr;
+        iba.cand_ids = cand_;
+        iba.cand_n = cand_n_;
+        iba.out_ids = ids_;
+        iba.out_n = idn_;
+        indexer_rank_batch_dev(iba, qr_, d_hdr->wpos, idx_iq_, idx_iw_, iws_, iws_bytes_, br_[1]);
+    }
     q_heads(qw, R, d_hdr->wpos, rope_[kind], xq2_, q_, stream);
-    if (!after(br_[0], ms, br_ev_[4])) return failed("attention branch");
+    if (!after(br_[0], ms, br_ev_[4]) || ((compressing || indexing) && !after(br_[1], ms, br_ev_[5])))
+        return failed("attention branch");
     kernels::pdl_state().plain = 1;
-    const int kv_slot = sc_->layer_kv_slot[(size_t) li];
+
     MqaBatchDevArgs ba;
     ba.n_rows = R;
     ba.pos_stride = kMaxT;
@@ -176,7 +280,7 @@ bool KernelOps::attention_rows_full_graph(int il, int R, const float* x, float* 
     ba.rope = rope_[kind];
     ba.out = attn_;
     ba.seg_win = d_rings;
-    ba.seg_comp = (ratio && kv_slot >= 0) ? d_hdr->comp_kv[kv_slot] : nullptr;
+    ba.seg_comp = (ratio && kv_slot >= 0) ? reinterpret_cast<const void* const*>(d_hdr->comp_kv[kv_slot]) : nullptr;
     ba.seg_dpos = d_hdr->dpos_base;
     ba.row_seg = d_hdr->row_seg;
     ba.row_local = d_hdr->row_local;
@@ -361,7 +465,7 @@ bool KernelOps::attention_rows_post_graph(int il, int R, float* out, void* strea
     ba.rope = rope_[kind];
     ba.out = attn_;
     ba.seg_win = d_rings;
-    ba.seg_comp = (ratio && kv_slot >= 0) ? d_hdr->comp_kv[kv_slot] : nullptr;
+    ba.seg_comp = (ratio && kv_slot >= 0) ? reinterpret_cast<const void* const*>(d_hdr->comp_kv[kv_slot]) : nullptr;
     ba.seg_dpos = d_hdr->dpos_base;
     ba.row_seg = d_hdr->row_seg;
     ba.row_local = d_hdr->row_local;

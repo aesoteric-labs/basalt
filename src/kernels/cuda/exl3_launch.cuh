@@ -69,12 +69,93 @@ void launch_pair_v8_w(const dim3& grid, cudaStream_t s, const PairV8Args& a, boo
     }
 }
 
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+inline cudaError_t exl3_stream_capture_info(cudaStream_t s, cudaStreamCaptureStatus* st, cudaGraph_t* g,
+                                            const cudaGraphNode_t** deps, const cudaGraphEdgeData** edges,
+                                            size_t* num_deps) {
+#if CUDART_VERSION >= 13000
+    return cudaStreamGetCaptureInfo(s, st, nullptr, g, deps, edges, num_deps);
+#else
+    return cudaStreamGetCaptureInfo_v3(s, st, nullptr, g, deps, edges, num_deps);
+#endif
+}
+
+inline cudaError_t exl3_graph_add_node(cudaGraphNode_t* node, cudaGraph_t g, const cudaGraphNode_t* deps,
+                                       const cudaGraphEdgeData* edges, size_t num_deps, cudaGraphNodeParams* params) {
+#if CUDART_VERSION >= 13000
+    return cudaGraphAddNode(node, g, deps, edges, num_deps, params);
+#else
+    return cudaGraphAddNode_v2(node, g, deps, edges, num_deps, params);
+#endif
+}
+
+inline cudaError_t exl3_stream_update_capture_deps(cudaStream_t s, cudaGraphNode_t* deps, size_t num_deps,
+                                                   unsigned int flags) {
+#if CUDART_VERSION >= 13000
+    return cudaStreamUpdateCaptureDependencies(s, deps, nullptr, num_deps, flags);
+#else
+    return cudaStreamUpdateCaptureDependencies_v2(s, deps, nullptr, num_deps, flags);
+#endif
+}
+
+template<typename ArgT>
+bool try_launch_wide_cond(void (*kernel)(ArgT), const dim3& grid, const dim3& block, cudaStream_t s, const ArgT& a,
+                          uint64_t wide_cond) {
+    if (wide_cond == 0ull) return false;
+    static_assert(sizeof(cudaGraphConditionalHandle) == sizeof(uint64_t), "conditional handle width");
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    cudaGraph_t cap_graph = nullptr;
+    const cudaGraphNode_t* deps = nullptr;
+    const cudaGraphEdgeData* edges = nullptr;
+    size_t num_deps = 0;
+    if (exl3_stream_capture_info(s, &cap_st, &cap_graph, &deps, &edges, &num_deps) != cudaSuccess ||
+        cap_st != cudaStreamCaptureStatusActive || cap_graph == nullptr) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    cudaGraphNodeParams np{};
+    np.type = cudaGraphNodeTypeConditional;
+    np.conditional.handle = static_cast<cudaGraphConditionalHandle>(wide_cond);
+    np.conditional.type = cudaGraphCondTypeIf;
+    np.conditional.size = 1;
+    cudaGraphNode_t cond_node = nullptr;
+    // Default (non-programmatic) incoming edges: conditional nodes cannot accept programmatic dependency edges.
+    if (exl3_graph_add_node(&cond_node, cap_graph, deps, nullptr, num_deps, &np) != cudaSuccess) return true;
+    cudaGraph_t body_graph = np.conditional.phGraph_out[0];
+    ArgT arg_copy = a;
+    void* kargs[1] = {&arg_copy};
+    cudaKernelNodeParams kp{};
+    kp.func = reinterpret_cast<void*>(kernel);
+    kp.gridDim = grid;
+    kp.blockDim = block;
+    kp.sharedMemBytes = 0;
+    kp.kernelParams = kargs;
+    kp.extra = nullptr;
+    cudaGraphNode_t knode = nullptr;
+    if (cudaGraphAddKernelNode(&knode, body_graph, nullptr, 0, &kp) != cudaSuccess) return true;
+    if (exl3_stream_update_capture_deps(s, &cond_node, 1, cudaStreamSetCaptureDependencies) != cudaSuccess) return true;
+    // The next kernel on `s` depends on `cond_node` (not a kernel node), so it must use a default dependency edge.
+    pdl_state().plain = 1;
+    return true;
+}
+#endif
+
 template<int NWARP>
-void launch_pair_v8_dev_w(const dim3& grid, cudaStream_t s, const PairV8DevArgs& a, bool use_band_pair, bool need_wide) {
+void launch_pair_v8_dev_w(const dim3& grid, cudaStream_t s, const PairV8DevArgs& a, bool use_band_pair, bool need_wide,
+                          uint64_t wide_cond = 0) {
     if (use_band_pair) {
         launch_pdl(exl3_pair_bands_v8_dev_narrow_kernel<NWARP>, grid, dim3(32 * NWARP), 0, s, a, need_wide);
-        if (need_wide) launch_pdl(exl3_pair_bands_v8_dev_wide_kernel<NWARP>, grid, dim3(32 * NWARP), 0, s, a);
+        if (need_wide) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+            if (!try_launch_wide_cond(exl3_pair_bands_v8_dev_wide_kernel<NWARP>, grid, dim3(32 * NWARP), s, a,
+                                      wide_cond))
+#else
+            (void) wide_cond;
+#endif
+                launch_pdl(exl3_pair_bands_v8_dev_wide_kernel<NWARP>, grid, dim3(32 * NWARP), 0, s, a);
+        }
     } else {
+        (void) wide_cond;
         launch_pdl(exl3_pair_rows_v8_dev_kernel<NWARP>, grid, dim3(32 * NWARP), 0, s, a);
     }
 }
@@ -86,9 +167,18 @@ void launch_pair_gu_mid_v8_w(const dim3& grid, cudaStream_t s, const PairV8GuMid
 }
 
 template<int NWARP>
-void launch_pair_gu_mid_v8_dev_w(const dim3& grid, cudaStream_t s, const PairV8DevGuMidArgs& a, bool need_wide) {
+void launch_pair_gu_mid_v8_dev_w(const dim3& grid, cudaStream_t s, const PairV8DevGuMidArgs& a, bool need_wide,
+                                 uint64_t wide_cond = 0) {
     launch_pdl(exl3_pair_gu_mid_v8_dev_narrow_kernel<NWARP>, grid, dim3(32 * NWARP), 0, s, a, need_wide);
-    if (need_wide) launch_pdl(exl3_pair_gu_mid_v8_dev_wide_kernel<NWARP>, grid, dim3(32 * NWARP), 0, s, a);
+    if (need_wide) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+        if (!try_launch_wide_cond(exl3_pair_gu_mid_v8_dev_wide_kernel<NWARP>, grid, dim3(32 * NWARP), s, a,
+                                  wide_cond))
+#else
+        (void) wide_cond;
+#endif
+            launch_pdl(exl3_pair_gu_mid_v8_dev_wide_kernel<NWARP>, grid, dim3(32 * NWARP), 0, s, a);
+    }
 }
 
 bool try_launch_pair_v8_gu_mid(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* grp_idx,

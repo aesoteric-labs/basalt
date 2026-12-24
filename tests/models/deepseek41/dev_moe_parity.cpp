@@ -307,38 +307,76 @@ int main() {
     uint32_t gen = 0;
     double max_abs_vs_eager = 0.0;
 
+    // 0. Check wide-mask helper across narrow, wide, and small-grid geometries.
+    CHECK(k::exl3_expert_grouped_v8_dev_wide_mask(kNEmbd, kNFf, 24, 24, 24, 4) == 0u);
+    CHECK(k::exl3_expert_grouped_v8_dev_wide_mask(kNEmbd, kNFf, 48, 48, 48, 8) == 3u);
+    CHECK(k::exl3_expert_grouped_v8_dev_wide_mask(kNEmbd, kNFf, 1, 8, 1, 8) == 0u);
+    CHECK(k::exl3_expert_grouped_v8_dev_wide_mask(kNEmbd, kNFf, 2, 16, 2, 8) == 3u);
+
     // 1. Parity across R = {1, 2, 4, 8, 16, 32, 64} for:
-    //    (a) 100% resident all-hits inside a CAPTURED CUDA GRAPH (including dropped -1),
-    //    (b) dynamic residency mutation between graph replays without recapturing (partial ~50% + all-miss 0%)!
+    //    (a) 100% resident all-hits inside a CAPTURED CUDA GRAPH with conditional wide skip (including dropped -1),
+    //    (b) max_group_rows <= 4 at R >= 8 (wide conditional nodes skipped by GPU) vs max_group_rows > 4 (static
+    //        N in {40, 48, 56} + dynamic wide executed) through the SAME captured graph without recapturing,
+    //    (c) dynamic residency mutation between replays without recapturing (partial ~50% + all-miss 0%)!
     for (int R : {1, 2, 4, 8, 16, 32, 64}) {
         const int n_entries = R * kTopK;
         const int cap_groups = std::min(n_entries, kNExpert);
         const int grid_groups = ds::dev_moe_grid_groups(n_entries, kNExpert);
 
-        // Capture one CUDA graph for width R (mirrors Session::enqueue_batch_post_attn_ffn!).
+        // Capture one CUDA graph for width R (mirrors Session::enqueue_batch_post_attn_ffn + conditional wide skip!).
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t exec = nullptr;
         CUDA_OK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
         {
+            uint64_t wide_cond_gu = 0, wide_cond_dn = 0;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+            const unsigned wmask =
+                k::exl3_expert_grouped_v8_dev_wide_mask(kNEmbd, kNFf, cap_groups, n_entries, grid_groups, R);
+            if (wmask != 0u) {
+                cudaStreamCaptureStatus cst = cudaStreamCaptureStatusNone;
+                cudaGraph_t cg = nullptr;
+#if CUDART_VERSION >= 13000
+                const cudaError_t ci = cudaStreamGetCaptureInfo(st, &cst, nullptr, &cg, nullptr, nullptr, nullptr);
+#else
+                const cudaError_t ci = cudaStreamGetCaptureInfo_v3(st, &cst, nullptr, &cg, nullptr, nullptr, nullptr);
+#endif
+                if (ci == cudaSuccess && cst == cudaStreamCaptureStatusActive && cg != nullptr) {
+                    auto make_c = [&](uint64_t& h) {
+                        cudaGraphConditionalHandle ch = 0;
+                        if (cudaGraphConditionalHandleCreate(&ch, cg, 0u, cudaGraphCondAssignDefault) == cudaSuccess) {
+                            h = static_cast<uint64_t>(ch);
+                            return true;
+                        }
+                        (void) cudaGetLastError();
+                        return false;
+                    };
+                    bool ok = true;
+                    if (wmask & 1u) ok = make_c(wide_cond_gu);
+                    if (ok && (wmask & 2u)) (void) make_c(wide_cond_dn);
+                }
+            }
+#endif
             k::PdlScope pdl(true, /*first_plain=*/true);
             ds::launch_ds41_dev_moe_plan(d_ids, n_entries, kTopK, d_ptab, kNExpert, d_plan, d_ids_map, d_gen,
-                                         d_status_map, st);
+                                         d_status_map, st, wide_cond_gu, wide_cond_dn);
             k::exl3_expert_grouped_v8_dev(kNEmbd, kNFf, d_descs, d_ids, d_plan->grp_ptr, d_plan->grp_start,
                                           &d_plan->n_groups, d_plan->ent_dst, d_plan->ent_tok, cap_groups, n_entries,
-                                          d_x, d_scr, d_rows_dev, st, grid_groups, kSwigluClamp, R);
+                                          d_x, d_scr, d_rows_dev, st, grid_groups, kSwigluClamp, R, wide_cond_gu,
+                                          wide_cond_dn);
             ds::launch_ds41_wsum_dev_all_hits(d_rows_dev, d_w, d_ids, d_plan, d_sh, R, kTopK, kNEmbd, d_out_dev, st);
         }
         CUDA_OK(cudaStreamEndCapture(st, &graph));
         CUDA_OK(cudaGraphInstantiateWithFlags(&exec, graph, 0));
         CUDA_OK(cudaGraphDestroy(graph));
 
-        // Three residency scenarios replayed through the SAME captured graph without recapturing:
-        //   mode 0: 100% resident all-hits (with occasional -1 dropped entries)
+        // Four residency/distribution scenarios replayed through the SAME captured graph without recapturing:
+        //   mode 0: 100% resident all-hits with hot wide groups (> 4 and > 8 rows, incl. N in {40, 48, 56})
         //   mode 1: ~50% resident partial hits (miss fallback verifies hit rows match & wsum skipped!)
-        //   mode 2: 0% resident all-misses (n_groups == 0, wsum skipped!)
-        for (int mode = 0; mode < 3; ++mode) {
+        //   mode 2: 0% resident all-misses (n_groups == 0, wide skipped, wsum skipped!)
+        //   mode 3: 100% resident all-hits with STRICTLY max_group_rows <= 4 (wide skipped by GPU conditional node!)
+        for (int mode = 0; mode < 4; ++mode) {
             std::vector<uint64_t> cur_ptab(kNExpert, 0ull);
-            if (mode == 0) cur_ptab = h_ptab_all;
+            if (mode == 0 || mode == 3) cur_ptab = h_ptab_all;
             else if (mode == 1) {
                 for (int e = 0; e < kNExpert; ++e)
                     if ((e & 1) == 0) cur_ptab[(size_t) e] = h_ptab_all[(size_t) e];
@@ -346,25 +384,31 @@ int main() {
             CUDA_OK(cudaMemcpyAsync(d_ptab, cur_ptab.data(), (size_t) kNExpert * sizeof(uint64_t),
                                     cudaMemcpyHostToDevice, st));
 
-            // Generate routed IDs: distinct per token, with hot experts 0..11 so wide groups (> 4 and > 8) trigger.
+            // Generate routed IDs: mode 3 spreads evenly so every expert has <= 4 rows (triggers wide skip).
             std::vector<int32_t> h_ids((size_t) n_entries);
-            for (int t = 0; t < R; ++t) {
-                int used[kTopK];
-                for (int j = 0; j < kTopK; ++j) {
-                    int32_t eid = -1;
-                    if (mode == 0 && R >= 4 && t == R - 1 && j == kTopK - 1) {
-                        eid = -1;   // exercise dropped entry in all-hit wsum
-                    } else {
-                        for (;;) {
-                            eid = (j < 2) ? (int32_t) (rng() % 12u) : (int32_t) (rng() % (unsigned) kNExpert);
-                            bool dup = false;
-                            for (int u = 0; u < j; ++u)
-                                if (used[u] == eid) dup = true;
-                            if (!dup) break;
+            if (mode == 3) {
+                for (int t = 0; t < R; ++t)
+                    for (int j = 0; j < kTopK; ++j)
+                        h_ids[(size_t) (t * kTopK + j)] = (t * kTopK + j) % kNExpert;
+            } else {
+                for (int t = 0; t < R; ++t) {
+                    int used[kTopK];
+                    for (int j = 0; j < kTopK; ++j) {
+                        int32_t eid = -1;
+                        if (mode == 0 && R >= 4 && t == R - 1 && j == kTopK - 1) {
+                            eid = -1;   // exercise dropped entry in all-hit wsum
+                        } else {
+                            for (;;) {
+                                eid = (j < 2) ? (int32_t) (rng() % 12u) : (int32_t) (rng() % (unsigned) kNExpert);
+                                bool dup = false;
+                                for (int u = 0; u < j; ++u)
+                                    if (used[u] == eid) dup = true;
+                                if (!dup) break;
+                            }
                         }
+                        used[j] = eid;
+                        h_ids[(size_t) (t * kTopK + j)] = eid;
                     }
-                    used[j] = eid;
-                    h_ids[(size_t) (t * kTopK + j)] = eid;
                 }
             }
             CUDA_OK(cudaMemcpyAsync(d_ids, h_ids.data(), (size_t) n_entries * sizeof(int32_t), cudaMemcpyHostToDevice, st));

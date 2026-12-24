@@ -110,7 +110,7 @@ bool KernelOps::shared_scratch() {
             !c->alloc((void**) &c->oa, attn_out_scratch_floats(R) * 4) ||
             !c->alloc((void**) &c->idx_iq, (size_t) R * kIdxHeads * kIdxDim * 4) ||
             !c->alloc((void**) &c->idx_iw, (size_t) R * kIdxHeads * 4) ||
-            !c->alloc(&c->cws, compress_workspace_bytes()) || !c->alloc((void**) &c->ids, (size_t) R * kTopK * 4) ||
+            !c->alloc(&c->cws, std::max(compress_workspace_bytes(), compress_batch_dev_workspace_bytes(R))) || !c->alloc((void**) &c->ids, (size_t) R * kTopK * 4) ||
             !c->alloc((void**) &c->idn, (size_t) R * 4) || !c->alloc((void**) &c->cand, (size_t) R * kMaxCandBlocks * 4) ||
             !c->alloc((void**) &c->cand_n, (size_t) R * 4) || !c->alloc((void**) &c->wpos, (size_t) R * 4) ||
             !c->alloc((void**) &c->sh_g, (size_t) nf * R * 4) || !c->alloc((void**) &c->sh_u, (size_t) nf * R * 4) ||
@@ -134,6 +134,7 @@ bool KernelOps::shared_scratch() {
         c->il_lo = il_lo;
         c->nl_card = nl_card;
         c->layer_kv_slot.assign((size_t) nl_card, -1);
+        c->layer_idx_slot.assign((size_t) nl_card, -1);
         for (int li = 0; li < nl_card; ++li) {
             const int il = il_lo + li;
             if (!g_.compress_ratio[(size_t) il]) continue;
@@ -147,6 +148,12 @@ bool KernelOps::shared_scratch() {
                 c->kv_src_layers[slot] = ks;
             }
             c->layer_kv_slot[(size_t) li] = slot;
+            if (index_source(il) == il) {
+                if (c->n_idx_src >= kMaxIdxSources) return false;
+                const int islot = c->n_idx_src++;
+                c->idx_src_layers[islot] = il;
+                c->layer_idx_slot[(size_t) li] = islot;
+            }
         }
         c->attn_meta_bytes = sizeof(BatchAttnMetaHeader) + (size_t) nl_card * kMaxRows * sizeof(void*);
         if (!c->alloc((void**) &c->freq[0], sizeof(float) * kRopePairs) ||

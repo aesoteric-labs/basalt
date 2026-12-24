@@ -242,16 +242,149 @@ __device__ __forceinline__ void band_pair_cpasync_narrow_dyn(
     }
 }
 
-// 2-stage cp.async.cg band-pair inner loop (WIDE: nc = 5..8, 1-pass for all PAIR1 rates).
-// Stashes band-1 running sums rh1/rl1 in part0/part1 (8 floats/lane, bank-conflict-free) across b iterations
+// 2-stage cp.async.cg band-pair inner loop (WIDE: nc = 5..8, compile-time rate N in {40, 48, 56}).
+// Stashes band-1 running sums rh1/rl1 in p0/p1 (8 floats/lane, bank-conflict-free) across b iterations
 // so live register count stays strictly STACK:0 with zero extra shared memory.
+template<int N>
+__device__ __forceinline__ void band_pair_cpasync_wide_static_loop(
+    const uint32_t* __restrict__ pair_tiles, const SharedPairWin& lw, int b0, int b1,
+    const uint2* __restrict__ xh, const uint2* __restrict__ xl, const float* __restrict__ x_inv, size_t inv_off0,
+    size_t inv_off1, float* p0, float* p1, uint32_t (*wsmem)[256], int lane, bool preloaded_stage0,
+    float (&rh0)[4], float (&rl0)[4]) {
+    constexpr int W = N >> 1;
+    constexpr int NW = LaneWin<0, N>::NW;
+    auto issue_half = [&](int stage, int hidx) {
+        const uint4* src4 = (const uint4*) (pair_tiles + (size_t) (4 * hidx) * (size_t) N);
+        uint4* dst4 = (uint4*) wsmem[stage];
+        if (lane < N) cp_async_cg_16(dst4 + lane, src4 + lane);
+        if constexpr (N > 32) {
+            if (lane + 32 < N) cp_async_cg_16(dst4 + lane + 32, src4 + lane + 32);
+        }
+        cp_async_commit();
+    };
+    if (!preloaded_stage0) issue_half(0, 2 * b0);
+    int stage = 0;
+#pragma unroll 1
+    for (int b = b0; b < b1; ++b) {
+        float dh0[4] = {0.f, 0.f, 0.f, 0.f};
+        float dl0[4] = {0.f, 0.f, 0.f, 0.f};
+        float dh1[4] = {0.f, 0.f, 0.f, 0.f};
+        float dl1[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
+        for (int half = 0; half < 2; ++half) {
+            const bool has_next = (half == 0) || (b + 1 < b1);
+            if (has_next) issue_half(stage ^ 1, 2 * b + half + 1);
+            if (has_next) cp_async_wait<1>();
+            else cp_async_wait<0>();
+            __syncwarp();
+            const uint32_t* cur = wsmem[stage];
+#pragma unroll 1
+            for (int i = 0; i < 4; ++i) {
+                const uint2 hv = __ldg(xh + 32 * b + 16 * half + 4 * i);
+                const uint2 lv = __ldg(xl + 32 * b + 16 * half + 4 * i);
+                const uint32_t* t0 = cur + i * N;
+                const uint32_t* t1 = t0 + W;
+                uint32_t w0[NW], st[8], a[4];
+#pragma unroll
+                for (int j = 0; j < NW; ++j) w0[j] = t0[lw.idx[j]];
+                lw.states_static<N>(w0, st);
+                tile_frag<0, N>(st, a);
+                mma16816(dh0, a, hv.x, hv.y);
+                mma16816(dl0, a, lv.x, lv.y);
+#pragma unroll
+                for (int j = 0; j < NW; ++j) w0[j] = t1[lw.idx[j]];
+                lw.states_static<N>(w0, st);
+                tile_frag<0, N>(st, a);
+                mma16816(dh1, a, hv.x, hv.y);
+                mma16816(dl1, a, lv.x, lv.y);
+            }
+            __syncwarp();
+            stage ^= 1;
+        }
+        const float s0 = __ldg(x_inv + inv_off0 + b), s1 = __ldg(x_inv + inv_off1 + b);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float sc = j & 1 ? s1 : s0;
+            rh0[j] = fmaf(dh0[j], sc, rh0[j]);
+            rl0[j] = fmaf(dl0[j], sc, rl0[j]);
+            p0[j * 32 + lane] = fmaf(dh1[j], sc, p0[j * 32 + lane]);
+            p1[j * 32 + lane] = fmaf(dl1[j], sc, p1[j * 32 + lane]);
+        }
+    }
+}
+
+// 2-stage cp.async.cg band-pair inner loop (WIDE: nc = 5..8, dynamic rate N for non-specialized PAIR1 rates).
 template<int KIND>
-__device__ __forceinline__ void band_pair_cpasync_wide_dyn(
+__device__ __forceinline__ void band_pair_cpasync_wide_dyn_loop(
     const uint32_t* __restrict__ pair_tiles, int n, uint32_t mult, uint32_t mask0, uint32_t mask1,
-    const SharedPairWin& lw, int b0, int b1, const ActRef& x, size_t row0, int nc, int n_in,
-    float (*part0)[16], float (*part1)[16], uint32_t (*wsmem)[256], int lane, bool preloaded_stage0) {
+    const SharedPairWin& lw, int b0, int b1, const uint2* __restrict__ xh, const uint2* __restrict__ xl,
+    const float* __restrict__ x_inv, size_t inv_off0, size_t inv_off1, float* p0, float* p1, uint32_t (*wsmem)[256],
+    int lane, bool preloaded_stage0, float (&rh0)[4], float (&rl0)[4]) {
     constexpr int NW = KIND == 1 ? 2 : 4;
     const int W = n >> 1;
+    auto issue_half = [&](int stage, int hidx) {
+        const uint4* src4 = (const uint4*) (pair_tiles + (size_t) (4 * hidx) * (size_t) n);
+        uint4* dst4 = (uint4*) wsmem[stage];
+        if (lane < n) cp_async_cg_16(dst4 + lane, src4 + lane);
+        if (lane + 32 < n) cp_async_cg_16(dst4 + lane + 32, src4 + lane + 32);
+        cp_async_commit();
+    };
+    if (!preloaded_stage0) issue_half(0, 2 * b0);
+    int stage = 0;
+#pragma unroll 1
+    for (int b = b0; b < b1; ++b) {
+        float dh0[4] = {0.f, 0.f, 0.f, 0.f};
+        float dl0[4] = {0.f, 0.f, 0.f, 0.f};
+        float dh1[4] = {0.f, 0.f, 0.f, 0.f};
+        float dl1[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
+        for (int half = 0; half < 2; ++half) {
+            const bool has_next = (half == 0) || (b + 1 < b1);
+            if (has_next) issue_half(stage ^ 1, 2 * b + half + 1);
+            if (has_next) cp_async_wait<1>();
+            else cp_async_wait<0>();
+            __syncwarp();
+            const uint32_t* cur = wsmem[stage];
+#pragma unroll 1
+            for (int i = 0; i < 4; ++i) {
+                const uint2 hv = __ldg(xh + 32 * b + 16 * half + 4 * i);
+                const uint2 lv = __ldg(xl + 32 * b + 16 * half + 4 * i);
+                const uint32_t* t0 = cur + i * n;
+                const uint32_t* t1 = t0 + W;
+                uint32_t w0[NW], a[4];
+#pragma unroll
+                for (int j = 0; j < NW; ++j) w0[j] = t0[lw.idx[j]];
+                lw.frag_dyn<KIND>(w0, mult, mask0, mask1, a);
+                mma16816(dh0, a, hv.x, hv.y);
+                mma16816(dl0, a, lv.x, lv.y);
+#pragma unroll
+                for (int j = 0; j < NW; ++j) w0[j] = t1[lw.idx[j]];
+                lw.frag_dyn<KIND>(w0, mult, mask0, mask1, a);
+                mma16816(dh1, a, hv.x, hv.y);
+                mma16816(dl1, a, lv.x, lv.y);
+            }
+            __syncwarp();
+            stage ^= 1;
+        }
+        const float s0 = __ldg(x_inv + inv_off0 + b), s1 = __ldg(x_inv + inv_off1 + b);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float sc = j & 1 ? s1 : s0;
+            rh0[j] = fmaf(dh0[j], sc, rh0[j]);
+            rl0[j] = fmaf(dl0[j], sc, rl0[j]);
+            p0[j * 32 + lane] = fmaf(dh1[j], sc, p0[j * 32 + lane]);
+            p1[j * 32 + lane] = fmaf(dl1[j], sc, p1[j * 32 + lane]);
+        }
+    }
+}
+
+// 2-stage cp.async.cg band-pair WIDE dispatcher (nc = 5..8): shares activation pointer setup and post-loop writeback
+// across static specializations (N in {40, 48, 56}) and the dynamic fallback covering all 21 PAIR1 rates.
+template<typename DynParamsFn>
+__device__ __forceinline__ void band_pair_cpasync_wide(
+    const uint32_t* __restrict__ pair_tiles, int n, DynParamsFn&& get_dyn_params, const SharedPairWin& lw, int b0,
+    int b1, const ActRef& x, size_t row0, int nc, int n_in, float (*part0)[16], float (*part1)[16],
+    uint32_t (*wsmem)[256], int lane, bool preloaded_stage0) {
     const int gid = lane >> 2, tig = lane & 3, nb = n_in / kHad;
     const int eb = gid, ec0 = 2 * tig, ec1 = ec0 + 1;
     const size_t xrow = (row0 + min(eb, nc - 1)) * (size_t) n_in;
@@ -273,58 +406,31 @@ __device__ __forceinline__ void band_pair_cpasync_wide_dyn(
             p0[j * 32 + lane] = 0.f;
             p1[j * 32 + lane] = 0.f;
         }
-        auto issue_half = [&](int stage, int hidx) {
-            const uint4* src4 = (const uint4*) (pair_tiles + (size_t) (4 * hidx) * (size_t) n);
-            uint4* dst4 = (uint4*) wsmem[stage];
-            if (lane < n) cp_async_cg_16(dst4 + lane, src4 + lane);
-            if (lane + 32 < n) cp_async_cg_16(dst4 + lane + 32, src4 + lane + 32);
-            cp_async_commit();
-        };
-        if (!preloaded_stage0) issue_half(0, 2 * b0);
-        int stage = 0;
-#pragma unroll 1
-        for (int b = b0; b < b1; ++b) {
-            float dh0[4] = {0.f, 0.f, 0.f, 0.f};
-            float dl0[4] = {0.f, 0.f, 0.f, 0.f};
-            float dh1[4] = {0.f, 0.f, 0.f, 0.f};
-            float dl1[4] = {0.f, 0.f, 0.f, 0.f};
-#pragma unroll 1
-            for (int half = 0; half < 2; ++half) {
-                const bool has_next = (half == 0) || (b + 1 < b1);
-                if (has_next) issue_half(stage ^ 1, 2 * b + half + 1);
-                if (has_next) cp_async_wait<1>();
-                else cp_async_wait<0>();
-                __syncwarp();
-                const uint32_t* cur = wsmem[stage];
-#pragma unroll 1
-                for (int i = 0; i < 4; ++i) {
-                    const uint2 hv = __ldg(xh + 32 * b + 16 * half + 4 * i);
-                    const uint2 lv = __ldg(xl + 32 * b + 16 * half + 4 * i);
-                    const uint32_t* t0 = cur + i * n;
-                    const uint32_t* t1 = t0 + W;
-                    uint32_t w0[NW], a[4];
-#pragma unroll
-                    for (int j = 0; j < NW; ++j) w0[j] = t0[lw.idx[j]];
-                    lw.frag_dyn<KIND>(w0, mult, mask0, mask1, a);
-                    mma16816(dh0, a, hv.x, hv.y);
-                    mma16816(dl0, a, lv.x, lv.y);
-#pragma unroll
-                    for (int j = 0; j < NW; ++j) w0[j] = t1[lw.idx[j]];
-                    lw.frag_dyn<KIND>(w0, mult, mask0, mask1, a);
-                    mma16816(dh1, a, hv.x, hv.y);
-                    mma16816(dl1, a, lv.x, lv.y);
-                }
-                __syncwarp();
-                stage ^= 1;
-            }
-            const float s0 = __ldg(x.inv + inv_off0 + b), s1 = __ldg(x.inv + inv_off1 + b);
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const float sc = j & 1 ? s1 : s0;
-                rh0[j] = fmaf(dh0[j], sc, rh0[j]);
-                rl0[j] = fmaf(dl0[j], sc, rl0[j]);
-                p0[j * 32 + lane] = fmaf(dh1[j], sc, p0[j * 32 + lane]);
-                p1[j * 32 + lane] = fmaf(dl1[j], sc, p1[j * 32 + lane]);
+        switch (n) {
+            case 40:
+                band_pair_cpasync_wide_static_loop<40>(pair_tiles, lw, b0, b1, xh, xl, x.inv, inv_off0, inv_off1, p0,
+                                                       p1, wsmem, lane, preloaded_stage0, rh0, rl0);
+                break;
+            case 48:
+                band_pair_cpasync_wide_static_loop<48>(pair_tiles, lw, b0, b1, xh, xl, x.inv, inv_off0, inv_off1, p0,
+                                                       p1, wsmem, lane, preloaded_stage0, rh0, rl0);
+                break;
+            case 56:
+                band_pair_cpasync_wide_static_loop<56>(pair_tiles, lw, b0, b1, xh, xl, x.inv, inv_off0, inv_off1, p0,
+                                                       p1, wsmem, lane, preloaded_stage0, rh0, rl0);
+                break;
+            default: {
+                uint32_t mult = 0, mask0 = 0, mask1 = 0;
+                get_dyn_params(mult, mask0, mask1);
+                if (n <= 42)
+                    band_pair_cpasync_wide_dyn_loop<1>(pair_tiles, n, mult, mask0, mask1, lw, b0, b1, xh, xl, x.inv,
+                                                       inv_off0, inv_off1, p0, p1, wsmem, lane, preloaded_stage0, rh0,
+                                                       rl0);
+                else
+                    band_pair_cpasync_wide_dyn_loop<2>(pair_tiles, n, mult, mask0, mask1, lw, b0, b1, xh, xl, x.inv,
+                                                       inv_off0, inv_off1, p0, p1, wsmem, lane, preloaded_stage0, rh0,
+                                                       rl0);
+                break;
             }
         }
 #pragma unroll
@@ -509,8 +615,14 @@ exl3_pair_bands_v8_wide_kernel(PairV8Args a) {
             const int nc = min(8, e1 - e);
             if (nc <= 4) break;
             const bool pre = preloaded && (gi == (int) blockIdx.y) && (e == e0);
-            if (n <= 42) band_pair_cpasync_wide_dyn<1>(tiles, n, bk.mult, bk.mask0, bk.mask1, lw, b0, b1, xm, (size_t) e, nc, a.n_in, part[0][warp], part[1][warp], wsmem[warp], lane, pre);
-            else band_pair_cpasync_wide_dyn<2>(tiles, n, bk.mult, bk.mask0, bk.mask1, lw, b0, b1, xm, (size_t) e, nc, a.n_in, part[0][warp], part[1][warp], wsmem[warp], lane, pre);
+            band_pair_cpasync_wide(
+                tiles, n,
+                [&](uint32_t& mult, uint32_t& mask0, uint32_t& mask1) {
+                    mult = bk.mult;
+                    mask0 = bk.mask0;
+                    mask1 = bk.mask1;
+                },
+                lw, b0, b1, xm, (size_t) e, nc, a.n_in, part[0][warp], part[1][warp], wsmem[warp], lane, pre);
             __syncthreads();
             for (int idx = (int) threadIdx.x; idx < 32 * nc; idx += 32 * NWARP) {
                 const int c = idx >> 5, o = idx & 31, s2 = o >> 4, o16 = o & 15;
@@ -681,12 +793,8 @@ exl3_pair_bands_v8_dev_wide_kernel(PairV8DevArgs a) {
         if (e1 - e0 <= 4) continue;
         const int ex = a.ent_expert_ids[a.ent_dst[e0]];
         if (ex < 0) continue;
-        const Exl3ExpertDesc& d = a.descs[ex];
-        const int n = a.is_down ? (int) d.d_n : (int) d.gu_n;
-        const uint32_t mult = a.is_down ? d.d_mult : d.gu_mult;
-        const uint32_t mask0 = a.is_down ? d.d_mask0 : d.gu_mask0;
-        const uint32_t mask1 = a.is_down ? d.d_mask1 : d.gu_mask1;
-        const size_t moff = a.is_down ? (size_t) d.down_off : (size_t) m * (size_t) d.up_off;
+        const int n = a.is_down ? (int) a.descs[ex].d_n : (int) a.descs[ex].gu_n;
+        const size_t moff = a.is_down ? (size_t) a.descs[ex].down_off : (size_t) m * (size_t) a.descs[ex].up_off;
         const size_t bwords = (size_t) pb * (size_t) kt_n * (size_t) n;
         const uint32_t* tiles = (const uint32_t*) (a.grp_ptr[g] + moff) + bwords;
         const bool more_groups = g + (int) gridDim.y < ng;
@@ -695,8 +803,15 @@ exl3_pair_bands_v8_dev_wide_kernel(PairV8DevArgs a) {
             const int nc = min(8, e1 - e);
             if (nc <= 4) break;
             const bool pre = preloaded && (g == (int) blockIdx.y) && (e == e0);
-            if (n <= 42) band_pair_cpasync_wide_dyn<1>(tiles, n, mult, mask0, mask1, lw, b0, b1, xm, (size_t) e, nc, a.n_in, part[0][warp], part[1][warp], wsmem[warp], lane, pre);
-            else band_pair_cpasync_wide_dyn<2>(tiles, n, mult, mask0, mask1, lw, b0, b1, xm, (size_t) e, nc, a.n_in, part[0][warp], part[1][warp], wsmem[warp], lane, pre);
+            band_pair_cpasync_wide(
+                tiles, n,
+                [&](uint32_t& mult, uint32_t& mask0, uint32_t& mask1) {
+                    const Exl3ExpertDesc& dd = a.descs[a.ent_expert_ids[a.ent_dst[e0]]];
+                    mult = a.is_down ? dd.d_mult : dd.gu_mult;
+                    mask0 = a.is_down ? dd.d_mask0 : dd.gu_mask0;
+                    mask1 = a.is_down ? dd.d_mask1 : dd.gu_mask1;
+                },
+                lw, b0, b1, xm, (size_t) e, nc, a.n_in, part[0][warp], part[1][warp], wsmem[warp], lane, pre);
             __syncthreads();
             for (int idx = (int) threadIdx.x; idx < 32 * nc; idx += 32 * NWARP) {
                 const int c = idx >> 5, o = idx & 31, s2 = o >> 4, o16 = o & 15;

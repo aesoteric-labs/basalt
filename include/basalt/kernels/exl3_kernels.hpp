@@ -68,14 +68,23 @@ struct Exl3ExpertDesc {
 /// Build one `Exl3ExpertDesc` for a PAIR1 (gu_type, d_type) expert at geometry `(n_embd, n_ff)`.
 Exl3ExpertDesc exl3_expert_desc_pair1(int gu_type, int d_type, int64_t n_embd, int64_t n_ff);
 
+/// Returns a 2-bit mask of which wide kernels `exl3_expert_grouped_v8_dev` will launch for the given geometry and
+/// `max_group_rows`: bit 0 = gate/up (or fused gu+mid) wide kernel, bit 1 = down wide kernel. Callers capturing a
+/// CUDA graph create one conditional handle per set bit and pass them as `wide_cond_gu` / `wide_cond_dn`.
+unsigned exl3_expert_grouped_v8_dev_wide_mask(int64_t n_embd, int64_t n_ff, int64_t cap_groups, int64_t cap_entries,
+                                              int64_t grid_groups = 0, int max_group_rows = 0) noexcept;
+
 /// Device-planned, CUDA-graph-capturable multi-rate v8 PAIR1 grouped dispatch: reads each active group's
-/// descriptor via `expert_descs[ent_expert_ids[ent_dst[grp_start[g]]]]` with no host sync and block-uniform rate dispatch.
+/// descriptor via `expert_descs[ent_expert_ids[ent_dst[grp_start[g]]]]` with no host sync and block-uniform rate
+/// dispatch. Optional `wide_cond_gu` / `wide_cond_dn` carry `cudaGraphConditionalHandle` values (0 = unconditional)
+/// used during CUDA graph capture to skip the wide kernel launches when `max_group_rows <= 4` at replay time.
 void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDesc* expert_descs,
                                 const int32_t* ent_expert_ids, const unsigned long long* grp_ptr,
                                 const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
                                 const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const float* x,
                                 void* scratch, float* out, void* stream, int64_t grid_groups = 0,
-                                float swiglu_limit = 0.f, int max_group_rows = 0);
+                                float swiglu_limit = 0.f, int max_group_rows = 0, uint64_t wide_cond_gu = 0,
+                                uint64_t wide_cond_dn = 0);
 
 /// One expert blob's gate and up in the original basis as fp16, interleaved as the prompt path reads them: row 2r =
 /// gate row r, row 2r+1 = up row r, n_embd values each.

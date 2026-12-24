@@ -19,7 +19,8 @@ static_assert(kDevMoeMaxExperts <= 512, "9 ballot bits cover 0..511");
 __device__ __forceinline__ void ds41_dev_moe_plan_stage(int tid, const int32_t* ids, int n_entries, int k,
                                                         const uint64_t* ptab, int n_expert, Ds41DevMoePlan* plan,
                                                         int32_t* d_ids_host, const uint32_t* d_gen,
-                                                        uint64_t* d_status) {
+                                                        uint64_t* d_status, uint64_t wide_cond_gu,
+                                                        uint64_t wide_cond_dn) {
     __shared__ int32_t s_ids[kDevMoeMaxEntries];
     __shared__ uint8_t s_hit[kDevMoeMaxEntries];
     __shared__ uint16_t s_rank[kDevMoeMaxEntries];
@@ -167,6 +168,16 @@ __device__ __forceinline__ void ds41_dev_moe_plan_stage(int tid, const int32_t* 
         plan->n_misses = s_n_misses;
         plan->n_dropped = s_n_dropped;
         plan->max_group_rows = s_max_rows;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+        const unsigned int run_wide = (s_max_rows > 4) ? 1u : 0u;
+        if (wide_cond_gu != 0ull)
+            cudaGraphSetConditional(static_cast<cudaGraphConditionalHandle>(wide_cond_gu), run_wide);
+        if (wide_cond_dn != 0ull)
+            cudaGraphSetConditional(static_cast<cudaGraphConditionalHandle>(wide_cond_dn), run_wide);
+#else
+        (void) wide_cond_gu;
+        (void) wide_cond_dn;
+#endif
     }
     __syncthreads();
 
@@ -181,8 +192,10 @@ __device__ __forceinline__ void ds41_dev_moe_plan_stage(int tid, const int32_t* 
 
 __global__ void __launch_bounds__(kDevPlanThreads)
 ds41_dev_moe_plan_kernel(const int32_t* ids, int n_entries, int k, const uint64_t* ptab, int n_expert,
-                         Ds41DevMoePlan* plan, int32_t* d_ids_host, const uint32_t* d_gen, uint64_t* d_status) {
-    ds41_dev_moe_plan_stage((int) threadIdx.x, ids, n_entries, k, ptab, n_expert, plan, d_ids_host, d_gen, d_status);
+                         Ds41DevMoePlan* plan, int32_t* d_ids_host, const uint32_t* d_gen, uint64_t* d_status,
+                         uint64_t wide_cond_gu, uint64_t wide_cond_dn) {
+    ds41_dev_moe_plan_stage((int) threadIdx.x, ids, n_entries, k, ptab, n_expert, plan, d_ids_host, d_gen, d_status,
+                            wide_cond_gu, wide_cond_dn);
 }
 
 __device__ __forceinline__ void ds41_wsum_dev_all_hits_stage(int i, int t, const float* ex_rows, const float* w,
@@ -216,14 +229,14 @@ __global__ void ds41_wsum_dev_all_hits_kernel(const float* ex_rows, const float*
 
 void launch_ds41_dev_moe_plan(const int32_t* ids, int n_entries, int k, const uint64_t* ptab, int n_expert,
                               Ds41DevMoePlan* plan, int32_t* d_ids_host, const uint32_t* d_gen,
-                              uint64_t* d_status, void* stream) {
+                              uint64_t* d_status, void* stream, uint64_t wide_cond_gu, uint64_t wide_cond_dn) {
     if (n_entries <= 0 || n_entries > kDevMoeMaxEntries || n_expert <= 0 || n_expert > kDevMoeMaxExperts || k <= 0) {
         basalt::log::error("basalt deepseek41", "ds41_dev_moe_plan: invalid dims entries=%d k=%d n_expert=%d",
                            n_entries, k, n_expert);
         std::exit(1);
     }
     ds41_dev_moe_plan_kernel<<<1, kDevPlanThreads, 0, (cudaStream_t) stream>>>(
-        ids, n_entries, k, ptab, n_expert, plan, d_ids_host, d_gen, d_status);
+        ids, n_entries, k, ptab, n_expert, plan, d_ids_host, d_gen, d_status, wide_cond_gu, wide_cond_dn);
 }
 
 void launch_ds41_wsum_dev_all_hits(const float* ex_rows, const float* w, const int32_t* ids,

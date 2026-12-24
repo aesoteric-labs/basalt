@@ -267,12 +267,14 @@ __device__ __forceinline__ void gu_mid_wide_group(
                 const uint32_t* tiles = (const uint32_t*) (sg.blob + (size_t) m * sg.up_off) +
                                         (size_t) (4 * ob + sub) * (size_t) kt_n * (size_t) n;
                 const bool pre = (sg.pre_group != 0) && (e == sg.e0) && (ms == 0);
-                if (n <= 42)
-                    band_pair_cpasync_wide_dyn<1>(tiles, n, sg.mult, sg.mask0, sg.mask1, lw, b0, b1, xm, (size_t) e, nc,
-                                                  n_in, part[0][warp], part[1][warp], wsmem[warp], lane, pre);
-                else
-                    band_pair_cpasync_wide_dyn<2>(tiles, n, sg.mult, sg.mask0, sg.mask1, lw, b0, b1, xm, (size_t) e, nc,
-                                                  n_in, part[0][warp], part[1][warp], wsmem[warp], lane, pre);
+                band_pair_cpasync_wide(
+                    tiles, n,
+                    [&](uint32_t& mult, uint32_t& mask0, uint32_t& mask1) {
+                        mult = sg.mult;
+                        mask0 = sg.mask0;
+                        mask1 = sg.mask1;
+                    },
+                    lw, b0, b1, xm, (size_t) e, nc, n_in, part[0][warp], part[1][warp], wsmem[warp], lane, pre);
                 __syncthreads();
                 for (int idx = (int) threadIdx.x; idx < 32 * nc; idx += 32 * NWARP) {
                     const int c = idx >> 5, o = idx & 31, s2 = o >> 4, o16 = o & 15;

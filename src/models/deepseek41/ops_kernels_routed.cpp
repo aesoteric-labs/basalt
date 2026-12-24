@@ -72,20 +72,54 @@ bool KernelOps::enqueue_dev_moe_graph(int il, int T, const float* x, const int32
     const int n_entries = T * K;
     const uint64_t* d_ptab_layer = tier_->dev_ptab(tl);
     const kernels::Exl3ExpertDesc* layer_descs = sc_->dev_v8_descs + (size_t) li * (size_t) g_.n_expert;
-    // 1. Plain launch after router + row_ev_[1]: builds hit plan in d_dev_plan, copies ids -> d_ids_host_, and
-    //    publishes (gen << 32) | (n_misses << 16) | n_groups to mapped host status.
+    const int cap_groups = std::min(n_entries, g_.n_expert);
+    const int grid_groups = dev_moe_grid_groups(n_entries, g_.n_expert);
+    uint64_t wide_cond_gu = 0, wide_cond_dn = 0;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+    const unsigned wide_mask = kernels::exl3_expert_grouped_v8_dev_wide_mask(
+        g_.n_embd, g_.n_ff_exp, cap_groups, n_entries, grid_groups, T);
+    if (wide_mask != 0u) {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        cudaGraph_t cap_graph = nullptr;
+#if CUDART_VERSION >= 13000
+        const cudaError_t ci =
+            cudaStreamGetCaptureInfo((cudaStream_t) stream, &cap_st, nullptr, &cap_graph, nullptr, nullptr, nullptr);
+#else
+        const cudaError_t ci = cudaStreamGetCaptureInfo_v3((cudaStream_t) stream, &cap_st, nullptr, &cap_graph,
+                                                           nullptr, nullptr, nullptr);
+#endif
+        if (ci == cudaSuccess && cap_st == cudaStreamCaptureStatusActive && cap_graph != nullptr) {
+            static_assert(sizeof(cudaGraphConditionalHandle) == sizeof(uint64_t), "conditional handle width");
+            auto make_cond = [&](uint64_t& out_h) {
+                cudaGraphConditionalHandle h = 0;
+                if (cudaGraphConditionalHandleCreate(&h, cap_graph, 0u, cudaGraphCondAssignDefault) == cudaSuccess) {
+                    out_h = static_cast<uint64_t>(h);
+                    return true;
+                }
+                (void) cudaGetLastError();
+                return false;
+            };
+            bool ok = true;
+            if ((wide_mask & 1u) != 0u) ok = make_cond(wide_cond_gu);
+            if (ok && (wide_mask & 2u) != 0u) (void) make_cond(wide_cond_dn);
+        } else if (ci != cudaSuccess) {
+            (void) cudaGetLastError();
+        }
+    }
+#endif
+    // 1. Plain launch after router + row_ev_[1]: builds hit plan in d_dev_plan, copies ids -> d_ids_host_, sets
+    //    conditional wide handles, and publishes (gen << 32) | (n_misses << 16) | n_groups to mapped host status.
     launch_ds41_dev_moe_plan(ids, n_entries, K, d_ptab_layer, g_.n_expert, sc_->d_dev_plan, d_ids_host_,
-                             sc_->d_dev_gen, sc_->d_dev_status + (size_t) li * (size_t) kDevStatusStride, stream);
+                             sc_->d_dev_gen, sc_->d_dev_status + (size_t) li * (size_t) kDevStatusStride, stream,
+                             wide_cond_gu, wide_cond_dn);
     // 2. Shared expert runs immediately inside the graph while the host wakes up from the status word.
     if (!shared_impl(il, T, x, sh_out, stream, err)) return false;
     // 3. All VRAM-resident STQ PAIR1 hits run inside the graph via exl3_expert_grouped_v8_dev.
-    const int cap_groups = std::min(n_entries, g_.n_expert);
-    const int grid_groups = dev_moe_grid_groups(n_entries, g_.n_expert);
     kernels::exl3_expert_grouped_v8_dev(g_.n_embd, g_.n_ff_exp, layer_descs, ids, sc_->d_dev_plan->grp_ptr,
                                         sc_->d_dev_plan->grp_start, &sc_->d_dev_plan->n_groups,
                                         sc_->d_dev_plan->ent_dst, sc_->d_dev_plan->ent_tok, cap_groups, n_entries,
                                         (const float*) ex_xf32_, ex_scr_, ex_rows_, stream, grid_groups,
-                                        g_.clamp_exp[(size_t) il], /*max_group_rows=*/T);
+                                        g_.clamp_exp[(size_t) il], /*max_group_rows=*/T, wide_cond_gu, wide_cond_dn);
     // 4. Conditional all-hit weighted sum + shared add into ffn_sum_ (no-op when n_misses != 0).
     launch_ds41_wsum_dev_all_hits(ex_rows_, w, ids, sc_->d_dev_plan, sh_out, T, K, g_.n_embd, ffn_sum, stream);
     return true;

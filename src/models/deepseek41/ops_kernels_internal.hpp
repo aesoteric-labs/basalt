@@ -110,15 +110,23 @@ static_assert(sizeof(ExpertPlan) <= 4 * kPutWords, "a token's plan fits one put_
 constexpr int kMaxPlanBuckets = 8;   // distinct (gu_type, d_type) buckets per v8 layer launch without aliasing
 constexpr size_t kPlanSlotBytes = (std::max(sizeof(ExpertPlan), sizeof(WindowPlan)) + 255) & ~(size_t) 255;
 constexpr int kMaxKvSources = 8;     // max distinct kv-source layers resident on one card (4 in DeepSeek-V4.1)
+constexpr int kMaxIdxSources = 8;    // max distinct index-source layers resident on one card (8 in DeepSeek-V4.1)
 
 // Header of the per-card device-resident batch attention table uploaded once per card per batch window.
 // Immediately followed in memory by `nl_card * kMaxRows` void* ring pointers (card-local layer index * kMaxRows + seg).
 struct alignas(16) BatchAttnMetaHeader {
     uint8_t row_seg[kMaxRows];
     uint8_t row_local[kMaxRows];
+    uint8_t seg_nr[kMaxRows];
+    uint8_t pad_u8_[kMaxRows];
     int32_t wpos[kMaxRows];
     const int32_t* dpos_base[kMaxRows];
-    const void* comp_kv[kMaxKvSources][kMaxRows];
+    void* comp_kv[kMaxKvSources][kMaxRows];
+    void* comp_ik[kMaxKvSources][kMaxRows];
+    float* st_kv[kMaxKvSources][kMaxRows];
+    float* st_sc[kMaxKvSources][kMaxRows];
+    void* cws_l[kMaxKvSources][kMaxRows];
+    int32_t* dfly_sel[kMaxIdxSources][kMaxRows];
 };
 static_assert(sizeof(BatchAttnMetaHeader) % 16 == 0, "BatchAttnMetaHeader keeps ring pointer array aligned");
 
@@ -147,9 +155,12 @@ struct CardScratch {
     void *sh_q1 = nullptr, *sh_q2 = nullptr;
     // Card-shared RoPE frequency tables and device-indirect batch attention metadata table (zero per-session pointers).
     float* freq[2] = {nullptr, nullptr};
-    int il_lo = 0, nl_card = 0, n_kv_src = 0;
+    int il_lo = 0, nl_card = 0, n_kv_src = 0, n_idx_src = 0;
     int kv_src_layers[kMaxKvSources] = {};
-    std::vector<int> layer_kv_slot;   // [nl_card] -> slot in 0..n_kv_src-1, or -1 for window-only layers
+    int idx_src_layers[kMaxIdxSources] = {};
+    std::vector<int> layer_kv_slot;    // [nl_card] -> slot in 0..n_kv_src-1, or -1 for window-only layers
+    std::vector<int> layer_idx_slot;   // [nl_card] -> slot in 0..n_idx_src-1, or -1 for non-indexing layers
+    bool has_dfly_tap = false;
     size_t attn_meta_bytes = 0;
     uint8_t *d_attn_meta = nullptr, *h_attn_meta = nullptr;
     // the experts' staging, made with the card's tier
@@ -450,6 +461,13 @@ private:
             if (!alloc((void**) &dfly_sel_, n_ints * sizeof(int32_t))) {
                 err = "deepseek41: out of device memory for DFly2 indexer tap";
                 return false;
+            }
+        }
+        if (sc_ && !sc_->has_dfly_tap) {
+            sc_->has_dfly_tap = true;
+            if (m_.batch_graphs(card_)) {
+                cudaDeviceSynchronize();
+                (void) m_.release_batch_graphs(card_);
             }
         }
         return true;
