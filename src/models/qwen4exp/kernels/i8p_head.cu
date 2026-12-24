@@ -8,7 +8,7 @@
 #include "basalt/kernels/i8p.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
-#include "smem_opt_in.cuh"
+#include "basalt/kernels/smem_opt_in.cuh"
 #include "basalt/log.hpp"
 
 #include <cuda_runtime.h>

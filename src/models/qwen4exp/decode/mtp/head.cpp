@@ -1,7 +1,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
-#include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "basalt/kernels/q80p_vhead.hpp"
 #include "basalt/kernels/q80_screen.hpp"
 
 namespace basalt::core {

@@ -42,17 +42,13 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/q5k_head.cu
   src/models/qwen4exp/kernels/q6k_head.cu
   src/models/qwen4exp/kernels/q80_proxy.cu
-  src/models/qwen4exp/kernels/q80_vhead.cu
     src/models/qwen4exp/kernels/qsa_topk_part.cu
   src/models/qwen4exp/kernels/fused_gdn.cu
   src/models/qwen4exp/kernels/qsa_select.cu
   src/models/qwen4exp/kernels/qsa_select_wide.cu
   src/models/qwen4exp/kernels/verify_kernels.cu
-  src/models/qwen4exp/kernels/dense_tc.cu
   src/models/qwen4exp/kernels/dense_w8a8.cu
   src/models/qwen4exp/kernels/i8p_head.cu
-  src/models/qwen4exp/kernels/dense_sk.cu
-  src/models/qwen4exp/kernels/dense_sk_q8.cu
   src/models/qwen4exp/kernels/mid_chain.cu
   src/models/qwen4exp/kernels/mid_chain_a3b.cu
   src/models/qwen4exp/kernels/qsa_mid.cu

@@ -1,12 +1,13 @@
-// src/models/qwen4exp/kernels/dense_sk_q8.cu - wide-window Q8_0 dense projections on int8 tensor cores.
+// src/kernels/cuda/dense_sk_q8.cu - Q8_0 dense projections on int8 tensor cores.
 //
 // Each pipeline stage copies one 256-value super-block per row (8 Q8_0 blocks = 272 bytes, 16-byte aligned and odd in
 // 16-byte units) and per token (8 q8_1 blocks = 288 bytes) into shared memory via cp.async, then executes
 // mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 across the CTA's BM x BN tile.
 //
 // The super-block visit order and per-block float accumulation reproduce dense_tc's layout tree (one, tile, split1,
-// split2) term for term, so every output column at any window width (> 8) is bitwise identical to dense_tc at T = 1.
-#include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+// split2) term for term whenever n_in is a multiple of 512, and extend cleanly to any multiple of 256 (odd super-block
+// count), so every output column at any window width is bitwise invariant across column counts.
+#include "basalt/kernels/dense_tc.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
 
@@ -29,7 +30,7 @@ constexpr int kMmaBias = 0x4B400000;
 
 enum Q8Tree { kTreeTile = 0, kTreeOne = 1, kTreeS1 = 2, kTreeS2 = 3 };
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void mma_s8(int (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
                                        uint32_t b1) {
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
@@ -48,34 +49,56 @@ __device__ __forceinline__ void cp16z(void* dst, const void* src, bool valid) {
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N)); }
 
-// Step mapping from linear step i in [0, 2 * nchunk) to (c, sbi) for each dense_tc layout tree.
-// For tile (Q=2) and one (Q=6): outer sbi = 0..1, middle q = 0..min(Q,nchunk)-1, inner c = q, q+Q, ...
-// For split1 (Q=1): outer sbi = 0..1, inner c = 0..nchunk-1.
-// For split2 (Q=2): outer q = 0..min(2,nchunk)-1, middle sbi = 0..1, inner c = q, q+2, ...
+// Step mapping from linear step i in [0, n_sb) to (c, sbi, q_out) for each dense_tc layout tree, where
+// sb_idx = 2 * c + sbi visits every 256-value super-block in [0, n_sb) once.
+// Let n0 = (n_sb + 1) / 2 (even super-blocks, sbi = 0) and n1 = n_sb / 2 (odd super-blocks, sbi = 1).
+// When n_sb is even (n_in % 512 == 0), n0 == n1 == n_sb / 2 and the order matches dense_tc bit for bit.
 template <int TREE>
-__device__ __forceinline__ void step_coords(int i, int nchunk, int& c, int& sbi, int& q_out) {
+__device__ __forceinline__ void step_coords(int i, int n_sb, int& c, int& sbi, int& q_out) {
+    const int n0 = (n_sb + 1) >> 1;
+    const int n1 = n_sb >> 1;
     if constexpr (TREE == kTreeS1) {
-        sbi = i / nchunk;
-        c = i - sbi * nchunk;
+        if (i < n0) {
+            sbi = 0;
+            c = i;
+        } else {
+            sbi = 1;
+            c = i - n0;
+        }
         q_out = 0;
     } else if constexpr (TREE == kTreeS2) {
-        const int len0 = (nchunk + 1) / 2;
-        const int half0 = 2 * len0;
-        if (i < half0) {
+        const int len00 = (n0 + 1) >> 1;
+        const int len01 = (n1 + 1) >> 1;
+        const int len10 = n0 >> 1;
+        if (i < len00) {
             q_out = 0;
-            sbi = i < len0 ? 0 : 1;
-            c = 2 * (i - sbi * len0);
+            sbi = 0;
+            c = 2 * i;
+        } else if (i < len00 + len01) {
+            q_out = 0;
+            sbi = 1;
+            c = 2 * (i - len00);
+        } else if (i < len00 + len01 + len10) {
+            q_out = 1;
+            sbi = 0;
+            c = 1 + 2 * (i - len00 - len01);
         } else {
             q_out = 1;
-            const int j = i - half0;
-            const int len1 = nchunk / 2;
-            sbi = j < len1 ? 0 : 1;
-            c = 1 + 2 * (j - sbi * len1);
+            sbi = 1;
+            c = 1 + 2 * (i - len00 - len01 - len10);
         }
     } else {
         constexpr int Q = TREE == kTreeOne ? 6 : 2;
-        sbi = i / nchunk;
-        int j = i - sbi * nchunk;
+        int j, nchunk;
+        if (i < n0) {
+            sbi = 0;
+            j = i;
+            nchunk = n0;
+        } else {
+            sbi = 1;
+            j = i - n0;
+            nchunk = n1;
+        }
         const int qeff = nchunk < Q ? nchunk : Q;
         q_out = 0;
         c = 0;
@@ -99,7 +122,7 @@ __global__ void __launch_bounds__(32 * WM * WN)
 dense_sk_q8_mma_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, int n0,
                        const uint8_t* __restrict__ w1, float* __restrict__ y1, int n1,
                        const uint8_t* __restrict__ x, int n_in, int ncols) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int NT = 32 * WM * WN;
     constexpr int TM = BM / WM, TN = BN / WN, MI = TM / 16, NI = TN / 8;
     constexpr int Q = TREE == kTreeOne ? 6 : (TREE == kTreeS1 ? 1 : 2);
@@ -124,16 +147,18 @@ dense_sk_q8_mma_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, i
     const int tok0 = (int) blockIdx.y * BN;
     const int nvalid_n = min(BN, ncols - tok0);
 
-    const int nchunk = n_in / 512;
+    const int n_sb = n_in / 256;
+    const int nchunk0 = (n_sb + 1) >> 1;
+    const int nchunk1 = n_sb >> 1;
     const int nb32 = n_in / 32;
-    const int total_steps = 2 * nchunk;
-    const size_t row_bytes = (size_t) (n_in / 256) * kSbA;
+    const int total_steps = n_sb;
+    const size_t row_bytes = (size_t) n_sb * kSbA;
     const size_t x_row_bytes = (size_t) nb32 * kQ81B;
     const uint8_t* const wrow = wm + (size_t) row0 * row_bytes;
 
     auto load_a = [&](int st, int step_i) {
         int c, sbi, q_idx;
-        step_coords<TREE>(step_i, nchunk, c, sbi, q_idx);
+        step_coords<TREE>(step_i, n_sb, c, sbi, q_idx);
         const size_t sb_off = (size_t) (2 * c + sbi) * kSbA;
         uint8_t* const d = sa + st * BM * kSbA;
         constexpr int kChunksA = kSbA / 16;   // 17
@@ -146,7 +171,7 @@ dense_sk_q8_mma_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, i
     };
     auto load_b = [&](int st, int step_i) {
         int c, sbi, q_idx;
-        step_coords<TREE>(step_i, nchunk, c, sbi, q_idx);
+        step_coords<TREE>(step_i, n_sb, c, sbi, q_idx);
         const size_t xb_off = (size_t) (2 * c + sbi) * kSbB;
         uint8_t* const d = sb + st * BN * kSbBStride;
         constexpr int kChunksB = kSbB / 16;   // 18
@@ -175,7 +200,6 @@ dense_sk_q8_mma_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, i
     float vh[2][MI][NI][4];
     float pa[MI][NI][4];
     const float bias = __int_as_float(kMmaBias);
-    const int qeff = nchunk < Q ? nchunk : Q;
 
 #pragma unroll 1
     for (int i = 0; i < total_steps; ++i) {
@@ -191,7 +215,8 @@ dense_sk_q8_mma_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, i
         }
 
         int c, sbi, q_idx;
-        step_coords<TREE>(i, nchunk, c, sbi, q_idx);
+        step_coords<TREE>(i, n_sb, c, sbi, q_idx);
+        const int nchunk_cur = sbi == 0 ? nchunk0 : nchunk1;
 
         if (c < Q) {
 #pragma unroll
@@ -248,7 +273,7 @@ dense_sk_q8_mma_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, i
             }
         }
 
-        if (c + Q >= nchunk) {
+        if (c + Q >= nchunk_cur) {
             if constexpr (TREE == kTreeS1) {
 #pragma unroll
                 for (int mi = 0; mi < MI; ++mi)
@@ -260,6 +285,7 @@ dense_sk_q8_mma_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, i
                             else pa[mi][ni][e] = (pa[mi][ni][e] + acc[0][mi][ni][e]) + acc[1][mi][ni][e];
                         }
             } else if constexpr (TREE == kTreeS2) {
+                const bool no_sbi1 = q_idx == 0 ? ((nchunk1 + 1) >> 1) == 0 : (nchunk1 >> 1) == 0;
 #pragma unroll
                 for (int mi = 0; mi < MI; ++mi)
 #pragma unroll
@@ -267,7 +293,13 @@ dense_sk_q8_mma_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, i
 #pragma unroll
                         for (int e = 0; e < 4; ++e) {
                             if (sbi == 0) {
-                                vh[0][mi][ni][e] = acc[0][mi][ni][e] + acc[1][mi][ni][e];
+                                const float v01 = acc[0][mi][ni][e] + acc[1][mi][ni][e];
+                                if (no_sbi1) {
+                                    if (q_idx == 0) pa[mi][ni][e] = v01;
+                                    else pa[mi][ni][e] = pa[mi][ni][e] + v01;
+                                } else {
+                                    vh[0][mi][ni][e] = v01;
+                                }
                             } else {
                                 const float vq = (vh[0][mi][ni][e] + acc[0][mi][ni][e]) + acc[1][mi][ni][e];
                                 if (q_idx == 0) pa[mi][ni][e] = vq;
@@ -275,6 +307,7 @@ dense_sk_q8_mma_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, i
                             }
                         }
             } else {
+                const int qeff = nchunk_cur < Q ? nchunk_cur : Q;
                 const bool q0 = q_idx == 0;
                 const bool ql = q_idx == qeff - 1;
 #pragma unroll
@@ -288,7 +321,7 @@ dense_sk_q8_mma_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, i
                             vh[0][mi][ni][e] = v0;
                             vh[1][mi][ni][e] = v1;
                             if (ql) {
-                                if (nchunk < Q) {
+                                if (nchunk_cur < Q) {
                                     v0 = v0 + 0.0f;
                                     v1 = v1 + 0.0f;
                                 }
@@ -363,7 +396,7 @@ void dispatch_q8_tree(const void* w0, float* y0, int n0, const void* w1, float* 
 
 bool dense_sk_q8_supported(int n_in, int ncols, int n_out0, int n_out1, const void* w0, const void* w1,
                            const void* x) noexcept {
-    // the MMA kernel's body is compute capability 9.0+ (below it compiles to __trap()): never dispatch it there
+    // the MMA kernel's body is compute capability 8.0+ (below it compiles to __trap()): never dispatch it there
     static std::atomic<signed char> known[64];   // per device: 0 unknown, 1 yes, -1 no
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
@@ -374,11 +407,11 @@ bool dense_sk_q8_supported(int n_in, int ncols, int n_out0, int n_out1, const vo
             (void) cudaGetLastError();
             return false;
         }
-        k = major >= 9 ? 1 : -1;
+        k = major >= 8 ? 1 : -1;
         known[dev].store(k, std::memory_order_release);
     }
     if (k < 0) return false;
-    return n_in > 0 && n_in % 512 == 0 && ncols > 8 && ncols <= 65535 * 32 && n_out0 >= 1 &&
+    return n_in > 0 && n_in % 256 == 0 && ncols >= 1 && ncols <= 65535 * 32 && n_out0 >= 1 &&
            (w1 == nullptr || n_out1 >= 1) && w0 != nullptr && ((uintptr_t) w0 & 15) == 0 &&
            (w1 == nullptr || ((uintptr_t) w1 & 15) == 0) && x != nullptr && ((uintptr_t) x & 15) == 0;
 }

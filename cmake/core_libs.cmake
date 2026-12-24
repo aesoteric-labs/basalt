@@ -117,7 +117,11 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/vhead_score.cu
                         src/kernels/cuda/q6k_vhead.cu
                         src/kernels/cuda/q80_vhead.cu
+                        src/kernels/cuda/q80p_vhead.cu
                         src/kernels/cuda/q80_screen.cu
+                        src/kernels/cuda/dense_tc.cu
+                        src/kernels/cuda/dense_sk.cu
+                        src/kernels/cuda/dense_sk_q8.cu
                         src/kernels/cuda/native_bf16.cu
                         src/kernels/cuda/dequant_bf16.cu
                         src/kernels/cuda/wait_abort.cu
@@ -179,6 +183,7 @@ set_source_files_properties(src/kernels/cuda/native_mmvq.cu
     src/kernels/cuda/vhead_score.cu
     src/kernels/cuda/q6k_vhead.cu
     src/kernels/cuda/q80_vhead.cu
+    src/kernels/cuda/q80p_vhead.cu
     src/kernels/cuda/q80_screen.cu
     src/models/qwen4exp/kernels/native_gr_norm.cu
     src/models/qwen4exp/kernels/native_moe.cu
@@ -194,7 +199,6 @@ set_source_files_properties(src/kernels/cuda/native_mmvq.cu
     src/models/qwen4exp/kernels/q5k_head.cu
     src/models/qwen4exp/kernels/q6k_head.cu
     src/models/qwen4exp/kernels/q80_proxy.cu
-    src/models/qwen4exp/kernels/q80_vhead.cu
     PROPERTIES COMPILE_OPTIONS "--use_fast_math")
 
 # The peer serves its share of the LM head: with two cards the head is split by vocabulary
@@ -205,7 +209,7 @@ set_source_files_properties(src/kernels/cuda/native_mmvq.cu
 if(BASALT_PEER_ARCH_FLAGS)
   set_property(SOURCE
       src/models/qwen4exp/kernels/q5k_head.cu
-      src/models/qwen4exp/kernels/q80_vhead.cu
+      src/kernels/cuda/q80p_vhead.cu
       src/models/qwen4exp/kernels/cvec.cu
       src/kernels/cuda/native_mmvq.cu
       src/kernels/cuda/native_mmvq_mx.cu

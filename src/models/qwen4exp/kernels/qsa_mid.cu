@@ -2,9 +2,9 @@
 //
 // Its own translation unit: dense_tc.cu's device code without its host side.  Built WITHOUT fast math, like it.
 #define FZ_DEV_ONLY
-#include "dense_tc.cu"
+#include "../../../kernels/cuda/dense_tc.cu"
 #include "basalt/models/qwen4exp/kernels/qsa_mid.hpp"
-#include "smem_opt_in.cuh"
+#include "basalt/kernels/smem_opt_in.cuh"
 
 #include <atomic>
 #include <cstdint>

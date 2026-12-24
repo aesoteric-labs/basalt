@@ -1,11 +1,11 @@
-// src/models/qwen4exp/kernels/q80_vhead.cu - see include/basalt/models/qwen4exp/kernels/q80_vhead.hpp.
+// src/kernels/cuda/q80p_vhead.cu - see include/basalt/kernels/q80p_vhead.hpp.
 //
 // Built with --use_fast_math like native_mmvq.cu, whose Q8_0 x q8_1 dot the exact rows repeat.
-#include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "basalt/kernels/q80p_vhead.hpp"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q80p.cuh"
-#include "smem_opt_in.cuh"
+#include "basalt/kernels/smem_opt_in.cuh"
 #include "basalt/kernels/q80p_dot.cuh"
 
 #include <cuda_fp16.h>
@@ -226,12 +226,14 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_rows_kernel(const uint8_t* __
 // stay live).  The MMA's k slots hold a quarter of the block for each lane group t: slot 4t.. the values 8t..8t+3 and slot
 // 16 + 4t.. the values 8t+4..8t+7, on both sides, so a fragment is two aligned 8-byte reads of a decoded row and of a
 // column's codes.  The tiles of a warp share a column group's fragments.
-constexpr int kWideWarps = 8, kWideMt = 2;
+constexpr int kWideWarps = 8;
 constexpr int kWideFrom = 6;   // q80p_mmvq runs windows of this many columns or more on the wide pass (the same bits)
+template <int NB>
+constexpr int kWideMt = (NB > 80) ? 1 : 2;
 template <int NB>
 constexpr int kTileStride = 32 * NB + 32;   // bytes of a decoded row: padded so a half warp's 8-byte reads hit 32 banks
 template <int NB>
-constexpr size_t kWideSmem = (size_t) kWideMt * 16 * (kTileStride<NB> + 4 * NB);   // the rows' codes, then their scales
+constexpr size_t kWideSmem = (size_t) kWideMt<NB> * 16 * (kTileStride<NB> + 4 * NB);   // the rows' codes, then their scales
 
 __device__ __forceinline__ void mma_s8(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
                                        uint32_t b1) {
@@ -246,7 +248,7 @@ __global__ void __launch_bounds__(kWideWarps * WARP) q80p_wide_kernel(const uint
                                                                     const Q81Block* x,
                                                                     float* __restrict__ y, int n_out, int ncols) {
     extern __shared__ __align__(16) uint8_t sm[];
-    constexpr int ROWS = kWideMt * 16, NT = kWideWarps * WARP;
+    constexpr int MT = kWideMt<NB>, ROWS = MT * 16, NT = kWideWarps * WARP;
     constexpr size_t RB = q80p::row_bytes(NB);
     float* const dw = reinterpret_cast<float*>(sm + (size_t) ROWS * kTileStride<NB>);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
@@ -278,11 +280,11 @@ __global__ void __launch_bounds__(kWideWarps * WARP) q80p_wide_kernel(const uint
             const int nc = min(8, ncols - cg * 8);
             const Q81Block* xg = x + (size_t) cg * 8 * NB;
             const bool okb = g < nc, ok0 = 2 * t < nc, ok1 = 2 * t + 1 < nc;
-            float stack[5][kWideMt][4];
+            float stack[5][MT][4];
 #pragma unroll
             for (int k = 0; k < 32; ++k) {
                 const int s = (k & 1) << 4 | (k & 2) << 2 | (k & 4) | (k & 8) >> 2 | (k & 16) >> 4;   // the stream: k's bits reversed
-                float acc[kWideMt][4];
+                float acc[MT][4];
 #pragma unroll
                 for (int bi = 0; s + 32 * bi < NB; ++bi) {
                     const int b = s + 32 * bi;
@@ -295,7 +297,7 @@ __global__ void __launch_bounds__(kWideWarps * WARP) q80p_wide_kernel(const uint
                     const float dx0 = ok0 ? __low2float(xg[(size_t) (2 * t) * NB + b].ds) : 0.0f;
                     const float dx1 = ok1 ? __low2float(xg[(size_t) (2 * t + 1) * NB + b].ds) : 0.0f;
 #pragma unroll
-                    for (int m = 0; m < kWideMt; ++m) {
+                    for (int m = 0; m < MT; ++m) {
                         const uint8_t* ra = sm + (size_t) (16 * m + g) * kTileStride<NB> + 32 * b + 8 * t;
                         const uint2 lo = *reinterpret_cast<const uint2*>(ra);
                         const uint2 hi = *reinterpret_cast<const uint2*>(ra + 8 * kTileStride<NB>);
@@ -312,7 +314,7 @@ __global__ void __launch_bounds__(kWideWarps * WARP) q80p_wide_kernel(const uint
                 // the tree: the streams arrive in bit-reversed order, so a pair of equal-size groups is added as soon as
                 // both are there (the sums of the shuffle tree: xor 16, 8, 4, 2, 1)
 #pragma unroll
-                for (int m = 0; m < kWideMt; ++m)
+                for (int m = 0; m < MT; ++m)
 #pragma unroll
                     for (int e = 0; e < 4; ++e) {
                         float v = acc[m][e];
@@ -348,7 +350,7 @@ void launch_wide(const void* w, const void* x, float* y, int n_out, int ncols, c
             set[dev].store(true, std::memory_order_release);
         }
     }
-    constexpr int ROWS = kWideMt * 16;
+    constexpr int ROWS = kWideMt<NB> * 16;
     const int g = std::min(grid[dev], (n_out + ROWS - 1) / ROWS);
     launch_pdl(q80p_wide_kernel<NB>, dim3((unsigned) g), dim3(kWideWarps * WARP), kWideSmem<NB>, s, (const uint8_t*) w,
                (const Q81Block*) x, y, n_out, ncols);
@@ -403,13 +405,17 @@ __device__ __forceinline__ void emit_screen_max(float (&lmax)[NC], const int* ba
 // link, on the share's card), it raises each threshold to the one published for this window, when that comes within
 // kPubWaitNs.
 template <int NB, int NC>
+constexpr size_t kScreenSmem = (size_t) NC * NB * (2 * sizeof(int4) + sizeof(float4));
+
+template <int NB, int NC>
 __global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* __restrict__ w,
                                                                  const Q81Block* __restrict__ x, float* __restrict__ y,
                                                                  int n_out, int n_scr, const int* __restrict__ k,
                                                                  VScratch* __restrict__ vs, unsigned* pub,
                                                                  const unsigned* sub) {
-    __shared__ __align__(16) int4 sy[NC][2][NB];   // a column's codes per block, in two halves
-    __shared__ __align__(16) float4 sc[NC][NB];    // {4 d, -31.625 sum q, 1.5 d sum |q|, 0}
+    extern __shared__ __align__(16) uint8_t smem[];
+    int4* const sy = reinterpret_cast<int4*>(smem);                                // [NC][2][NB]
+    float4* const sc = reinterpret_cast<float4*>(sy + (size_t) NC * 2 * NB);       // [NC][NB]
     __shared__ int bad[NC];
     __shared__ bool last;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -441,9 +447,9 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* 
         }
         const unsigned dsb = __ldg(reinterpret_cast<const unsigned*>(&blk->ds));
         const float d = __low2float(*reinterpret_cast<const half2*>(&dsb));
-        sy[j][0][b] = make_int4(v[0], v[1], v[2], v[3]);
-        sy[j][1][b] = make_int4(v[4], v[5], v[6], v[7]);
-        sc[j][b] = make_float4(4.0f * d, -31.625f * (float) sum, 1.5f * d * (float) sabs, 0.0f);
+        sy[(size_t) (j * 2 + 0) * NB + b] = make_int4(v[0], v[1], v[2], v[3]);
+        sy[(size_t) (j * 2 + 1) * NB + b] = make_int4(v[4], v[5], v[6], v[7]);
+        sc[(size_t) j * NB + b] = make_float4(4.0f * d, -31.625f * (float) sum, 1.5f * d * (float) sabs, 0.0f);
         if ((__float_as_uint(d) & 0x7f800000u) == 0x7f800000u) bad[j] = 1;   // not finite (a bit test: fast math)
     }
     __syncthreads();
@@ -471,7 +477,7 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* 
                 for (int p = 0; p < 4; ++p) q80p::hi6(nb[p], tp[p >> 1], p, h[2 * p], h[2 * p + 1]);
 #pragma unroll
                 for (int j = 0; j < NC; ++j) {
-                    const int4 a = sy[j][0][b], e = sy[j][1][b];
+                    const int4 a = sy[(size_t) (j * 2 + 0) * NB + b], e = sy[(size_t) (j * 2 + 1) * NB + b];
                     int u = 0;
                     u = DP4A((int) h[0], a.x, u);
                     u = DP4A((int) h[1], a.y, u);
@@ -481,7 +487,7 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* 
                     u = DP4A((int) h[5], e.y, u);
                     u = DP4A((int) h[6], e.z, u);
                     u = DP4A((int) h[7], e.w, u);
-                    const float4 f = sc[j][b];
+                    const float4 f = sc[(size_t) j * NB + b];
                     v[j] = fmaf(cur.d[i] * f.x, (float) u + f.y, v[j]);   // (float) u + f.y is exact
                     v[P + j] = fmaf(cur.d[i], f.z, v[P + j]);
                 }
@@ -727,11 +733,23 @@ void grids(int& screen, int& rows) {
     if (!set[dev].load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(opt_in_mutex());
         if (!set[dev].load(std::memory_order_relaxed)) {
+            constexpr size_t rows_smem = (size_t) NC * NB * 4 * sizeof(int4);
+            if constexpr (kScreenSmem<NB, 8> > 48 * 1024)
+                opt_in_check(cudaFuncSetAttribute(q80p_screen_kernel<NB, 8>,
+                                                  cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kScreenSmem<NB, 8>),
+                             "q80p screen");
+            if constexpr (kScreenSmem<NB, NC> > 48 * 1024 && NC != 8)
+                opt_in_check(cudaFuncSetAttribute(q80p_screen_kernel<NB, NC>,
+                                                  cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kScreenSmem<NB, NC>),
+                             "q80p screen");
+            if constexpr (rows_smem > 48 * 1024)
+                opt_in_check(cudaFuncSetAttribute(q80p_rows_kernel<NB, NC>,
+                                                  cudaFuncAttributeMaxDynamicSharedMemorySize, (int) rows_smem),
+                             "q80p rows");
             int sms = 0, a = 0, b = 0;
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&a, q80p_screen_kernel<NB, 8>, WPB * WARP, 0);
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b, q80p_rows_kernel<NB, NC>, WPB * WARP,
-                                                          (size_t) NC * NB * 4 * sizeof(int4));
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&a, q80p_screen_kernel<NB, 8>, WPB * WARP, kScreenSmem<NB, 8>);
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b, q80p_rows_kernel<NB, NC>, WPB * WARP, rows_smem);
             g[dev][0] = (sms > 0 ? sms : 1) * (a > 0 ? a : 1);
             g[dev][1] = (sms > 0 ? sms : 1) * (b > 0 ? b : 1);
             set[dev].store(true, std::memory_order_release);
@@ -747,8 +765,8 @@ void launch(const void* w, const void* x, float* y, int n_out, int n_scr, const 
     int screen = 0, grid = 0;
     grids<NB, NC>(screen, grid);
     if (k != nullptr)
-        launch_pdl(q80p_screen_kernel<NB, NC>, dim3((unsigned) screen), dim3(WPB * WARP), 0, s, (const uint8_t*) w,
-                   (const Q81Block*) x, y, n_out, n_scr, k, vs, pub, sub);
+        launch_pdl(q80p_screen_kernel<NB, NC>, dim3((unsigned) screen), dim3(WPB * WARP), kScreenSmem<NB, NC>, s,
+                   (const uint8_t*) w, (const Q81Block*) x, y, n_out, n_scr, k, vs, pub, sub);
     if ((long long) grid * kListCap < n_out) grid = (n_out + kListCap - 1) / kListCap;
     const int per_block = (n_out + grid - 1) / grid;
     grid = (n_out + per_block - 1) / per_block;
@@ -796,26 +814,43 @@ void dispatch(const void* w, const void* x, float* y, int n_in, int n_out, int n
     }
     const auto s = (cudaStream_t) stream;
     VScratch* vs = (VScratch*) scratch;
-    if (n_in == 2048) launch_cols<64>(w, x, y, n_out, n_scr, ncols, k, vs, s, pub, sub);
-    else launch_cols<80>(w, x, y, n_out, n_scr, ncols, k, vs, s, pub, sub);
+    const int nb = n_in / 32;
+    if (nb == 64) launch_cols<64>(w, x, y, n_out, n_scr, ncols, k, vs, s, pub, sub);
+    else if (nb == 80) launch_cols<80>(w, x, y, n_out, n_scr, ncols, k, vs, s, pub, sub);
+    else launch_cols<160>(w, x, y, n_out, n_scr, ncols, k, vs, s, pub, sub);
     check(who);
 }
 
 }  // namespace
 
-bool q80p_supported(int n_in, int ncols) { return (n_in == 2560 || n_in == 2048) && ncols >= 1 && ncols <= 8; }
+bool q80p_supported(int n_in, int ncols) {
+    const int nb = n_in / 32;
+    return n_in > 0 && n_in % 32 == 0 && (nb == 64 || nb == 80 || nb == 160) && ncols >= 1 && ncols <= 8;
+}
 
 void q80p_pack(void* rows, int n_in, int64_t n, void* stream) {
     if (n <= 0) return;
-    if (n_in == 2048) q80p_pack_kernel<64><<<(unsigned) n, 64, 0, (cudaStream_t) stream>>>((uint8_t*) rows);
-    else q80p_pack_kernel<80><<<(unsigned) n, 80, 0, (cudaStream_t) stream>>>((uint8_t*) rows);
+    const int nb = n_in / 32;
+    if (!q80p_supported(n_in, 1)) {
+        basalt::log::error("basalt", "q80p_pack: unsupported width (n_in %d)", n_in);
+        std::exit(1);
+    }
+    if (nb == 64) q80p_pack_kernel<64><<<(unsigned) n, 64, 0, (cudaStream_t) stream>>>((uint8_t*) rows);
+    else if (nb == 80) q80p_pack_kernel<80><<<(unsigned) n, 80, 0, (cudaStream_t) stream>>>((uint8_t*) rows);
+    else q80p_pack_kernel<160><<<(unsigned) n, 160, 0, (cudaStream_t) stream>>>((uint8_t*) rows);
     check("q80p_pack");
 }
 
 void q80p_unpack(void* rows, int n_in, int64_t n, void* stream) {
     if (n <= 0) return;
-    if (n_in == 2048) q80p_unpack_kernel<64><<<(unsigned) n, 64, 0, (cudaStream_t) stream>>>((uint8_t*) rows);
-    else q80p_unpack_kernel<80><<<(unsigned) n, 80, 0, (cudaStream_t) stream>>>((uint8_t*) rows);
+    const int nb = n_in / 32;
+    if (!q80p_supported(n_in, 1)) {
+        basalt::log::error("basalt", "q80p_unpack: unsupported width (n_in %d)", n_in);
+        std::exit(1);
+    }
+    if (nb == 64) q80p_unpack_kernel<64><<<(unsigned) n, 64, 0, (cudaStream_t) stream>>>((uint8_t*) rows);
+    else if (nb == 80) q80p_unpack_kernel<80><<<(unsigned) n, 80, 0, (cudaStream_t) stream>>>((uint8_t*) rows);
+    else q80p_unpack_kernel<160><<<(unsigned) n, 160, 0, (cudaStream_t) stream>>>((uint8_t*) rows);
     check("q80p_unpack");
 }
 
@@ -830,8 +865,10 @@ void q80p_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int 
         std::exit(1);
     }
     const auto s = (cudaStream_t) stream;
-    if (n_in == 2048) launch_wide<64>(weights, x_q8_1, y, n_out, ncols, s);
-    else launch_wide<80>(weights, x_q8_1, y, n_out, ncols, s);
+    const int nb = n_in / 32;
+    if (nb == 64) launch_wide<64>(weights, x_q8_1, y, n_out, ncols, s);
+    else if (nb == 80) launch_wide<80>(weights, x_q8_1, y, n_out, ncols, s);
+    else launch_wide<160>(weights, x_q8_1, y, n_out, ncols, s);
     check("q80p_mmvq");
 }
 
@@ -892,6 +929,7 @@ static void prepare_width() {
 }
 
 void q80p_vhead_prepare() {
+    prepare_width<160>();
     prepare_width<80>();
     prepare_width<64>();
     cudaFuncAttributes fa;
