@@ -17,6 +17,7 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/core/trace.hpp"
 #include "basalt/model/batch_driver.hpp"
+#include "basalt/model/prefill_slice.hpp"
 #include "basalt/program/community_row.hpp"
 #include "basalt/program/model_registry.hpp"
 #include "basalt/program/conv_cache.hpp"
@@ -161,6 +162,9 @@ public:
     bool pool_yield_read(int b, int64_t tokens);
     int pool_waiting() const;
     bool batch_running() const;
+    int active_decoders() const;
+    /// Adaptive EMA pacer sizing blocking between-windows prefill slices when decoders are active.
+    basalt::model::PrefillSlicePacer prefill_pacer_;
 
     basalt::model::ModelSession& session() { return *sessions_[(size_t) active_]; }
     int active_slot() const { return active_; }

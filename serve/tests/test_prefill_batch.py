@@ -398,6 +398,33 @@ class PrefillBatchTests(unittest.TestCase):
         self.assertIn(f"scope={scope_tok}", bgenm[0])
         self.assertIn("no_store=1", bgenm[0])
 
+    def test_bgenm_coalesces_while_active_decoders_running(self):
+        self.start(slots=6)
+        out = {}
+        # Start two active slow decoders first, then admit a coalesced BGENM pair behind a brief ctl hold.
+        td1 = threading.Thread(target=lambda: out.setdefault("d1", self.run_req("SLOW:one", max_new=16)))
+        td2 = threading.Thread(target=lambda: out.setdefault("d2", self.run_req("SLOW:two", max_new=16)))
+        td1.start()
+        td2.start()
+        time.sleep(0.05)
+        t0 = threading.Thread(target=lambda: out.setdefault("h", self.run_req("HOLDCTL:x")))
+        t0.start()
+        time.sleep(0.03)
+        t1 = threading.Thread(target=lambda: out.setdefault("a", self.run_req("mix1:" + "a" * 30)))
+        t2 = threading.Thread(target=lambda: out.setdefault("b", self.run_req("mix2:" + "b" * 30)))
+        t1.start()
+        t2.start()
+        for t in (td1, td2, t0, t1, t2):
+            t.join(15)
+        self.assertTrue(out["d1"].startswith("slow-reply-"))
+        self.assertTrue(out["d2"].startswith("slow-reply-"))
+        self.assertEqual(out["a"], "ans:mix1")
+        self.assertEqual(out["b"], "ans:mix2")
+        lines = self.log_lines()
+        mix_bgenm = [l for l in lines if l.startswith("BGENM 2 ") and " 32 " in l]
+        self.assertEqual(len(mix_bgenm), 1, lines)
+        self.assertFalse(any(self.engine.slot_busy))
+
     def test_eligibility_guard_helper(self):
         self.assertTrue(is_coalesce_eligible(None, [], " temperature=0.7", 4096, 4))
         self.assertFalse(is_coalesce_eligible("img.bin", [], "", 4096, 4))

@@ -2,6 +2,7 @@
 // compressed caches give memory back. Free of CUDA so a CPU test can drive it.
 #pragma once
 
+#include "basalt/model/prefill_slice.hpp"
 #include "models/deepseek41/context_policy.hpp"
 
 #include <algorithm>
@@ -32,6 +33,8 @@ constexpr int kEngramRows = 2048;                  // tokens of Engram rows a ch
 constexpr int kAheadSlots = 6;                     // staged groups of experts in flight in a long chunk
 constexpr int kShareRows = 2048;                   // rows a layer of a short read may compute on the CPU
 constexpr int kStepPrompt = 12;                    // a prompt this short reads one decode step at a time, faster than a chunk's bus copies
+constexpr int kStepTailTokens = 48;                // short prompt/tail threshold for decode-window fallback without lending on MMQ packs
+constexpr int kStqStepTailTokens = 256;            // wider decode-window fallback threshold on STQ/EXL3 packs to avoid VRAM tier lend churn
 constexpr int kShortPrompt = 2048;                 // a prompt this short takes no staged groups and reads beside a tier's copies
 constexpr int kShortChunk = 1024;                  // ... in chunks of this many tokens
 constexpr double kPreRouteCycles = 4.3e6;           // main card SM-cycles a token takes in a layer before its routing (MMQ dense)
@@ -72,11 +75,22 @@ inline int target_chunk(int tokens, int max_chunk = kMaxChunk, int min_chunk = k
     return c;
 }
 
-/// Concurrent (`between`-windows) slice size returned by `prefill_window_rows()`: STQ/EXL3 packs use kGridChunk (4096)
-/// when bounded tier lending (VMM partial lend or permanent homes) is available so a single PCIe RAM-expert sweep
-/// amortizes over 4096 tokens without reducing the resting decode tier; otherwise fall back to `short_chunk(d)`.
-inline int concurrent_chunk(const Dims& d, bool can_bounded_lend) {
-    return (d.stq_dq_bytes > 0 && can_bounded_lend) ? kGridChunk : short_chunk(d);
+/// Maximum short prompt/tail token count that falls back to decode windows instead of lending the VRAM expert tier.
+inline int step_tail_tokens(const Dims& d) {
+    return d.stq_dq_bytes > 0 ? kStqStepTailTokens : kStepTailTokens;
+}
+
+/// True when `n_tokens` should step through decode windows beside the hot VRAM tier instead of lending tier slots.
+inline bool use_step_tail_no_lend(const Dims& d, int n_tokens) {
+    return n_tokens > 0 && n_tokens <= step_tail_tokens(d);
+}
+
+/// Concurrent (`between`-windows) slice size returned by `prefill_window_rows()` / `prefill_batch_rows()`: STQ/EXL3
+/// packs allow up to kGridChunk (4096) when bounded tier lending (VMM partial lend or permanent homes) is available
+/// (else `short_chunk(d)`), scaled down smoothly when `active_decoders > 0` via `concurrent_prefill_slice`.
+inline int concurrent_chunk(const Dims& d, bool can_bounded_lend, int active_decoders = 0, double ema_tok_per_s = 0.0) {
+    const int base = (d.stq_dq_bytes > 0 && can_bounded_lend) ? kGridChunk : short_chunk(d);
+    return basalt::model::concurrent_prefill_slice(base, active_decoders, ema_tok_per_s);
 }
 
 /// Minimum acceptable chunk for pre-emergency `make_prefill_fit()` attempts.

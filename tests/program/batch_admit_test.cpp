@@ -1,6 +1,7 @@
 // tests/program/batch_admit_test.cpp - host-only unit tests for multi-prompt coalesced prefill admission (BGENM).
 #include "batch_admit_plan.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/prefill_slice.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -160,6 +161,58 @@ void test_default_session_prefill_batch() {
     CHECK(s0.seen_chunks.size() == 1 && s1.seen_chunks.empty());
 }
 
+void test_concurrency_aware_wave_planning() {
+    using basalt::model::PrefillSlicePacer;
+    const std::vector<BatchAdmitItem> medium = {{0, 0, 1800}, {1, 1, 1800}};
+    const std::vector<BatchAdmitItem> small = {{0, 0, 900}, {1, 1, 900}, {2, 2, 400}, {3, 3, 400}};
+
+    PrefillSlicePacer pacer;
+    // Pure prefill (0 active decoders): full 4096 cap coalesces both 1800-token prompts in one wave.
+    {
+        const int cap0 = pacer.slice_cap(4096, 0);
+        CHECK(cap0 == 4096);
+        const auto waves = plan_prefill_waves(medium, cap0);
+        CHECK(waves.size() == 1 && waves[0] == (std::vector<int>{0, 1}));
+        CHECK(should_coalesce_wave(waves[0].size(), 3600, cap0));
+    }
+    // Cold concurrent (2 active decoders -> 2048): splits 1800+1800 into two waves, still coalesces 900+900.
+    {
+        const int cap2 = pacer.slice_cap(4096, 2);
+        CHECK(cap2 == 2048);
+        const auto wm = plan_prefill_waves(medium, cap2);
+        CHECK(wm.size() == 2);
+        const auto ws = plan_prefill_waves(small, cap2);
+        CHECK(ws.size() == 2);
+        CHECK(ws[0] == (std::vector<int>{0, 1}));
+        CHECK(ws[1] == (std::vector<int>{2, 3}));
+    }
+    // Warm slower throughput (~1024 tok/s) with 4 active decoders -> 1024 cap: coalesces 400+400 = 800 while keeping
+    // 900-token prompts isolated for decode interleaving.
+    {
+        PrefillSlicePacer slow;
+        slow.observe(1024, 1000.0);   // 1024 tok/s
+        const int cap4 = slow.slice_cap(4096, 4);
+        CHECK(cap4 == 1024);
+        const auto ws = plan_prefill_waves(small, cap4);
+        CHECK(ws.size() == 3);
+        CHECK(ws[0] == (std::vector<int>{0}));
+        CHECK(ws[1] == (std::vector<int>{1}));
+        CHECK(ws[2] == (std::vector<int>{2, 3}));
+        CHECK(should_coalesce_wave(ws[2].size(), 800, cap4));
+    }
+    // Warm faster throughput (~2600 tok/s) with 4 active decoders -> 2560 cap: coalesces 900+900+400 = 2200 in one wave.
+    {
+        PrefillSlicePacer fast;
+        fast.observe(2048, 788.0);   // ~2599 tok/s
+        const int cap4 = fast.slice_cap(4096, 4);
+        CHECK(cap4 == 2560);
+        const auto ws = plan_prefill_waves(small, cap4);
+        CHECK(ws.size() == 2);
+        CHECK(ws[0] == (std::vector<int>{0, 1, 2}));
+        CHECK(should_coalesce_wave(ws[0].size(), 2200, cap4));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -167,6 +220,7 @@ int main() {
     test_plan_prefill_waves_exact_and_packing();
     test_decide_admit_refusal();
     test_default_session_prefill_batch();
+    test_concurrency_aware_wave_planning();
     if (g_failures != 0) {
         std::fprintf(stderr, "batch_admit_test: %d failure(s)\n", g_failures);
         return 1;

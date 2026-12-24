@@ -2,6 +2,7 @@
 // chances or max-min fair over its own window, and the first-fit groups that run as one batch (CPU).
 #include "program/serve/batch_plan.hpp"
 #include "program/serve/prompt_window.hpp"
+#include "basalt/model/prefill_slice.hpp"
 #include "basalt/model/prefill_yield.hpp"
 
 #include <algorithm>
@@ -162,6 +163,51 @@ void prompt_windows() {
         const PromptGridSlice bs = plan_prompt_grid(0, 25000, true, true, 4096, 4096, 64);
         check(bs.grid == 4096 && bs.end == 4096 && bs.beside && !bs.between && bs.next_n == 0,
               "beside-capable model stays on window_rows with beside=true");
+        // Beside-capable model ignores max_between_slice even when passed.
+        const PromptGridSlice bs2 = plan_prompt_grid(0, 25000, true, true, 4096, 4096, 64, false, 0, 1024);
+        check(bs2.grid == 4096 && bs2.end == 4096 && bs2.beside && !bs2.between,
+              "beside-capable model ignores max_between_slice");
+    }
+    {
+        // Blocking between-windows model honors max_between_slice and advances directly from `at` without slivers.
+        const PromptGridSlice c0 = plan_prompt_grid(0, 25000, true, true, 4096, 8192, kInf, false, 0, 1536);
+        check(c0.grid == 1536 && c0.end == 1536 && c0.between && !c0.beside && c0.next_n == 0,
+              "max_between_slice caps blocking between-windows slice from pos 0");
+        const PromptGridSlice c1 = plan_prompt_grid(3900, 25000, true, true, 4096, 8192, kInf, false, 0, 1536);
+        check(c1.grid == 1536 && c1.end == 5436 && c1.between && !c1.beside,
+              "max_between_slice avoids tiny grid-alignment slivers from arbitrary cached prefix offsets");
+        const PromptGridSlice c2 = plan_prompt_grid(24000, 25000, true, true, 4096, 8192, kInf, false, 0, 1536);
+        check(c2.grid == 1536 && c2.end == 25000 && c2.between,
+              "max_between_slice clamps final slice cleanly at text_end");
+        const PromptGridSlice solo = plan_prompt_grid(0, 25000, true, false, 4096, 8192, kInf, false, 0, 1024);
+        check(solo.grid == 8192 && solo.end == 8192 && !solo.between && solo.next_n == 8192,
+              "solo read ignores max_between_slice and keeps full alone_rows");
+        const PromptGridSlice full = plan_prompt_grid(0, 25000, true, true, 4096, 8192, kInf, false, 0, 4096);
+        check(full.grid == 4096 && full.end == 4096 && full.between,
+              "max_between_slice equal to window_rows preserves canonical grid");
+    }
+    {
+        // PrefillSlicePacer: ignores short tails, warms on first valid chunk, adapts smoothly across throughput shifts.
+        basalt::model::PrefillSlicePacer pacer;
+        check(pacer.slice_cap(4096, 0) == 4096, "pacer keeps full cap with 0 active decoders");
+        check(pacer.slice_cap(4096, 1) == 2048 && pacer.slice_cap(4096, 2) == 2048,
+              "pacer cold fallback uses 2048 for 1-2 active decoders");
+        check(pacer.slice_cap(4096, 3) == 1536 && pacer.slice_cap(4096, 6) == 1536,
+              "pacer cold fallback uses 1536 for 3+ active decoders");
+        pacer.observe(200, 1000.0);   // too short (< 512 tokens) -> ignored
+        pacer.observe(1024, 0.0);     // non-positive elapsed -> ignored
+        check(pacer.ema_tok_per_s == 0.0, "pacer ignores short tails and zero-ms samples");
+        pacer.observe(1024, 1024.0);  // 1000 tok/s
+        check(pacer.slice_cap(4096, 0) == 4096, "warm pacer still keeps full 4096 with 0 active decoders");
+        check(pacer.slice_cap(4096, 1) == 1024 && pacer.slice_cap(4096, 3) == 768,
+              "warm pacer at 1000 tok/s yields 1024 (1-2 dec) and 768 (3+ dec)");
+        // Respect base_cap smaller than kMinConcurrentSlice (never expands above base_cap).
+        check(pacer.slice_cap(256, 3) == 256 && pacer.slice_cap(0, 3) == 0,
+              "pacer never expands above base_cap or non-positive cap");
+        // Adapt upward on faster hardware (~2600 tok/s).
+        for (int i = 0; i < 12; ++i) pacer.observe(2048, 788.0);
+        check(pacer.slice_cap(4096, 1) >= 2816 && pacer.slice_cap(4096, 3) >= 2304,
+              "pacer scales slice up cleanly on faster throughput");
     }
     {
         // Sticky RAM halt: once ram_stop latches on Critical, transient RAM recovery stays halted until next request clears it.

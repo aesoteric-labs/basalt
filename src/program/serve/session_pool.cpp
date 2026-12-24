@@ -388,6 +388,14 @@ bool SessionRuntime::batch_running() const {
     return false;
 }
 
+/// Number of batch slots actively decoding in VRAM (excludes swapped-out slots).
+int SessionRuntime::active_decoders() const {
+    int n = 0;
+    for (const BSlot& sl : bs)
+        if (sl.active && !sl.swapped) ++n;
+    return n;
+}
+
 /// --draft-log FILE, opened once.
 FILE* SessionRuntime::draft_log() {
     static FILE* const f = basalt::platform::open_file_utf8(basalt::core::diagnostics().draft_log, "a");

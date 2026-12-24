@@ -308,15 +308,13 @@ bool SessionRuntime::enc_command(const std::string& cmd) {
     auto interleave_windows = [&](Clock::time_point work_start, bool stop_on_cancel) -> bool {
         if (borrow.on || !batch_on()) return true;
         if (stop_on_cancel && enc_cancelled()) return true;
-        int active_decoders = 0;
-        for (const BSlot& sl : bs)
-            if (sl.active && !sl.swapped) ++active_decoders;
-        if (active_decoders <= 0) return true;
+        const int act = active_decoders();
+        if (act <= 0) return true;
         auto ready = [&]() -> bool {
             if (stop_on_cancel && enc_cancelled()) return false;
             return enc_window_ready();
         };
-        if (!prompt_decode_windows(work_start, ready, [&] { return next_batch_window(); }, active_decoders))
+        if (!prompt_decode_windows(work_start, ready, [&] { return next_batch_window(); }, act))
             return false;
         return drain_split_pipeline();
     };

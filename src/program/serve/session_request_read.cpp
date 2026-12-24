@@ -258,10 +258,19 @@ Flow SessionRequest::read_to(int64_t to) {
             const bool gridded = admission_gridded(rt_.batch_on(), runtime_.admit_slot, rt_.bs.size(), slot_idle,
                                                     runtime_.o.prompt_cache);
             const bool batch_running = rt_.batch_running();
+            const int active_dec = rt_.active_decoders();
+            const int window_rows = rt_.session().prefill_window_rows();
+            const int beside_rows = rt_.session().prefill_beside_rows();
             const int alone_rows = gridded && !batch_running ? rt_.session().prefill_alone_rows() : 0;
+            // Scale blocking between-windows prefill slices when decoders are active; models that read beside
+            // windows already pace every decode round on a worker thread.
+            const int max_between_slice =
+                (batch_running && active_dec > 0 && window_rows > 0 && beside_rows > window_rows)
+                    ? rt_.prefill_pacer_.slice_cap(window_rows, active_dec)
+                    : 0;
             const PromptGridSlice gs = plan_prompt_grid(
-                at, text_end, gridded, batch_running, rt_.session().prefill_window_rows(), alone_rows,
-                rt_.session().prefill_beside_rows(), one_part, rt_.session().prefill_alone_min_rows());
+                at, text_end, gridded, batch_running, window_rows, alone_rows, beside_rows, one_part,
+                rt_.session().prefill_alone_min_rows(), max_between_slice);
             const int grid = gs.grid;
             const int64_t end = gs.end;
             basalt::model::PrefillRequest pr;
@@ -297,7 +306,8 @@ Flow SessionRequest::read_to(int64_t to) {
                 };
                 pr.yield = &give_way;
             }
-            const auto start = end < text_end ? Clock::now() : Clock::time_point{};
+            const auto chunk_t0 = Clock::now();
+            const auto start = end < text_end ? chunk_t0 : Clock::time_point{};
             // beside running slots the chunk reads while their windows go on (read_beside); alone, or a chunk shorter than
             // the model reads beside, it reads at once and the windows run after it
             const bool beside = gs.beside;
@@ -309,6 +319,11 @@ Flow SessionRequest::read_to(int64_t to) {
                 r = beside ? read_beside(pr, failed) : rt_.session().prefill_chunk(pr);
             }
             if (failed) return Flow::error;
+            if (r.ok() && !beside && !runtime_.halted() && give_way.tokens == 0) {
+                const double elapsed_ms =
+                    std::chrono::duration<double, std::milli>(Clock::now() - chunk_t0).count();
+                rt_.prefill_pacer_.observe(end - base, elapsed_ms);
+            }
             if (r.ok() && give_way.tokens > 0 && !runtime_.halted()) {
                 at = base + give_way.tokens;
                 return park_prompt(give_way.chunk_rows);
@@ -323,11 +338,8 @@ Flow SessionRequest::read_to(int64_t to) {
                 if (grid > 0 && at < text_end &&
                     (batch_running || rt_.session().prefill_alone_rows() > 0) && yield_admission()) return Flow::quit;
                 if (at < text_end && !beside) {
-                    int active_decoders = 0;
-                    for (const BSlot& sl : rt_.bs)
-                        if (sl.active && !sl.swapped) ++active_decoders;
                     if (!prompt_decode_windows(start, [&] { return rt_.read_window_ready(); },
-                                               [&] { return rt_.next_batch_window(); }, active_decoders))
+                                               [&] { return rt_.next_batch_window(); }, rt_.active_decoders()))
                         return Flow::error;
                     if (!rt_.drain_split_pipeline()) return Flow::error;
                     if (runtime_.halted()) { cancelled = true; return Flow::quit; }

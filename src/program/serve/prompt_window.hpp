@@ -117,9 +117,12 @@ inline bool admission_can_yield(int admit_slot, size_t n_slots, bool has_ppl, in
 
 /// `one_part`: a read beside running slots shorter than the model's prefill_between_min_rows, read whole.
 /// `alone_min_rows`: the fewest rows a chunk holds with no slot running (prefill_alone_min_rows).
+/// `max_between_slice`: optional concurrency-aware cap for blocking `between`-windows slices (models where
+/// `beside_rows > window_rows`); slices advance directly by `max_between_slice` from `at` so dynamic cap changes
+/// never create tiny grid-alignment slivers.
 inline PromptGridSlice plan_prompt_grid(int64_t at, int64_t text_end, bool gridded, bool batch_running,
                                         int window_rows, int alone_rows, int beside_rows, bool one_part = false,
-                                        int alone_min_rows = 0) {
+                                        int alone_min_rows = 0, int max_between_slice = 0) {
     PromptGridSlice s;
     s.grid = gridded ? (batch_running ? (one_part ? 0 : window_rows) : alone_rows) : 0;
     s.end = s.grid > 0 ? std::min(text_end, (at / s.grid + 1) * s.grid) : text_end;
@@ -129,6 +132,10 @@ inline PromptGridSlice plan_prompt_grid(int64_t at, int64_t text_end, bool gridd
     }
     s.beside = s.grid > 0 && batch_running && s.end - at >= beside_rows;
     s.between = s.grid > 0 && batch_running && !s.beside;
+    if (s.between && max_between_slice > 0 && max_between_slice < s.grid && beside_rows > window_rows) {
+        s.grid = max_between_slice;
+        s.end = std::min(text_end, at + (int64_t) max_between_slice);
+    }
     if (s.grid > 0 && s.end < text_end && !s.between && !s.beside) {
         const int64_t next_end = std::min(text_end, (s.end / s.grid + 1) * s.grid);
         s.next_n = (int) (next_end - s.end);

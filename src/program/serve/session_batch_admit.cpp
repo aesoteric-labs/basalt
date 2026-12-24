@@ -343,7 +343,7 @@ Flow SessionRuntime::run_batch_admit(const std::vector<std::string>& lines) {
     };
 
     // Phase 2: coalesced multi-prompt prefill waves.
-    const int pb_cap = sessions_[0]->prefill_batch_rows();
+    const int pb_cap_max = sessions_[0]->prefill_batch_rows();
     const Clock::time_point batch_t0 = Clock::now();
     double live_ms = -1e9;
     int64_t total_work = 0;
@@ -359,15 +359,25 @@ Flow SessionRuntime::run_batch_admit(const std::vector<std::string>& lines) {
         }
     };
 
+    const auto interleave_decode_windows = [&](Clock::time_point chunk_start) -> Flow {
+        if (!batch_running()) return Flow::proceed;
+        if (!prompt_decode_windows(chunk_start, [&] { return read_window_ready(); },
+                                   [&] { return next_batch_window(); }, active_decoders()))
+            return Flow::error;
+        if (!drain_split_pipeline()) return Flow::error;
+        return halted() ? Flow::quit : Flow::proceed;
+    };
+
     // Sequential fallback for one member up to `stop_at`, preserving idle-eviction retry and isolated refusal.
-    const auto run_single_member = [&](Member& m, int64_t stop_at, bool more_on_same) -> Flow {
+    const auto run_single_member = [&](Member& m, int64_t stop_at, bool more_on_same,
+                                       Clock::time_point& last_chunk_t0) -> Flow {
         SessionRequest& q = *m.req;
         basalt::model::ModelSession& ses = slot_session(m.slot);
         switch_prompt_leader(m.slot);
         last_prompt_slot = m.slot;
         while (q.at < stop_at) {
             const int64_t rem = stop_at - q.at;
-            const int chunk_cap = pb_cap > 0 ? pb_cap : (int) rem;
+            const int chunk_cap = pb_cap_max > 0 ? prefill_pacer_.slice_cap(pb_cap_max, active_decoders()) : (int) rem;
             const int step = (int) std::min<int64_t>(rem, std::max(1, chunk_cap));
             basalt::model::PrefillRequest pr;
             pr.tokens = q.ids32.data() + q.at;
@@ -388,6 +398,7 @@ Flow SessionRuntime::run_batch_admit(const std::vector<std::string>& lines) {
                 basalt::protocol::emit("PL %lld %lld %.0f %.1f\n", (long long) cur, (long long) std::max<int64_t>(1, total_work),
                                        ms, ms > 0.0 ? 1000.0 * (double) cur / ms : 0.0);
             };
+            last_chunk_t0 = Clock::now();
             basalt::model::Result r;
             {
                 const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
@@ -419,9 +430,20 @@ Flow SessionRuntime::run_batch_admit(const std::vector<std::string>& lines) {
                 m.cancelled = true;
                 return Flow::quit;
             }
+            const double elapsed_ms =
+                std::chrono::duration<double, std::milli>(Clock::now() - last_chunk_t0).count();
+            prefill_pacer_.observe(step, elapsed_ms);
             q.at += step;
             done_work += step;
             basalt::core::progress_beat();
+            if (q.at < stop_at) {
+                const Flow df = interleave_decode_windows(last_chunk_t0);
+                if (df == Flow::error) return Flow::error;
+                if (df == Flow::quit) {
+                    m.cancelled = true;
+                    return Flow::quit;
+                }
+            }
         }
         if (!take_member_checkpoint(m, stop_at)) {
             std::printf("ERR saving a conversation checkpoint failed: %s\n", err.c_str());
@@ -459,7 +481,8 @@ Flow SessionRuntime::run_batch_admit(const std::vector<std::string>& lines) {
         }
         if (items.empty()) break;
 
-        const auto waves = plan_prefill_waves(items, pb_cap);
+        const int wave_cap = pb_cap_max > 0 ? prefill_pacer_.slice_cap(pb_cap_max, active_decoders()) : 0;
+        const auto waves = plan_prefill_waves(items, wave_cap);
         for (size_t wi = 0; wi < waves.size() && !halted(); ++wi) {
             const std::vector<int>& wave = waves[wi];
             int64_t wave_tokens = 0;
@@ -470,107 +493,131 @@ Flow SessionRuntime::run_batch_admit(const std::vector<std::string>& lines) {
                 (wi + 1 < waves.size())
                     ? (members[(size_t) waves[wi + 1][0]].slot == leader_slot)
                     : (member_stop[(size_t) wave[0]] < members[(size_t) wave[0]].req->n - 1 && wave[0] == items[0].member);
+            Clock::time_point last_chunk_t0 = Clock::now();
 
-            if (!should_coalesce_wave(wave.size(), wave_tokens, pb_cap)) {
+            if (!should_coalesce_wave(wave.size(), wave_tokens, wave_cap)) {
                 Member& m = members[(size_t) wave[0]];
-                const Flow sf = run_single_member(m, member_stop[(size_t) wave[0]], next_same_leader);
+                const Flow sf = run_single_member(m, member_stop[(size_t) wave[0]], next_same_leader, last_chunk_t0);
                 if (sf == Flow::error) return Flow::error;
                 if (sf == Flow::quit) break;
-                continue;
-            }
-
-            // Coalesced wave: 2+ distinct prompts running in ONE `prefill_batch()` sweep.
-            switch_prompt_leader(leader_slot);
-            last_prompt_slot = leader_slot;
-            bool wave_done = false;
-            bool fallback_seq = false;
-            while (!wave_done && !fallback_seq) {
-                std::vector<basalt::model::ModelSession*> sess;
-                std::vector<basalt::model::PrefillRequest> reqs;
-                sess.reserve(wave.size());
-                reqs.reserve(wave.size());
-                for (const int idx : wave) {
-                    Member& m = members[(size_t) idx];
-                    SessionRequest& q = *m.req;
-                    const int64_t stop_at = member_stop[(size_t) idx];
-                    basalt::model::PrefillRequest pr;
-                    pr.tokens = q.ids32.data() + q.at;
-                    pr.n_tokens = (int) (stop_at - q.at);
-                    pr.pos = q.at;
-                    pr.total_tokens = (int) (q.n - 1 - q.at);
-                    pr.rows_after = -1;
-                    pr.more = next_same_leader;
-                    pr.between = batch_running();
-                    pr.others = batch_running();
-                    sess.push_back(&slot_session(m.slot));
-                    reqs.push_back(std::move(pr));
-                }
-                reqs[0].stop = [this] { return halted(); };
-                reqs[0].live = [&, base = done_work](int k) {
-                    basalt::core::progress_beat();
-                    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - batch_t0).count();
-                    if (ms - live_ms < 500.0 && ms >= live_ms) return;
-                    live_ms = ms;
-                    const int64_t cur = base + k;
-                    basalt::protocol::emit("PL %lld %lld %.0f %.1f\n", (long long) cur,
-                                           (long long) std::max<int64_t>(1, total_work), ms,
-                                           ms > 0.0 ? 1000.0 * (double) cur / ms : 0.0);
-                };
-                basalt::model::Result r;
-                {
-                    const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
-                    r = sess[0]->prefill_batch(sess.data(), reqs.data(), (int) sess.size());
-                }
-                if (r.status == basalt::model::Status::Refused) {
-                    sess[0]->end_prompt();
-                    last_prompt_slot = -1;
-                    if (halted()) break;
-                    const auto idle = pool_idle(leader_slot, !slot_in_batch_admit(0));
-                    if (!idle.empty()) {
-                        basalt::log::info("basalt serve",
-                                          "KV/workspace short for %zu-prompt prefill batch (%lld tokens); evicting idle conversation",
-                                          wave.size(), (long long) wave_tokens);
-                        bool beside_failed = false;
-                        pool_park(idle.front().second, false, &beside_failed);
-                        if (beside_failed) return Flow::error;
-                        continue;
+            } else {
+                // Coalesced wave: 2+ distinct prompts running in ONE `prefill_batch()` sweep.
+                switch_prompt_leader(leader_slot);
+                last_prompt_slot = leader_slot;
+                bool wave_done = false;
+                bool fallback_seq = false;
+                while (!wave_done && !fallback_seq) {
+                    std::vector<basalt::model::ModelSession*> sess;
+                    std::vector<basalt::model::PrefillRequest> reqs;
+                    sess.reserve(wave.size());
+                    reqs.reserve(wave.size());
+                    for (const int idx : wave) {
+                        Member& m = members[(size_t) idx];
+                        SessionRequest& q = *m.req;
+                        const int64_t stop_at = member_stop[(size_t) idx];
+                        basalt::model::PrefillRequest pr;
+                        pr.tokens = q.ids32.data() + q.at;
+                        pr.n_tokens = (int) (stop_at - q.at);
+                        pr.pos = q.at;
+                        pr.total_tokens = (int) (q.n - 1 - q.at);
+                        pr.rows_after = -1;
+                        pr.more = next_same_leader;
+                        pr.between = batch_running();
+                        pr.others = batch_running();
+                        sess.push_back(&slot_session(m.slot));
+                        reqs.push_back(std::move(pr));
                     }
-                    basalt::log::info("basalt serve",
-                                      "prefill_batch refused (%s); falling back to sequential per-slot prefill",
-                                      r.message.c_str());
-                    fallback_seq = true;
-                    break;
-                }
-                if (!r.ok()) {
-                    basalt::log::error("basalt serve", "%s", r.message.c_str());
-                    std::printf("ERR %s\n", r.message.c_str());
-                    std::fflush(stdout);
-                    return Flow::error;
-                }
-                if (halted()) break;
-                for (const int idx : wave) {
-                    Member& m = members[(size_t) idx];
-                    const int64_t stop_at = member_stop[(size_t) idx];
-                    done_work += stop_at - m.req->at;
-                    m.req->at = stop_at;
-                    if (!take_member_checkpoint(m, stop_at)) {
-                        std::printf("ERR saving a conversation checkpoint failed: %s\n", err.c_str());
+                    reqs[0].stop = [this] { return halted(); };
+                    reqs[0].live = [&, base = done_work](int k) {
+                        basalt::core::progress_beat();
+                        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - batch_t0).count();
+                        if (ms - live_ms < 500.0 && ms >= live_ms) return;
+                        live_ms = ms;
+                        const int64_t cur = base + k;
+                        basalt::protocol::emit("PL %lld %lld %.0f %.1f\n", (long long) cur,
+                                               (long long) std::max<int64_t>(1, total_work), ms,
+                                               ms > 0.0 ? 1000.0 * (double) cur / ms : 0.0);
+                    };
+                    last_chunk_t0 = Clock::now();
+                    basalt::model::Result r;
+                    {
+                        const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
+                        r = sess[0]->prefill_batch(sess.data(), reqs.data(), (int) sess.size());
+                    }
+                    if (r.status == basalt::model::Status::Refused) {
+                        sess[0]->end_prompt();
+                        last_prompt_slot = -1;
+                        if (halted()) break;
+                        const auto idle = pool_idle(leader_slot, !slot_in_batch_admit(0));
+                        if (!idle.empty()) {
+                            basalt::log::info("basalt serve",
+                                              "KV/workspace short for %zu-prompt prefill batch (%lld tokens); evicting idle conversation",
+                                              wave.size(), (long long) wave_tokens);
+                            bool beside_failed = false;
+                            pool_park(idle.front().second, false, &beside_failed);
+                            if (beside_failed) return Flow::error;
+                            continue;
+                        }
+                        basalt::log::info("basalt serve",
+                                          "prefill_batch refused (%s); falling back to sequential per-slot prefill",
+                                          r.message.c_str());
+                        fallback_seq = true;
+                        break;
+                    }
+                    if (!r.ok()) {
+                        basalt::log::error("basalt serve", "%s", r.message.c_str());
+                        std::printf("ERR %s\n", r.message.c_str());
                         std::fflush(stdout);
                         return Flow::error;
                     }
-                }
-                basalt::core::progress_beat();
-                wave_done = true;
-            }
-            if (fallback_seq) {
-                for (const int idx : wave) {
                     if (halted()) break;
-                    Member& m = members[(size_t) idx];
-                    if (m.state != Member::State::Ready || m.cancelled) continue;
-                    const Flow sf = run_single_member(m, member_stop[(size_t) idx], false);
-                    if (sf == Flow::error) return Flow::error;
-                    if (sf == Flow::quit) break;
+                    const double elapsed_ms =
+                        std::chrono::duration<double, std::milli>(Clock::now() - last_chunk_t0).count();
+                    prefill_pacer_.observe(wave_tokens, elapsed_ms);
+                    for (const int idx : wave) {
+                        Member& m = members[(size_t) idx];
+                        const int64_t stop_at = member_stop[(size_t) idx];
+                        done_work += stop_at - m.req->at;
+                        m.req->at = stop_at;
+                        if (!take_member_checkpoint(m, stop_at)) {
+                            std::printf("ERR saving a conversation checkpoint failed: %s\n", err.c_str());
+                            std::fflush(stdout);
+                            return Flow::error;
+                        }
+                    }
+                    basalt::core::progress_beat();
+                    wave_done = true;
                 }
+                if (fallback_seq) {
+                    for (size_t mi = 0; mi < wave.size() && !halted(); ++mi) {
+                        Member& m = members[(size_t) wave[mi]];
+                        if (m.state != Member::State::Ready || m.cancelled) continue;
+                        const Flow sf = run_single_member(m, member_stop[(size_t) wave[mi]], false, last_chunk_t0);
+                        if (sf == Flow::error) return Flow::error;
+                        if (sf == Flow::quit) break;
+                        if (mi + 1 < wave.size()) {
+                            const Flow df = interleave_decode_windows(last_chunk_t0);
+                            if (df == Flow::error) return Flow::error;
+                            if (df == Flow::quit) break;
+                        }
+                    }
+                }
+            }
+            if (halted()) break;
+            bool more_work = (wi + 1 < waves.size());
+            if (!more_work) {
+                for (const Member& mm : members) {
+                    if (mm.state == Member::State::Ready && !mm.cancelled && mm.req->at < mm.req->n - 1) {
+                        more_work = true;
+                        break;
+                    }
+                }
+            }
+            if (more_work) {
+                const Flow df = interleave_decode_windows(last_chunk_t0);
+                if (df == Flow::error) return Flow::error;
+                if (df == Flow::quit) break;
+                if (wave_cap < pb_cap_max && active_decoders() == 0) break;
             }
         }
     }
