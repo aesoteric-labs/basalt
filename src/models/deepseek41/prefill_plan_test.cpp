@@ -515,13 +515,62 @@ int main() {
         CHECK(target_chunk(8192) == 8192);
         CHECK(target_chunk(50000) == kMaxChunk);
 
-        // Concurrent chunk size: 4096 for STQ with bounded lending (without changing resting short_chunk=2048);
-        // falls back to short_chunk without bounded lending, and MMQ stays at 1024.
+        // Concurrent chunk size: 4096 for STQ with bounded lending when no decoders are active (without changing
+        // resting short_chunk=2048); falls back to short_chunk without bounded lending, and MMQ stays at 1024.
         CHECK(short_chunk(stq) == kShortPrompt);
         CHECK(concurrent_chunk(stq, /*can_bounded_lend=*/true) == kGridChunk);
+        CHECK(concurrent_chunk(stq, /*can_bounded_lend=*/true, /*active_decoders=*/0) == kGridChunk);
+        CHECK(concurrent_chunk(stq, /*can_bounded_lend=*/true, /*active_decoders=*/0, /*ema_tok_per_s=*/700.0) ==
+              kGridChunk);
         CHECK(concurrent_chunk(stq, /*can_bounded_lend=*/false) == kShortPrompt);
         CHECK(concurrent_chunk(mmq, /*can_bounded_lend=*/true) == kShortChunk);
         CHECK(concurrent_chunk(mmq, /*can_bounded_lend=*/false) == kShortChunk);
+
+        // Concurrency-aware scaling: cold defaults before EMA warms (1-2 decoders -> 2048, 3+ -> 1536),
+        // hardware-adaptive EMA time-budget clamping in [512, base_cap] once warmed.
+        CHECK(concurrent_chunk(stq, true, 1) == 2048);
+        CHECK(concurrent_chunk(stq, true, 2) == 2048);
+        CHECK(concurrent_chunk(stq, true, 3) == 1536);
+        CHECK(concurrent_chunk(stq, true, 6) == 1536);
+        CHECK(concurrent_chunk(mmq, true, 1) == kShortChunk);
+        CHECK(concurrent_chunk(mmq, true, 6) == kShortChunk);
+        // Slower prefill rate (~900 tok/s): targets <= 1200ms (1-2 dec) / <= 1000ms (3+ dec), quantized to 256.
+        CHECK(concurrent_chunk(stq, true, 1, 900.0) == 1024);
+        CHECK(concurrent_chunk(stq, true, 2, 900.0) == 1024);
+        CHECK(concurrent_chunk(stq, true, 3, 900.0) == 768);
+        CHECK(concurrent_chunk(stq, true, 6, 900.0) == 768);
+        // Very slow rate clamps at kMinConcurrentSlice (512) rather than fragmenting smaller.
+        CHECK(concurrent_chunk(stq, true, 1, 200.0) == basalt::model::kMinConcurrentSlice);
+        CHECK(concurrent_chunk(stq, true, 6, 200.0) == basalt::model::kMinConcurrentSlice);
+        // Faster prefill rate (~2500 tok/s) naturally takes larger slices within the same latency budget.
+        CHECK(concurrent_chunk(stq, true, 1, 2500.0) == 2816);
+        CHECK(concurrent_chunk(stq, true, 3, 2500.0) == 2304);
+        // Very fast rate clamps cleanly at base_cap (kGridChunk = 4096).
+        CHECK(concurrent_chunk(stq, true, 1, 4500.0) == kGridChunk);
+        CHECK(concurrent_chunk(stq, true, 6, 4500.0) == kGridChunk);
+        // Non-finite or non-positive EMA falls back to cold defaults.
+        CHECK(concurrent_chunk(stq, true, 2, -100.0) == 2048);
+        CHECK(concurrent_chunk(stq, true, 4, std::numeric_limits<double>::quiet_NaN()) == 1536);
+
+        // Short cached-prefix decode-window fallback threshold (no VRAM tier lend): <= 256 on STQ, <= 48 on MMQ.
+        CHECK(kStqStepTailTokens == 256);
+        CHECK(kStepTailTokens == 48);
+        CHECK(step_tail_tokens(stq) == 256);
+        CHECK(step_tail_tokens(mmq) == 48);
+        CHECK(!use_step_tail_no_lend(stq, 0));
+        CHECK(!use_step_tail_no_lend(stq, -1));
+        CHECK(use_step_tail_no_lend(stq, 1));
+        CHECK(use_step_tail_no_lend(stq, 128));
+        CHECK(use_step_tail_no_lend(stq, 129));
+        CHECK(use_step_tail_no_lend(stq, 200));
+        CHECK(use_step_tail_no_lend(stq, 256));
+        CHECK(!use_step_tail_no_lend(stq, 257));
+        CHECK(!use_step_tail_no_lend(stq, 512));
+        CHECK(!use_step_tail_no_lend(mmq, 0));
+        CHECK(use_step_tail_no_lend(mmq, 1));
+        CHECK(use_step_tail_no_lend(mmq, 48));
+        CHECK(!use_step_tail_no_lend(mmq, 49));
+        CHECK(!use_step_tail_no_lend(mmq, 128));
 
         // Anti-halving floor: prevents silent 2048->1024 and 2800/4096->1024/256 halving on STQ when bounded lend is on;
         // keeps MMQ capped at kShortChunk (1024) so 1025..2048-token MMQ prompts stay on the standing 1024 workspace.

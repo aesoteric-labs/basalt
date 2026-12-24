@@ -32,8 +32,9 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         reopen_plan_ = 0;
         // a final short tail after a yield boundary runs decode windows on the whole tier
         // instead of reopening a prompt workspace just for a handful of tokens
-        const int step_tail = m_.prompt_dims().stq_dq_bytes > 0 ? kStqStepTailTokens : kStepTailTokens;
-        if (!prefill_ && !r.more && r.n_tokens < step_tail && std::max(prev_plan, plan_tokens) >= kLendTierTokens) {
+        const prefillp::Dims pdims = m_.prompt_dims();
+        if (!prefill_ && !r.more && prefillp::use_step_tail_no_lend(pdims, r.n_tokens) &&
+            std::max(prev_plan, plan_tokens) >= kLendTierTokens) {
             if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
             if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
                 in_prompt_ = false;
@@ -42,7 +43,6 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             return {};
         }
         {
-            const prefillp::Dims pdims = m_.prompt_dims();
             const bool bounded_lend = can_bounded_lend();
             const int first_min = prefillp::min_prefill_chunk(pdims, plan_tokens, bounded_lend);
             if (prefill_ && !prefillp::reuse_prompt_workspace(pdims, prefill_->capacity(), plan_tokens, short_prompt_,
@@ -65,7 +65,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 // a long context's caches left no room: a short prompt/tail runs decode windows
                 // beside the hot VRAM tier without lending it or wiping cached batch CUDA graphs;
                 // a longer read borrows a bounded slice of the tier's memory first.
-                if (r.n_tokens < step_tail) {
+                if (prefillp::use_step_tail_no_lend(pdims, r.n_tokens)) {
                     if (short_prompt_) {
                         short_prompt_ = false;
                         m_.held_prompt().clear_if(this);
