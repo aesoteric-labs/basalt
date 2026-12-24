@@ -119,19 +119,28 @@ model::Result Session::prefill_batch(ModelSession* const* sessions, const model:
             } else {
                 close_prompt_path(/*reset_prompt=*/!any_more, /*warm_for_decode=*/false, /*restore_lent=*/true);
             }
+            const auto& shared_stop = reqs[0].stop;
             for (int i = 0; i < n; ++i) {
-                if (reqs[i].stop && reqs[i].stop()) break;
-                Session* s = segs[(size_t) i];
                 const model::PrefillRequest& r = reqs[i];
+                if ((shared_stop && shared_stop()) || (r.stop && r.stop())) {
+                    in_prompt_ = false;
+                    break;
+                }
+                const auto& seg_stop = r.stop ? r.stop : shared_stop;
+                Session* s = segs[(size_t) i];
                 s->invalidate_dfly_tap();
                 if (!s->running_guard_.begin_pos(r.pos)) return {model::Status::Error, kStoppedState};
                 s->sync_rewind(r.pos, prefillp::prompt_keep_positions(r.pos, r.n_tokens, r.total_tokens, r.rows_after));
                 if (!s->flush_features(r.pos, err)) return {model::Status::Error, err};
-                if (!s->step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
+                if (!s->step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, seg_stop, err)) {
                     in_prompt_ = false;
                     return {s->any_kv_pool_short() ? model::Status::Refused : model::Status::Error, err};
                 }
                 s->kv_valid_ = (int64_t) s->hist_.size();
+                if ((shared_stop && shared_stop()) || (r.stop && r.stop())) {
+                    in_prompt_ = false;
+                    break;
+                }
             }
             return {};
         }
