@@ -329,6 +329,31 @@ bool KernelOps::batch_open(std::string& err) const {
     return batch_ != nullptr;
 }
 
+bool KernelOps::prepare_attn_batch_segments(const BatchAttnSeg* segs, int n_segs, void* stream, std::string& err) {
+    if (!batch_open(err)) return false;
+    std::vector<AttnBatchSeg> out((size_t) std::max(0, n_segs));
+    for (int i = 0; i < n_segs; ++i) out[(size_t) i] = {segs[i].pos0, segs[i].row0, segs[i].n_tokens};
+    return batch_->prepare_segments(out.data(), n_segs, stream, err);
+}
+
+bool KernelOps::attention_batch_segment(int il, LayerOps& owner, int64_t pos0, int row0, int n_tokens, const float* x,
+                                        float* out, void* stream, std::string& err) {
+    auto& seg = static_cast<KernelOps&>(owner);
+    if (!seg.ensure_positions(pos0 + n_tokens, err) || !batch_open(err)) return false;
+    AttnCaches sc;
+    sc.ring = &seg.ring_;
+    sc.comp_kv = &seg.comp_kv_;
+    sc.comp_ik = &seg.comp_ik_;
+    sc.st_kv = &seg.st_kv_;
+    sc.st_sc = &seg.st_sc_;
+    sc.format = seg.fmt_;
+    sc.freq[0] = seg.freq_[0];
+    sc.freq[1] = seg.freq_[1];
+    sc.rope = seg.rope_;
+    sc.device = seg.dev_;
+    return batch_->run_segment(sc, il, pos0, row0, n_tokens, x, out, stream, err);
+}
+
 bool KernelOps::stage_token(int64_t pos, int T, void* stream, std::string& err) {
     core::OnDevice here(dev_);   // the sync and the tier's reclaim below stand on this card
     if (pos + T > ctx_) {

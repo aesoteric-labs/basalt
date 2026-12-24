@@ -117,7 +117,7 @@ Flow Request::restore() {
     slot_b = runtime_.solo_slot >= 0 ? runtime_.solo_slot : runtime_.admit_slot;
     in_slot = runtime_.slot0_solo() && slot_b > 0;
     solo_req = in_slot && runtime_.solo_slot > 0;   // decoded here, solo-style, on the slot's own state
-    batch_first = in_slot && !solo_req;
+    batch_first = (in_slot && !solo_req) || batch_admit;
     runtime_.stats.start(slot_b);   // the slot's figures (BDONE's expert counts, the console's XSLOT) are this request's from here
     runtime_.stats_tick(true);
     runtime_.gaps.request_begin(slot_b < 0 ? 0 : slot_b);   // and so is the gap warning tally of its decode gaps
@@ -625,9 +625,15 @@ Flow Request::restore() {
     }
     const long long eff_cap = runtime_.admit_slot >= 0 ? runtime_.admit_max_new : (long long) max_new;
     read_t0 = Clock::now();   // the net prompt read runs from here: the RESUME says the read starts
-    std::printf("RESUME %lld %lld %lld\n", (long long) resume, (long long) n, eff_cap);   // reused, effective prompt, effective cap
+    if (batch_admit) {
+        char buf[128];
+        std::snprintf(buf, sizeof buf, "RESUME %lld %lld %lld\n", (long long) resume, (long long) n, eff_cap);
+        batch_resume_line = buf;
+    } else {
+        std::printf("RESUME %lld %lld %lld\n", (long long) resume, (long long) n, eff_cap);   // reused, effective prompt, effective cap
+        std::fflush(stdout);
+    }
     basalt::core::progress_at("reading the prompt, from token", read_from);
-    std::fflush(stdout);
 
     return Flow::proceed;
 }

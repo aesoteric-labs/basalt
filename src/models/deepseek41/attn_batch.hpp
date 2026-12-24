@@ -26,12 +26,35 @@ struct AttnCaches {
     int device = -1;                             ///< CUDA device owning these caches (-1: current device)
 };
 
+/// One prompt segment inside a multi-prompt coalesced prefill batch.
+struct AttnBatchSeg {
+    int64_t pos0 = 0;
+    int row0 = 0;
+    int n_tokens = 0;
+};
+
 class AttnBatch {
 public:
     virtual ~AttnBatch() = default;
     /// Attention of `layer` over T tokens at pos0.. (x: normed input [T][n_embd]; out: [T][n_embd]). Layers run in order
     /// 0..n-1 for one chunk; the layer-0 call starts a chunk.
     virtual bool run(int layer, int64_t pos0, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
+    /// Uploads per-token positions, window bounds and visible compressed-row limits for `n_segs` disjoint prompt
+    /// segments packed contiguously into `[0 .. sum n_tokens)` ahead of `run_segment()` calls across layers.
+    virtual bool prepare_segments(const AttnBatchSeg* segs, int n_segs, void* stream, std::string& err) {
+        (void) segs; (void) n_segs; (void) stream;
+        err = "deepseek41: multi-segment batch attention not implemented";
+        return false;
+    }
+    /// Attention of `layer` for one segment occupying `[row0 .. row0 + n_tokens)` in the prepared batch, reading and
+    /// updating only `caches` (the segment's own ring, compressed KV, index keys, and compressor state) while storing
+    /// its top-k / Level1 candidate slices strictly inside `[row0 .. row0 + n_tokens)`.
+    virtual bool run_segment(const AttnCaches& caches, int layer, int64_t pos0, int row0, int n_tokens, const float* x,
+                             float* out, void* stream, std::string& err) {
+        (void) caches; (void) layer; (void) pos0; (void) row0; (void) n_tokens; (void) x; (void) out; (void) stream;
+        err = "deepseek41: multi-segment batch attention not implemented";
+        return false;
+    }
     /// Only the compressor of a kv-source layer over T tokens: their compressed latents and index keys.
     virtual bool compress_only(int layer, int64_t pos0, int n_tokens, const float* x, void* stream, std::string& err) = 0;
     /// Candidate block ids `[cap][kMaxCandBlocks]` and counts `[cap]` written by L20 Level1 and read by Level2 layers.

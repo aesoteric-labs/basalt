@@ -85,11 +85,12 @@ std::vector<std::pair<double, int>> SessionRuntime::idle_slots(int exclude_sessi
                                           : !solo_busy && live_ok && !live.empty();
     for (int b = 0; b < (int) bs.size(); ++b) {
         const BSlot& sl = bs[(size_t) b];
+        if (slot_in_batch_admit(b)) continue;
         if (b == 0 && slot0_solo() && !sl.cached && (solo || solo_busy)) continue;
         if (!sl.active && !sl.partial && b != park_keep && holds(b, sl.idle_busy))
             idle.emplace_back(sl.idle_busy, b);
     }
-    if (solo && !(slot0_solo() && !bs.empty() && (bs[0].cached || bs[0].active || park_keep == 0)) &&
+    if (solo && !slot_in_batch_admit(0) && !(slot0_solo() && !bs.empty() && (bs[0].cached || bs[0].active || park_keep == 0)) &&
         holds(0, solo_idle_busy))
         idle.emplace_back(solo_idle_busy, -1);
     std::sort(idle.begin(), idle.end());

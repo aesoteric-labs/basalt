@@ -80,6 +80,10 @@ public:
     bool vram_command(const std::string& cmd, std::string& e, bool, std::string* reply) override;
     void sleep_command(bool down, std::string& e, std::string& reply) override;
     Flow run_request() override;
+    Flow run_batch_admit(const std::vector<std::string>& lines) override;
+    bool slot_in_batch_admit(int b) const {
+        return b >= 0 && (size_t) b < batch_admit_slots_.size() && batch_admit_slots_[(size_t) b] != 0;
+    }
     bool enc_command(const std::string& cmd) override;
     MediaCache<Block> media_cache;
     // The conversations the engine holds go to the disk tier when no stored copy reaches them: the RAM tier's at exit,
@@ -176,6 +180,7 @@ private:
 
     std::optional<basalt::program::grammar::PackVocab> vocab_;
     std::vector<uint8_t> pool_ready_;   // per slot: whether it runs in this round (0: it waits for the KV pool)
+    std::vector<uint8_t> batch_admit_slots_;   // per slot: 1 while reserved inside an active BGENM admission
     basalt::model::LoadedModel& model_;
     std::vector<std::unique_ptr<basalt::model::ModelSession>> sessions_;
     int active_ = 0;
@@ -184,6 +189,7 @@ private:
 
 class SessionRequest final : public Request {
 public:
+    friend class SessionRuntime;
     explicit SessionRequest(SessionRuntime& runtime) : Request(runtime), rt_(runtime) {}
 
     static constexpr bool kSpeculates = true;

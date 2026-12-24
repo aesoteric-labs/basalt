@@ -283,6 +283,9 @@ public:
     bool open_batch(int max_tokens, std::string& err) override;
     void close_batch() override;
     bool batch_open(std::string& err) const;
+    bool prepare_attn_batch_segments(const BatchAttnSeg* segs, int n_segs, void* stream, std::string& err) override;
+    bool attention_batch_segment(int il, LayerOps& owner, int64_t pos0, int row0, int n_tokens, const float* x,
+                                 float* out, void* stream, std::string& err) override;
 
     bool compress_batch(int il, int64_t pos0, int n_tokens, const float* x, void* stream, std::string& err) override {
         return ensure_positions(pos0 + n_tokens, err) && batch_open(err) && batch_->compress_only(il, pos0, n_tokens, x, stream, err);

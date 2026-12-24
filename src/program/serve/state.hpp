@@ -132,6 +132,12 @@ public:
     /// answers the command; it is not written here, so the caller can send it as the last thing a SLEEP does.
     virtual void sleep_command(bool down, std::string& e, std::string& reply) = 0;
     virtual Flow run_request() = 0;
+    virtual Flow run_batch_admit(const std::vector<std::string>& lines) {
+        (void) lines;
+        std::printf("ERR BGENM: not supported by this model\n");
+        std::fflush(stdout);
+        return Flow::next;
+    }
     virtual void solo_draft_back(bool) {}
     /// Whether a capture or a read of `need` bytes of RAM may go ahead: only while the RAM guard reads its level as ok,
     /// and with `floor` left free after it (the disk tier's floor sits above the guard's). `verdict` gets the check

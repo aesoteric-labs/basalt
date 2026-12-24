@@ -1,5 +1,6 @@
 // src/program/serve/session_request_read.cpp - a session server request's prompt: its room at admission, its images, and
 // the read of its windows.
+#include "batch_admit_plan.hpp"
 #include "session_runtime.hpp"
 
 namespace basalt::program::serve {
@@ -22,14 +23,17 @@ Flow SessionRequest::admit_room() {
         return Flow::error;
     }
     // nothing runs that could give room back and the idle conversations are out: the pool can never hold this prompt
-    if (batch && rt_.batch_running()) {
+    const bool wait_ok = batch && decide_admit_refusal(rt_.batch_running(), batch_prior_admitted) == AdmitRefusalKind::Wait;
+    if (wait_ok) {
         basalt::log::info("basalt serve", "KV pool: a request of %lld tokens waits for slot %d (%s)", (long long) n, b, r.message.c_str());
-        std::printf("BWAIT %d\n", b);
+        if (batch_admit) batch_wait = true;
+        else std::printf("BWAIT %d\n", b);
         runtime_.admit_slot = -1;
     } else {
         // the request's own size against this start's memory: a coded ERR, which the server answers as a prompt over
         // the context (a 400), with the pool's reason
-        basalt::protocol::emit_text(basalt::protocol::context_kv_room_line((long long) n, r.message));
+        emit_protocol_err(basalt::protocol::context_kv_room_line((long long) n, r.message));
+        runtime_.admit_slot = -1;
     }
     return Flow::next;
 }
