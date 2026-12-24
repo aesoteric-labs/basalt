@@ -14,6 +14,19 @@ class LayerOps;
 
 class Prefill {
 public:
+    static constexpr int kMaxCards = 4;
+
+    /// One prompt segment inside a coalesced multi-prompt prefill pass.
+    struct BatchSegment {
+        const int32_t* tokens = nullptr;
+        int n_tokens = 0;
+        int64_t pos0 = 0;
+        std::vector<int32_t>* hist = nullptr;
+        LayerOps* ops[kMaxCards] = {};
+        std::function<void(int layer, const float* x, int T, void* stream)> layer_tap;
+        std::function<bool(int T, int64_t pos0, std::string& err)> chunk_done;
+    };
+
     virtual ~Prefill() = default;
     /// Optional: called after each chunk with the tokens of the current run read so far.
     std::function<void(int)> progress;
@@ -34,6 +47,14 @@ public:
     /// that layer's compressor. `hist` is the session's token history (extended here).
     virtual bool run(const int32_t* tokens, int n, int64_t pos0, int64_t rows_after, std::vector<int32_t>& hist,
                      std::string& err, const int32_t* next_tokens = nullptr, int next_n = 0) = 0;
+    /// Runs `n_segs` distinct text segments (`sum_i segs[i].n_tokens <= capacity()`) in a single coalesced pass so
+    /// shared dense, mixing, routing, and MoE expert sweeps execute once while each segment's Engram hashing, batched
+    /// attention, KV caches, L20 replication, and drafter feature taps remain strictly isolated.
+    virtual bool run_batch(const BatchSegment* segs, int n_segs, std::string& err) {
+        (void) segs; (void) n_segs;
+        err = "deepseek41: multi-prompt prefill batching not implemented";
+        return false;
+    }
     /// The last run left rows short of the last layers.
     virtual bool left_rows() const = 0;
     /// The last run stopped early via `stop` (interrupted chunk rolled back from `hist`; GPU running state requires rewind or reset).

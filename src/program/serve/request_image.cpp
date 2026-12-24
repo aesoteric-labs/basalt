@@ -13,7 +13,7 @@ Flow Request::begin_quality_gate(const std::string& base, const std::string& out
     const bool begun = req_score >= 0 ? ppl->begin_stream(ids.data(), n, req_score, req_score_top, runtime_.n_vocab, pe2)
                                       : ppl->begin(req_ppl, ids.data(), n, runtime_.n_vocab, pe2);
     if (geni || !begun) {
-        std::printf("ERR %s\n", geni ? "ppl: text only" : pe2.c_str());
+        emit_req_err(geni ? "ppl: text only" : pe2);
         ppl = nullptr;
         return Flow::next;
     }
@@ -35,22 +35,22 @@ Flow Request::prepare_prompt() {
     if (from_text && req_clip) {
         const int64_t room = ctx - 8 - n;
         if (room < 1) {
-            basalt::protocol::emit_text(basalt::protocol::context_no_room_line((long long) n, (long long) ctx));
+            emit_protocol_err(basalt::protocol::context_no_room_line((long long) n, (long long) ctx));
             runtime_.admit_slot = -1;
             return Flow::next;
         }
         want = std::min<long long>(want, (long long) room);
     }
     if (ctx < 8 || n > ctx - 8 || want > ctx - 8 - n) {
-        basalt::protocol::emit_text(basalt::protocol::context_overflow_line((long long) n, want, (long long) ctx,
-                                                                            runtime_.admit_slot));
+        emit_protocol_err(basalt::protocol::context_overflow_line((long long) n, want, (long long) ctx,
+                                                                 runtime_.admit_slot));
         runtime_.admit_slot = -1;
         return Flow::next;
     }
     if (from_text) { std::printf("PT %lld %lld\n", (long long) n, want); std::fflush(stdout); }
     bad = false;
     for (int64_t t : ids) bad = bad || t < 0 || t >= runtime_.n_vocab;
-    if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); return Flow::next; }
+    if (bad) { emit_req_err("a token id is outside the vocabulary"); return Flow::next; }
     return admit_room();
 }
 

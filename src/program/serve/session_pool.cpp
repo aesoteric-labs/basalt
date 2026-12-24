@@ -122,11 +122,11 @@ std::vector<std::pair<double, int>> SessionRuntime::pool_idle(int keep, bool sol
     if (disk.writing_here()) return idle;
     for (int b = 0; b < (int) bs.size(); ++b) {
         const BSlot& sl = bs[(size_t) b];
-        if (b != keep && sl.cached && !sl.active && !sl.partial) idle.emplace_back(sl.idle_busy, b);
+        if (b != keep && !slot_in_batch_admit(b) && sl.cached && !sl.active && !sl.partial) idle.emplace_back(sl.idle_busy, b);
     }
     const bool solo_idle = solo_out != nullptr ? solo_out->live_ok && !solo_out->live.empty()
                                                : !solo_busy && live_ok && !live.empty();
-    if (solo && keep != 0 && solo_idle && (bs.empty() || (!bs[0].cached && !bs[0].active)))
+    if (solo && keep != 0 && !slot_in_batch_admit(0) && solo_idle && (bs.empty() || (!bs[0].cached && !bs[0].active)))
         idle.emplace_back(solo_idle_busy, -1);
     std::sort(idle.begin(), idle.end());
     return idle;

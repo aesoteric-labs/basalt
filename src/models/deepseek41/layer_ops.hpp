@@ -82,6 +82,23 @@ public:
     /// released with its other workspaces so the expert tier plans for them.
     virtual bool open_batch(int max_tokens, std::string& err) { (void) max_tokens; (void) err; return true; }
     virtual void close_batch() {}
+    /// Segment bounds for a multi-prompt coalesced prefill batch sharing this ops' open AttnBatch workspace.
+    struct BatchAttnSeg {
+        int64_t pos0 = 0;
+        int row0 = 0;
+        int n_tokens = 0;
+    };
+    virtual bool prepare_attn_batch_segments(const BatchAttnSeg* segs, int n_segs, void* stream, std::string& err) {
+        (void) segs; (void) n_segs; (void) stream;
+        err = "deepseek41: multi-segment batch attention not implemented";
+        return false;
+    }
+    virtual bool attention_batch_segment(int layer, LayerOps& owner, int64_t pos0, int row0, int n_tokens,
+                                         const float* x, float* out, void* stream, std::string& err) {
+        (void) layer; (void) owner; (void) pos0; (void) row0; (void) n_tokens; (void) x; (void) out; (void) stream;
+        err = "deepseek41: multi-segment batch attention not implemented";
+        return false;
+    }
     /// The expert tier (VRAM slots and the pinned RAM copy), opened on first use; null when this implementation has none.
     virtual core::ExpertTier* expert_tier(std::string& err) { (void) err; return nullptr; }
     /// Backs the per-position state (the compressed caches) for positions below `positions`; the layer calls need it

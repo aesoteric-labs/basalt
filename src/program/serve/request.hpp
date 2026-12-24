@@ -1,6 +1,7 @@
 // src/program/serve/request_base.hpp - one request's state and the phases every model shares.
 #pragma once
 
+#include "basalt/protocol.hpp"
 #include "state.hpp"
 
 namespace basalt::program::serve {
@@ -15,6 +16,28 @@ protected:
     Runtime& runtime_;
     using BSlot = Runtime::BSlot;
     using SlotHeld = Runtime::SlotHeld;
+    bool batch_admit{};                ///< true while driven inside BGENM: capture per-member ERR/BWAIT/RESUME instead of printing
+    int batch_prior_admitted{};        ///< earlier members in this BGENM that already secured KV backing
+    bool batch_wait{};                 ///< set when admit_room() refused and should emit BWAIT <slot>
+    std::string batch_err{};           ///< captured error message (without leading "ERR ") for BERR <slot> <msg>
+    std::string batch_resume_line{};   ///< captured RESUME line emitted in member order
+    void emit_req_err(const std::string& msg) {
+        if (batch_admit) {
+            batch_err = msg;
+            return;
+        }
+        std::printf("ERR %s\n", msg.c_str());
+    }
+    void emit_protocol_err(const std::string& full_line) {
+        if (batch_admit) {
+            std::string s = full_line;
+            while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+            if (s.rfind("ERR ", 0) == 0) s.erase(0, 4);
+            batch_err = std::move(s);
+            return;
+        }
+        basalt::protocol::emit_text(full_line);
+    }
     bool geni{};
     char* endp{};
     long long max_new{};

@@ -15,7 +15,7 @@ Flow Request::parse() {
     if (!parse_begin()) { std::printf("ERR %s\n", runtime_.err.c_str()); return Flow::error; }   // (batch windows swap the draft K/V)
     geni = runtime_.line.rfind("GENI ", 0) == 0;
     if (!geni && runtime_.line.rfind("GEN ", 0) != 0) {
-        std::printf("ERR expected: GEN <max_new> <id,id,...>, GENI <max_new> <file> <id,id,...> or GENT <max_new> <nbytes> + text\n");
+        emit_req_err("expected: GEN <max_new> <id,id,...>, GENI <max_new> <file> <id,id,...> or GENT <max_new> <nbytes> + text");
         return Flow::next;
     }
     endp = nullptr;
@@ -91,7 +91,7 @@ Flow Request::parse() {
                 else if (val == "auto") req_script_filter = basalt::program::CommonOptions::ScriptFilter::auto_mode;
                 else if (val == "ban-cjk") req_script_filter = basalt::program::CommonOptions::ScriptFilter::ban_cjk;
                 else if (val == "ban-latin") req_script_filter = basalt::program::CommonOptions::ScriptFilter::ban_latin;
-                else { std::printf("ERR script_filter: expected off, auto, ban-cjk or ban-latin\n"); return Flow::next; }
+                else { emit_req_err("script_filter: expected off, auto, ban-cjk or ban-latin"); return Flow::next; }
             }
             else if (key == "reply") req_reply = std::atoll(tok.c_str() + eq + 1);
             else if (key == "gprompt") req_gprompt = std::atoll(tok.c_str() + eq + 1);
@@ -187,7 +187,7 @@ Flow Request::parse() {
     else if (req_logprobs < -1 || req_logprobs > kMaxTopLogprobs) bad = "logprobs: 0 to 20 alternatives";
     else if (req_scope.size() > 256) bad = "scope: length exceeds maximum";
     if (bad != nullptr) {
-        std::printf("ERR sampling %s\n", bad);
+        emit_req_err(std::string("sampling ") + bad);
         return Flow::next;
     }
 
@@ -196,7 +196,7 @@ Flow Request::parse() {
         const bool slots_ok = runtime_.o.batch <= 0 || runtime_.slot_logit_bias();
         if (!slots_ok) bias_error = "continuous batching is not supported";
         const bool ok = slots_ok && basalt::core::parse_logit_bias(req_bias_text, (int) runtime_.n_vocab, req_bias, bias_error);
-        if (!ok) { std::printf("ERR logit_bias: %s\n", bias_error.c_str()); return Flow::next; }
+        if (!ok) { emit_req_err("logit_bias: " + bias_error); return Flow::next; }
     }
 
     if (geni && endp != nullptr) {
@@ -241,7 +241,7 @@ Flow Request::parse() {
     }
     if (max_new < 1 || endp == nullptr || (geni && emb_path.empty()) || !ids_ok || ids.empty()) {
         const char* why = !pe.empty() ? pe.c_str() : (max_new >= 1 && ids_ok && ids.empty() ? "prompt is empty" : "max_new");
-        std::printf("ERR bad request: %s\n", why);
+        emit_req_err(std::string("bad request: ") + why);
         return Flow::next;
     }
     n = (int64_t) ids.size();
@@ -269,7 +269,7 @@ Flow Request::parse() {
             }
         }
         else if (!gguard->on()) gguard.reset();
-        if (!gerr.empty()) { std::printf("ERR grammar: %s\n", gerr.c_str()); return Flow::next; }
+        if (!gerr.empty()) { emit_req_err("grammar: " + gerr); return Flow::next; }
     } else if (!req_grammar_text.empty()) {
         basalt::log::warn("basalt grammar", "the request has a grammar but this engine runs with --grammar off; ignored");
     }
@@ -302,7 +302,7 @@ Flow Request::parse() {
     grammar_resamples = 0;
     grammar_dead = false;
     runtime_.req_imgs.clear();
-    if (geni && !runtime_.o.vision) { std::printf("ERR this engine was started without --vision or --vision-external\n"); return Flow::next; }
+    if (geni && !runtime_.o.vision) { emit_req_err("this engine was started without --vision or --vision-external"); return Flow::next; }
 
     return Flow::proceed;
 }

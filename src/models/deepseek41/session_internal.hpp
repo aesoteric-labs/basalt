@@ -190,8 +190,10 @@ public:
         }
     };
     model::Result decode_window(const model::DecodeRequest& r) override;
-    // session_prompt.cpp
+    // session_prompt.cpp / session_prefill_batch.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
+    int prefill_batch_rows() const override { return prefill_window_rows(); }
+    model::Result prefill_batch(ModelSession* const* sessions, const model::PrefillRequest* reqs, int n) override;
     model::Result prepare() override;
     size_t running_bytes() const override;
     // session_state.cpp

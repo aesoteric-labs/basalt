@@ -248,12 +248,15 @@ class EngineSlots:
         return (self.ctl_epoch - self._wait_base_epoch(entry) >= limit or
                 now - self._wait_enqueued_at(entry, now) >= self.WAIT_URGENT_S)
 
-    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, *, count_waiting: bool = True):
-        """Wait for the control lines, yielding None heartbeats; False when cancelled. `after_epoch`: this read gave
-        way. Shorter requests may pass a waiter up to `pass_limit` admissions or `WAIT_URGENT_S` seconds, after which
-        any waiter (first-time or yielded) becomes urgent and drains strictly FIFO so continuous short arrivals cannot
-        starve longer prompts. `count_waiting` false tracks pre-generation media encodes in `encode_waiting` rather
-        than generation `waiting` so slot_stats() does not confuse them with live generation requests."""
+    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, *, count_waiting: bool = True,
+                      coalesce=None):
+        """Wait for the control lines, yielding None heartbeats; False when cancelled, True when ctl is acquired,
+        or 'coalesced' when a leader claimed `coalesce` into a BGENM batch and delivered its admission result.
+        `after_epoch`: this read gave way. Shorter requests may pass a waiter up to `pass_limit` admissions or
+        `WAIT_URGENT_S` seconds, after which any waiter (first-time or yielded) becomes urgent and drains strictly FIFO
+        so continuous short arrivals cannot starve longer prompts. `count_waiting` false tracks pre-generation media
+        encodes in `encode_waiting` rather than generation `waiting` so slot_stats() does not confuse them with live
+        generation requests."""
         plen = max(1, int(plen))
         pass_limit = self._wait_pass_limit()
 
@@ -282,6 +285,10 @@ class EngineSlots:
             else:
                 self.encode_waiting = getattr(self, "encode_waiting", 0) + 1
             self.wait_lens.append(entry)
+            if coalesce is not None:
+                coalesce.wait_entry = entry
+                waiters = self.__dict__.setdefault("_admit_waiters", [])
+                waiters.append(coalesce)
             if getattr(self, "admitting", 0) > 0:
                 lines = getattr(self, "lines", None)
                 if lines is not None:
@@ -289,16 +296,30 @@ class EngineSlots:
         beat = time.monotonic()
         acquired = False
         promoted = False
+        coalesced = False
+        aborted = False
         try:
             while True:
+                if coalesce is not None:
+                    with self.slot_cv:
+                        if coalesce.claimed:
+                            coalesced = True
+                            break
                 if not self.alive() and not getattr(self, "starting", False):
                     # engine gone and not restarting: end now rather than wait for lines nobody will answer
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
+                    if coalesce is not None and coalesce.claimed:
+                        coalesced = True
+                        break
                     turn = not behind_any()
                 if turn and self.ctl.acquire(timeout=0.5):
                     # a much shorter waiting request goes first: a decoder asking again is not held behind long reads
                     with self.slot_cv:
+                        if coalesce is not None and coalesce.claimed:
+                            coalesced = True
+                            self.ctl.release()
+                            break
                         now = time.monotonic()
                         behind = behind_any(now)
                         was_urgent = self._is_urgent_waiter(entry, now, pass_limit)
@@ -313,27 +334,79 @@ class EngineSlots:
                     turn = False
                 if not turn:
                     with self.slot_cv:
+                        if coalesce is not None and coalesce.claimed:
+                            coalesced = True
+                            break
                         if not cancel.is_set() and (behind_any() or not self.alive()):
                             self.slot_cv.wait(timeout=0.5)
                 if cancel.is_set():
+                    with self.slot_cv:
+                        if coalesce is not None and coalesce.claimed:
+                            coalesced = True
+                            break
                     return False
                 if time.monotonic() - beat >= 10.0:     # heartbeat every 10 s
                     beat = time.monotonic()
                     yield None
+        except BaseException:
+            aborted = True
+            raise
         finally:
             with self.slot_cv:
-                if count_waiting:
-                    self.waiting = max(0, self.waiting - 1)
-                else:
-                    self.encode_waiting = max(0, getattr(self, "encode_waiting", 0) - 1)
-                if entry in self.wait_lens:
-                    self.wait_lens.remove(entry)
+                if coalesce is not None:
+                    if coalesce.claimed:
+                        coalesced = True
+                    waiters = getattr(self, "_admit_waiters", None)
+                    if waiters is not None and coalesce in waiters:
+                        waiters.remove(coalesce)
+                if not (coalesce is not None and coalesce.wait_dequeued):
+                    if count_waiting:
+                        self.waiting = max(0, self.waiting - 1)
+                    else:
+                        self.encode_waiting = max(0, getattr(self, "encode_waiting", 0) - 1)
+                    if entry in self.wait_lens:
+                        self.wait_lens.remove(entry)
                 if acquired:
                     self.admitting = getattr(self, "admitting", 0) + 1
                     self.ctl_epoch += 1
                     self._ctl_promoted = promoted
                 self.slot_cv.notify_all()
+            if aborted and coalesced:
+                self._finish_abandoned_coalesced(coalesce)
+        if coalesced:
+            try:
+                while not coalesce.done_ev.wait(timeout=0.5):
+                    if not self.alive() or self.gen != coalesce.gen:
+                        break
+                    if time.monotonic() - beat >= 10.0:
+                        beat = time.monotonic()
+                        yield None
+            except BaseException:
+                self._finish_abandoned_coalesced(coalesce)
+                raise
+            if not coalesce.done_ev.is_set() and coalesce.result is None and coalesce.error is None:
+                self._finish_abandoned_coalesced(coalesce)
+                raise EngineDied("the engine stopped while this coalesced request was being admitted")
+            return "coalesced"
         return True
+
+    def _finish_abandoned_coalesced(self, coalesce) -> None:
+        """Synchronously wait for a claimed follower's BGENM reply and release its slot before PFREE unwinds."""
+        while not coalesce.done_ev.wait(timeout=0.2):
+            if not self.alive() or self.gen != coalesce.gen:
+                break
+        if coalesce.slot is None or coalesce.slot_gen != self.gen:
+            return
+        res = coalesce.result
+        if res and res[0] == "badm" and res[1]:
+            self._release_slot_when_done(coalesce.slot, born=coalesce.born, scope=coalesce.scope,
+                                         no_store=coalesce.no_store)
+        else:
+            with self.slot_cv:
+                if coalesce.slot_gen == self.gen and coalesce.slot < len(self.slot_busy):
+                    self.slot_busy[coalesce.slot] = False
+                    self.slot_cv.notify_all()
+        coalesce.slot = None
 
     def _release_control(self):
         with self.slot_cv:

@@ -458,6 +458,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             self.encode_waiting = 0                     # media encode requests waiting for ctl
             self.admitting = 0
             self.wait_lens: list[list] = []             # their prompt lengths and arrival metadata
+            self._admit_waiters: list = []              # text-only waiters eligible for BGENM coalescing
             self.ctl_epoch = 0                          # times ctl was taken
             self._wait_seq = 0
             self._ctl_promoted = False

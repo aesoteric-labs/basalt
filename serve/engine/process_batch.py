@@ -5,8 +5,10 @@ import queue
 import time
 
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
-from serve.engine.errors import EngineDied
+from serve.engine.batch_admit import CoalesceCandidate, format_bgenm_payload, is_coalesce_eligible
+from serve.engine.errors import EngineDied, EngineError
 from serve.engine.process_control import DeadlinePassed, ProgressDeadline, ProgressPump, _NO_LINE
+from serve.engine.process_lines import request_err
 from serve.engine.process_slots import _extend_key, _prompt_key
 from serve.prompt import PromptText, room_error
 
@@ -18,6 +20,99 @@ _CACHE_NO_STORE_KEY = "_basalt_cache_no_store"
 
 class EngineBatch:
     """ProcessEngine's batched generation."""
+
+    def _claim_coalesce_followers(self, leader_work: int, cap: int, slot_ctx: int) -> list[CoalesceCandidate]:
+        """Claim eligible text-only waiters whose exact uncached tokens fit alongside `leader_work` within `cap`.
+        Caller holds `self.ctl` and has already reserved the leader's slot."""
+        budget = cap - leader_work
+        if budget <= 0 or cap <= 0 or self.batch < 2:
+            return []
+        followers: list[CoalesceCandidate] = []
+        tried: set[int] = set()
+        try:
+            while budget > 0:
+                cand = None
+                with self.slot_cv:
+                    if (self.admission.room or self.admission.waiters
+                            or not any(not b for b in self.slot_busy)):
+                        break
+                    busy_sessions = {self.slot_owner[b] for b in self.slot_order
+                                     if self.slot_busy[b] and b in self.slot_owner}
+                    for w in list(getattr(self, "_admit_waiters", ())):
+                        if id(w) in tried or w.claimed or w.gen != self.gen or w.cancel.is_set():
+                            continue
+                        if w.pin_session and w.session is not None and w.session in busy_sessions:
+                            continue
+                        if w.est_work > budget:
+                            continue
+                        cand = w
+                        break
+                    snap_epoch = list(self.slot_epoch)
+                if cand is None:
+                    break
+                tried.add(id(cand))
+                if cand.no_store:
+                    cmeet, cturns = [0] * self.batch, set()
+                else:
+                    try:
+                        cmeet, cturns = (
+                            self._meet(cand.handle, self.gen, scope=cand.scope)
+                            if cand.scope else self._meet(cand.handle, self.gen)
+                        )
+                    except (EngineError, ValueError):
+                        continue
+                with self.slot_cv:
+                    waiters = getattr(self, "_admit_waiters", None)
+                    if (cand.claimed or cand.cancel.is_set() or cand.gen != self.gen
+                            or waiters is None or cand not in waiters
+                            or self.admission.room or self.admission.waiters):
+                        continue
+                    cslot = (
+                        self.pick_slot(cmeet, cand.size, cand.session, cand.pin_session, cturns,
+                                       scope=cand.scope, no_store=cand.no_store)
+                        if (cand.scope is not None or cand.no_store)
+                        else self.pick_slot(cmeet, cand.size, cand.session, cand.pin_session, cturns)
+                    )
+                    if cslot is None:
+                        continue
+                    ccached = cmeet[cslot] if cslot < len(cmeet) else 0
+                    cwork = max(1, cand.size - min(ccached, cand.size - 1))
+                    croom = slot_ctx - cand.size - SLOT_MARGIN
+                    cleft = min(cand.left_cap, croom)
+                    if croom < 1 or cleft < 1 or cwork > budget:
+                        continue
+                    cand.claimed = True
+                    waiters.remove(cand)
+                    if not cand.wait_dequeued:
+                        cand.wait_dequeued = True
+                        self.waiting = max(0, self.waiting - 1)
+                        if cand.wait_entry in self.wait_lens:
+                            self.wait_lens.remove(cand.wait_entry)
+                    self.note_slot_choice(cslot, cmeet, cand.size, cand.session, cturns)
+                    self.slot_busy[cslot] = True
+                    self.claim_slot(cslot, cand.session, scope=cand.scope, no_store=cand.no_store)
+                    cand.slot = cslot
+                    cand.slot_gen = self.gen
+                    cand.born = self.gen
+                    cand.meet = cmeet
+                    cand.epoch = snap_epoch
+                    cand.turns = cturns
+                    cand.cached = ccached
+                    cand.left = cleft
+                    budget -= cwork
+                    followers.append(cand)
+                    self.slot_cv.notify_all()
+        except BaseException as exc:
+            with self.slot_cv:
+                for f in followers:
+                    if f.slot is not None and f.slot_gen == self.gen and f.slot < len(self.slot_busy):
+                        self.slot_busy[f.slot] = False
+                    f.slot = None
+                    f.error = exc
+                    f.done_ev.set()
+                self.slot_cv.notify_all()
+            raise
+        return followers
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None, session=None, stop_soon=None,
                          pin_session=False, stamps=None):
@@ -190,55 +285,91 @@ class EngineBatch:
             pos = max(cached, int(pp.get("read") or 0))
             return pos - max(last_yield_at, cached) >= self.YIELD_PROGRESS_TOKENS
 
-        ok = yield from self._take_control(cancel, wait_work())
+        def make_coalesce_cand():
+            pb_cap = int((self.info or {}).get("prefill_batch") or 0)
+            if not is_coalesce_eligible(embeddings, extra, keys, pb_cap, self.batch):
+                return None
+            if held["gen"] != self.gen:
+                return None
+            sctx = int((self.info or {}).get("slot_context") or 0) or self.max_context
+            rm = sctx - size() - SLOT_MARGIN
+            lf = cap_limit - len(out)
+            if lf < 1 or rm < 1:
+                return None
+            ww = wait_work()
+            if ww > pb_cap:
+                return None
+            return CoalesceCandidate(
+                handle=handle, gen=self.gen, size=size(), left_cap=lf, gen_keys=gen_keys(), ref_str=ref(),
+                session=session, pin_session=pin_session, scope=req_scope, no_store=req_no_store,
+                cancel=cancel, est_work=ww, stamps=stamps,
+            )
+
+        cand = make_coalesce_cand()
+        ok = yield from (
+            self._take_control(cancel, wait_work(), coalesce=cand) if cand is not None
+            else self._take_control(cancel, wait_work())
+        )
         if not ok:
             return
-        holding, born = True, self.gen                  # born: engine generation holding the control lines
+        coalesced_cand = cand if ok == "coalesced" else None
+        holding, born = (False, coalesced_cand.born) if coalesced_cand is not None else (True, self.gen)
         slot, slot_gen, gen0, reserved, reserved_gen = None, None, None, None, None
         solo_slot, run0, admit0, run_size, ctl_epoch = None, 0, 0, 0, 0
         phase = "none"            # solo -> admit -> slot; "none" once the engine is done with it
         stop_sent = False
         place = self.admission.arrive()   # this request's place in the line for KV room
-        yields = self.YIELDS_MAX if getattr(self, "_ctl_promoted", False) else 0
+        yields = self.YIELDS_MAX if (holding and getattr(self, "_ctl_promoted", False)) else 0
         last_yield_at, solo_again = 0, 0
         carry = [0, 0, 0]         # draft counts (accepted, offered) and windows of the runs before the current one
         first, last0 = [], self.last   # reused prefix of the first run; `last` before this request's first DONE
         self.read_ms = 0.0             # the prompt-read time of every run this request makes
         self.net_read = None           # ... and the time and tokens of the runs that report a net read
         try:
-            attach()
+            if holding:
+                attach()
             while True:   # loops when a request alone in a slot returns to solo
-                if not holding:
-                    ok = yield from self._take_control(cancel, wait_work())
+                if not holding and coalesced_cand is None:
+                    cand = make_coalesce_cand()
+                    ok = yield from (
+                        self._take_control(cancel, wait_work(), coalesce=cand) if cand is not None
+                        else self._take_control(cancel, wait_work())
+                    )
                     if not ok:
                         return
-                    if getattr(self, "_ctl_promoted", False):
-                        yields = max(yields, self.YIELDS_MAX)
-                    holding, born = True, self.gen
-                    attach()
+                    if ok == "coalesced":
+                        coalesced_cand = cand
+                        holding, born = False, coalesced_cand.born
+                    else:
+                        if getattr(self, "_ctl_promoted", False):
+                            yields = max(yields, self.YIELDS_MAX)
+                        holding, born = True, self.gen
+                        attach()
                 solo_slot, solo_cached = None, 0
-                with self.slot_cv:
-                    # With slot 0 as the solo session, a solo run on another slot's state is only possible when the
-                    # engine runs it there (solo_any_slot); else every conversation stays in its own slot (a solo run
-                    # would copy its conversation into slot 0 over the one that slot holds) and a lone request is a
-                    # batch of one.
-                    any_slot = bool(self.info.get("solo_any_slot"))
-                    # a continuous engine runs every request in a slot (a lone one's window is the solo window)
-                    alone = (not any(self.slot_busy) and self.waiting == 0
-                             and getattr(self, "encode_waiting", 0) == 0
-                             and (any_slot or not self.info.get("slot0_solo"))
-                             and not self.info.get("continuous"))
-                    if alone and left > 1 and any_slot:
-                        solo_meets = meets()
-                        solo_slot = pick(solo_meets)   # the slot holding the longest start, else a free one
-                        if solo_slot is None:
-                            alone = False
-                        else:
-                            solo_cached = solo_meets[solo_slot] if solo_slot < len(solo_meets) else 0
-                            self.note_slot_choice(solo_slot, solo_meets, size(), session, turns)
-                            self.slot_busy[solo_slot] = True
-                            self.claim_slot(solo_slot, session, scope=req_scope, no_store=req_no_store)
-                            reserved, reserved_gen = solo_slot, self.gen
+                alone = False
+                if coalesced_cand is None:
+                    with self.slot_cv:
+                        # With slot 0 as the solo session, a solo run on another slot's state is only possible when the
+                        # engine runs it there (solo_any_slot); else every conversation stays in its own slot (a solo run
+                        # would copy its conversation into slot 0 over the one that slot holds) and a lone request is a
+                        # batch of one.
+                        any_slot = bool(self.info.get("solo_any_slot"))
+                        # a continuous engine runs every request in a slot (a lone one's window is the solo window)
+                        alone = (not any(self.slot_busy) and self.waiting == 0
+                                 and getattr(self, "encode_waiting", 0) == 0
+                                 and (any_slot or not self.info.get("slot0_solo"))
+                                 and not self.info.get("continuous"))
+                        if alone and left > 1 and any_slot:
+                            solo_meets = meets()
+                            solo_slot = pick(solo_meets)   # the slot holding the longest start, else a free one
+                            if solo_slot is None:
+                                alone = False
+                            else:
+                                solo_cached = solo_meets[solo_slot] if solo_slot < len(solo_meets) else 0
+                                self.note_slot_choice(solo_slot, solo_meets, size(), session, turns)
+                                self.slot_busy[solo_slot] = True
+                                self.claim_slot(solo_slot, session, scope=req_scope, no_store=req_no_store)
+                                reserved, reserved_gen = solo_slot, self.gen
                 if alone and left > 1:
                     if solo_slot is not None:
                         head = f"SGENI {solo_slot} {left}{gen_keys()} {embeddings}" if embeddings else \
@@ -323,143 +454,260 @@ class EngineBatch:
                 ticket = None
                 try:
                     while True:
-                        if slot is None:
-                            # prefer the slot holding this prompt's start, else the longest unused
-                            refresh = False
-                            with self.slot_cv:
-                                while True:
-                                    if any(not self.slot_busy[b] and self.slot_held[b] > 0
-                                           and (b >= len(epoch) or epoch[b] != self.slot_epoch[b])
-                                           for b in self.slot_order):
-                                        refresh = True
-                                        break
-                                    # a request not yet entitled to ask for room holds no place in the slot line
-                                    if self.admission.room_may_ask(place, self.slot_ends, not any(self.slot_busy)):
-                                        if ticket is None:
-                                            ticket = self.admission.join(session if pin_session else None)
-                                    elif ticket is not None:
-                                        self.admission.leave(ticket)
-                                        ticket = None
-                                    cur_meets = meets()
-                                    slot = pick(cur_meets)
-                                    if ticket is not None and slot is not None:
-                                        busy_sessions = {self.slot_owner[b] for b in self.slot_order
-                                                         if self.slot_busy[b] and b in self.slot_owner}
-                                        if self.admission.may_go(ticket, busy_sessions):
-                                            self.note_slot_choice(slot, cur_meets, size(), session, turns)
-                                            self.slot_busy[slot] = True
-                                            self.claim_slot(slot, session, scope=req_scope, no_store=req_no_store)
-                                            slot_gen = self.gen
+                        if coalesced_cand is not None:
+                            cc = coalesced_cand
+                            coalesced_cand = None
+                            slot, slot_gen, born = cc.slot, cc.slot_gen, cc.born
+                            meet, epoch, turns = list(cc.meet), list(cc.epoch), set(cc.turns)
+                            stamped = cc.stamped
+                            self._reset_read()
+                            resume_synced = False
+                            admit0 = len(out)
+                            if cc.resume_line:
+                                self._note_resume(cc.resume_line)
+                            if cc.done_line:
+                                self._parse_done(cc.done_line)
+                            if cc.tokens:
+                                pending.extend(cc.tokens)
+                            self._ctl_result = cc.result
+                            self._yielded = None
+                            if cc.error is not None:
+                                if stamped:
+                                    stamps.pop("admitted", None)
+                                raise cc.error
+                            if cc.result and cc.result[0] == "err":
+                                if stamped:
+                                    stamps.pop("admitted", None)
+                                raise request_err(cc.result[1])
+                        else:
+                            if slot is None:
+                                # prefer the slot holding this prompt's start, else the longest unused
+                                refresh = False
+                                with self.slot_cv:
+                                    while True:
+                                        if any(not self.slot_busy[b] and self.slot_held[b] > 0
+                                               and (b >= len(epoch) or epoch[b] != self.slot_epoch[b])
+                                               for b in self.slot_order):
+                                            refresh = True
+                                            break
+                                        # a request not yet entitled to ask for room holds no place in the slot line
+                                        if self.admission.room_may_ask(place, self.slot_ends, not any(self.slot_busy)):
+                                            if ticket is None:
+                                                ticket = self.admission.join(session if pin_session else None)
+                                        elif ticket is not None:
                                             self.admission.leave(ticket)
                                             ticket = None
+                                        cur_meets = meets()
+                                        slot = pick(cur_meets)
+                                        if ticket is not None and slot is not None:
+                                            busy_sessions = {self.slot_owner[b] for b in self.slot_order
+                                                             if self.slot_busy[b] and b in self.slot_owner}
+                                            if self.admission.may_go(ticket, busy_sessions):
+                                                self.note_slot_choice(slot, cur_meets, size(), session, turns)
+                                                self.slot_busy[slot] = True
+                                                self.claim_slot(slot, session, scope=req_scope, no_store=req_no_store)
+                                                slot_gen = self.gen
+                                                self.admission.leave(ticket)
+                                                ticket = None
+                                                self.slot_cv.notify_all()
+                                                break
+                                        slot = None
+                                        if holding:
+                                            # never wait for a slot holding the control lines: a read that gave way
+                                            # waits in its slot for them, and only its end frees that slot
+                                            self.admitting = max(0, getattr(self, "admitting", 0) - 1)
+                                            self.ctl.release()
+                                            holding = False
                                             self.slot_cv.notify_all()
-                                            break
-                                    slot = None
-                                    if holding:
-                                        # never wait for a slot holding the control lines: a read that gave way
-                                        # waits in its slot for them, and only its end frees that slot
-                                        self.admitting = max(0, getattr(self, "admitting", 0) - 1)
-                                        self.ctl.release()
-                                        holding = False
-                                        self.slot_cv.notify_all()
-                                    self.slot_cv.wait(timeout=10.0)
-                                    if cancel.is_set():
-                                        return
-                            if refresh:
-                                if not holding:
-                                    ok = yield from self._take_control(cancel, wait_work())
-                                    if not ok:
-                                        return
-                                    if getattr(self, "_ctl_promoted", False):
-                                        yields = max(yields, self.YIELDS_MAX)
-                                    holding, born = True, self.gen
-                                attach()
-                                continue
-                        if not holding:                         # waited for the slot: take the control lines again
-                            ok = yield from self._take_control(cancel, wait_work(slot))
-                            if not ok:
-                                return
-                            if getattr(self, "_ctl_promoted", False):
-                                yields = max(yields, self.YIELDS_MAX)
-                            holding, born = True, self.gen
-                            attach(match=slot_gen != born)
-                            if slot_gen != born:                # engine restarted while waiting: re-pick on new gen
-                                slot, slot_gen = None, None
-                                yields, last_yield_at = 0, 0
+                                        self.slot_cv.wait(timeout=10.0)
+                                        if cancel.is_set():
+                                            return
+                                if refresh:
+                                    if not holding:
+                                        ok = yield from self._take_control(cancel, wait_work())
+                                        if not ok:
+                                            return
+                                        if getattr(self, "_ctl_promoted", False):
+                                            yields = max(yields, self.YIELDS_MAX)
+                                        holding, born = True, self.gen
+                                    attach()
+                                    continue
+                            if not holding:                         # waited for the slot: take the control lines again
+                                ok = yield from self._take_control(cancel, wait_work(slot))
+                                if not ok:
+                                    return
+                                if getattr(self, "_ctl_promoted", False):
+                                    yields = max(yields, self.YIELDS_MAX)
+                                holding, born = True, self.gen
+                                attach(match=slot_gen != born)
+                                if slot_gen != born:                # engine restarted while waiting: re-pick on new gen
+                                    slot, slot_gen = None, None
+                                    yields, last_yield_at = 0, 0
+                                    self._yielded = None
+                                    continue
+                            if self._yielded is not None:           # gave way: waiting requests go first
+                                yielded_at = self._yielded[1]
+                                self._hold(slot, yielded_at, scope=req_scope)
+                                note(slot)
                                 self._yielded = None
-                                continue
-                        if self._yielded is not None:           # gave way: waiting requests go first
-                            yielded_at = self._yielded[1]
-                            self._hold(slot, yielded_at, scope=req_scope)
-                            note(slot)
-                            self._yielded = None
-                            yields += 1
-                            last_yield_at = max(last_yield_at, yielded_at)
-                            self._release_control()
-                            holding = False
-                            with self.slot_cv:
-                                ctl_epoch = self.ctl_epoch
-                            ok = yield from self._take_control(cancel, wait_work(slot), after_epoch=ctl_epoch)
-                            if not ok:
-                                return
-                            if getattr(self, "_ctl_promoted", False):
-                                yields = max(yields, self.YIELDS_MAX)
-                            holding, born = True, self.gen
-                            attach(match=slot_gen != born)
-                            if slot_gen != born:                # engine restarted while waiting: re-pick on new gen
-                                slot, slot_gen = None, None
-                                yields, last_yield_at = 0, 0
-                                continue
-                        slot_ctx = int((self.info or {}).get("slot_context") or 0) or self.max_context
-                        room = slot_ctx - size() - SLOT_MARGIN
-                        left = cap_limit - len(out)
-                        if left < 1 or room < 1:
-                            if out or left < 1:
-                                self._carry_run(carry, first, last0, True)
-                                stamp_eff()
-                                return
-                            raise room_error(size(), slot_ctx)
-                        left = min(left, room)                  # the slot's room
-                        while not self.slot_q[slot].empty():
-                            self.slot_q[slot].get_nowait()
-                        with self.slot_cv:              # another request waits to be admitted: the engine waits for it
-                            more = " more=1" if self.waiting > 0 else ""   # before its next round (BGEN more=1)
-                        head = (f"BGENI {slot} {left}{gen_keys()}{more} {embeddings}" if embeddings
-                                else f"BGEN {slot} {left}{gen_keys()}{more}")
-                        cur_admit_meets = meets()
-                        admit_cached = cur_admit_meets[slot] if slot < len(cur_admit_meets) else 0
-                        self._reset_read()
-                        resume_synced = False
-                        admit0 = len(out)
-                        self._send(f"{head} {ref()}")
-                        # admitted from here, unless the KV pool sends it back to wait (below)
-                        stamped = stamps is not None and "admitted" not in stamps
-                        if stamped:
-                            stamps["admitted"] = time.time()
-                        prev_held = self.slot_held[slot]
-                        continuing = admit_cached > 0 and (admit_cached >= prev_held or slot in turns)
-                        self._hold(slot, 0, park=not continuing)  # admission overwrites the slot
-                        phase = "admit"
-                        self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
-                        self._ctl_erred = False
-                        asked = False
+                                yields += 1
+                                last_yield_at = max(last_yield_at, yielded_at)
+                                self._release_control()
+                                holding = False
+                                with self.slot_cv:
+                                    ctl_epoch = self.ctl_epoch
+                                ok = yield from self._take_control(cancel, wait_work(slot), after_epoch=ctl_epoch)
+                                if not ok:
+                                    return
+                                if getattr(self, "_ctl_promoted", False):
+                                    yields = max(yields, self.YIELDS_MAX)
+                                holding, born = True, self.gen
+                                attach(match=slot_gen != born)
+                                if slot_gen != born:                # engine restarted while waiting: re-pick on new gen
+                                    slot, slot_gen = None, None
+                                    yields, last_yield_at = 0, 0
+                                    continue
+                            slot_ctx = int((self.info or {}).get("slot_context") or 0) or self.max_context
+                            room = slot_ctx - size() - SLOT_MARGIN
+                            left = cap_limit - len(out)
+                            if left < 1 or room < 1:
+                                if out or left < 1:
+                                    self._carry_run(carry, first, last0, True)
+                                    stamp_eff()
+                                    return
+                                raise room_error(size(), slot_ctx)
+                            left = min(left, room)                  # the slot's room
+                            cur_admit_meets = meets()
+                            admit_cached = cur_admit_meets[slot] if slot < len(cur_admit_meets) else 0
+                            pb_cap = int((self.info or {}).get("prefill_batch") or 0)
+                            leader_work = max(1, size() - min(admit_cached, size() - 1))
+                            followers: list[CoalesceCandidate] = []
+                            if (is_coalesce_eligible(embeddings, extra, keys, pb_cap, self.batch)
+                                    and leader_work <= pb_cap and not self.admission.room):
+                                followers = self._claim_coalesce_followers(leader_work, pb_cap, slot_ctx)
+                            if followers:
+                                leader_m = None
+                                batch_exc = None
+                                ctrl_it = None
+                                sent_bgenm = False
+                                stamped = False
+                                try:
+                                    leader_m = CoalesceCandidate(
+                                        handle=handle, gen=self.gen, size=size(), left_cap=left, gen_keys=gen_keys(),
+                                        ref_str=ref(), session=session, pin_session=pin_session, scope=req_scope,
+                                        no_store=req_no_store, cancel=cancel, est_work=leader_work, stamps=stamps,
+                                    )
+                                    leader_m.slot, leader_m.slot_gen, leader_m.born = slot, slot_gen, self.gen
+                                    leader_m.meet, leader_m.turns, leader_m.cached = cur_admit_meets, turns, admit_cached
+                                    leader_m.left = left
+                                    members = [leader_m, *followers]
+                                    for m in members:
+                                        while not self.slot_q[m.slot].empty():
+                                            self.slot_q[m.slot].get_nowait()
+                                        m.stamped = m.stamps is not None and "admitted" not in m.stamps
+                                        if m.stamped:
+                                            m.stamps["admitted"] = time.time()
+                                        prev_h = self.slot_held[m.slot]
+                                        cont_slot = m.cached > 0 and (m.cached >= prev_h or m.slot in m.turns)
+                                        self._hold(m.slot, 0, park=not cont_slot)
+                                    stamped = leader_m.stamped
+                                    self._reset_read()
+                                    resume_synced = False
+                                    admit0 = len(out)
+                                    with self.slot_cv:
+                                        more_waiters = self.waiting > 0
+                                    self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
+                                    self._ctl_erred = False
+                                    phase = "admit_batch"
+                                    total_prompt = sum(m.size for m in members)
+                                    self._send(format_bgenm_payload(members, more_waiters))
+                                    sent_bgenm = True
+                                    ctrl_it = self._control_batch(members, prompt_total=total_prompt)
+                                    for _ in ctrl_it:
+                                        yield None
+                                except GeneratorExit:
+                                    # Leader consumer closed mid-BGENM: drain remaining replies synchronously without
+                                    # yielding so siblings finish uninterrupted and the control pipe stays in sync.
+                                    if ctrl_it is not None:
+                                        try:
+                                            for _ in ctrl_it:
+                                                pass
+                                        except BaseException as exc2:
+                                            batch_exc = exc2
+                                    raise
+                                except BaseException as exc:
+                                    batch_exc = exc
+                                    raise
+                                finally:
+                                    if not sent_bgenm:
+                                        with self.slot_cv:
+                                            for f in followers:
+                                                if f.slot is not None and f.slot_gen == self.gen and f.slot < len(self.slot_busy):
+                                                    self.slot_busy[f.slot] = False
+                                                f.slot = None
+                                            self.slot_cv.notify_all()
+                                    for f in followers:
+                                        if not f.done_ev.is_set():
+                                            if batch_exc is not None:
+                                                f.error = batch_exc
+                                            elif f.result is None:
+                                                f.error = EngineDied("coalesced batch admission was interrupted")
+                                            f.done_ev.set()
+                                    if leader_m is not None and leader_m.result and leader_m.result[0] == "badm" and leader_m.result[1]:
+                                        phase = "slot"
+                                    else:
+                                        phase = "none"
+                                self._reset_read()
+                                if leader_m.resume_line:
+                                    self._note_resume(leader_m.resume_line)
+                                if leader_m.done_line:
+                                    self._parse_done(leader_m.done_line)
+                                if leader_m.tokens:
+                                    pending.extend(leader_m.tokens)
+                                self._ctl_result = leader_m.result
+                                if leader_m.result and leader_m.result[0] == "err":
+                                    if stamped:
+                                        stamps.pop("admitted", None)
+                                    raise request_err(leader_m.result[1])
+                            else:
+                                while not self.slot_q[slot].empty():
+                                    self.slot_q[slot].get_nowait()
+                                with self.slot_cv:              # another request waits to be admitted: the engine waits for it
+                                    more = " more=1" if self.waiting > 0 else ""   # before its next round (BGEN more=1)
+                                head = (f"BGENI {slot} {left}{gen_keys()}{more} {embeddings}" if embeddings
+                                        else f"BGEN {slot} {left}{gen_keys()}{more}")
+                                self._reset_read()
+                                resume_synced = False
+                                admit0 = len(out)
+                                self._send(f"{head} {ref()}")
+                                # admitted from here, unless the KV pool sends it back to wait (below)
+                                stamped = stamps is not None and "admitted" not in stamps
+                                if stamped:
+                                    stamps["admitted"] = time.time()
+                                prev_held = self.slot_held[slot]
+                                continuing = admit_cached > 0 and (admit_cached >= prev_held or slot in turns)
+                                self._hold(slot, 0, park=not continuing)  # admission overwrites the slot
+                                phase = "admit"
+                                self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
+                                self._ctl_erred = False
+                                asked = False
 
-                        def ask_yield():    # a shorter request waits: the read gives way at its next chunk boundary
-                            nonlocal asked
-                            if (not asked and can_yield() and may_yield(admit_cached) and
-                                    self._shorter_waiting(remaining(admit_cached))):
-                                self._send(f"BYIELD {slot}")
-                                asked = True
-                        for x in self._control(cancel, pending.append, idle=ask_yield, prompt_len=size()):
-                            if pending:
-                                sync_resume(admit0)
-                            while pending:
-                                t = pending.pop(0)
-                                out.append(t)
-                                yield t
-                            if x is None:
-                                ask_yield()
-                                yield None
+                                def ask_yield():    # a shorter request waits: the read gives way at its next chunk boundary
+                                    nonlocal asked
+                                    if (not asked and can_yield() and may_yield(admit_cached) and
+                                            self._shorter_waiting(remaining(admit_cached))):
+                                        self._send(f"BYIELD {slot}")
+                                        asked = True
+                                for x in self._control(cancel, pending.append, idle=ask_yield, prompt_len=size()):
+                                    if pending:
+                                        sync_resume(admit0)
+                                    while pending:
+                                        t = pending.pop(0)
+                                        out.append(t)
+                                        yield t
+                                    if x is None:
+                                        ask_yield()
+                                        yield None
                         if self._ctl_result and self._ctl_result[0] == "wait":
                             # no KV room for it now: the slot goes back and the request asks again once a slot ends
                             self._reset_read()
@@ -473,8 +721,9 @@ class EngineBatch:
                                 self.slot_cv.notify_all()
                             slot, slot_gen = None, None
                             yields, last_yield_at = 0, 0
-                            self._release_control()
-                            holding = False
+                            if holding:
+                                self._release_control()
+                                holding = False
                             beat = time.monotonic()
                             while not cancel.is_set():
                                 with self.slot_cv:
@@ -513,8 +762,9 @@ class EngineBatch:
                             self.admission.leave(ticket)
                         self.admission.room_leave(place)
                         self.slot_cv.notify_all()
-                self._release_control()
-                holding = False
+                if holding:
+                    self._release_control()
+                    holding = False
                 if not cont:
                     self._carry_run(carry, first, last0, True)
                     stamp_eff()

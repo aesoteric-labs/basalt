@@ -652,6 +652,99 @@ class EngineControl:
             detach_cancel()
             detach_stop()
 
+    def _control_batch(self, members, prompt_total: int = 0):
+        """Read ordered per-member replies for a coalesced BGENM admission, yielding None heartbeats.
+        Sends STOP only if every member in the batch has cancelled, so one client disconnecting never aborts its
+        siblings. Delivers each member's parsed reply (BADM, BWAIT, or BERR) and wakes its event as soon as its
+        block ends."""
+        stopped = False
+        proc, lines = getattr(self, "proc", None), self.lines
+        clock = ProgressDeadline(self.silence_s, prompt_total)
+        pump = ProgressPump(lines, clock, lambda: getattr(self, "batch_progress", 0.0))
+        beat = time.monotonic()
+        lp = None
+        idx = 0
+        detachers = [_attach_wake(m.cancel, lines) for m in members]
+        try:
+            while idx < len(members):
+                if not stopped and all(m.cancel.is_set() for m in members):
+                    self._send("STOP")
+                    stopped = True
+                try:
+                    line = pump.next()
+                except DeadlinePassed:
+                    self._ctl_erred = True
+                    raise self._batch_timeout(proc, "the engine stopped answering a coalesced batch admission")
+                if line is _NO_LINE:
+                    if not stopped and all(m.cancel.is_set() for m in members):
+                        self._send("STOP")
+                        stopped = True
+                    if time.monotonic() - beat >= 10.0:
+                        beat = time.monotonic()
+                        yield None
+                    continue
+                if line is _WAKE:
+                    continue
+                beat = time.monotonic()
+                pump.note_line()
+                if line is None:
+                    raise self._died()
+                m = members[idx]
+                if line.startswith("PL "):
+                    self._note_live(line)
+                    f = line.split()
+                    if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
+                        clock.live(f[1], f[2])
+                    yield None
+                elif line.startswith("P "):
+                    lp = logprob_line(line.split()[1:])
+                elif line.startswith("T "):
+                    clock.token()
+                    m.tokens.append(logprob_token(int(line[2:]), lp))
+                    lp = None
+                elif line.startswith("PP "):
+                    f = line.split()
+                    if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
+                        if idx == 0:
+                            self._note_read(f)
+                        self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
+                        clock.pp(f[1], self.prefill_tok_s_mean or 0.0)
+                    yield None
+                elif line.startswith("RESUME "):
+                    m.resume_line = line
+                    f = line.split()
+                    if len(f) > 1 and f[1].isdigit():
+                        clock.advance()
+                elif line.startswith("DONE"):
+                    m.done_line = line
+                elif line.startswith("BWAIT "):
+                    clock.advance()
+                    m.result = ("wait",)
+                    m.done_ev.set()
+                    lp = None
+                    idx += 1
+                elif line.startswith("BERR "):
+                    clock.advance()
+                    parts = line.split(None, 2)
+                    msg = parts[2].strip() if len(parts) >= 3 else "the engine refused the request"
+                    m.result = ("err", msg)
+                    m.done_ev.set()
+                    lp = None
+                    idx += 1
+                elif line.startswith("BADM "):
+                    clock.advance()
+                    f = line.split()
+                    m.result = ("badm", len(f) >= 3 and f[2] in ("1", "2"), len(f) >= 3 and f[2] == "2")
+                    m.done_ev.set()
+                    lp = None
+                    idx += 1
+                elif line.startswith("ERR"):
+                    self._ctl_erred = True
+                    raise request_err(line[4:].strip())
+        finally:
+            for detach in detachers:
+                detach()
+
     def _drain_control(self, until: str | tuple[str, ...], born: int | None = None):
         """Drain through the reply, retiring the child if the control stream goes quiet before its terminator."""
         proc, lines = self.proc, self.lines

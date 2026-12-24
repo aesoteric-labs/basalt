@@ -1,4 +1,5 @@
 // src/program/serve/commands.cpp - scheduling and protocol command dispatch.
+#include "batch_admit_plan.hpp"
 #include "park_due.hpp"
 #include "split_pipe.hpp"
 #include "state.hpp"
@@ -53,7 +54,8 @@ void drop_gent_ref(Runtime& rt, const char* tail) {
 bool is_request_line(const std::string& line) {
     return line.rfind("GEN ", 0) == 0 || line.rfind("GENI ", 0) == 0 ||
            line.rfind("SGEN ", 0) == 0 || line.rfind("SGENI ", 0) == 0 ||
-           line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0;
+           line.rfind("BGEN ", 0) == 0 || line.rfind("BGENI ", 0) == 0 ||
+           line.rfind("BGENM ", 0) == 0;
 }
 }  // namespace
 
@@ -357,6 +359,30 @@ Flow Runtime::dispatch() {
     park_prefault_idle_ = false;
     admit_slot = -1;
     solo_slot = -1;
+    if (line.rfind("BGENM ", 0) == 0) {
+        const BgenmHeader hdr = parse_bgenm_header(line, (int) bs.size());
+        if (!hdr.ok || bs.empty()) {
+            std::printf("ERR BGENM: expected BGENM <1..%zu>[ more=1]\n", bs.size());
+            std::fflush(stdout);
+            return Flow::next;
+        }
+        std::vector<std::string> batch_lines;
+        batch_lines.reserve((size_t) hdr.count);
+        for (int i = 0; i < hdr.count; ++i) {
+            std::string sub;
+            if (!next_line(sub)) {
+                basalt::log::info("basalt serve", "input pipe closed inside BGENM");
+                return Flow::quit;
+            }
+            batch_lines.push_back(std::move(sub));
+        }
+        admit_hold = hdr.more;
+        const BusyScope busy_scope("batch admit");
+        const BusyClock busy(busy_s, busy_on, busy_from);
+        const Flow flow = run_batch_admit(batch_lines);
+        if (flow == Flow::next && !batch_on()) slot_session(0).between_requests();
+        return flow;
+    }
     if (line.rfind("SGEN ", 0) == 0 || line.rfind("SGENI ", 0) == 0) {   // SGEN <slot> <max_new> ...: a GEN in that slot
         const bool simg = line.rfind("SGENI ", 0) == 0;
         char* e1 = nullptr;

@@ -194,6 +194,17 @@ public:
     virtual ~ModelSession() = default;
     virtual Result decode_window(const DecodeRequest& r) = 0;
     virtual Result prefill_chunk(const PrefillRequest& r) = 0;
+    /// Maximum combined uncached tokens a single prefill_batch() call accepts across distinct sessions; 0 when this
+    /// model does not coalesce multi-prompt prefills.
+    virtual int prefill_batch_rows() const { return 0; }
+    /// Prefills text-only requests reqs[0..n) of distinct sessions[0..n) (of one model, this one first) in a single
+    /// coalesced pass so shared weights (e.g., off-card MoE experts) are swept once across all n prompts. Each
+    /// session ends as after its own prefill_chunk(reqs[i]). Default runs each sequentially.
+    virtual Result prefill_batch(ModelSession* const* sessions, const PrefillRequest* reqs, int n) {
+        for (int i = 0; i < n; ++i)
+            if (Result r = sessions[i]->prefill_chunk(reqs[i]); !r.ok()) return r;
+        return {};
+    }
     /// The canonical prompt chunk: a batch admission reads its prompt in chunks that end at multiples of it (absolute
     /// positions) or at the read's end, each on a worker thread beside the other sessions' decode windows, so the model's
     /// prefill_chunk makes its card current itself and shares no scratch with decode windows; 0: reads stay exclusive.
