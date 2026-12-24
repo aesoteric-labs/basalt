@@ -273,8 +273,32 @@ DsModel::SplitPlanOutcome DsModel::plan_split_layout(const model::GpuCards& comp
         return true;
     };
 
+    ctxp::SplitStageBalance stage_balance;
+    if (nc >= 3 && !same_dev && compute_gpus.diag_cut <= 0 && compute_gpus.given.empty()) {
+        stage_balance.active = true;
+        stage_balance.extra_layers[nc - 1] += ctxp::kHeadStageLayerWeight;
+        int expected_draft_card = nc - 1;
+        if (req.drafter_device >= 0) {
+            expected_draft_card = -1;
+            for (int k = 0; k < nc; ++k)
+                if (devices[(size_t) k] == req.drafter_device) {
+                    expected_draft_card = k;
+                    break;
+                }
+        }
+        const bool has_draft = req.draft && (!pack_.dspark.empty() || !req.dfly_model.empty());
+        if (has_draft && expected_draft_card >= 0) {
+            stage_balance.extra_layers[expected_draft_card] += ctxp::kDsparkStageLayerWeight;
+        }
+        if ((int) compute_gpus.cards.size() >= nc) {
+            for (int k = 0; k < nc; ++k) stage_balance.bw[k] = compute_gpus.cards[(size_t) k].info.mem_gbps;
+        }
+    }
+
     std::vector<int> snapped;
-    const bool snapped_ok = ctxp::snap_split_cuts(g.n_layers, nc, cut.first, fits_for, snapped, allow_l20_rep);
+    const bool snapped_ok = ctxp::snap_split_cuts(
+        g.n_layers, nc, cut.first, fits_for, snapped, allow_l20_rep,
+        stage_balance.active ? &stage_balance : nullptr);
     if (snapped.empty()) {
         out.error = "gpu-mode split: " + std::to_string(g.n_layers) + " layers leave no valid cut for " +
                     std::to_string(nc) + " compute cards";

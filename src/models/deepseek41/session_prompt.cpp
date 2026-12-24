@@ -750,7 +750,7 @@ void Session::tap_features() {
         }
     };
     prefill_->chunk_done = [this](int T, int64_t pos0, std::string& err) {
-        staged_ = false;
+        clear_feat_stage_state();
         feat_pos0_ = pos0 + T - tap_rows_;
         feat_n_ = tap_rows_;
         tap_rows_ = 0;
@@ -766,6 +766,8 @@ bool Session::flush_features(int64_t upto, std::string& err) {
     if (!drafter_ || !feat_n_) return true;
     const int q = (int) std::clamp<int64_t>(upto - feat_pos0_, 0, feat_n_);
     feat_n_ = 0;
+    const bool p2p_gathered = feat_p2p_gathered_;
+    feat_p2p_gathered_ = false;
     const auto clear_ready = [&]() {
         for (int c = 0; c < nc_; ++c) feat_ev_ready_[(size_t) c] = false;
     };
@@ -793,6 +795,7 @@ bool Session::flush_features(int64_t upto, std::string& err) {
         const auto dst_st = static_cast<cudaStream_t>(drafter_->stream());
         for (int c = 0; c < nc_; ++c) {
             if (feat_first_on_[(size_t) c] < 0) continue;
+            if (p2p_gathered && c != dst_card) continue;
             if (!feat_ev_ready_[(size_t) c]) {
                 core::OnDevice src_here(cs_[(size_t) c].dev);
                 if (cudaEventRecord(feat_ev_on(c), stream_on(c)) != cudaSuccess) {
@@ -811,29 +814,31 @@ bool Session::flush_features(int64_t upto, std::string& err) {
         core::OnDevice here(dst_dev);
         const size_t ff = (size_t) drafter_->feature_floats(), n = (size_t) g_.n_embd;
         float* dst_base = dfeat_on(dst_card);
-        for (size_t sp = 0; sp < n_spans; ++sp) {
-            const TapSpan& ts = spans[sp];
-            if (ts.card == dst_card) continue;
-            const int src_dev = cs_[(size_t) ts.card].dev;
-            const float* src_base = dfeat_on(ts.card);
-            const size_t bytes = ts.count * n * sizeof(float);
-            const bool same_dev = (src_dev == dst_dev);
-            for (int r = 0; r < q; ++r) {
-                const size_t off = (size_t) r * ff + ts.slot0 * n;
-                const cudaError_t ce =
-                    same_dev ? cudaMemcpyAsync(dst_base + off, src_base + off, bytes, cudaMemcpyDeviceToDevice, dst_st)
-                             : cudaMemcpyPeerAsync(dst_base + off, dst_dev, src_base + off, src_dev, bytes, dst_st);
-                if (ce != cudaSuccess) {
-                    clear_ready();
-                    err = "deepseek41: cannot P2P-copy the drafter's features";
-                    return false;
+        if (!p2p_gathered) {
+            for (size_t sp = 0; sp < n_spans; ++sp) {
+                const TapSpan& ts = spans[sp];
+                if (ts.card == dst_card) continue;
+                const int src_dev = cs_[(size_t) ts.card].dev;
+                const float* src_base = dfeat_on(ts.card);
+                const size_t bytes = ts.count * n * sizeof(float);
+                const bool same_dev = (src_dev == dst_dev);
+                for (int r = 0; r < q; ++r) {
+                    const size_t off = (size_t) r * ff + ts.slot0 * n;
+                    const cudaError_t ce =
+                        same_dev ? cudaMemcpyAsync(dst_base + off, src_base + off, bytes, cudaMemcpyDeviceToDevice, dst_st)
+                                 : cudaMemcpyPeerAsync(dst_base + off, dst_dev, src_base + off, src_dev, bytes, dst_st);
+                    if (ce != cudaSuccess) {
+                        clear_ready();
+                        err = "deepseek41: cannot P2P-copy the drafter's features";
+                        return false;
+                    }
                 }
             }
-        }
-        if (split_ && cudaEventRecord(feat_xfer_ev_on(dst_card), dst_st) != cudaSuccess) {
-            clear_ready();
-            err = "deepseek41: cannot record the drafter's feature transfer event";
-            return false;
+            if (split_ && cudaEventRecord(feat_xfer_ev_on(dst_card), dst_st) != cudaSuccess) {
+                clear_ready();
+                err = "deepseek41: cannot record the drafter's feature transfer event";
+                return false;
+            }
         }
         clear_ready();
         return drafter_->inject_device(dwin_, feat_pos0_, q, dst_base, /*ready_stream=*/nullptr, err);

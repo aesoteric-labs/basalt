@@ -252,6 +252,28 @@ void test_tap_span_coalescing_and_p2p_gate() {
     const auto same_dev = [](int) { return 0; };
     const auto no_peer = [](int, int) { return false; };
     CHECK(can_p2p_tap_cards(2, 0, feat_layers, 5, card_of, same_dev, no_peer));
+
+    // Overlapped Stage-2 remote-tap P2P gather eligibility:
+    // Re-coalesce full 3-stage spans: card 0 (2 slots), card 1 (1 slot), card 2 (2 slots).
+    const size_t n3 = coalesce_tap_spans(feat_layers, 5, card_of, spans, 8);
+    CHECK(n3 == 3);
+    // Entering Stage 2 with drafter on card 2: upstream cards 0 and 1 already completed -> eligible!
+    CHECK(can_overlap_remote_tap_gather(/*stage=*/2, /*drafter_card=*/2, spans, n3));
+    // Entering Stage 0 or Stage 1 when drafter is on card 2 -> not drafter's stage -> false
+    CHECK(!can_overlap_remote_tap_gather(/*stage=*/0, /*drafter_card=*/2, spans, n3));
+    CHECK(!can_overlap_remote_tap_gather(/*stage=*/1, /*drafter_card=*/2, spans, n3));
+    // Drafter on card 0: downstream cards 1 and 2 have not run yet -> false
+    CHECK(!can_overlap_remote_tap_gather(/*stage=*/0, /*drafter_card=*/0, spans, n3));
+    // Drafter on card 1: card 2 has not run yet -> false
+    CHECK(!can_overlap_remote_tap_gather(/*stage=*/1, /*drafter_card=*/1, spans, n3));
+    // 2-stage split with drafter on head card 1 and remote taps on card 0 -> eligible!
+    const TapSpan two_stage[2] = {{0, 0, 3}, {1, 3, 2}};
+    CHECK(can_overlap_remote_tap_gather(/*stage=*/1, /*drafter_card=*/1, two_stage, 2));
+    CHECK(!can_overlap_remote_tap_gather(/*stage=*/0, /*drafter_card=*/0, two_stage, 2));
+    // All taps already local on drafter_card -> no remote gather needed -> false
+    const TapSpan local_only[1] = {{2, 0, 5}};
+    CHECK(!can_overlap_remote_tap_gather(/*stage=*/2, /*drafter_card=*/2, local_only, 1));
+    CHECK(!can_overlap_remote_tap_gather(/*stage=*/2, /*drafter_card=*/2, spans, 0));
 }
 
 }  // namespace

@@ -254,7 +254,7 @@ batch_prefill_ready:
                     }
                 };
                 bs.chunk_done = [s](int T, int64_t pos0, std::string& ferr) {
-                    s->staged_ = false;
+                    s->clear_feat_stage_state();
                     s->feat_pos0_ = pos0 + T - s->tap_rows_;
                     s->feat_n_ = s->tap_rows_;
                     s->tap_rows_ = 0;

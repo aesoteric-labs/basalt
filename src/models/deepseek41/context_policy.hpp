@@ -115,18 +115,59 @@ inline int split_compute_count(const std::vector<SplitCardInfo>& cards, bool dia
     return 3;
 }
 
+/// Effective main-layer equivalents added to a split stage when scoring multi-stage compute balance:
+/// DSpark drafting (three drafter stages plus Markov head) and the final LM head + sampling on the head stage.
+inline constexpr double kDsparkStageLayerWeight = 2.0;
+inline constexpr double kHeadStageLayerWeight = 0.5;
+
+/// Optional per-stage compute balance parameters for `snap_split_cuts`:
+/// - `extra_layers[k]`: non-layer work on stage `k` expressed in main-layer equivalents (e.g. head + drafter).
+/// - `bw[k]`: relative memory bandwidth of stage `k` (all positive to weight by bandwidth, else treated as equal).
+struct SplitStageBalance {
+    double extra_layers[kMaxSplitCards] = {};
+    double bw[kMaxSplitCards] = {};
+    bool active = false;
+};
+
+/// Normalized effective compute load per stage for candidate cut `first`, returning the bottleneck (max stage load).
+inline double split_cut_stage_loads(int n_layers, int nc, const std::vector<int>& first,
+                                    const SplitStageBalance& bal, double* out_loads = nullptr) {
+    bool use_bw = nc > 0;
+    double mean_bw = 0.0;
+    for (int k = 0; k < nc; ++k) {
+        if (!(bal.bw[k] > 0.0) || !std::isfinite(bal.bw[k])) {
+            use_bw = false;
+            break;
+        }
+        mean_bw += bal.bw[k];
+    }
+    if (use_bw) mean_bw /= (double) nc;
+    double bottleneck = 0.0;
+    for (int k = 0; k < nc; ++k) {
+        const int lo = first[(size_t) k];
+        const int hi = k + 1 < nc ? first[(size_t) k + 1] : n_layers;
+        const double work = (double) std::max(0, hi - lo) + bal.extra_layers[k];
+        const double rel_bw = use_bw ? (bal.bw[k] / mean_bw) : 1.0;
+        const double load = work / rel_bw;
+        if (out_loads) out_loads[k] = load;
+        if (load > bottleneck) bottleneck = load;
+    }
+    return bottleneck;
+}
+
 /// Snaps `wanted` stage start layers (`wanted.size() == nc`, `wanted[0] == 0`) to valid boundaries for `nc` stages
 /// (`2 <= nc <= kMaxSplitCards`):
 /// - `nc == 2`: `first[1]` in `split_cuts(n_layers)` (zero KV replication, identical to 2-card behavior).
 /// - `nc >= 3`: `first[1..nc-2]` in `split_cuts(n_layers)` (clean KV boundaries, keeping L20 on stage `nc - 2` or earlier)
 ///   and `first[nc-1]` in `index_cuts(n_layers)` (zero `ids_` traffic; `first[nc-1] > 20` replicates only ratio-1 L20 KV + `cand_`,
 ///   e.g. `14 | 14 | 12` on 40 layers -> `{0, 14, 28}`).
-/// Picks the valid strictly increasing tuple minimizing L1 distance to `wanted` that satisfies `fits(first)` (ties: smaller
-/// cuts first). Returns true with `out` populated if a fitting cut exists; otherwise sets `out` to the nearest valid cut
-/// (or empty if no valid cut exists) and returns false.
+/// When `balance` is active, ranks valid candidates by minimax effective stage load (including head and drafter
+/// compute weights) and load variance before L1 distance to `wanted`; otherwise minimizes L1 distance to `wanted`.
+/// Returns true with `out` populated for the best-ranked cut that satisfies `fits(first)` (strictly respecting
+/// VRAM capacity); otherwise sets `out` to the best-ranked valid cut (or empty if none exist) and returns false.
 inline bool snap_split_cuts(int n_layers, int nc, const std::vector<int>& wanted,
                             const std::function<bool(const std::vector<int>&)>& fits, std::vector<int>& out,
-                            bool allow_l20_rep = true) {
+                            bool allow_l20_rep = true, const SplitStageBalance* balance = nullptr) {
     out.clear();
     if (nc < 2 || nc > kMaxSplitCards || (int) wanted.size() != nc) return false;
     const std::vector<int> kv_c = split_cuts(n_layers);
@@ -153,17 +194,53 @@ inline bool snap_split_cuts(int n_layers, int nc, const std::vector<int>& wanted
         for (int k = 1; k < nc; ++k) d += std::abs(c[(size_t) k] - wanted[(size_t) k]);
         return d;
     };
-    std::sort(candidates.begin(), candidates.end(), [&](const std::vector<int>& a, const std::vector<int>& b) {
-        const int da = dist(a), db = dist(b);
-        return da != db ? da < db : a < b;
+    const auto spread = [&](const std::vector<int>& c) {
+        double loads[kMaxSplitCards] = {};
+        split_cut_stage_loads(n_layers, nc, c, *balance, loads);
+        double mean = 0.0;
+        for (int k = 0; k < nc; ++k) mean += loads[k];
+        mean /= (double) nc;
+        double var = 0.0;
+        for (int k = 0; k < nc; ++k) {
+            const double diff = loads[k] - mean;
+            var += diff * diff;
+        }
+        return var;
+    };
+    const bool use_balance = balance != nullptr && balance->active;
+    struct RankedCand {
+        int64_t bottleneck_q = 0;
+        int64_t spread_q = 0;
+        int l1_dist = 0;
+        std::vector<int> cuts;
+    };
+    std::vector<RankedCand> ranked;
+    ranked.reserve(candidates.size());
+    for (auto& c : candidates) {
+        RankedCand rc;
+        rc.l1_dist = dist(c);
+        if (use_balance) {
+            rc.bottleneck_q = std::llround(split_cut_stage_loads(n_layers, nc, c, *balance) * 1e6);
+            rc.spread_q = std::llround(spread(c) * 1e6);
+        }
+        rc.cuts = std::move(c);
+        ranked.push_back(std::move(rc));
+    }
+    std::sort(ranked.begin(), ranked.end(), [&](const RankedCand& a, const RankedCand& b) {
+        if (use_balance) {
+            if (a.bottleneck_q != b.bottleneck_q) return a.bottleneck_q < b.bottleneck_q;
+            if (a.spread_q != b.spread_q) return a.spread_q < b.spread_q;
+        }
+        if (a.l1_dist != b.l1_dist) return a.l1_dist < b.l1_dist;
+        return a.cuts < b.cuts;
     });
-    for (const auto& cand : candidates) {
-        if (fits(cand)) {
-            out = cand;
+    for (const auto& rc : ranked) {
+        if (fits(rc.cuts)) {
+            out = rc.cuts;
             return true;
         }
     }
-    out = candidates.front();
+    out = ranked.front().cuts;
     return false;
 }
 
