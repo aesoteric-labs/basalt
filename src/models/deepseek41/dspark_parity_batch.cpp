@@ -165,6 +165,83 @@ void dspark_parity_batch(std::mt19937& rng, std::normal_distribution<float>& nd,
             if (!gok) ++failures;
         }
 
+        // 3b2. Pointer-table MXFP4 MoE (mixed VRAM + mapped pinned host RAM pointers) + dspark_record_routed_ids
+        {
+            const size_t gu_e_bytes = (size_t) kFF * mxfp4_row_bytes(kIn);
+            const size_t d_e_bytes = (size_t) kOut * mxfp4_row_bytes(kFF);
+            const size_t gu_tot = (size_t) kE * gu_e_bytes + kMxfp4Pad;
+            const size_t d_tot = (size_t) kE * d_e_bytes + kMxfp4Pad;
+            uint8_t *hg = nullptr, *hu = nullptr, *hd = nullptr;
+            void *dg_m = nullptr, *du_m = nullptr, *dd_m = nullptr;
+            check(cudaHostAlloc((void**) &hg, gu_tot, cudaHostAllocPortable | cudaHostAllocMapped), "hg map");
+            check(cudaHostAlloc((void**) &hu, gu_tot, cudaHostAllocPortable | cudaHostAllocMapped), "hu map");
+            check(cudaHostAlloc((void**) &hd, d_tot, cudaHostAllocPortable | cudaHostAllocMapped), "hd map");
+            check(cudaHostGetDevicePointer(&dg_m, hg, 0), "hg dev");
+            check(cudaHostGetDevicePointer(&du_m, hu, 0), "hu dev");
+            check(cudaHostGetDevicePointer(&dd_m, hd, 0), "hd dev");
+            check(cudaMemcpy(hg, dg.p, gu_tot, cudaMemcpyDeviceToHost), "dg->hg");
+            check(cudaMemcpy(hu, du.p, gu_tot, cudaMemcpyDeviceToHost), "du->hu");
+            check(cudaMemcpy(hd, dd.p, d_tot, cudaMemcpyDeviceToHost), "dd->hd");
+
+            // Even experts point to VRAM, odd experts point to zero-copy mapped host RAM.
+            std::vector<const void*> g_ptrs(kE), u_ptrs(kE), d_ptrs(kE);
+            for (int e = 0; e < kE; ++e) {
+                const bool host_e = (e & 1) != 0;
+                g_ptrs[(size_t) e] = (host_e ? static_cast<const uint8_t*>(dg_m) : dg.p) + (size_t) e * gu_e_bytes;
+                u_ptrs[(size_t) e] = (host_e ? static_cast<const uint8_t*>(du_m) : du.p) + (size_t) e * gu_e_bytes;
+                d_ptrs[(size_t) e] = (host_e ? static_cast<const uint8_t*>(dd_m) : dd.p) + (size_t) e * d_e_bytes;
+            }
+            Dev<const void*> dg_ptrs(g_ptrs), du_ptrs(u_ptrs), dd_ptrs(d_ptrs);
+            Dev<uint8_t> gws_p(dspark_moe_group_workspace_bytes(kMS * kT, kK, kE));
+            Dev<uint8_t> pdhq_u(basalt::kernels::native_q8_1_bytes(kMS * kT * kK * kFF, 1)),
+                pdhq_g(basalt::kernels::native_q8_1_bytes(kMS * kT * kK * kFF, 1));
+            Dev<float> pdout_u((size_t) kMS * kT * kK * kOut), pdout_g((size_t) kMS * kT * kK * kOut);
+
+            int32_t* h_rec = nullptr;
+            int32_t* d_rec = nullptr;
+            check(cudaHostAlloc((void**) &h_rec, (size_t) kMS * kT * kK * sizeof(int32_t),
+                                cudaHostAllocPortable | cudaHostAllocMapped), "h_rec");
+            check(cudaHostGetDevicePointer((void**) &d_rec, h_rec, 0), "d_rec");
+
+            // Ungrouped pointer-table path
+            dspark_moe_gate_up(nullptr, nullptr, kIn, kFF, dbxq.p, dbid.p, kMS * kT, kK, 10.f, dlive_s.p, pdhq_u.p,
+                               qs, kT, nullptr, 0, dg_ptrs.p, du_ptrs.p);
+            dspark_moe_down(nullptr, kFF, kOut, pdhq_u.p, dbid.p, kMS * kT, kK, dlive_s.p, pdout_u.p, qs, kT,
+                            nullptr, 0, dd_ptrs.p);
+
+            // Grouped pointer-table path + record_routed_ids inside graph with UseNodePriority + Upload
+            cudaGraph_t pg = nullptr;
+            cudaGraphExec_t pge = nullptr;
+            check(cudaStreamBeginCapture(qs, cudaStreamCaptureModeThreadLocal), "ptr moe capture begin");
+            dspark_record_routed_ids(dbid.p, kMS * kT, kK, dlive_s.p, kT, d_rec, qs);
+            dspark_moe_group(dbid.p, kMS * kT, kK, kE, dlive_s.p, kT, gws_p.p, qs);
+            dspark_moe_gate_up(nullptr, nullptr, kIn, kFF, dbxq.p, dbid.p, kMS * kT, kK, 10.f, dlive_s.p, pdhq_g.p,
+                               qs, kT, gws_p.p, kE, dg_ptrs.p, du_ptrs.p);
+            dspark_moe_down(nullptr, kFF, kOut, pdhq_g.p, dbid.p, kMS * kT, kK, dlive_s.p, pdout_g.p, qs, kT,
+                            gws_p.p, kE, dd_ptrs.p);
+            check(cudaStreamEndCapture(qs, &pg), "ptr moe capture end");
+            check(cudaGraphInstantiateWithFlags(&pge, pg, cudaGraphInstantiateFlagUseNodePriority), "ptr moe inst");
+            cudaGraphDestroy(pg);
+            check(cudaGraphUpload(pge, qs), "ptr moe upload");
+            check(cudaGraphLaunch(pge, qs), "ptr moe launch");
+            check(cudaStreamSynchronize(qs), "ptr moe sync");
+            cudaGraphExecDestroy(pge);
+
+            bool rec_ok = true;
+            for (int p = 0; p < kMS * kT * kK && rec_ok; ++p) {
+                const int t = p / kK;
+                const int expect = (t % kT) < live_per_slot[(size_t) (t / kT)] ? bids[(size_t) p] : -1;
+                rec_ok = rec_ok && (h_rec[p] == expect);
+            }
+            const bool pok = pdout_u.down() == so && pdout_g.down() == so && rec_ok;
+            std::printf("%-22s %s\n", "moe ptr-table+record", pok ? "bitwise" : "FAIL");
+            if (!pok) ++failures;
+            cudaFreeHost(h_rec);
+            cudaFreeHost(hg);
+            cudaFreeHost(hu);
+            cudaFreeHost(hd);
+        }
+
         // 3c. Grouped vs ungrouped DSpark MoE microbench at n_exp=32, n_tokens in {8, 24, 40, 48}, k=3
         {
             constexpr int kBenchE = 32;

@@ -130,7 +130,9 @@ __device__ __forceinline__ float row_dot(const uint32_t (&w)[ITERS][5], const XB
 // directly into one q8_1 block.
 template <int ITERS>
 __global__ void __launch_bounds__(256) k_gate_up(const unsigned char* __restrict__ gw,
-                                                 const unsigned char* __restrict__ uw, int n_in, int n_ff,
+                                                 const unsigned char* __restrict__ uw,
+                                                 const void* const* __restrict__ gw_ptrs,
+                                                 const void* const* __restrict__ uw_ptrs, int n_in, int n_ff,
                                                  const Q81* __restrict__ x, const int32_t* __restrict__ ids, int k,
                                                  float clamp, const int32_t* __restrict__ live, int live_stride,
                                                  kernels::Q81Fm* __restrict__ h_q8) {
@@ -147,7 +149,11 @@ __global__ void __launch_bounds__(256) k_gate_up(const unsigned char* __restrict
     }
     const int e = ids[pair];
     const int r0 = blockIdx.x * kGateUpRowGroups * (kRowsPerBlock / 2);
-    const unsigned char* w0 = ((warp & 1) ? uw : gw) + ((size_t) e * n_ff + r0 + (warp >> 1)) * row_bytes;
+    const unsigned char* e_base =
+        (gw_ptrs && uw_ptrs)
+            ? reinterpret_cast<const unsigned char*>((warp & 1) ? uw_ptrs[e] : gw_ptrs[e])
+            : (((warp & 1) ? uw : gw) + (size_t) e * (size_t) n_ff * row_bytes);
+    const unsigned char* w0 = e_base + (size_t) (r0 + (warp >> 1)) * row_bytes;
     const size_t step = (size_t) (kRowsPerBlock / 2) * row_bytes;   // the warp's row of the next group
     uint32_t w[2][ITERS][5];
     row_load<ITERS>(w0, nb, lane, w[0]);
@@ -171,7 +177,8 @@ __global__ void __launch_bounds__(256) k_gate_up(const unsigned char* __restrict
 
 // Grid (n_out / (8 * kRowGroups), pairs): one warp per output row, kRowGroups rows per warp.
 template <int ITERS>
-__global__ void __launch_bounds__(256) k_down(const unsigned char* __restrict__ dw, int n_ff, int n_out,
+__global__ void __launch_bounds__(256) k_down(const unsigned char* __restrict__ dw,
+                                              const void* const* __restrict__ dw_ptrs, int n_ff, int n_out,
                                               const Q81* __restrict__ h, const int32_t* __restrict__ ids, int k,
                                               const int32_t* __restrict__ live, int live_stride, float* __restrict__ d) {
     extern __shared__ __align__(16) unsigned char smem[];
@@ -191,7 +198,9 @@ __global__ void __launch_bounds__(256) k_down(const unsigned char* __restrict__ 
         }
     }
     const int e = ids[pair];
-    const unsigned char* w0 = dw + ((size_t) e * n_out + r0) * row_bytes;
+    const unsigned char* e_base =
+        dw_ptrs ? reinterpret_cast<const unsigned char*>(dw_ptrs[e]) : (dw + (size_t) e * (size_t) n_out * row_bytes);
+    const unsigned char* w0 = e_base + (size_t) r0 * row_bytes;
     const size_t step = (size_t) kRowsPerBlock * row_bytes;   // the warp's row of the next group
     uint32_t w[2][ITERS][5];
     row_load<ITERS>(w0, nb, lane, w[0]);
@@ -365,7 +374,8 @@ __device__ __forceinline__ void row_dot_multi_smem(const uint32_t (&w)[ITERS][5]
 // across `count` (1..kMoeGroupTileM) pairs and quantizes all `count` outputs in parallel across warps 0..count-1.
 template <int ITERS>
 __global__ void __launch_bounds__(256, 2)
-k_gate_up_grouped(const unsigned char* __restrict__ gw, const unsigned char* __restrict__ uw, int n_in, int n_ff,
+k_gate_up_grouped(const unsigned char* __restrict__ gw, const unsigned char* __restrict__ uw,
+                  const void* const* __restrict__ gw_ptrs, const void* const* __restrict__ uw_ptrs, int n_in, int n_ff,
                   const Q81* __restrict__ x, int k, float clamp, const DsparkMoeGroupHdr* __restrict__ hdr,
                   kernels::Q81Fm* __restrict__ h_q8) {
     extern __shared__ __align__(16) unsigned char smem[];
@@ -388,7 +398,11 @@ k_gate_up_grouped(const unsigned char* __restrict__ gw, const unsigned char* __r
     float* xs_d = reinterpret_cast<float*>(xs_hi + count * nb);
 
     const int r0 = (int) blockIdx.x * kGateUpRowGroups * (kRowsPerBlock / 2);
-    const unsigned char* w0 = ((warp & 1) ? uw : gw) + ((size_t) e * n_ff + r0 + (warp >> 1)) * row_bytes;
+    const unsigned char* e_base =
+        (gw_ptrs && uw_ptrs)
+            ? reinterpret_cast<const unsigned char*>((warp & 1) ? uw_ptrs[e] : gw_ptrs[e])
+            : (((warp & 1) ? uw : gw) + (size_t) e * (size_t) n_ff * row_bytes);
+    const unsigned char* w0 = e_base + (size_t) (r0 + (warp >> 1)) * row_bytes;
     const size_t step = (size_t) (kRowsPerBlock / 2) * row_bytes;
     uint32_t w[2][ITERS][5];
     row_load<ITERS>(w0, nb, lane, w[0]);
@@ -421,8 +435,8 @@ k_gate_up_grouped(const unsigned char* __restrict__ gw, const unsigned char* __r
 // across `count` pairs; dead tiles (`expert < 0`) zero `d[pair]` matching ungrouped `k_down`.
 template <int ITERS>
 __global__ void __launch_bounds__(256, 2)
-k_down_grouped(const unsigned char* __restrict__ dw, int n_ff, int n_out, const Q81* __restrict__ h,
-               const DsparkMoeGroupHdr* __restrict__ hdr, float* __restrict__ d) {
+k_down_grouped(const unsigned char* __restrict__ dw, const void* const* __restrict__ dw_ptrs, int n_ff, int n_out,
+               const Q81* __restrict__ h, const DsparkMoeGroupHdr* __restrict__ hdr, float* __restrict__ d) {
     extern __shared__ __align__(16) unsigned char smem[];
     const int tile_idx = (int) blockIdx.y;
     if (tile_idx >= hdr->n_tiles) return;
@@ -456,7 +470,9 @@ k_down_grouped(const unsigned char* __restrict__ dw, int n_ff, int n_out, const 
     float* xs_d = reinterpret_cast<float*>(xs_hi + count * nb);
 
     const int r0 = (int) blockIdx.x * kRowGroups * kRowsPerBlock + warp;
-    const unsigned char* w0 = dw + ((size_t) e * n_out + r0) * row_bytes;
+    const unsigned char* e_base =
+        dw_ptrs ? reinterpret_cast<const unsigned char*>(dw_ptrs[e]) : (dw + (size_t) e * (size_t) n_out * row_bytes);
+    const unsigned char* w0 = e_base + (size_t) r0 * row_bytes;
     const size_t step = (size_t) kRowsPerBlock * row_bytes;
     uint32_t w[2][ITERS][5];
     row_load<ITERS>(w0, nb, lane, w[0]);
@@ -473,6 +489,21 @@ k_down_grouped(const unsigned char* __restrict__ dw, int n_ff, int n_out, const 
                 if (m < count) d[(size_t) pair_ids[m] * n_out + r0 + q * kRowsPerBlock] = v[m];
             }
         }
+    }
+}
+
+__global__ void __launch_bounds__(128)
+k_record_routed_ids(const int32_t* __restrict__ ids, int pairs, int k, const int32_t* __restrict__ live,
+                    int live_stride, int32_t* __restrict__ out_ids) {
+    for (int p = (int) threadIdx.x; p < pairs; p += 128) {
+        bool is_live = true;
+        if (live) {
+            const int t = p / k;
+            const int lim = live_stride > 0 ? live[t / live_stride] : *live;
+            const int loc = live_stride > 0 ? (t % live_stride) : t;
+            is_live = (loc < lim);
+        }
+        out_ids[p] = is_live ? ids[p] : -1;
     }
 }
 
@@ -510,9 +541,17 @@ void dspark_moe_group(const int32_t* ids, int n_tokens, int k, int n_experts, co
     check("dspark_moe_group");
 }
 
+void dspark_record_routed_ids(const int32_t* ids, int n_tokens, int k, const int32_t* live_rows, int live_stride,
+                              int32_t* out_ids, void* stream) {
+    if (n_tokens <= 0 || k <= 0 || !ids || !out_ids) return;
+    k_record_routed_ids<<<1, 128, 0, (cudaStream_t) stream>>>(ids, n_tokens * k, k, live_rows, live_stride, out_ids);
+    check("dspark_record_routed_ids");
+}
+
 void dspark_moe_gate_up(const void* gate_w, const void* up_w, int n_in, int n_ff, const void* x_q8_1, const int32_t* ids,
                         int n_tokens, int k, float clamp, const int32_t* live_rows, void* h_q8_1, void* stream,
-                        int live_stride, const void* group_ws, int n_experts) {
+                        int live_stride, const void* group_ws, int n_experts,
+                        const void* const* gate_ptrs, const void* const* up_ptrs) {
     const int nb = n_in / kMxfp4BlockElems;
     if (n_in % kMxfp4BlockElems || n_in > 6144 || n_ff % (kGateUpRowGroups * (kRowsPerBlock / 2)))
         throw std::invalid_argument("dspark_moe_gate_up: shape");
@@ -526,23 +565,24 @@ void dspark_moe_gate_up(const void* gate_w, const void* up_w, int n_in, int n_ff
         const dim3 grid((unsigned) (n_ff / (kGateUpRowGroups * (kRowsPerBlock / 2))), (unsigned) max_tiles);
         auto kern = iters <= 3 ? k_gate_up_grouped<3> : iters <= 5 ? k_gate_up_grouped<5> : k_gate_up_grouped<6>;
         kern<<<grid, 256, grouped_smem, (cudaStream_t) stream>>>(
-            (const unsigned char*) gate_w, (const unsigned char*) up_w, n_in, n_ff, (const Q81*) x_q8_1, k, clamp,
-            static_cast<const DsparkMoeGroupHdr*>(group_ws), static_cast<kernels::Q81Fm*>(h_q8_1));
+            (const unsigned char*) gate_w, (const unsigned char*) up_w, gate_ptrs, up_ptrs, n_in, n_ff,
+            (const Q81*) x_q8_1, k, clamp, static_cast<const DsparkMoeGroupHdr*>(group_ws),
+            static_cast<kernels::Q81Fm*>(h_q8_1));
         check("dspark_moe_gate_up_grouped");
         return;
     }
     const size_t smem = (size_t) nb * sizeof(XBlock);
     const dim3 grid(n_ff / (kGateUpRowGroups * (kRowsPerBlock / 2)), n_tokens * k);
     auto kern = iters <= 3 ? k_gate_up<3> : iters <= 5 ? k_gate_up<5> : k_gate_up<6>;
-    kern<<<grid, 256, smem, (cudaStream_t) stream>>>((const unsigned char*) gate_w, (const unsigned char*) up_w, n_in,
-                                                    n_ff, (const Q81*) x_q8_1, ids, k, clamp, live_rows, live_stride,
-                                                    static_cast<kernels::Q81Fm*>(h_q8_1));
+    kern<<<grid, 256, smem, (cudaStream_t) stream>>>((const unsigned char*) gate_w, (const unsigned char*) up_w,
+                                                    gate_ptrs, up_ptrs, n_in, n_ff, (const Q81*) x_q8_1, ids, k, clamp,
+                                                    live_rows, live_stride, static_cast<kernels::Q81Fm*>(h_q8_1));
     check("dspark_moe_gate_up");
 }
 
 void dspark_moe_down(const void* down_w, int n_ff, int n_out, const void* h_q8_1, const int32_t* ids, int n_tokens, int k,
                      const int32_t* live_rows, float* d, void* stream, int live_stride,
-                     const void* group_ws, int n_experts) {
+                     const void* group_ws, int n_experts, const void* const* down_ptrs) {
     const int nb = n_ff / kMxfp4BlockElems;
     if (n_ff % kMxfp4BlockElems || n_ff > 6144 || n_out % (kRowGroups * kRowsPerBlock))
         throw std::invalid_argument("dspark_moe_down: shape");
@@ -556,7 +596,7 @@ void dspark_moe_down(const void* down_w, int n_ff, int n_out, const void* h_q8_1
         const dim3 grid((unsigned) (n_out / (kRowGroups * kRowsPerBlock)), (unsigned) max_tiles);
         auto kern = iters <= 3 ? k_down_grouped<3> : iters <= 5 ? k_down_grouped<5> : k_down_grouped<6>;
         kern<<<grid, 256, grouped_smem, (cudaStream_t) stream>>>(
-            (const unsigned char*) down_w, n_ff, n_out, (const Q81*) h_q8_1,
+            (const unsigned char*) down_w, down_ptrs, n_ff, n_out, (const Q81*) h_q8_1,
             static_cast<const DsparkMoeGroupHdr*>(group_ws), d);
         check("dspark_moe_down_grouped");
         return;
@@ -564,8 +604,8 @@ void dspark_moe_down(const void* down_w, int n_ff, int n_out, const void* h_q8_1
     const size_t smem = (size_t) nb * sizeof(XBlock);
     const dim3 grid(n_out / (kRowGroups * kRowsPerBlock), n_tokens * k);
     auto kern = iters <= 3 ? k_down<3> : iters <= 5 ? k_down<5> : k_down<6>;
-    kern<<<grid, 256, smem, (cudaStream_t) stream>>>((const unsigned char*) down_w, n_ff, n_out, (const Q81*) h_q8_1, ids, k,
-                                                    live_rows, live_stride, d);
+    kern<<<grid, 256, smem, (cudaStream_t) stream>>>((const unsigned char*) down_w, down_ptrs, n_ff, n_out,
+                                                    (const Q81*) h_q8_1, ids, k, live_rows, live_stride, d);
     check("dspark_moe_down");
 }
 

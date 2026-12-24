@@ -14,6 +14,7 @@
 #include "basalt/prefill/peer_share.hpp"
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dfly_meta.hpp"
+#include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 
 #include <cuda_runtime.h>
@@ -150,22 +151,30 @@ model::SplitSpec DsModel::build_split_spec(const model::GpuCards& c, const model
             basalt::log::warn("basalt deepseek41", "the DFly2 drafter's bytes cannot be counted: %s", derr.c_str());
         }
     } else if (req.draft && !pack_.dspark.empty()) {
-        uint64_t dsp = 0;
+        int forced_card = -1;
+        if (req.drafter_device >= 0) {
+            for (size_t k = 0; k < nc; ++k)
+                if (c.cards[k].device == req.drafter_device) {
+                    forced_card = (int) k;
+                    break;
+                }
+        }
+        uint64_t layer_dense_sum = 0;
+        for (const auto& [name, t] : pack_.tensors)
+            if (model::pack_json::tensor_layer(name) >= 0) layer_dense_sum += tensor_dev_bytes(name, t);
+        const size_t draft_idx = forced_card >= 0 ? (size_t) forced_card : (nc > 0 ? nc - 1 : 0);
+        const uint64_t est_card_dense =
+            (nc > 0 ? layer_dense_sum / nc : 0) + (nc > 0 && draft_idx == nc - 1 ? global_bytes : 0);
+        const uint64_t card_room = draft_idx < room.size() ? room[draft_idx] : 0;
+        const uint64_t avail_after_dense = card_room > est_card_dense ? card_room - est_card_dense : 0;
+        uint64_t wh = 0, th = 0, wo = 0, to = 0;
         std::string derr;
-        if (dspark_weight_bytes(pack_, req.draft_experts, req.profile_dir, dsp, derr)) {
-            const TensorRef* ow = pack_.find("output.weight");
-            dsp_w_head = dsp;
-            dsp_w_other = dsp + (ow ? ow->bytes : 0);
-            dsp_head = dsp_w_head + kDrafterScratch;
-            dsp_other = dsp_w_other + kDrafterScratch;
-            int forced_card = -1;
-            if (req.drafter_device >= 0) {
-                for (size_t k = 0; k < nc; ++k)
-                    if (c.cards[k].device == req.drafter_device) {
-                        forced_card = (int) k;
-                        break;
-                    }
-            }
+        if (dspark_vram_bytes(pack_, req.draft_experts, std::max(req.sessions, 1), avail_after_dense,
+                              wh, th, wo, to, derr)) {
+            dsp_w_head = wh;
+            dsp_w_other = wo;
+            dsp_head = th;
+            dsp_other = to;
             if (forced_card >= 0) {
                 const bool is_head = (size_t) forced_card == nc - 1;
                 s.fixed[(size_t) forced_card] += is_head ? dsp_head : dsp_other;
