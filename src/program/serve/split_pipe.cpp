@@ -164,6 +164,16 @@ int Runtime::SplitPipe::inflight_job_count() const {
     return n;
 }
 
+int Runtime::SplitPipe::next_final_slot_count() const {
+    if (n_stages < 3) return cur ? (int) cur->slots.size() : 0;
+    std::lock_guard<std::mutex> lk(ring_mu_);
+    for (int s = n_stages - 1; s >= 0; --s) {
+        if (!ring_q_[s].empty()) return (int) ring_q_[s].front()->slots.size();
+        if (s > 0 && ring_active_[s - 1]) return (int) ring_active_[s - 1]->slots.size();
+    }
+    return 0;
+}
+
 bool Runtime::SplitPipe::slot_inflight(int b) const {
     const auto has = [b](const std::unique_ptr<SplitPipeJob>& j) {
         return j && std::find(j->slots.begin(), j->slots.end(), b) != j->slots.end();
@@ -330,6 +340,7 @@ void Runtime::SplitPipe::abort_ring(bool print_err) {
         ring_err_msg_.clear();
         ring_err_ = false;
         ring_lookups_open_ = false;
+        pending_coalesce.clear();
     }
     ring_cv_.notify_all();
     if (print_err && !msg.empty()) std::printf("ERR %s\n", msg.c_str());
@@ -356,6 +367,7 @@ void Runtime::SplitPipe::shutdown_ring() {
     ring_err_msg_.clear();
     ring_started_stages_ = 0;
     ring_lookups_open_ = false;
+    pending_coalesce.clear();
 }
 
 void Runtime::SplitPipeDeleter::operator()(SplitPipe* p) const { delete p; }
@@ -549,10 +561,6 @@ bool step_nstage_ring(Runtime& rt, Runtime::SplitPipe& pipe,
     run_pipe_stage(*fin, S - 1, /*trace_scope=*/true);
     const Clock::time_point stage_end = fin->stage_end;
 
-    if (!fin->ss.empty() && !fin->ss[0]->window_cold() && fin->max_stage_ms > 0.0) {
-        pipe.observe_stage_ms((int) fin->slots.size(), fin->max_stage_ms);
-    }
-
     if (!fin->res.ok()) {
         std::printf("ERR %s\n", fin->res.message.c_str());
         pipe.abort_ring(/*print_err=*/false);
@@ -586,10 +594,17 @@ bool step_nstage_ring(Runtime& rt, Runtime::SplitPipe& pipe,
     const bool draft_ok = draft_pipe_job(rt, *fin, dp, busy_mask, /*account_work=*/false);
 
     const Clock::time_point tick1 = Clock::now();
+    const double emit_ms = std::max(0.0, rt.gap_emit_ms - emit0);
+    const double post_ms =
+        std::max(0.0, std::chrono::duration<double, std::milli>(tick1 - stage_end).count() - emit_ms);
+    const double effective_stage_ms = std::max(fin->max_stage_ms, fin->last_stage_ms + post_ms);
+    if (draft_ok && !any_fin && !fin->ss.empty() && !fin->ss[0]->window_cold() && effective_stage_ms > 0.0) {
+        pipe.observe_stage_ms((int) fin->slots.size(), effective_stage_ms);
+    }
     const double stage_wall_ms = std::chrono::duration<double, std::milli>(std::min(stage_end, tick1) - tick0).count();
     const double tick_wall_ms = std::chrono::duration<double, std::milli>(tick1 - tick0).count();
     const double max_off = std::max(fin->last_stage_offload_ms, pipe.take_max_worker_offload_ms());
-    record_pipe_tick(rt, split_pipe_tick_metrics(stage_wall_ms, tick_wall_ms, max_off, rt.gap_emit_ms - emit0),
+    record_pipe_tick(rt, split_pipe_tick_metrics(stage_wall_ms, tick_wall_ms, max_off, emit_ms),
                      job_has_decoding(*fin) || any_other_inflight);
     rt.stats_lookups_end();
     if (!any_other_inflight) pipe.ring_lookups_open_ = false;
@@ -614,6 +629,7 @@ bool step_nstage_ring(Runtime& rt, Runtime::SplitPipe& pipe,
 }
 
 bool Runtime::drain_split_pipeline() {
+    if (split_pipe_) split_pipe_->clear_pending_coalesce();
     if (!split_pipe_ || !split_pipe_->has_inflight()) return true;
     // Account only the time before the drain as between-rounds command work; the drain's own ticks are
     // GPU decode work (`gap_work_ms`) and advance `round_end_` on exit so they are never double-counted.

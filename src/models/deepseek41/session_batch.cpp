@@ -82,7 +82,7 @@ bool Session::batch_reserve_stage(int stage, const model::DecodeRequest& r, std:
         if (drafter_ && drafter_card_ == stage) {
             drafter_->reset(dwin_);
             feat_n_ = 0;
-            staged_ = false;
+            clear_feat_stage_state();
         }
     }
     if (drafter_ && drafter_card_ == stage && !flush_features(r.pos, err)) return false;
@@ -339,7 +339,7 @@ bool Session::batch_prologue(const int32_t* tokens, int T, int64_t pos, bool car
         }
     }
     fused_ = true;
-    staged_ = false;
+    clear_feat_stage_state();
     const int from = take_row0(tokens[0], pos) ? 1 : 0;
     for (int t = from; t < T; ++t) {
         float* row = h_emb_ + (size_t) t * n;
@@ -565,7 +565,8 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                     if (sc != drafter_card_ && !carry_feature_slots(*s, rows(v.n - 1), sc, drafter_card_)) return false;
                 kernels::pdl_state().plain = 1;
             }
-            const bool local_stage = card == (size_t) drafter_card_ && (allow_cross_stage || all_taps_on_drafter());
+            const bool local_stage =
+                card == (size_t) drafter_card_ && (allow_cross_stage || all_taps_on_drafter() || s->feat_p2p_gathered_);
             if (local_stage || crossed) {
                 ToCard dc(*this, drafter_card_);   // stage() runs with the drafter's card current
                 kernels::PdlScope pdl_stage(false);
@@ -684,6 +685,67 @@ bool Session::batch_layers(const model::BatchView& v) {
     return true;   // the leader stays on the head card, where its take and draw are served from
 }
 
+// When entering the drafter's split-pipeline stage (e.g. Stage 2 on a 3-stage split), all upstream stages have
+// already finished writing their target-layer taps and recorded `feat_ev_on(c)`. Queue each session's remote P2P
+// tap copies asynchronously onto `drafter_->stream()` right at stage entry so DMA overlaps this stage's layer
+// compute, allowing `drafter_->stage()` at `feat_last_` and `flush_features()` to run with zero serial P2P stall.
+bool Session::overlap_remote_tap_gather(int stage, const model::BatchView& v) {
+    if (!split_ || !drafter_ || stage != drafter_card_ || !can_p2p_all_taps()) return true;
+    TapSpan spans[16];
+    const size_t n_spans = coalesce_tap_spans(
+        feat_layers_.data(), feat_layers_.size(), [this](int il) { return m_.card_of(il); }, spans, 16);
+    if (n_spans > 16 || !can_overlap_remote_tap_gather(stage, drafter_card_, spans, n_spans)) return true;
+
+    const int dst_card = drafter_card_;
+    const int dst_dev = cs_[(size_t) dst_card].dev;
+    const auto dst_st = static_cast<cudaStream_t>(drafter_->stream());
+    const size_t ff = (size_t) drafter_->feature_floats(), n = (size_t) g_.n_embd;
+    core::OnDevice here(dst_dev);
+
+    for (int i = 0; i < v.n; ++i) {
+        auto* s = static_cast<Session*>(v.ss[i]);
+        const int nr = v.w.segs[(size_t) i].rows;
+        if (!s || !s->drafter_ || nr <= 0) continue;
+        bool all_remote_ready = true;
+        for (size_t sp = 0; sp < n_spans; ++sp) {
+            const int sc = spans[sp].card;
+            if (sc != dst_card && !s->feat_ev_ready_[(size_t) sc]) {
+                all_remote_ready = false;
+                break;
+            }
+        }
+        if (!all_remote_ready) continue;
+        bool waited[kMaxSplitCards] = {};
+        for (size_t sp = 0; sp < n_spans; ++sp) {
+            const int sc = spans[sp].card;
+            if (sc == dst_card || waited[(size_t) sc]) continue;
+            waited[(size_t) sc] = true;
+            if (cudaStreamWaitEvent(dst_st, s->feat_ev_on(sc), 0) != cudaSuccess)
+                return fail("deepseek41: cannot order overlapped remote feature gather");
+        }
+        float* dst_base = s->dfeat_on(dst_card);
+        for (size_t sp = 0; sp < n_spans; ++sp) {
+            const TapSpan& ts = spans[sp];
+            if (ts.card == dst_card) continue;
+            const int src_dev = cs_[(size_t) ts.card].dev;
+            const float* src_base = s->dfeat_on(ts.card);
+            const size_t bytes = ts.count * n * sizeof(float);
+            const bool same_dev = (src_dev == dst_dev);
+            for (int r = 0; r < nr; ++r) {
+                const size_t off = (size_t) r * ff + ts.slot0 * n;
+                const cudaError_t ce =
+                    same_dev ? cudaMemcpyAsync(dst_base + off, src_base + off, bytes, cudaMemcpyDeviceToDevice, dst_st)
+                             : cudaMemcpyPeerAsync(dst_base + off, dst_dev, src_base + off, src_dev, bytes, dst_st);
+                if (ce != cudaSuccess) return fail("deepseek41: cannot P2P-copy overlapped drafter features");
+            }
+        }
+        if (cudaEventRecord(s->feat_xfer_ev_on(dst_card), dst_st) != cudaSuccess)
+            return fail("deepseek41: cannot record overlapped feature transfer event");
+        s->feat_p2p_gathered_ = true;
+    }
+    return true;
+}
+
 // Split-pipeline stage `stage` (`0 .. nc_ - 1`): hand-off in (for stage > 0), this card's layers,
 // hand-off out (for stage < nc_ - 1) or final head + output_norm (for stage == head_), and this card's tier pump.
 bool Session::batch_layers_stage(int stage, const model::BatchView& v) {
@@ -693,6 +755,7 @@ bool Session::batch_layers_stage(int stage, const model::BatchView& v) {
     const int il_hi = m_.split_end(stage);
     set_card(stage);
     if (stage > 0 && !hand_off_in_batch(stage - 1, v, v.handoff_slot)) return false;
+    if (!overlap_remote_tap_gather(stage, v)) return false;
     if (!batch_layers_range(v, il_lo, il_hi, /*allow_cross_stage=*/false)) return false;
     void* st = stream_;
     if (stage < nc_ - 1) {

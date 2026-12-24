@@ -553,6 +553,45 @@ int run_batch_plan_test() {
         check(split_pipeline_ring_groups_count(4, 3, steep) == 4, "ring_groups_count(steep): C=4 -> 4");
         check(split_pipeline_ring_groups_count(5, 3, steep) == 5, "ring_groups_count(steep): C=5 -> 5 (1,1,1,1,1)");
         check(split_pipeline_ring_groups_count(8, 3, steep) == 4, "ring_groups_count(steep): C=8 -> 4 (2,2,2,2)");
+
+        // Bounded initial m=2 probe when allow_probe == true:
+        // Without observations of m=2, C=4 S=3 probes K=3 ((2,1,1)) instead of staying stuck on kPriorSlope.
+        SplitPipeStageCost probe_flat{};
+        probe_flat.observe(1, 18.0);
+        check(probe_flat.want_m2_probe(4, 3), "want_m2_probe: true when seen[2] == 0 and total_slots > n_stages");
+        check(!probe_flat.want_m2_probe(3, 3), "want_m2_probe: false when total_slots <= n_stages");
+        check(!probe_flat.want_m2_probe(4, 3, /*max_slots_per_group=*/1),
+              "want_m2_probe: false when max_slots_per_group < 2");
+        check(split_pipeline_ring_groups_count(4, 3, probe_flat, 0, /*allow_probe=*/true) == 3,
+              "ring_groups_count(allow_probe): C=4 S=3 probes K=3 ((2,1,1)) before m=2 is measured");
+        check(split_pipeline_ring_groups_count(5, 4, probe_flat, 0, /*allow_probe=*/true) == 4,
+              "ring_groups_count(allow_probe): C=5 S=4 probes K=4 ((2,1,1,1)) before m=2 is measured");
+        // After 2 warm observations of cheap m=2 (21 ms vs 18 ms), K=3 ((2,1,1): 63 ms < 72 ms) wins cleanly.
+        probe_flat.observe(2, 21.0);
+        probe_flat.observe(2, 21.0);
+        check(!probe_flat.want_m2_probe(4, 3), "want_m2_probe: stops after kProbeM2TargetObs warm observations");
+        check(split_pipeline_ring_groups_count(4, 3, probe_flat, 0, /*allow_probe=*/true) == 3,
+              "ring_groups_count(probe_flat): C=4 S=3 keeps K=3 ((2,1,1)) when m=2 is weight-bound");
+        check(split_pipeline_ring_groups_count(5, 3, probe_flat, 0, /*allow_probe=*/true) == 3,
+              "ring_groups_count(probe_flat): C=5 S=3 picks K=3 ((2,2,1))");
+
+        // After 2 warm observations of steep m=2 (31.5 ms vs 18 ms), probe ends and switches back to K=4 ((1,1,1,1)).
+        SplitPipeStageCost probe_steep{};
+        probe_steep.observe(1, 18.0);
+        probe_steep.observe(2, 31.5);
+        check(probe_steep.want_m2_probe(4, 3), "want_m2_probe: confirms with second warm observation");
+        probe_steep.observe(2, 31.5);
+        check(!probe_steep.want_m2_probe(4, 3), "want_m2_probe: finished after 2 warm observations");
+        check(split_pipeline_ring_groups_count(4, 3, probe_steep, 0, /*allow_probe=*/true) == 4,
+              "ring_groups_count(probe_steep): C=4 S=3 settles to K=4 ((1,1,1,1)) when m=2 is steep");
+
+        // Hard launch cap prevents infinite probing even if every m=2 window were cold and never observed.
+        SplitPipeStageCost probe_cold{};
+        probe_cold.observe(1, 18.0);
+        for (int i = 0; i < SplitPipeStageCost::kProbeM2MaxLaunches; ++i) probe_cold.note_m2_launch();
+        check(!probe_cold.want_m2_probe(4, 3), "want_m2_probe: stops after kProbeM2MaxLaunches even with seen[2] == 0");
+        check(split_pipeline_ring_groups_count(4, 3, probe_cold, 0, /*allow_probe=*/true) == 4,
+              "ring_groups_count(probe_cold): falls back to analytical prior after max probe launches");
     }
 
     {   // GroupPolicy: the groups a round takes follow what the rounds measured

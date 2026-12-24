@@ -528,6 +528,7 @@ private:
     bool run_batch_head(const model::BatchView& v, int R, void* st);
     bool run_batch_final_head(const model::BatchView& v, int R, bool allow_external_evict);
     bool batch_prologue(const int32_t* tokens, int T, int64_t pos, bool card0_only, bool reset_drafter = true);
+    bool overlap_remote_tap_gather(int stage, const model::BatchView& v);
     bool batch_layers_range(const model::BatchView& v, int il_lo, int il_hi, bool allow_cross_stage);
     bool batch_layers(const model::BatchView& v);
     bool batch_layers_stage(int stage, const model::BatchView& v);
@@ -715,6 +716,11 @@ private:
     int64_t feat_pos0_ = 0;      // the first position of the rows in dfeat_ that await the drafter, and how many
     int feat_n_ = 0;
     bool staged_ = false;        // those rows' latents were made beside their window (DsparkDrafter::stage)
+    bool feat_p2p_gathered_ = false;   // upstream remote taps already gathered onto dfeat_on(drafter_card_) on drafter_->stream()
+    void clear_feat_stage_state() {
+        staged_ = false;
+        feat_p2p_gathered_ = false;
+    }
     int feat_last_ = -1;               // the drafter's last target layer
     int feat_first_on_[kMaxSplitCards] = {-1, -1, -1, -1};  // its first target layer on each card: where that card's taps begin
     int feat_last_on_[kMaxSplitCards] = {-1, -1, -1, -1};   // its last target layer on each card: where feat_ev_ is recorded

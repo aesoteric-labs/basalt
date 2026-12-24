@@ -42,7 +42,7 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
     whole_from_ = 0;
     if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
     feat_n_ = 0;
-    staged_ = false;
+    clear_feat_stage_state();
     last_drawn_.drawn = false;
     if (drafter_) drafter_->forget_from(dwin_, pos);
     invalidate_dfly_tap();
@@ -182,7 +182,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     kv_valid_ = positions;
     running_guard_.on_restore();
     feat_n_ = 0;
-    staged_ = false;
+    clear_feat_stage_state();
     last_drawn_.drawn = false;
     has_sampling_ = false;
     if (drafter_) drafter_->reset(dwin_);
@@ -209,7 +209,7 @@ void Session::kv_trim(int64_t positions) {
         hist_.resize((size_t) keep);
         if (keep < whole_from_) whole_from_ = 0;
         feat_n_ = 0;
-        staged_ = false;
+        clear_feat_stage_state();
         last_drawn_.drawn = false;
         if (drafter_) drafter_->forget_from(dwin_, keep);
         invalidate_dfly_tap();

@@ -678,14 +678,17 @@ inline std::vector<std::vector<size_t>> split_pipeline_groups(const std::vector<
 
 /// Online per-stage duration estimator for N-stage SplitPipe microbatches indexed by slot count `m`.
 /// Uses a smooth analytical prior `1.0 + 0.5 * (m - 1)` before observations arrive and refines each observed
-/// slot count via EWMA from warm non-cold stage timings.
+/// slot count via EWMA from warm non-cold stage timings (including final-stage post-processing and drafting).
 struct SplitPipeStageCost {
     static constexpr int kMaxSlots = 16;
     static constexpr double kAlpha = 0.25;
     static constexpr double kPriorSlope = 0.50;
+    static constexpr int kProbeM2TargetObs = 2;
+    static constexpr int kProbeM2MaxLaunches = 6;
 
     double ewma[kMaxSlots + 1] = {};
     int seen[kMaxSlots + 1] = {};
+    int probe_m2_launches = 0;
 
     static double prior_scale(int slots) {
         const int m = std::max(1, slots);
@@ -697,6 +700,17 @@ struct SplitPipeStageCost {
             ewma[i] = 0.0;
             seen[i] = 0;
         }
+        probe_m2_launches = 0;
+    }
+
+    bool want_m2_probe(int total_slots, int n_stages, int max_slots_per_group = 0) const {
+        if (n_stages < 3 || total_slots <= n_stages) return false;
+        if (max_slots_per_group > 0 && max_slots_per_group < 2) return false;
+        return seen[2] < kProbeM2TargetObs && probe_m2_launches < kProbeM2MaxLaunches;
+    }
+
+    void note_m2_launch() {
+        if (probe_m2_launches < kProbeM2MaxLaunches) ++probe_m2_launches;
     }
 
     void observe(int slots, double stage_ms) {
@@ -739,11 +753,12 @@ inline double split_pipe_ring_cycle_cost(int total_slots, int n_stages, int k_gr
 
 /// Optimal number of microbatches `K` in `[n_stages, total_slots]` for an N-stage (`N >= 3`) async ring-queue
 /// SplitPipe. For `N == 2` returns `min(total_slots, 2)` to preserve 2-stage alternation. For `N >= 3` and
-/// `total_slots > N`, minimizes the exact closed-ring cycle time (eliminating uneven `(2,1,1)` / `(3,2,2)` bubbles
-/// by circulating `K = 4` uniform/near-uniform microbatches across 3 stages), preferring smaller `max_group_size`
-/// on near-ties (within 2%) for better graph-bucket reuse and lower per-stage latency.
+/// `total_slots > N`, minimizes the exact closed-ring cycle time, preferring smaller `max_group_size` on
+/// near-ties (within 2%) for better graph-bucket reuse and lower per-stage latency. When `allow_probe` is true
+/// and the prior/estimate picks all 1-slot groups before `m = 2` has been measured, probes `total_slots - 1`
+/// (one 2-slot group alongside 1-slot groups) up to `kProbeM2TargetObs` warm observations.
 inline int split_pipeline_ring_groups_count(int total_slots, int n_stages, const SplitPipeStageCost& cost = {},
-                                            int max_slots_per_group = 0) {
+                                            int max_slots_per_group = 0, bool allow_probe = false) {
     if (total_slots < 2 || n_stages < 2) return 1;
     if (n_stages == 2) return 2;
     if (total_slots <= n_stages) return total_slots;
@@ -769,6 +784,9 @@ inline int split_pipeline_ring_groups_count(int total_slots, int n_stages, const
             best_cycle = std::min(best_cycle, cyc);
             best_max_sz = max_sz;
         }
+    }
+    if (allow_probe && best_k == total_slots && cost.want_m2_probe(total_slots, n_stages, max_slots_per_group)) {
+        return std::max(k_min, total_slots - 1);
     }
     return best_k;
 }

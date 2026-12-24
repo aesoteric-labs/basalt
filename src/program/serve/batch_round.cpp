@@ -203,11 +203,13 @@ bool Runtime::batch_round() {
         };
         if (split_pipe_->n_stages >= 3) {
             if (avail.empty() && !any_reading && !any_unready) {
+                split_pipe_->clear_pending_coalesce();
                 return step_nstage_ring(*this, *split_pipe_);
             }
             const int cap = !avail.empty() ? slot_session(avail[0]).batch_rows() : 0;
             if (!avail.empty() && !any_reading && all_pipe_ok(avail)) {
                 if (cap <= 0) {
+                    split_pipe_->clear_pending_coalesce();
                     std::vector<int> ord;
                     ord.reserve(avail.size());
                     for (int b : avail)
@@ -230,8 +232,25 @@ bool Runtime::batch_round() {
                 const int max_win = std::max(1, slot_session(avail[0]).max_window());
                 const int max_slots_per_grp = std::max(1, cap / max_win);
                 const int target_k = split_pipeline_ring_groups_count(
-                    total_act, split_pipe_->n_stages, split_pipe_->stage_cost(), max_slots_per_grp);
+                    total_act, split_pipe_->n_stages, split_pipe_->stage_cost(), max_slots_per_grp,
+                    /*allow_probe=*/true);
+                const int target_max_slots = (total_act + target_k - 1) / target_k;
+                const bool had_pending = !split_pipe_->pending_coalesce.empty();
+                split_pipe_->clear_pending_coalesce();
+                // If the ring is under-coalesced (launching `avail` now would keep more than `target_k` jobs in
+                // flight) and both `avail` and the next job to return from the ring are smaller than
+                // `target_max_slots`, hold `avail` for at most 1 ring tick so the two under-sized jobs merge into
+                // a wider microbatch without draining the ring (or oscillating against an already full-sized job).
+                const int next_pop_slots = split_pipe_->next_final_slot_count();
+                if (!had_pending && total_act > split_pipe_->n_stages && inflight_jobs >= target_k &&
+                    inflight_jobs > 0 && (int) avail.size() < target_max_slots && next_pop_slots > 0 &&
+                    next_pop_slots < target_max_slots && max_slots_per_grp >= 2) {
+                    split_pipe_->pending_coalesce = avail;
+                    return step_nstage_ring(*this, *split_pipe_);
+                }
                 const int make_k = std::clamp(target_k - inflight_jobs, 1, (int) avail.size());
+                const size_t seg_cap =
+                    std::min<size_t>(basalt::kernels::kWindowSegsMax, (size_t) std::max(1, target_max_slots));
                 std::vector<SlotWin> wins;
                 std::vector<int> rows;
                 int spec_cap = 0, per_slot_cap = 0;
@@ -239,14 +258,16 @@ bool Runtime::batch_round() {
                 const bool full = slot_session(avail[0]).full_draft_windows();
                 const int micro_cap = pipeline_job_cap(cap, (int) avail.size(), total_act, full);
                 const int plan_share =
-                    full ? std::max(1, ((int) avail.size() + make_k - 1) / make_k) : total_act;
+                    full ? std::clamp(((int) avail.size() + make_k - 1) / make_k, 1, std::max(1, target_max_slots))
+                         : total_act;
                 plan_windows(avail, total_act, micro_cap, wins, rows, spec_cap, per_slot_cap, confident, plan_share);
                 const std::vector<std::vector<size_t>> groups =
-                    make_k > 1 ? split_pipeline_groups(rows, cap, make_k) : batch_groups(rows, cap);
+                    make_k > 1 ? split_pipeline_groups(rows, cap, make_k, seg_cap) : batch_groups(rows, cap, seg_cap);
                 if (!groups.empty()) {
                     std::vector<std::unique_ptr<SplitPipeJob>> jobs;
                     jobs.reserve(groups.size());
                     for (const auto& grp : groups) {
+                        if (grp.size() == 2) split_pipe_->note_m2_launch();
                         auto job = make_job(avail, wins, grp, spec_cap, per_slot_cap, total_act, confident);
                         job->share = pipeline_share_slots((int) grp.size(), total_act, full);
                         jobs.push_back(std::move(job));
@@ -419,17 +440,19 @@ bool Runtime::batch_round() {
         if (pstages >= 3) {
             if (!split_pipe_) split_pipe_.reset(new SplitPipe());
             split_pipe_->configure(pstages);
+            split_pipe_->clear_pending_coalesce();
             int max_row = 1;
             for (int r : rows) max_row = std::max(max_row, r);
             const int max_slots_per_grp = std::max(1, batch_cap / max_row);
-            const int want_groups =
-                split_pipeline_ring_groups_count(n_act, pstages, split_pipe_->stage_cost(), max_slots_per_grp);
+            const int want_groups = split_pipeline_ring_groups_count(
+                n_act, pstages, split_pipe_->stage_cost(), max_slots_per_grp, /*allow_probe=*/true);
             const std::vector<std::vector<size_t>> pgroups = split_pipeline_groups(rows, batch_cap, want_groups);
             if (pgroups.size() >= 2) {
                 const bool full = slot_session(act[0]).full_draft_windows();
                 std::vector<std::unique_ptr<SplitPipeJob>> jobs;
                 jobs.reserve(pgroups.size());
                 for (const auto& grp : pgroups) {
+                    if (grp.size() == 2) split_pipe_->note_m2_launch();
                     auto job = make_job(act, wins, grp, spec_cap, per_slot_cap, n_act, confident);
                     job->share = pipeline_share_slots((int) grp.size(), n_act, full);
                     jobs.push_back(std::move(job));

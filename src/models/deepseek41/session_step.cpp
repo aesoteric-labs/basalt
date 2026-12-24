@@ -290,6 +290,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         ~EndOnFirst() { s.set_card(0); }
     } end_on_first{*this};
     set_card(0);
+    clear_feat_stage_state();
     void* st = stream_;
     if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_)) return fail(kSkippedRows);
     if (T > 1 && !dump_dir_.empty()) return fail("deepseek41: a decode window cannot run with tensor dumps");

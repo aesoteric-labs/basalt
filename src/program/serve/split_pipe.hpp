@@ -107,6 +107,7 @@ struct Runtime::SplitPipe {
     int ring_started_stages_ = 0;
     bool ring_lookups_open_ = false;
     SplitPipeStageCost stage_cost_{};
+    std::vector<int> pending_coalesce;   // slots held for at most 1 ring tick to coalesce under-batched m=1 jobs
 
     ~SplitPipe() { shutdown(); }
 
@@ -115,17 +116,21 @@ struct Runtime::SplitPipe {
         if (next != n_stages) {
             shutdown_ring();
             stage_cost_.reset();
+            pending_coalesce.clear();
             n_stages = next;
         }
     }
 
     const SplitPipeStageCost& stage_cost() const { return stage_cost_; }
     void observe_stage_ms(int slots, double stage_ms) { stage_cost_.observe(slots, stage_ms); }
+    void note_m2_launch() { stage_cost_.note_m2_launch(); }
+    void clear_pending_coalesce() { pending_coalesce.clear(); }
 
     bool has_inflight() const;
     bool has_ring_error() const;
     int inflight_slot_count() const;
     int inflight_job_count() const;
+    int next_final_slot_count() const;
     bool slot_inflight(int b) const;
 
     void ensure_ring_workers();

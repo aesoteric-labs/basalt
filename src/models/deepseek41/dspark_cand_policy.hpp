@@ -60,4 +60,18 @@ inline bool can_p2p_tap_cards(int drafter_card, int drafter_dev, const int* feat
     return true;
 }
 
+/// True when entering split-pipeline `stage` on `drafter_card` can overlap P2P gathering of all
+/// remote feature-tap spans (every remote tap card `c != drafter_card` is an upstream stage `c < stage`
+/// that has already finished writing its taps).
+inline bool can_overlap_remote_tap_gather(int stage, int drafter_card, const TapSpan* spans, size_t n_spans) {
+    if (stage != drafter_card || n_spans == 0) return false;
+    bool has_remote = false;
+    for (size_t i = 0; i < n_spans; ++i) {
+        if (spans[i].card == drafter_card) continue;
+        if (spans[i].card < 0 || spans[i].card >= stage) return false;
+        has_remote = true;
+    }
+    return has_remote;
+}
+
 }  // namespace basalt::models::deepseek41
