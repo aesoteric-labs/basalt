@@ -48,6 +48,8 @@ namespace basalt::models::deepseek41 {
 
 namespace {
 
+// CPU uses that earn a VRAM slot before evicting warm residents (core::ExpertTierSpec::admit_uses)
+constexpr int kAdmitUses = 2;
 // copies a decode window may claim per row (a window's rows route to mostly different experts)
 constexpr int kClaimsPerRow = 128;
 // tokens after which the lookup counts that choose the main card's victims halve: the experts that recur over hundreds of
@@ -106,8 +108,7 @@ bool alloc_vhead_buffers(int dev, size_t pb, size_t wsb, void*& proxy, void*& ws
 
 uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
     if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") return 0;
-    const bool widen = t.type == 30 && name.find("ffn_gate_inp.weight") != std::string::npos;
-    return widen ? t.bytes * 2 : t.bytes;
+    return t.bytes;
 }
 
 bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string& profile_dir, uint64_t& bytes, std::string& err) {
@@ -192,8 +193,7 @@ bool DsModel::load(core::LoadPlan& plan, const std::string& ple_io, uint64_t ple
         std::map<std::string, OverrideTarget> targets;
         for (const auto& [name, t] : pack_.tensors) {
             const uint64_t bytes = tensor_dev_bytes(name, t);
-            const bool widen = bytes > t.bytes;
-            targets.emplace(name, OverrideTarget{widen ? 0 : t.type, t.shape, bytes ? bytes : t.bytes});
+            targets.emplace(name, OverrideTarget{t.type, t.shape, bytes ? bytes : t.bytes});
         }
         if (!validate_weight_overrides(overrides, targets, err)) return false;
     }
@@ -229,11 +229,10 @@ bool DsModel::load(core::LoadPlan& plan, const std::string& ple_io, uint64_t ple
     for (const auto& [name, t] : pack_.tensors) {
         const uint64_t bytes = tensor_dev_bytes(name, t);
         if (bytes == 0) continue;
-        const bool widen = bytes > t.bytes;
         const int tl = model::pack_json::tensor_layer(name);
         const int card = tl >= 0 ? card_of(tl) : head_card();
         DevTensor d;
-        d.type = widen ? 0 : t.type;
+        d.type = t.type;
         d.bytes = bytes;
         d.shape = t.shape;
         d.device = card_device(card);
@@ -265,7 +264,7 @@ bool DsModel::load(core::LoadPlan& plan, const std::string& ple_io, uint64_t ple
             it.bytes = t.bytes;
             it.dev = dt.ptr;
             it.device = dt.device;
-            it.conv = widen ? core::Conv::Bf16ToF32 : core::Conv::Copy;
+            it.conv = core::Conv::Copy;
             plan.add(it);
         }
     }
@@ -439,6 +438,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card, bool for_plan) const {
         s.profile_layers = g.n_layers;
         s.profile_layer_lo = lo;
     }
+    s.admit_uses = kAdmitUses;
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
@@ -560,8 +560,9 @@ prefillp::Dims DsModel::prompt_dims() const {
     }
     d.all_stq = all_stq;
     if (has_stq) {
-        // double-buffered FP16 gate/up [2*n_ff, n_embd] + down [n_embd, n_ff] + 32 MiB cuBLAS room
-        d.stq_dq_bytes = 2ull * (3ull * (uint64_t) g.n_embd * (uint64_t) g.n_ff_exp * 2ull) + (32ull << 20);
+        // double-buffered FP16 gate/up [2*n_ff, n_embd] + down [n_embd, n_ff] + bounded cuBLAS workspace
+        d.stq_dq_bytes = 2ull * (3ull * (uint64_t) g.n_embd * (uint64_t) g.n_ff_exp * 2ull) +
+                         prefillp::kStqCublasWorkspace;
     }
     d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_);
     d.attn_token_bytes = attn_batch_token_bytes();

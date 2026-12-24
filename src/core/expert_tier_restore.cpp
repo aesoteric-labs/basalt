@@ -291,62 +291,39 @@ void ExpertTier::warm_from_hist(const float* hist, int64_t len, bool async_swaps
         const size_t max_async_layer =
             async_swaps && max_async_total > 0 ? std::max<size_t>(1, max_async_total / (size_t) n_layers_) : 0;
         size_t total_async = 0;
-        std::vector<int32_t> cands;
+        std::vector<uint8_t> eligible((size_t) n_expert_, 0);
+        std::vector<uint64_t> ebytes((size_t) n_expert_, 0);
+        std::vector<core::policy::PrefillWarmSlot> dyn_slots;
         for (int l = 0; l < n_layers_ && !submit_failed; ++l) {
             if (async_swaps && (total_async >= max_async_total || free_events_.empty())) break;
             const size_t base = (size_t) l * (size_t) n_expert_;
             const float* const hrow = hist + base;
-            cands.clear();
             for (int e = 0; e < n_expert_; ++e) {
-                const float h = hrow[(size_t) e];
-                if (std::isfinite(h) && h > 0.0f && pinned(l, e) && !held(l, e) && inflight_[base + (size_t) e] == 0)
-                    cands.push_back(e);
+                eligible[(size_t) e] =
+                    (pinned(l, e) && !held(l, e) && inflight_[base + (size_t) e] == 0) ? 1u : 0u;
+                ebytes[(size_t) e] = blob_bytes_at(l, e);
             }
-            if (cands.empty()) continue;
-            std::stable_sort(cands.begin(), cands.end(), [&](int32_t a, int32_t b) {
-                return hrow[(size_t) a] > hrow[(size_t) b];
-            });
+            dyn_slots.clear();
             const int64_t lo = base_lo_[(size_t) l], xlo = nb + (int64_t) l * ext_per_layer_;
-            size_t layer_async = 0;
-            for (int32_t e : cands) {
+            auto collect = [&](int64_t s0, int64_t n) {
+                for (int64_t s = s0; s < s0 + n; ++s) {
+                    dyn_slots.push_back(
+                        {(int32_t) s, owner_[(size_t) s], slot_cap(l, (int32_t) s), busy_[(size_t) s] != 0});
+                }
+            };
+            if (homes_.main == 0) collect(lo, live_n(l));
+            if (ext_per_layer_ > 0) collect(xlo, ext_per_layer_);
+            const size_t layer_cap =
+                async_swaps ? std::min({max_async_layer, max_async_total - total_async, free_events_.size()}) : 0;
+            const std::vector<core::policy::PrefillWarmSwap> swaps = core::policy::plan_prefill_warm_swaps(
+                s_.diag_tier_frozen, n_expert_, hrow, eligible.data(), ebytes.data(),
+                looks_.empty() ? nullptr : looks_.data() + base, stamp_.data() + base, dyn_slots, layer_cap);
+            for (const core::policy::PrefillWarmSwap& sw : swaps) {
                 if (submit_failed) break;
-                if (async_swaps && (layer_async >= max_async_layer || total_async >= max_async_total || free_events_.empty()))
-                    break;
-                const float he = hrow[(size_t) e];
-                const uint64_t need = blob_bytes_at(l, e);
-                int32_t best_s = -1;
-                float best_h = he;
-                uint64_t best_cap = ~0ull;
-                uint64_t best_st = ~0ull;
-                auto scan = [&](int64_t s0, int64_t n) {
-                    for (int64_t s = s0; s < s0 + n; ++s) {
-                        if (busy_[(size_t) s]) continue;
-                        const int32_t o = owner_[(size_t) s];
-                        if (o < 0) continue;
-                        if (!looks_.empty() && looks_[base + (size_t) o] != 0) continue;
-                        const uint64_t cap = slot_cap(l, (int32_t) s);
-                        if (cap < need) continue;
-                        const float ho_raw = hrow[(size_t) o];
-                        const float ho = std::isfinite(ho_raw) ? ho_raw : 0.0f;
-                        if (!(ho < he)) continue;
-                        const uint64_t st = stamp_[base + (size_t) o];
-                        bool take = false;
-                        if (best_s < 0) take = true;
-                        else if (ho != best_h) take = ho < best_h;
-                        else if (cap != best_cap) take = cap < best_cap;
-                        else take = st < best_st;
-                        if (take) {
-                            best_s = (int32_t) s;
-                            best_h = ho;
-                            best_cap = cap;
-                            best_st = st;
-                        }
-                    }
-                };
-                if (homes_.main == 0) scan(lo, live_n(l));
-                if (ext_per_layer_ > 0) scan(xlo, ext_per_layer_);
-                if (best_s < 0) continue;
-                const int32_t o = owner_[(size_t) best_s];
+                const int32_t e = sw.incoming;
+                const int32_t o = sw.evicted;
+                const int32_t best_s = sw.slot;
+                const uint64_t need = ebytes[(size_t) e];
                 res_[base + (size_t) o] = -1;
                 sync_home_snap(l, o);
                 owner_[(size_t) best_s] = e;
@@ -363,7 +340,6 @@ void ExpertTier::warm_from_hist(const float* hist, int64_t len, bool async_swaps
                     free_events_.pop_back();
                     pending_.push_back({l, e, best_s, ev, -1, -1});
                     batch.push_back({l, e, best_s, ev});
-                    ++layer_async;
                     ++total_async;
                 } else {
                     batch.push_back({l, e, best_s, -1});
@@ -391,26 +367,14 @@ void ExpertTier::warm_from_hist(const float* hist, int64_t len, bool async_swaps
         }
     }
 
-    // Seed lookup counts up to [1, kLookCap / 2] for prompt-hot experts so decode admission protects them from
-    // immediate one-hit eviction while letting decode-hot experts climb to kLookCap.
-    if (!looks_.empty()) {
-        const uint16_t cap = std::max<uint16_t>(1, core::policy::kLookCap / 2);
+    // Seed lookup counts up to [1, kLookCap / 2] (and pre-warm `uses_` for top prompt-hot experts when admit_uses > 1)
+    // so decode admission protects prompt-hot experts from one-hit eviction while letting decode-hot experts climb.
+    if (!looks_.empty() || !uses_.empty()) {
         for (int l = 0; l < n_layers_; ++l) {
             const size_t base = (size_t) l * (size_t) n_expert_;
-            const float* const hrow = hist + base;
-            float max_h = 0.0f;
-            for (int e = 0; e < n_expert_; ++e) {
-                const float h = hrow[(size_t) e];
-                if (std::isfinite(h) && h > max_h) max_h = h;
-            }
-            if (max_h <= 0.0f) continue;
-            for (int e = 0; e < n_expert_; ++e) {
-                const float h = hrow[(size_t) e];
-                if (!std::isfinite(h) || h <= 0.0f) continue;
-                const uint16_t seeded =
-                    (uint16_t) std::clamp<int>((int) ((h / max_h) * (float) cap + 0.5f), 1, (int) cap);
-                if (looks_[base + (size_t) e] < seeded) looks_[base + (size_t) e] = seeded;
-            }
+            core::policy::seed_prefill_counts(
+                s_.diag_tier_frozen, n_expert_, hist + base, looks_.empty() ? nullptr : looks_.data() + base,
+                uses_.empty() ? nullptr : uses_.data() + base, s_.admit_uses);
         }
     }
 }

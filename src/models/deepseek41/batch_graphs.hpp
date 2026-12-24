@@ -339,8 +339,17 @@ struct CardBatchGraphs {
                   std::string& err, BodyFn&& body, EvictExternalFn&& evict_external) {
         return run_slot_impl(
             exec, oom_skip, key, stream, allow_capture, err, std::forward<BodyFn>(body),
-            [](cudaGraphExec_t* out, cudaGraph_t g) {
-                return cudaGraphInstantiateWithFlags(out, g, cudaGraphInstantiateFlagUseNodePriority);
+            [stream](cudaGraphExec_t* out, cudaGraph_t g) {
+                const cudaError_t e = cudaGraphInstantiateWithFlags(out, g, cudaGraphInstantiateFlagUseNodePriority);
+                if (e != cudaSuccess) return e;
+                const cudaError_t ue = cudaGraphUpload(*out, stream);
+                if (ue != cudaSuccess) {
+                    (void) cudaGraphExecDestroy(*out);
+                    *out = nullptr;
+                    (void) cudaGetLastError();
+                    return ue;
+                }
+                return cudaSuccess;
             },
             std::forward<EvictExternalFn>(evict_external));
     }

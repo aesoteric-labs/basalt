@@ -178,7 +178,7 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
     ops_->stage_rows(T, normed_, row_st_);
     DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
-    router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), T, ra, rlogits_, ids_, rw_, st);
+    run_router(il, normed_, wf(il, "exp_probs_b.bias"), T, ra, st);
     if (lossy_ && lossy_->route_tail_skip() > 0)
         kernels::route_tail_skip(ids_, rw_, ra.held, T * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
                                  lossy_->route_counts(), st);

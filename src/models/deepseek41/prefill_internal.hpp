@@ -151,6 +151,19 @@ private:
         const DevTensor* t = m_.tensor(layer, suffix);
         return t ? (const float*) t->ptr : nullptr;
     }
+    void run_router(int il, const float* x, const float* bias, int n_tokens, const RouterArgs& ra, Card& cd,
+                    cudaStream_t st) const {
+        const DevTensor* g = m_.tensor(il, "ffn_gate_inp.weight");
+        if (g && g->type == 30) {
+            kernels::router_bf16(x, (const uint16_t*) g->ptr, bias, n_tokens, ra, cd.rlogits, cd.ids, cd.rw, st);
+        } else if (n_tokens >= 256 && g_.n_embd % 32 == 0) {
+            kernels::f32_rows_dot(x, g ? (const float*) g->ptr : nullptr, cd.rlogits, n_tokens, g_.n_expert,
+                                  (int64_t) g_.n_embd, st);
+            router_select(cd.rlogits, bias, n_tokens, ra, cd.ids, cd.rw, st);
+        } else {
+            router(x, g ? (const float*) g->ptr : nullptr, bias, n_tokens, ra, cd.rlogits, cd.ids, cd.rw, st);
+        }
+    }
     void sync_streams();
     void abort_cards();
     bool replicate_kv_after(int src, int il, int64_t pos0, int T, int Tf);

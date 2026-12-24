@@ -90,6 +90,39 @@ __global__ void engram_kernel(const float* kv, const float* __restrict__ gate_w,
                 keep ? keep[t] : 1.f, n_embd, rms_eps, x + ((size_t) t * kHcMult + c) * n_embd, red);
 }
 
+__device__ __forceinline__ float ue8m0_to_fp32_dev(uint8_t u) {
+    if (u == 0xFFu) return 0.f;
+    return u == 0u ? __uint_as_float(0x00400000u) : __uint_as_float((uint32_t) u << 23);
+}
+
+__device__ __forceinline__ float e4m3_to_fp32_dev(uint8_t b) {
+    const uint32_t e = (b >> 3) & 0xFu;
+    const uint32_t m = b & 0x7u;
+    if (e == 15u && m == 7u) return 0.f;
+    const uint32_t sign = (uint32_t) (b & 0x80u) << 24;
+    if (e == 0u) {
+        if (m == 0u) return __uint_as_float(sign);
+        const float v = (float) m * (1.f / 512.f);
+        return __uint_as_float(__float_as_uint(v) | sign);
+    }
+    return __uint_as_float(sign | ((e + 120u) << 23) | (m << 20));
+}
+
+// Stage: one warp decodes one 33-byte MXFP8 Engram block (1 UE8M0 scale + 32 E4M3 codes) into 32 FP32 values.
+__device__ void engram_dequant_mxfp8_block(const uint8_t* __restrict__ src, int64_t blk_idx,
+                                           float* __restrict__ dst) {
+    const int lane = threadIdx.x & 31;
+    const uint8_t* blk = src + blk_idx * 33;
+    const float sc = ue8m0_to_fp32_dev(blk[0]);
+    dst[blk_idx * 32 + lane] = e4m3_to_fp32_dev(blk[1 + lane]) * sc;
+}
+
+__global__ void __launch_bounds__(kThreads)
+engram_dequant_mxfp8_kernel(const uint8_t* __restrict__ src, int64_t n_blocks, float* __restrict__ dst) {
+    const int64_t blk_idx = (int64_t) blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5);
+    if (blk_idx < n_blocks) engram_dequant_mxfp8_block(src, blk_idx, dst);
+}
+
 }  // namespace
 
 void engram_apply(const float* kv, const float* gate_w, const float* keep, int n_tokens, const EngramArgs& a,
@@ -97,6 +130,14 @@ void engram_apply(const float* kv, const float* gate_w, const float* keep, int n
     if (a.n_embd % 4) throw std::invalid_argument("deepseek41 engram_apply: n_embd");
     kernels::launch_pdl(engram_kernel, dim3(n_tokens * kHcMult), dim3(kThreads), 0, (cudaStream_t) stream, kv, gate_w,
                         keep, a.n_embd, a.rms_eps, x);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+void engram_dequant_mxfp8_f32(const uint8_t* src, int64_t n_blocks, float* dst, void* stream) {
+    if (n_blocks <= 0) return;
+    constexpr int64_t kWarpsPerBlock = kThreads / 32;
+    const unsigned grid = (unsigned) ((n_blocks + kWarpsPerBlock - 1) / kWarpsPerBlock);
+    engram_dequant_mxfp8_kernel<<<grid, kThreads, 0, (cudaStream_t) stream>>>(src, n_blocks, dst);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 

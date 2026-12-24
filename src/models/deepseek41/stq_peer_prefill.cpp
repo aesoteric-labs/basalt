@@ -69,6 +69,7 @@ struct StqPeerPrefill::Impl {
 
     cudaStream_t copy_st_ = nullptr, dq_st_ = nullptr, comp_st_ = nullptr, out_st_ = nullptr;
     cublasHandle_t blas_ = nullptr;
+    void* d_blas_ws_ = nullptr;
 
     float* d_x_ = nullptr;
     float *d_acc_ = nullptr, *d_w_ = nullptr;
@@ -234,6 +235,7 @@ struct StqPeerPrefill::Impl {
                   dv(dq_gu_[0], 2 * (size_t) ff * (size_t) n * 2) && dv(dq_gu_[1], 2 * (size_t) ff * (size_t) n * 2) &&
                   dv(dq_dn_[0], (size_t) n * (size_t) ff * 2) && dv(dq_dn_[1], (size_t) n * (size_t) ff * 2) &&
                   dv(d_out_[0], (size_t) cr * (size_t) n * 4) && dv(d_out_[1], (size_t) cr * (size_t) n * 4) &&
+                  dv(d_blas_ws_, prefillp::kStqCublasWorkspace) &&
                   pv(h_tok_[0], (size_t) d.max_rows * 4) && pv(h_tok_[1], (size_t) d.max_rows * 4);
         if (ok && !fp16_x_only_) {
             ok = dv(d_fused_scr_, basalt::kernels::exl3_expert_scratch_bytes(kFusedRows, n, ff)) &&
@@ -272,7 +274,11 @@ struct StqPeerPrefill::Impl {
             OnDevice main_od(main_device);
             ok = cudaEventCreateWithFlags(&x_ready_ev_, cudaEventDisableTiming) == cudaSuccess;
         }
-        if (ok) ok = cublasCreate(&blas_) == CUBLAS_STATUS_SUCCESS;
+        if (ok) {
+            ok = cublasCreate(&blas_) == CUBLAS_STATUS_SUCCESS &&
+                 cublasSetStream(blas_, comp_st_) == CUBLAS_STATUS_SUCCESS &&
+                 cublasSetWorkspace(blas_, d_blas_ws_, prefillp::kStqCublasWorkspace) == CUBLAS_STATUS_SUCCESS;
+        }
         if (!ok) {
             destroy_all();
             err = "deepseek41: stq peer prefill: peer-card allocation failed";
@@ -332,17 +338,21 @@ struct StqPeerPrefill::Impl {
         for (cudaEvent_t& e : dq_ready_ev_) e = nullptr;
         for (cudaEvent_t& e : out_free_ev_) e = nullptr;
         for (cudaEvent_t& e : out_ready_ev_) e = nullptr;
+        if (blas_) {
+            (void) cublasSetWorkspace(blas_, nullptr, 0);
+            cublasDestroy(blas_);
+        }
+        blas_ = nullptr;
         if (copy_st_) cudaStreamDestroy(copy_st_);
         if (dq_st_) cudaStreamDestroy(dq_st_);
         if (comp_st_) cudaStreamDestroy(comp_st_);
         if (out_st_) cudaStreamDestroy(out_st_);
         copy_st_ = dq_st_ = comp_st_ = out_st_ = nullptr;
-        if (blas_) cublasDestroy(blas_);
-        blas_ = nullptr;
         for (void* p : dev_) cudaFree(p);
         for (void* p : pin_) cudaFreeHost(p);
         dev_.clear();
         pin_.clear();
+        d_blas_ws_ = nullptr;
         d_x_ = d_acc_ = d_w_ = nullptr;
         d_tok_ = d_pair_ = d_ident_ = nullptr;
         d_xq1_ = d_xq2_ = nullptr;
@@ -549,8 +559,9 @@ struct StqPeerPrefill::Impl {
                     "zero d_acc"))
                 return;
         }
-        if (cublasSetStream(blas_, comp_st_) != CUBLAS_STATUS_SUCCESS) {
-            failc("cublasSetStream");
+        if (cublasSetStream(blas_, comp_st_) != CUBLAS_STATUS_SUCCESS ||
+            cublasSetWorkspace(blas_, d_blas_ws_, prefillp::kStqCublasWorkspace) != CUBLAS_STATUS_SUCCESS) {
+            failc("cublasSetStream/Workspace");
             return;
         }
         int64_t tok_off = 0;

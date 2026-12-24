@@ -82,6 +82,8 @@ public:
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // a prompt reads on the serving thread with the windows between its chunks (Session::prefill_beside_rows)
     bool reads_beside(const program::CommonOptions&) const override { return false; }
+    // every cuBLAS handle in deepseek41 (STQ prefill, peer STQ prefill, vision) binds its own bounded workspace
+    bool blas_own_workspaces() const override { return true; }
     program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2 + kMaxSecondCards, 0, true}; }   // peer/split(+peer); peer_ada: prefill_ffn.cu builds for sm_89
     void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { DsModel::plan_memory(ask, out); }
 
@@ -172,10 +174,6 @@ public:
                         ot.bytes = bytes_j && bytes_j->type == core::Json::Type::Int && !bytes_j->neg ? bytes_j->u64() : 0;
                         if (const core::Json* sh = t.get("shape"); sh && sh->is_array() && sh->count == sh->items.size()) {
                             for (const core::Json& d : sh->items) ot.shape.push_back(d.u64());
-                        }
-                        if (ot.type == 30 && name.find("ffn_gate_inp.weight") != std::string::npos) {
-                            ot.type = 0;
-                            ot.bytes *= 2;
                         }
                         targets.emplace(name, std::move(ot));
                     }

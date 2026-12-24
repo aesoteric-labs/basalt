@@ -225,6 +225,47 @@ int main(int argc, char** argv) {
                 }
         }
     }
+    // ---- GPU MXFP8 Engram row dequantization parity (bit-exact across all 65536 (scale, code) pairs + multi-row)
+    {
+        // Exhaustive 256 scales x 256 codes = 65536 values = 2048 blocks of 33 bytes (256 rows of 256 values).
+        constexpr int64_t kAllBlocks = 256 * 8;
+        std::vector<uint8_t> raw((size_t) kAllBlocks * 33);
+        std::vector<float> cpu_ref((size_t) kAllBlocks * 32);
+        for (int s = 0; s < 256; ++s) {
+            for (int c_blk = 0; c_blk < 8; ++c_blk) {
+                const size_t bi = (size_t) s * 8 + (size_t) c_blk;
+                uint8_t* blk = raw.data() + bi * 33;
+                blk[0] = (uint8_t) s;
+                for (int j = 0; j < 32; ++j) blk[1 + j] = (uint8_t) (c_blk * 32 + j);
+            }
+            engram_row_f32(kEngramMxfp8, 256, raw.data() + (size_t) s * 264, cpu_ref.data() + (size_t) s * 256);
+        }
+        Dev<uint8_t> draw(raw);
+        Dev<float> dgpu((size_t) kAllBlocks * 32);
+        engram_dequant_mxfp8_f32(draw.p, kAllBlocks, dgpu.p, nullptr);
+        const std::vector<float> gpu_out = dgpu.down();
+        const bool exact_all = std::memcmp(gpu_out.data(), cpu_ref.data(), cpu_ref.size() * sizeof(float)) == 0;
+        // Width/position invariance: single-row slice vs full batch
+        Dev<uint8_t> drow1(std::vector<uint8_t>(raw.begin() + 127 * 264, raw.begin() + 128 * 264));
+        Dev<float> dgpu1(256);
+        engram_dequant_mxfp8_f32(drow1.p, 8, dgpu1.p, nullptr);
+        const std::vector<float> gpu1 = dgpu1.down();
+        const bool exact_pos = std::memcmp(gpu1.data(), gpu_out.data() + 127 * 256, 256 * sizeof(float)) == 0;
+        std::printf("engram_dequant_mxfp8_f32 (65536 pairs): %s; width/pos invariance: %s\n",
+                    exact_all ? "bit-exact" : "FAIL", exact_pos ? "bit-exact" : "FAIL");
+        v.expect(exact_all, "engram_dequant_mxfp8_f32 bit-exact vs CPU engram_row_f32 across all 65536 pairs");
+        v.expect(exact_pos, "engram_dequant_mxfp8_f32 width/position invariance");
+        // Microbench at prefill chunk scale (2048 tokens * 24 cols = 49152 rows = 393216 blocks)
+        constexpr int64_t kBenchBlocks = 2048 * 24 * 8;
+        Dev<uint8_t> db_in((size_t) kBenchBlocks * 33);
+        Dev<float> db_out((size_t) kBenchBlocks * 32);
+        const double us = bench_stream_us([&](void* st) {
+            engram_dequant_mxfp8_f32(db_in.p, kBenchBlocks, db_out.p, st);
+        });
+        bench_line("engram_dequant_mxfp8_f32 2048x24 rows", us,
+                   (double) kBenchBlocks * (33.0 + 32.0 * 4.0));
+    }
+
     std::printf(v.failures ? "engram_parity: FAILED\n" : "engram_parity: ok\n");
     return v.failures ? 1 : 0;
 }

@@ -19,7 +19,10 @@ PrefillFfnImpl::~PrefillFfnImpl() {
         if (dq_free_[i]) cudaEventDestroy(dq_free_[i]);
     }
     if (dq_st_) cudaStreamDestroy(dq_st_);
-    if (blas_) cublasDestroy(blas_);
+    if (blas_) {
+        (void) cublasSetWorkspace(blas_, nullptr, 0);
+        cublasDestroy(blas_);
+    }
     for (cudaEvent_t e : pf_events_) cudaEventDestroy(e);
     for (const auto& o : pf_out_) cudaEventDestroy(o.first);
     for (Stage& b : stage_) {
@@ -171,8 +174,10 @@ bool PrefillFfnImpl::init(std::string& err) {
                 }
             }
         }
-        ok = ok && cudaStreamCreateWithFlags(&dq_st_, cudaStreamNonBlocking) == cudaSuccess &&
-             cublasCreate(&blas_) == CUBLAS_STATUS_SUCCESS;
+        ok = ok && dev(blas_ws_, prefillp::kStqCublasWorkspace) &&
+             cudaStreamCreateWithFlags(&dq_st_, cudaStreamNonBlocking) == cudaSuccess &&
+             cublasCreate(&blas_) == CUBLAS_STATUS_SUCCESS &&
+             cublasSetWorkspace(blas_, blas_ws_, prefillp::kStqCublasWorkspace) == CUBLAS_STATUS_SUCCESS;
     }
     ok = ok && pin(h_ids_, E * 4);
     for (int i = 0; i < 2; ++i) {

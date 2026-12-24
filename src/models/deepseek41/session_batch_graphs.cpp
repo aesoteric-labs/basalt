@@ -47,7 +47,7 @@ bool Session::enqueue_batch_post_attn_ffn(int il, int R, bool dev_moe, const HcA
         ra.held = lossy_->held_tabs(il);
         ra.prior = lossy_->route_prior();
     }
-    router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), R, ra, rlogits_, ids_, rw_, st);
+    run_router(il, normed_, wf(il, "exp_probs_b.bias"), R, ra, st);
     if (lossy_ && lossy_->route_tail_skip() > 0)
         kernels::route_tail_skip(ids_, rw_, ra.held, R * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
                                  lossy_->route_counts(), st);

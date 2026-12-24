@@ -295,9 +295,15 @@ VisionEncoder::~VisionEncoder() = default;
 int VisionEncoder::width() const { return impl_->proj; }
 
 struct VisionBlas::Impl {
+    static constexpr size_t kWorkspaceBytes = 4u << 20;
     cublasHandle_t blas = nullptr;
+    void* ws = nullptr;
     ~Impl() {
-        if (blas) cublasDestroy(blas);
+        if (blas) {
+            (void) cublasSetWorkspace(blas, nullptr, 0);
+            cublasDestroy(blas);
+        }
+        if (ws) cudaFree(ws);
     }
 };
 
@@ -309,6 +315,19 @@ bool VisionBlas::open(std::string& err) {
     if (cublasCreate(&impl_->blas) != CUBLAS_STATUS_SUCCESS) {
         impl_->blas = nullptr;
         err = "cannot create the product handle";
+        return false;
+    }
+    if (cudaMalloc(&impl_->ws, Impl::kWorkspaceBytes) != cudaSuccess ||
+        cublasSetWorkspace(impl_->blas, impl_->ws, Impl::kWorkspaceBytes) != CUBLAS_STATUS_SUCCESS) {
+        (void) cublasSetWorkspace(impl_->blas, nullptr, 0);
+        cublasDestroy(impl_->blas);
+        impl_->blas = nullptr;
+        if (impl_->ws) {
+            cudaFree(impl_->ws);
+            impl_->ws = nullptr;
+        }
+        (void) cudaGetLastError();
+        err = "cannot allocate the image encoder's cuBLAS workspace";
         return false;
     }
     // the first product of each kind loads its kernels; the encoder runs an fp32 and a bf16 kind
@@ -329,8 +348,13 @@ bool VisionBlas::open(std::string& err) {
         cudaFree(buf);
     }
     if (!ok) {
+        (void) cublasSetWorkspace(impl_->blas, nullptr, 0);
         cublasDestroy(impl_->blas);
         impl_->blas = nullptr;
+        if (impl_->ws) {
+            cudaFree(impl_->ws);
+            impl_->ws = nullptr;
+        }
         err = "cannot run the first products of the image encoder";
     }
     return ok;

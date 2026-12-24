@@ -174,7 +174,10 @@ void ExpertTier::begin_token(int n_tokens) {
     window_tokens_.store(std::max(n_tokens, 1), std::memory_order_relaxed);
 }
 
-void ExpertTier::forget_use() { std::fill(looks_.begin(), looks_.end(), (uint16_t) 0); }
+void ExpertTier::forget_use() {
+    std::fill(looks_.begin(), looks_.end(), (uint16_t) 0);
+    std::fill(uses_.begin(), uses_.end(), (uint16_t) 0);
+}
 
 void ExpertTier::decay_use() {
     for (uint16_t& u : looks_) u >>= 1;

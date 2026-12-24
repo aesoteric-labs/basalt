@@ -325,12 +325,19 @@ bool PrefillImpl::stage_engram(size_t k, int card, int T, const EngramInfo& en, 
     t.io += ms_since(io0, std::chrono::steady_clock::now());
     const size_t raw_bytes = nr * en.row_bytes;
     DS_CUDA(cudaStreamWaitEvent(cd.stage_st, cd.stage_free, 0));
-    if (nr > 0 && en.row_values == 256 && en.row_bytes == kernels::iq_row_bytes(en.type, 256) &&
-        kernels::embed_type_supported(en.type) && raw_bytes <= cd.stage_raw_bytes) {
-        DS_CUDA(cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
-        kernels::iq_dequant_f32(en.type, cd.stage_raw, (int64_t) nr * 256, cd.rows_all, cd.stage_st);
-        DS_CUDA(cudaEventRecord(cd.stage_ready, cd.stage_st));
-        return true;
+    if (nr > 0 && en.row_values == 256 && raw_bytes <= cd.stage_raw_bytes) {
+        if (en.type == kEngramMxfp8 && en.row_bytes == engram_row_bytes(kEngramMxfp8, 256)) {
+            DS_CUDA(cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
+            engram_dequant_mxfp8_f32(cd.stage_raw, (int64_t) nr * 8, cd.rows_all, cd.stage_st);
+            DS_CUDA(cudaEventRecord(cd.stage_ready, cd.stage_st));
+            return true;
+        }
+        if (en.row_bytes == kernels::iq_row_bytes(en.type, 256) && kernels::embed_type_supported(en.type)) {
+            DS_CUDA(cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
+            kernels::iq_dequant_f32(en.type, cd.stage_raw, (int64_t) nr * 256, cd.rows_all, cd.stage_st);
+            DS_CUDA(cudaEventRecord(cd.stage_ready, cd.stage_st));
+            return true;
+        }
     }
     for (size_t p0 = 0, q = 0; p0 < nr; p0 += piece, ++q) {
         const size_t np = std::min(piece, nr - p0);
@@ -678,12 +685,7 @@ bool PrefillImpl::chunk(const int32_t* tokens_in, const float* embd, int T, int6
             const float* bias = embd ? wf(il, "exp_probs_b_vl.bias") : nullptr;
             if (!bias) bias = wf(il, "exp_probs_b.bias");
             const float* nx = cd.normed + (size_t) r1 * n;
-            if (Tf >= 256 && n % 32 == 0) {
-                kernels::f32_rows_dot(nx, wf(il, "ffn_gate_inp.weight"), cd.rlogits, Tf, g_.n_expert, (int64_t) n, st);
-                router_select(cd.rlogits, bias, Tf, ra, cd.ids, cd.rw, st);
-            } else {
-                router(nx, wf(il, "ffn_gate_inp.weight"), bias, Tf, ra, cd.rlogits, cd.ids, cd.rw, st);
-            }
+            run_router(il, nx, bias, Tf, ra, cd, st);
             if (cd.ffn) {
                 cd.ffn->prepare_routed(il, Tf, cd.ids, st, nx);
                 if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);
