@@ -24,11 +24,13 @@ struct alignas(16) Ds41DevMoePlan {
 static_assert(sizeof(Ds41DevMoePlan) % 16 == 0, "Ds41DevMoePlan keeps 16-byte alignment");
 
 /// Plain launch (waits for preceding router and `row_ev_[1]`): builds the resident hit plan from `ids[0..n_entries)`
-/// and `ptab[0..n_expert)`, copies `ids` into mapped host `d_ids_host` (when non-null), issues a system fence, and
-/// publishes `(gen << 32) | (n_misses << 16) | n_groups` into mapped host `*d_status` (when `d_status && d_gen`).
+/// and `ptab[0..n_expert)`, copies `ids` into mapped host `d_ids_host` (when non-null), issues a system fence,
+/// publishes `(gen << 32) | (n_misses << 16) | n_groups` into mapped host `*d_status` (when `d_status && d_gen`), and
+/// sets optional CUDA graph conditional handles `wide_cond_gu` / `wide_cond_dn` to `max_group_rows > 4 ? 1 : 0`.
 void launch_ds41_dev_moe_plan(const int32_t* ids, int n_entries, int k, const uint64_t* ptab, int n_expert,
                               Ds41DevMoePlan* plan, int32_t* d_ids_host, const uint32_t* d_gen,
-                              uint64_t* d_status, void* stream);
+                              uint64_t* d_status, void* stream, uint64_t wide_cond_gu = 0,
+                              uint64_t wide_cond_dn = 0);
 
 /// PDL-dependent conditional weighted sum + shared-expert add: when `plan->n_misses == 0`, computes
 /// `out[t][i] = sum_{k=0}^{n_rows-1} w[t * n_rows + k] * (ids[t * n_rows + k] < 0 ? 0 : ex_rows[(t * n_rows + k) * n + i])

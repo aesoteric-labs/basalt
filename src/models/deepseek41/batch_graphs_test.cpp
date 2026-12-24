@@ -537,6 +537,339 @@ void test_lru_multistream_and_bench(int dev, cudaStream_t st) {
     cudaStreamDestroy(mix_st);
 }
 
+// 2. Exact bitwise parity of compress_batch_dev + indexer_rank_batch_dev (Full, Level1, Level2, and dfly_sel tap)
+//    inside ONE captured CUDA graph replayed across different segment compositions (nr == 1 and nr > 1 with
+//    compress_window_commit) and positions without recapturing.
+void test_compress_and_indexer_dev_parity(int dev, cudaStream_t st) {
+    constexpr int kSegs = 4;
+    constexpr int kR = 10;
+    constexpr int kEmbd = 256;   // smaller multiple of 8 for fast test (< 10 MiB VRAM)
+    constexpr int kCompCap = 640;
+
+    uint32_t rng = 0x98765432u;
+    auto rand_bf16 = [&]() -> uint16_t {
+        const float v = rand_f(rng, 0.25f);
+        uint32_t u = 0;
+        std::memcpy(&u, &v, 4);
+        return static_cast<uint16_t>(u >> 16);
+    };
+
+    DevBuf d_x, d_qr, d_wkv, d_wgate, d_normw, d_wik, d_iknorm, d_wq, d_wproj, d_freq;
+    DevBuf d_iq, d_iw, d_cws_batch, d_cws_solo, d_iws;
+    DevBuf d_cand_ref, d_candn_ref, d_ids_ref, d_idn_ref;
+    DevBuf d_cand_dev, d_candn_dev, d_ids_dev, d_idn_dev;
+    DevBuf d_ckv_ref[kSegs], d_ckv_dev[kSegs], d_cik_ref[kSegs], d_cik_dev[kSegs];
+    DevBuf d_stkv_ref[kSegs], d_stkv_dev[kSegs], d_stsc_ref[kSegs], d_stsc_dev[kSegs];
+    DevBuf d_cws_ref[kSegs], d_cws_dev[kSegs], d_dfly_ref[kSegs], d_dfly_dev[kSegs];
+
+    const size_t ckv_bytes = (size_t) kCompCap * comp_row_bytes(CacheFormat::Fp8);
+    const size_t cik_bytes = (size_t) kCompCap * idx_row_bytes(CacheFormat::Fp8);
+    const size_t iws_bytes = indexer_workspace_bytes(kCompCap);
+    CHECK(d_x.alloc((size_t) kR * kEmbd * sizeof(float)));
+    CHECK(d_qr.alloc((size_t) kR * kAttnQRank * sizeof(float)));
+    CHECK(d_wkv.alloc((size_t) kLatent * kEmbd * sizeof(uint16_t)));
+    CHECK(d_wgate.alloc((size_t) kLatent * kEmbd * sizeof(uint16_t)));
+    CHECK(d_normw.alloc(kLatent * sizeof(float)));
+    CHECK(d_wik.alloc((size_t) kIdxDim * kLatent * sizeof(uint16_t)));
+    CHECK(d_iknorm.alloc(kIdxDim * sizeof(float)));
+    CHECK(d_wq.alloc((size_t) kIdxHeads * kIdxDim * kAttnQRank * sizeof(uint16_t)));
+    CHECK(d_wproj.alloc((size_t) kIdxHeads * kEmbd * sizeof(uint16_t)));
+    CHECK(d_freq.alloc(kRopePairs * sizeof(float)));
+    CHECK(d_iq.alloc((size_t) kR * kIdxHeads * kIdxDim * sizeof(float)));
+    CHECK(d_iw.alloc((size_t) kR * kIdxHeads * sizeof(float)));
+    CHECK(d_cws_batch.alloc(compress_batch_dev_workspace_bytes(kR)));
+    CHECK(d_cws_solo.alloc(compress_workspace_bytes()));
+    CHECK(d_iws.alloc(iws_bytes));
+    CHECK(d_cand_ref.alloc((size_t) kR * kMaxCandBlocks * sizeof(int32_t)));
+    CHECK(d_candn_ref.alloc((size_t) kR * sizeof(int32_t)));
+    CHECK(d_ids_ref.alloc((size_t) kR * kTopK * sizeof(int32_t)));
+    CHECK(d_idn_ref.alloc((size_t) kR * sizeof(int32_t)));
+    CHECK(d_cand_dev.alloc((size_t) kR * kMaxCandBlocks * sizeof(int32_t)));
+    CHECK(d_candn_dev.alloc((size_t) kR * sizeof(int32_t)));
+    CHECK(d_ids_dev.alloc((size_t) kR * kTopK * sizeof(int32_t)));
+    CHECK(d_idn_dev.alloc((size_t) kR * sizeof(int32_t)));
+    for (int s = 0; s < kSegs; ++s) {
+        CHECK(d_ckv_ref[s].alloc(ckv_bytes));
+        CHECK(d_ckv_dev[s].alloc(ckv_bytes));
+        CHECK(d_cik_ref[s].alloc(cik_bytes));
+        CHECK(d_cik_dev[s].alloc(cik_bytes));
+        CHECK(d_stkv_ref[s].alloc(2 * kLatent * sizeof(float)));
+        CHECK(d_stkv_dev[s].alloc(2 * kLatent * sizeof(float)));
+        CHECK(d_stsc_ref[s].alloc(2 * kLatent * sizeof(float)));
+        CHECK(d_stsc_dev[s].alloc(2 * kLatent * sizeof(float)));
+        CHECK(d_cws_ref[s].alloc(compress_workspace_bytes()));
+        CHECK(d_cws_dev[s].alloc(compress_workspace_bytes()));
+        CHECK(d_dfly_ref[s].alloc((size_t) kMaxT * kTopK * sizeof(int32_t)));
+        CHECK(d_dfly_dev[s].alloc((size_t) kMaxT * kTopK * sizeof(int32_t)));
+    }
+
+    auto fill_f32 = [&](DevBuf& b, float scale = 0.5f) {
+        std::vector<float> h(b.bytes / sizeof(float));
+        for (float& v : h) v = rand_f(rng, scale);
+        CHECK(cudaMemcpy(b.p, h.data(), b.bytes, cudaMemcpyHostToDevice) == cudaSuccess);
+    };
+    auto fill_bf16 = [&](DevBuf& b) {
+        std::vector<uint16_t> h(b.bytes / sizeof(uint16_t));
+        for (uint16_t& v : h) v = rand_bf16();
+        CHECK(cudaMemcpy(b.p, h.data(), b.bytes, cudaMemcpyHostToDevice) == cudaSuccess);
+    };
+    fill_f32(d_x);
+    fill_f32(d_qr);
+    fill_bf16(d_wkv);
+    fill_bf16(d_wgate);
+    fill_f32(d_normw, 1.0f);
+    fill_bf16(d_wik);
+    fill_f32(d_iknorm, 1.0f);
+    fill_bf16(d_wq);
+    fill_bf16(d_wproj);
+    float h_freq[kRopePairs];
+    rope_freq_table(RopeParams{160000.0f, 1.0f / 16.0f, 1.0f, 32.0f, 1.0f, 65536}, h_freq);
+    CHECK(cudaMemcpy(d_freq.p, h_freq, sizeof(h_freq), cudaMemcpyHostToDevice) == cudaSuccess);
+
+    struct DevIdxMeta {
+        uint8_t row_seg[kMaxRows];
+        uint8_t row_local[kMaxRows];
+        uint8_t seg_nr[kMaxRows];
+        uint8_t pad[kMaxRows];
+        int32_t wpos[kMaxRows];
+        float* st_kv[kMaxRows];
+        float* st_sc[kMaxRows];
+        void* comp_kv[kMaxRows];
+        void* comp_ik[kMaxRows];
+        void* cws_l[kMaxRows];
+        int32_t* dfly_sel[kMaxRows];
+    };
+    DevBuf d_meta;
+    CHECK(d_meta.alloc(sizeof(DevIdxMeta)));
+
+    // Seed identical prior compressed cache & carried compressor state across ref and dev.
+    std::vector<uint8_t> init_ckv(ckv_bytes), init_cik(cik_bytes);
+    std::vector<float> init_st(2 * kLatent);
+    for (int s = 0; s < kSegs; ++s) {
+        for (uint8_t& b : init_ckv) b = (uint8_t) (xorshift(rng) & 0x3fu);
+        for (uint8_t& b : init_cik) b = (uint8_t) (xorshift(rng) & 0x3fu);
+        for (float& v : init_st) v = rand_f(rng, 0.5f);
+        CHECK(cudaMemcpy(d_ckv_ref[s].p, init_ckv.data(), ckv_bytes, cudaMemcpyHostToDevice) == cudaSuccess);
+        CHECK(cudaMemcpy(d_cik_ref[s].p, init_cik.data(), cik_bytes, cudaMemcpyHostToDevice) == cudaSuccess);
+        CHECK(cudaMemcpy(d_stkv_ref[s].p, init_st.data(), 2 * kLatent * 4, cudaMemcpyHostToDevice) == cudaSuccess);
+        CHECK(cudaMemcpy(d_stsc_ref[s].p, init_st.data(), 2 * kLatent * 4, cudaMemcpyHostToDevice) == cudaSuccess);
+    }
+
+    struct Case {
+        int n_segs;
+        int perm[kSegs];
+        int nr[kSegs];
+        int pos0[kSegs];
+    };
+    // Exercises nr == 1 (immediate state update), nr > 1 (deferred commit), odd/even start positions, and permutations.
+    const Case cases[3] = {
+        {4, {0, 1, 2, 3}, {1, 3, 5, 1}, {10, 41, 219, 15}},
+        {3, {3, 1, 0, 0}, {4, 1, 5, 0}, {80, 121, 300, 0}},
+        {2, {2, 0, 0, 0}, {2, 8, 0, 0}, {55, 199, 0, 0}},
+    };
+
+    const struct ModeCfg {
+        int ratio;
+        IndexMode mode;
+    } cfgs[3] = {{2, IndexMode::Full}, {1, IndexMode::Level1}, {1, IndexMode::Level2}};
+
+    for (const ModeCfg& cfg : cfgs) {
+        CardBatchGraphs bg(dev, 0, 1);
+        const int key = batch_graph_key(kR, false);
+        CardBatchGraphs::Bucket& bk = bg.touch_bucket(key, st);
+        const auto* dm = d_meta.as<DevIdxMeta>();
+
+        for (int ci = 0; ci < 3; ++ci) {
+            const Case& tc = cases[ci];
+            for (int s = 0; s < kSegs; ++s) {
+                CHECK(cudaMemcpy(d_ckv_dev[s].p, d_ckv_ref[s].p, ckv_bytes, cudaMemcpyDeviceToDevice) == cudaSuccess);
+                CHECK(cudaMemcpy(d_cik_dev[s].p, d_cik_ref[s].p, cik_bytes, cudaMemcpyDeviceToDevice) == cudaSuccess);
+                CHECK(cudaMemcpy(d_stkv_dev[s].p, d_stkv_ref[s].p, 2 * kLatent * 4, cudaMemcpyDeviceToDevice) == cudaSuccess);
+                CHECK(cudaMemcpy(d_stsc_dev[s].p, d_stsc_ref[s].p, 2 * kLatent * 4, cudaMemcpyDeviceToDevice) == cudaSuccess);
+                CHECK(cudaMemset(d_dfly_ref[s].p, 0xff, (size_t) kMaxT * kTopK * 4) == cudaSuccess);
+                CHECK(cudaMemset(d_dfly_dev[s].p, 0xff, (size_t) kMaxT * kTopK * 4) == cudaSuccess);
+            }
+            DevIdxMeta hm{};
+            IndexerBatchArgs iba{};
+            iba.mode = cfg.mode;
+            iba.ratio = cfg.ratio;
+            iba.n_embd = kEmbd;
+            iba.format = CacheFormat::Fp8;
+            iba.w_q = d_wq.as<uint16_t>();
+            iba.w_proj = d_wproj.as<uint16_t>();
+            iba.rope_freq = d_freq.as<float>();
+            iba.n_segs = tc.n_segs;
+            iba.n_rows = kR;
+            iba.cand_ids = d_cand_ref.as<int32_t>();
+            iba.cand_n = d_candn_ref.as<int32_t>();
+            iba.out_ids = d_ids_ref.as<int32_t>();
+            iba.out_n = d_idn_ref.as<int32_t>();
+
+            int r_cur = 0;
+            for (int i = 0; i < tc.n_segs; ++i) {
+                const int s = tc.perm[i];
+                hm.seg_nr[i] = (uint8_t) tc.nr[i];
+                hm.st_kv[i] = d_stkv_dev[s].as<float>();
+                hm.st_sc[i] = d_stsc_dev[s].as<float>();
+                hm.comp_kv[i] = d_ckv_dev[s].p;
+                hm.comp_ik[i] = d_cik_dev[s].p;
+                hm.cws_l[i] = d_cws_dev[s].p;
+                hm.dfly_sel[i] = (i & 1) ? d_dfly_dev[s].as<int32_t>() : nullptr;
+                iba.comp_ik[i] = d_cik_ref[s].as<uint8_t>();
+                iba.seg_row0[i] = r_cur;
+                iba.seg_nr[i] = tc.nr[i];
+                iba.seg_n_comp[i] = std::min(kCompCap, (tc.pos0[i] + tc.nr[i] - 1) / cfg.ratio + 1);
+                for (int t = 0; t < tc.nr[i]; ++t) {
+                    hm.row_seg[r_cur + t] = (uint8_t) i;
+                    hm.row_local[r_cur + t] = (uint8_t) t;
+                    hm.wpos[r_cur + t] = tc.pos0[i] + t;
+                }
+                r_cur += tc.nr[i];
+            }
+            CHECK(cudaMemcpyAsync(d_meta.p, &hm, sizeof(hm), cudaMemcpyHostToDevice, st) == cudaSuccess);
+
+            if (cfg.mode == IndexMode::Level2) {
+                // Seed identical Level-1 candidate blocks into cand_ref and cand_dev.
+                std::vector<int32_t> hc((size_t) kR * kMaxCandBlocks, -1), hcn(kR, 0);
+                for (int r = 0; r < kR; ++r) {
+                    const int n_blk = std::max(1, ((hm.wpos[r] + 1) / cfg.ratio + 7) / 8);
+                    const int take = std::min(n_blk, 12);
+                    hcn[r] = take;
+                    for (int b = 0; b < take; ++b) hc[(size_t) r * kMaxCandBlocks + b] = b;
+                }
+                CHECK(cudaMemcpyAsync(d_cand_ref.p, hc.data(), hc.size() * 4, cudaMemcpyHostToDevice, st) == cudaSuccess);
+                CHECK(cudaMemcpyAsync(d_candn_ref.p, hcn.data(), hcn.size() * 4, cudaMemcpyHostToDevice, st) == cudaSuccess);
+                CHECK(cudaMemcpyAsync(d_cand_dev.p, hc.data(), hc.size() * 4, cudaMemcpyHostToDevice, st) == cudaSuccess);
+                CHECK(cudaMemcpyAsync(d_candn_dev.p, hcn.data(), hcn.size() * 4, cudaMemcpyHostToDevice, st) == cudaSuccess);
+            }
+
+            // Eager reference
+            if (cfg.mode != IndexMode::Level2) {
+                for (int i = 0; i < tc.n_segs; ++i) {
+                    const int s = tc.perm[i];
+                    CompressArgs ca{};
+                    ca.ratio = cfg.ratio;
+                    ca.rms_eps = 1e-20f;
+                    ca.n_embd = kEmbd;
+                    ca.w_kv = d_wkv.as<uint16_t>();
+                    ca.w_gate = cfg.ratio == 2 ? d_wgate.as<uint16_t>() : nullptr;
+                    ca.norm_w = d_normw.as<float>();
+                    ca.w_idx_k = d_wik.as<uint16_t>();
+                    ca.idx_k_norm_w = d_iknorm.as<float>();
+                    ca.rope_freq = d_freq.as<float>();
+                    ca.state_kv = d_stkv_ref[s].as<float>();
+                    ca.state_score = d_stsc_ref[s].as<float>();
+                    ca.format = CacheFormat::Fp8;
+                    ca.comp_kv = d_ckv_ref[s].as<uint8_t>();
+                    ca.comp_ik = d_cik_ref[s].as<uint8_t>();
+                    const float* xs = d_x.as<float>() + (size_t) iba.seg_row0[i] * kEmbd;
+                    const int32_t* ps = dm->wpos + iba.seg_row0[i];
+                    if (tc.nr[i] > 1) compress_window(ca, xs, ps, tc.nr[i], d_cws_ref[s].p, st);
+                    else compress(ca, xs, ps, 1, d_cws_solo.p, st);
+                }
+            }
+            indexer_weights_batch(iba, d_x.as<float>(), d_iw.as<float>(), st);
+            indexer_rank_batch(iba, d_qr.as<float>(), dm->wpos, d_iq.as<float>(), d_iw.as<float>(), d_iws.p, iws_bytes, st);
+            for (int i = 0; i < tc.n_segs; ++i) {
+                if (i & 1) {
+                    const int s = tc.perm[i];
+                    CHECK(cudaMemcpyAsync(d_dfly_ref[s].p, d_ids_ref.as<int32_t>() + (size_t) iba.seg_row0[i] * kTopK,
+                                          (size_t) tc.nr[i] * kTopK * sizeof(int32_t), cudaMemcpyDeviceToDevice, st) ==
+                          cudaSuccess);
+                }
+            }
+
+            // Captured graph replay (captured on ci == 0, replayed on ci == 1, 2)
+            std::string err;
+            const bool ok = bg.run_slot(bk.layers[0].part[0], bk.layers[0].oom_skip[0], key, st, true, err, [&]() {
+                if (cfg.mode != IndexMode::Level2) {
+                    CompressBatchDevArgs ca{};
+                    ca.ratio = cfg.ratio;
+                    ca.rms_eps = 1e-20f;
+                    ca.n_embd = kEmbd;
+                    ca.w_kv = d_wkv.as<uint16_t>();
+                    ca.w_gate = cfg.ratio == 2 ? d_wgate.as<uint16_t>() : nullptr;
+                    ca.norm_w = d_normw.as<float>();
+                    ca.w_idx_k = d_wik.as<uint16_t>();
+                    ca.idx_k_norm_w = d_iknorm.as<float>();
+                    ca.rope_freq = d_freq.as<float>();
+                    ca.format = CacheFormat::Fp8;
+                    ca.row_seg = dm->row_seg;
+                    ca.row_local = dm->row_local;
+                    ca.seg_nr = dm->seg_nr;
+                    ca.seg_state_kv = dm->st_kv;
+                    ca.seg_state_score = dm->st_sc;
+                    ca.seg_comp_kv = dm->comp_kv;
+                    ca.seg_comp_ik = dm->comp_ik;
+                    ca.seg_cws = dm->cws_l;
+                    compress_batch_dev(ca, d_x.as<float>(), dm->wpos, kR, d_cws_batch.p, st);
+                }
+                gemv_bf16(d_wproj.as<uint16_t>(), d_x.as<float>(), kR, kEmbd, kIdxHeads, d_iw.as<float>(), st);
+                IndexerBatchDevArgs ida{};
+                ida.mode = cfg.mode;
+                ida.ratio = cfg.ratio;
+                ida.n_embd = kEmbd;
+                ida.max_n_comp = kCompCap;
+                ida.format = CacheFormat::Fp8;
+                ida.w_q = d_wq.as<uint16_t>();
+                ida.rope_freq = d_freq.as<float>();
+                ida.n_rows = kR;
+                ida.seg_comp_ik = reinterpret_cast<const void* const*>(dm->comp_ik);
+                ida.row_seg = dm->row_seg;
+                ida.row_local = dm->row_local;
+                ida.seg_dfly_sel = dm->dfly_sel;
+                ida.cand_ids = d_cand_dev.as<int32_t>();
+                ida.cand_n = d_candn_dev.as<int32_t>();
+                ida.out_ids = d_ids_dev.as<int32_t>();
+                ida.out_n = d_idn_dev.as<int32_t>();
+                indexer_rank_batch_dev(ida, d_qr.as<float>(), dm->wpos, d_iq.as<float>(), d_iw.as<float>(), d_iws.p,
+                                       iws_bytes, st);
+                return true;
+            });
+            CHECK(ok);
+            // Verify compress_window_commit works identically on deferred segments (nr > 1).
+            if (cfg.mode != IndexMode::Level2) {
+                for (int i = 0; i < tc.n_segs; ++i) {
+                    if (tc.nr[i] <= 1) continue;
+                    const int s = tc.perm[i];
+                    const int q = std::max(1, tc.nr[i] - 1);
+                    CompressArgs ca{};
+                    ca.ratio = cfg.ratio;
+                    ca.state_kv = d_stkv_ref[s].as<float>();
+                    ca.state_score = d_stsc_ref[s].as<float>();
+                    compress_window_commit(ca, dm->wpos + iba.seg_row0[i], q, d_cws_ref[s].p, st);
+                    ca.state_kv = d_stkv_dev[s].as<float>();
+                    ca.state_score = d_stsc_dev[s].as<float>();
+                    compress_window_commit(ca, dm->wpos + iba.seg_row0[i], q, d_cws_dev[s].p, st);
+                }
+            }
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+
+            auto eq_buf = [&](const DevBuf& a, const DevBuf& b) {
+                std::vector<uint8_t> ha(a.bytes), hb(b.bytes);
+                CHECK(cudaMemcpy(ha.data(), a.p, a.bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+                CHECK(cudaMemcpy(hb.data(), b.p, b.bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+                return ha == hb;
+            };
+            CHECK(eq_buf(d_ids_ref, d_ids_dev));
+            CHECK(eq_buf(d_idn_ref, d_idn_dev));
+            if (cfg.mode == IndexMode::Level1) {
+                CHECK(eq_buf(d_cand_ref, d_cand_dev));
+                CHECK(eq_buf(d_candn_ref, d_candn_dev));
+            }
+            for (int s = 0; s < kSegs; ++s) {
+                CHECK(eq_buf(d_ckv_ref[s], d_ckv_dev[s]));
+                CHECK(eq_buf(d_cik_ref[s], d_cik_dev[s]));
+                CHECK(eq_buf(d_stkv_ref[s], d_stkv_dev[s]));
+                CHECK(eq_buf(d_stsc_ref[s], d_stsc_dev[s]));
+                CHECK(eq_buf(d_dfly_ref[s], d_dfly_dev[s]));
+            }
+        }
+        CHECK(bg.capture_count == 1);
+        bg.clear(st);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -551,6 +884,7 @@ int main() {
     CHECK(cudaStreamCreate(&st) == cudaSuccess);
 
     test_dev_indirect_parity(dev, st);
+    test_compress_and_indexer_dev_parity(dev, st);
     test_lru_multistream_and_bench(dev, st);
 
     CHECK(cudaStreamDestroy(st) == cudaSuccess);

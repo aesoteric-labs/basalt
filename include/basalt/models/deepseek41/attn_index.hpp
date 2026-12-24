@@ -121,6 +121,38 @@ void compress_window(const CompressArgs& a, const float* x, const int32_t* pos, 
 /// Folds the first `n_accepted` tokens of the last compress_window call (same `pos`, `workspace`) into the state.
 void compress_window_commit(const CompressArgs& a, const int32_t* pos, int n_accepted, void* workspace, void* stream);
 
+/// Bytes of device workspace `compress_batch_dev` needs for up to `max_rows` rows.
+size_t compress_batch_dev_workspace_bytes(int max_rows);
+
+/// Graph-capturable device-indirect multi-segment KV compressor arguments.
+struct CompressBatchDevArgs {
+    int ratio = 2;                             ///< 1 (HCA layers) or 2 (CSA layers)
+    float rms_eps = 1e-20f;
+    int n_embd = 5120;
+    const uint16_t* w_kv = nullptr;            ///< bf16 [512][n_embd]
+    const uint16_t* w_gate = nullptr;          ///< bf16 [512][n_embd]; null for ratio 1
+    const float* norm_w = nullptr;             ///< [512]
+    const uint16_t* w_idx_k = nullptr;         ///< bf16 [128][512]; null when no indexer key
+    const float* idx_k_norm_w = nullptr;       ///< [128]
+    const float* rope_freq = nullptr;          ///< [kRopePairs]
+    CacheFormat format = CacheFormat::Fp8;
+    const uint8_t* row_seg = nullptr;          ///< device ptr: [n_rows] segment index of row r
+    const uint8_t* row_local = nullptr;        ///< device ptr: [n_rows] local row index within segment
+    const uint8_t* seg_nr = nullptr;           ///< device ptr: [kMaxRows] row count of segment s
+    float* const* seg_state_kv = nullptr;      ///< device ptr: [kMaxRows] per-segment state_kv
+    float* const* seg_state_score = nullptr;   ///< device ptr: [kMaxRows] per-segment state_score
+    void* const* seg_comp_kv = nullptr;        ///< device ptr: [kMaxRows] per-segment comp_kv
+    void* const* seg_comp_ik = nullptr;        ///< device ptr: [kMaxRows] per-segment comp_ik
+    void* const* seg_cws = nullptr;            ///< device ptr: [kMaxRows] per-segment compress_window workspace
+};
+
+/// Graph-capturable batched KV compressor + index-key writer over `n_rows` rows (1..kMaxRows).
+/// Segments with `seg_nr == 1` update `seg_state_kv/score` immediately (matching `compress`); segments with
+/// `seg_nr > 1` leave carried state untouched and save `ckv/csc` into `seg_cws` at `row_local` (matching
+/// `compress_window` so `compress_window_commit` folds accepted prefixes identically).
+void compress_batch_dev(const CompressBatchDevArgs& a, const float* x, const int32_t* qpos, int n_rows,
+                        void* workspace, void* stream);
+
 
 // ---- indexer --------------------------------------------------------------------------------------------------
 
@@ -196,6 +228,33 @@ void indexer_weights_batch(const IndexerBatchArgs& a, const float* x, float* iw_
 /// `iq_buf[a.n_rows][kIdxHeads * kIdxDim]`, precomputed `iw_buf[a.n_rows][kIdxHeads]`, and `workspace[workspace_bytes]`.
 void indexer_rank_batch(const IndexerBatchArgs& a, const float* qr, const int32_t* qpos, float* iq_buf,
                         const float* iw_buf, void* workspace, size_t workspace_bytes, void* stream);
+
+/// Graph-capturable device-indirect multi-segment indexer arguments (CacheFormat::Fp8).
+struct IndexerBatchDevArgs {
+    IndexMode mode = IndexMode::Full;
+    int ratio = 2;
+    int n_embd = 5120;
+    int max_n_comp = 0;                        ///< upper bound on compressed rows per segment (ctx / ratio + 1)
+    int block_size = 8;
+    int cand_blocks = kMaxCandBlocks;
+    CacheFormat format = CacheFormat::Fp8;
+    const uint16_t* w_q = nullptr;             ///< bf16 [4096][1280]
+    const float* rope_freq = nullptr;          ///< [kRopePairs]
+    int n_rows = 0;                            ///< 1..kMaxRows
+    const void* const* seg_comp_ik = nullptr;  ///< device ptr: [kMaxRows] per-segment comp_ik
+    const uint8_t* row_seg = nullptr;          ///< device ptr: [n_rows] segment index of row r
+    const uint8_t* row_local = nullptr;        ///< device ptr: [n_rows] local row index within segment
+    int32_t* const* seg_dfly_sel = nullptr;    ///< optional device ptr: [kMaxRows] per-segment dfly tap dest
+    int32_t* cand_ids = nullptr;               ///< [n_rows][kMaxCandBlocks]
+    int32_t* cand_n = nullptr;                 ///< [n_rows]
+    int32_t* out_ids = nullptr;                ///< [n_rows][kTopK]
+    int32_t* out_n = nullptr;                  ///< [n_rows]
+};
+
+/// Graph-capturable batched indexer ranking across `a.n_rows` rows using fixed capture-time row tiling inside
+/// `workspace[workspace_bytes]`. Bitwise identical per row to `indexer_rank_batch`.
+void indexer_rank_batch_dev(const IndexerBatchDevArgs& a, const float* qr, const int32_t* qpos, float* iq_buf,
+                            const float* iw_buf, void* workspace, size_t workspace_bytes, void* stream);
 
 /// The K highest finite scores of one token (ties to the lower row), row ids ascending, `out` padded with -1 to out_ld.
 /// `n` rows are the buffer's capacity and pos[0] says how many are visible, as for the indexer. With `workspace`

@@ -226,12 +226,25 @@ Exl3ExpertDesc exl3_expert_desc_pair1(int gu_type, int d_type, int64_t n_embd, i
     return d;
 }
 
+unsigned exl3_expert_grouped_v8_dev_wide_mask(int64_t n_embd, int64_t n_ff, int64_t cap_groups, int64_t cap_entries,
+                                              int64_t grid_groups, int max_group_rows) noexcept {
+    if (cap_groups <= 0 || cap_entries <= 0 || n_embd <= 0 || n_ff <= 0 || n_embd % kHad != 0 || n_ff % kHad != 0)
+        return 0u;
+    const int64_t gg64 = (grid_groups > 0 && grid_groups < cap_groups) ? grid_groups : cap_groups;
+    const bool need_wide = (max_group_rows > 4) || (max_group_rows <= 0 && cap_entries > 4);
+    if (!need_wide) return 0u;
+    const bool gu_fused = (long long) (n_ff / kHad) * gg64 >= 256;
+    const bool gu_band = gu_fused || ((n_ff % 32 == 0) && ((long long) 2 * (n_ff / 32) * gg64 >= 256));
+    const bool dn_band = (n_embd % 32 == 0) && ((long long) (n_embd / 32) * gg64 >= 256);
+    return (gu_band ? 1u : 0u) | (dn_band ? 2u : 0u);
+}
+
 void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDesc* expert_descs,
                                 const int32_t* ent_expert_ids, const unsigned long long* grp_ptr,
                                 const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
                                 const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const float* x,
                                 void* scratch, float* out, void* stream, int64_t grid_groups, float swiglu_limit,
-                                int max_group_rows) {
+                                int max_group_rows, uint64_t wide_cond_gu, uint64_t wide_cond_dn) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
     const int64_t gg64 = (grid_groups > 0 && grid_groups < cap_groups) ? grid_groups : cap_groups;
     if (n_embd <= 0 || n_ff <= 0 || n_embd % kHad != 0 || n_ff % kHad != 0 || cap_entries > 65535 || gg64 > 65535 ||
@@ -258,14 +271,14 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
     const unsigned ce = (unsigned) cap_entries;
     const unsigned gg = (unsigned) gg64;
     const bool need_wide = (max_group_rows > 4) || (max_group_rows <= 0 && cap_entries > 4);
-    auto launch_dev_mat = [&](const PairV8DevArgs& a) {
+    auto launch_dev_mat = [&](const PairV8DevArgs& a, uint64_t wide_cond) {
         const bool use_band_pair = (a.n_out % 32 == 0) && ((long long) a.n_mat * (a.n_out / 32) * gg >= 256);
         const dim3 grid((unsigned) (a.n_mat * (a.n_out / (use_band_pair ? 32 : 16))), gg);
         const int nb = a.n_in / kHad;
-        if (nb % 4 == 0) launch_pair_v8_dev_w<4>(grid, s, a, use_band_pair, need_wide);
-        else if (nb % 5 == 0) launch_pair_v8_dev_w<5>(grid, s, a, use_band_pair, need_wide);
-        else if (nb % 6 == 0) launch_pair_v8_dev_w<6>(grid, s, a, use_band_pair, need_wide);
-        else launch_pair_v8_dev_w<8>(grid, s, a, use_band_pair, need_wide);
+        if (nb % 4 == 0) launch_pair_v8_dev_w<4>(grid, s, a, use_band_pair, need_wide, wide_cond);
+        else if (nb % 5 == 0) launch_pair_v8_dev_w<5>(grid, s, a, use_band_pair, need_wide, wide_cond);
+        else if (nb % 6 == 0) launch_pair_v8_dev_w<6>(grid, s, a, use_band_pair, need_wide, wide_cond);
+        else launch_pair_v8_dev_w<8>(grid, s, a, use_band_pair, need_wide, wide_cond);
     };
     // Plain launch: exl3_in_stage has no pdl_wait and reads the plan arrays written before this call; the
     // dependent stages below use launch_pdl inside the caller's PdlScope (and prefetch weights ahead of pdl_wait).
@@ -278,15 +291,15 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
                              (long long) cap_entries, ne, nf, swiglu_limit};
         const dim3 grid((unsigned) (nf / kHad), gg);
         const int nb = ne / kHad;
-        if (nb % 4 == 0) launch_pair_gu_mid_v8_dev_w<4>(grid, s, a, need_wide);
-        else if (nb % 5 == 0) launch_pair_gu_mid_v8_dev_w<5>(grid, s, a, need_wide);
-        else if (nb % 6 == 0) launch_pair_gu_mid_v8_dev_w<6>(grid, s, a, need_wide);
-        else launch_pair_gu_mid_v8_dev_w<8>(grid, s, a, need_wide);
+        if (nb % 4 == 0) launch_pair_gu_mid_v8_dev_w<4>(grid, s, a, need_wide, wide_cond_gu);
+        else if (nb % 5 == 0) launch_pair_gu_mid_v8_dev_w<5>(grid, s, a, need_wide, wide_cond_gu);
+        else if (nb % 6 == 0) launch_pair_gu_mid_v8_dev_w<6>(grid, s, a, need_wide, wide_cond_gu);
+        else launch_pair_gu_mid_v8_dev_w<8>(grid, s, a, need_wide, wide_cond_gu);
     } else {
         {
             PairV8DevArgs a{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, xa, gu,
                             (long long) cap_entries, 2, ne, nf, 0};
-            launch_dev_mat(a);
+            launch_dev_mat(a, wide_cond_gu);
         }
         launch_pdl(exl3_mid_v8_dev_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start,
                    n_groups, ent_dst, ent_expert_ids, expert_descs, (const float*) gu, ha, ne, nf,
@@ -295,7 +308,7 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
     {
         PairV8DevArgs d{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, ha, dn,
                         (long long) cap_entries, 1, nf, ne, 1};
-        launch_dev_mat(d);
+        launch_dev_mat(d, wide_cond_dn);
     }
     launch_pdl(exl3_out_v8_dev_kernel, dim3((unsigned) (ne / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
                ent_dst, ent_expert_ids, expert_descs, (const float*) dn, out, ne, nf);
