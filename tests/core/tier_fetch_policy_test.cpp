@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <vector>
 
 using namespace basalt::core::policy;
@@ -304,6 +305,98 @@ int main() {
         // Top 4 by (rows desc, bytes asc): lk_idx 8 (5 rows), 3 (4 rows), 1 (3 rows), 6 (2 rows, 8 MiB < 12 MiB).
         CHECK(wave[8] == 1 && wave[3] == 1 && wave[1] == 1 && wave[6] == 1);
         CHECK(wave[4] == 2 && wave[0] == 2 && wave[9] == 2);
+    }
+
+    // 5. Prefill-warmed expert cache seeding: promotes hottest prompt experts into coldest dynamic slots without
+    //    violating LRU/warm/frozen invariants, and pre-warms `uses_` for top prompt-hot experts when admit_uses > 1.
+    {
+        constexpr int kNE = 10;
+        std::vector<float> hist(kNE, 0.0f);
+        hist[0] = 0.0f;                                          // cold resident (slot 0, oldest stamp)
+        hist[1] = 2.0f;                                          // cold resident (slot 1, low hist)
+        hist[2] = 0.0f;                                          // warm resident (slot 2, looks > 0 -> protected)
+        hist[3] = 50.0f;                                         // hot resident (slot 3, looks == 0, higher hist than e=7)
+        hist[4] = 0.0f;                                          // cold resident (slot 4, newer stamp than slot 0)
+        hist[5] = std::numeric_limits<float>::quiet_NaN();       // NaN -> ignored
+        hist[6] = 100.0f;                                        // hottest pinned RAM expert
+        hist[7] = 40.0f;                                         // 2nd hottest pinned RAM expert
+        hist[8] = 80.0f;                                         // 3rd (2nd overall) hottest pinned RAM expert
+        hist[9] = std::numeric_limits<float>::infinity();        // Inf -> ignored
+
+        std::vector<uint8_t> eligible(kNE, 0);
+        eligible[5] = eligible[6] = eligible[7] = eligible[8] = eligible[9] = 1;
+        std::vector<uint64_t> ebytes(kNE, 8 * MiB);
+        ebytes[8] = 12 * MiB;                                    // larger expert needs 12 MiB slot
+        std::vector<uint16_t> looks(kNE, 0);
+        looks[2] = 3;                                            // warm resident must NEVER be evicted
+        std::vector<uint64_t> stamp = {10, 20, 5, 30, 50, 0, 0, 0, 0, 0};
+
+        std::vector<PrefillWarmSlot> dyn = {
+            {0, 0, 12 * MiB, false},
+            {1, 1, 12 * MiB, false},
+            {2, 2, 12 * MiB, false},   // protected: looks[2] == 3
+            {3, 3, 12 * MiB, false},   // hist[3] == 50 > hist[7] == 40
+            {4, 4, 8 * MiB, false},    // tighter cap (8 MiB): fits e=6/7, too small for e=8 (12 MiB)
+        };
+
+        // Frozen invariant: zero swaps and zero count mutations.
+        CHECK(plan_prefill_warm_swaps(/*frozen=*/true, kNE, hist.data(), eligible.data(), ebytes.data(), looks.data(),
+                                      stamp.data(), dyn)
+                  .empty());
+        {
+            std::vector<uint16_t> l_frz = looks, u_frz(kNE, 0);
+            seed_prefill_counts(/*frozen=*/true, kNE, hist.data(), l_frz.data(), u_frz.data(), /*admit_uses=*/2);
+            CHECK(l_frz == looks);
+            for (uint16_t u : u_frz) CHECK(u == 0);
+        }
+
+        // Unfrozen swap plan:
+        // - e=6 (hist 100, 8 MiB): victims with hist=0 are slot 0 (cap 12 MiB, stamp 10) and slot 4 (cap 8 MiB, stamp 50).
+        //   Tightest fitting capacity picks slot 4 (8 MiB < 12 MiB), leaving slot 0 (12 MiB) for e=8!
+        // - e=8 (hist 80, 12 MiB): picks slot 0 (hist 0, cap 12 MiB, evicted e=0).
+        // - e=7 (hist 40, 8 MiB): picks slot 1 (hist 2 < 40, evicted e=1). Slot 2 (looks=3) & slot 3 (hist=50) untouched!
+        const std::vector<PrefillWarmSwap> swaps = plan_prefill_warm_swaps(
+            /*frozen=*/false, kNE, hist.data(), eligible.data(), ebytes.data(), looks.data(), stamp.data(), dyn);
+        CHECK(swaps.size() == 3);
+        if (swaps.size() == 3) {
+            CHECK(swaps[0].incoming == 6 && swaps[0].slot == 4 && swaps[0].evicted == 4);
+            CHECK(swaps[1].incoming == 8 && swaps[1].slot == 0 && swaps[1].evicted == 0);
+            CHECK(swaps[2].incoming == 7 && swaps[2].slot == 1 && swaps[2].evicted == 1);
+        }
+
+        // max_swaps cap strictly bounds the returned swap count (keeps hottest prefix).
+        const std::vector<PrefillWarmSwap> capped = plan_prefill_warm_swaps(
+            /*frozen=*/false, kNE, hist.data(), eligible.data(), ebytes.data(), looks.data(), stamp.data(), dyn, 2);
+        CHECK(capped.size() == 2);
+        if (capped.size() == 2) {
+            CHECK(capped[0].incoming == 6 && capped[1].incoming == 8);
+        }
+
+        // LRU stamp tie-breaking when hist and slot cap are equal.
+        std::vector<PrefillWarmSlot> eq_dyn = {{10, 0, 12 * MiB, false}, {11, 4, 12 * MiB, false}};
+        const std::vector<PrefillWarmSwap> lru_sw = plan_prefill_warm_swaps(
+            /*frozen=*/false, kNE, hist.data(), eligible.data(), ebytes.data(), looks.data(), stamp.data(), eq_dyn, 1);
+        CHECK(lru_sw.size() == 1 && lru_sw[0].slot == 10 && lru_sw[0].evicted == 0);   // stamp 10 < stamp 50
+
+        // Count seeding: scales into [1, kLookCap/2], never decreases existing looks, ignores NaN/Inf, and pre-warms
+        // `uses` to `admit_uses - 1` ONLY for top prompt-hot experts (>= half peak) so low-frequency / unseen
+        // one-hit-wonders still require `admit_uses = 2` misses.
+        std::vector<uint16_t> seeded_looks = looks;
+        seeded_looks[1] = 10;   // already hotter than seeded value -> must not decrease
+        std::vector<uint16_t> seeded_uses(kNE, 0);
+        seed_prefill_counts(/*frozen=*/false, kNE, hist.data(), seeded_looks.data(), seeded_uses.data(),
+                            /*admit_uses=*/2);
+        const uint16_t look_cap = std::max<uint16_t>(1, kLookCap / 2);
+        CHECK(seeded_looks[6] == look_cap);     // peak (100) -> kLookCap/2 (7)
+        CHECK(seeded_looks[8] >= 5);            // 80% of peak
+        CHECK(seeded_looks[3] >= 3);            // 50% of peak
+        CHECK(seeded_looks[1] == 10);           // monotonic: preserved higher existing count
+        CHECK(seeded_looks[5] == 0 && seeded_looks[9] == 0);   // NaN/Inf ignored
+        CHECK(seeded_uses[6] == 1 && seeded_uses[8] == 1 && seeded_uses[3] == 1);   // top prompt-hot pre-warmed
+        CHECK(seeded_uses[1] == 0 && seeded_uses[0] == 0 && seeded_uses[4] == 0);   // tail/unseen stay 0 (need 2 misses)
+        CHECK(count_use(seeded_uses[6], 2));    // 1st decode miss admits prompt-hot expert immediately
+        CHECK(!count_use(seeded_uses[0], 2));   // 1st decode miss of cold/unseen expert blocked -> fetch_scratch
+        CHECK(count_use(seeded_uses[0], 2));    // 2nd decode miss admits it
     }
 
     if (g_fail) return 1;

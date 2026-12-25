@@ -454,13 +454,21 @@ private:
                     [&]() {
                         const cudaError_t e =
                             cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority);
-                        if (e != cudaSuccess) {
-                            if (exec) {
+                        if (e == cudaSuccess) {
+                            const cudaError_t ue = cudaGraphUpload(exec, stream_);
+                            if (ue != cudaSuccess) {
                                 (void) cudaGraphExecDestroy(exec);
                                 exec = nullptr;
+                                (void) cudaGetLastError();
+                                return ue;
                             }
-                            (void) cudaGetLastError();
+                            return cudaSuccess;
                         }
+                        if (exec) {
+                            (void) cudaGraphExecDestroy(exec);
+                            exec = nullptr;
+                        }
+                        (void) cudaGetLastError();
                         return e;
                     },
                     [](cudaError_t e) { return e == cudaSuccess; },
@@ -511,6 +519,14 @@ private:
         }
         DS_CUDA(core::window_sync::timed_graph_launch(exec, stream_));
         return true;
+    }
+
+    void run_router(int il, const float* x, const float* bias, int n_tokens, const RouterArgs& ra, void* st) const {
+        const DevTensor* g = m_.tensor(il, "ffn_gate_inp.weight");
+        if (g && g->type == 30)
+            kernels::router_bf16(x, (const uint16_t*) g->ptr, bias, n_tokens, ra, rlogits_, ids_, rw_, st);
+        else
+            router(x, g ? (const float*) g->ptr : nullptr, bias, n_tokens, ra, rlogits_, ids_, rw_, st);
     }
 
     int graph_row(int T) const { return T - 1; }

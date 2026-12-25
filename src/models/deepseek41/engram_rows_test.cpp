@@ -153,6 +153,49 @@ int main() {
         bad_e4m3 += std::memcmp(&got_v, &want, sizeof(float)) != 0;
     }
     std::printf("E4M3 LUT, all 256 codes: %s\n", bad_e4m3 ? "FAIL" : "bit-exact");
+    // Bit-exact check of the pure-bit E4M3 + UE8M0 decode formula used by GPU engram_dequant_mxfp8_f32 across all
+    // 256 * 256 (scale, code) combinations (including +/-0.0, subnormals, 0x7F/0xFF NaN -> +0.0, scale 0x00 and 0xFF).
+    int bad_gpu_formula = 0;
+    {
+        auto u32_to_f32 = [](uint32_t bits) -> float {
+            float f;
+            std::memcpy(&f, &bits, sizeof(f));
+            return f;
+        };
+        auto ue8m0_bits = [&](uint8_t u) -> float {
+            if (u == 0xFFu) return 0.f;
+            return u == 0u ? u32_to_f32(0x00400000u) : u32_to_f32((uint32_t) u << 23);
+        };
+        auto e4m3_bits = [&](uint8_t b) -> float {
+            const uint32_t e = (b >> 3) & 0xFu;
+            const uint32_t m = b & 0x7u;
+            if (e == 15u && m == 7u) return 0.f;
+            const uint32_t sign = (uint32_t) (b & 0x80u) << 24;
+            if (e == 0u) {
+                if (m == 0u) return u32_to_f32(sign);
+                const float v = (float) m * (1.f / 512.f);
+                uint32_t vb = 0;
+                std::memcpy(&vb, &v, sizeof(vb));
+                return u32_to_f32(vb | sign);
+            }
+            return u32_to_f32(sign | ((e + 120u) << 23) | (m << 20));
+        };
+        for (int s = 0; s < 256; ++s) {
+            uint8_t blk[33];
+            blk[0] = (uint8_t) s;
+            for (int c0 = 0; c0 < 256; c0 += 32) {
+                for (int j = 0; j < 32; ++j) blk[1 + j] = (uint8_t) (c0 + j);
+                float cpu_out[32];
+                dequantize_mxfp8_scaled(blk, cpu_out);
+                const float sc = ue8m0_bits((uint8_t) s);
+                for (int j = 0; j < 32; ++j) {
+                    const float got_v = e4m3_bits(blk[1 + j]) * sc;
+                    bad_gpu_formula += std::memcmp(&got_v, &cpu_out[j], sizeof(float)) != 0;
+                }
+            }
+        }
+    }
+    std::printf("MXFP8 GPU bit-formula vs CPU, all 65536 (scale, code) pairs: %s\n", bad_gpu_formula ? "FAIL" : "bit-exact");
     // MXFP8: 512 random rows against the definition (an E4M3 code times 2^(scale - 127) per 32 values). The scales keep
     // every product finite; the reserved NaN code reads as 0.
     int bad5 = 0;
@@ -201,5 +244,5 @@ int main() {
                        engram_row_bytes(kEngramIq4Nl, 33) == 0 && engram_row_bytes(kEngramQ5K, 0) == 0 &&
                        engram_row_bytes(8, 256) == 0;
     std::printf("row sizes: %s\n", sizes ? "ok" : "FAIL");
-    return bad || bad2 || bad3 || bad4 || bad5 || bad_e4m3 || !sizes ? 1 : 0;
+    return bad || bad2 || bad3 || bad4 || bad5 || bad_e4m3 || bad_gpu_formula || !sizes ? 1 : 0;
 }

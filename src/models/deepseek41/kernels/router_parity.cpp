@@ -315,6 +315,42 @@ int main(int argc, char** argv) {
         for (auto g : gates) cudaFree(g);
     }
 
+    // ---- router_bf16 bit-exact parity vs router(F32-widened BF16) and cold-gate microbench
+    {
+        std::vector<uint16_t> gate16_h((size_t) NE * ND);
+        std::vector<float> gate32_h((size_t) NE * ND);
+        for (size_t i = 0; i < gate_h.size(); ++i) {
+            uint32_t u = 0;
+            std::memcpy(&u, &gate_h[i], 4);
+            const uint16_t b = (uint16_t) (u >> 16);
+            gate16_h[i] = b;
+            const uint32_t w = (uint32_t) b << 16;
+            std::memcpy(&gate32_h[i], &w, 4);
+        }
+        Dev<uint16_t> g16(gate16_h);
+        Dev<float> g32(gate32_h);
+        bool all_exact = true;
+        for (int T : {1, 4, 8, 68, 256}) {
+            auto xt = T <= Tmax ? std::vector<float>(x_h.begin(), x_h.begin() + (size_t) T * ND) : randn((size_t) T * ND, 99);
+            Dev<float> dx(xt), dl16((size_t) T * NE), dw16((size_t) T * K), dl32((size_t) T * NE), dw32((size_t) T * K);
+            Dev<int32_t> di16((size_t) T * K), di32((size_t) T * K);
+            basalt::kernels::router_bf16(dx.p, g16.p, bias.p, T, a, dl16.p, di16.p, dw16.p, nullptr);
+            router(dx.p, g32.p, bias.p, T, a, dl32.p, di32.p, dw32.p, nullptr);
+            const auto l16 = dl16.down(), l32 = dl32.down(), w16 = dw16.down(), w32 = dw32.down();
+            const auto i16 = di16.down(), i32 = di32.down();
+            const bool eq = std::memcmp(l16.data(), l32.data(), l16.size() * 4) == 0 &&
+                            std::memcmp(i16.data(), i32.data(), i16.size() * 4) == 0 &&
+                            std::memcmp(w16.data(), w32.data(), w16.size() * 4) == 0;
+            all_exact = all_exact && eq;
+            const double us = bench_stream_us(
+                [&](void* st) { basalt::kernels::router_bf16(dx.p, g16.p, bias.p, T, a, dl16.p, di16.p, dw16.p, st); });
+            char name[64];
+            std::snprintf(name, sizeof name, "router_bf16 T=%d (%s)", T, eq ? "bit-exact" : "FAIL");
+            bench_line(name, us, (double) NE * ND * 2 + (double) T * ND * 4);
+        }
+        v.expect(all_exact, "router_bf16 bit-exact match to widened F32 router");
+    }
+
     // ---- fixtures: ffn input = rms_norm(hc_ffn_pre) * ffn_norm.weight, router weights from the pack
     if (!fixture.empty()) {
         for (int L : {1, 2, 13, 14}) {

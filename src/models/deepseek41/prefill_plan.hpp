@@ -157,6 +157,7 @@ inline int64_t stage_rows(int64_t n_used, int chunk) {
 }
 
 constexpr uint64_t kStqMinGuBytes = 64ull << 20;   // floor for pure STQ/EXL3 gate/up scratch (also backs fused small-expert batches)
+constexpr uint64_t kStqCublasWorkspace = 8ull << 20;   // bounded cuBLAS workspace for STQ FP16 GEMMs (main + peer)
 
 /// Gate/up scratch size for pure STQ/EXL3 prefill workspaces: covers kShortPrompt cuBLAS sub-chunks, kShortChunk
 /// shared-expert MMQ sub-chunks, and batched fused small-expert scratch without sizing to full MMQ stage_rows.
@@ -567,6 +568,7 @@ inline uint64_t stq_peer_footprint(const StqPeerDims& d, int64_t chunk_rows, boo
     b += 2 * 2 * ff * n * 2;                                // dq_gu_[2]
     b += 2 * n * ff * 2;                                    // dq_dn_[2]
     b += 2 * (uint64_t) cr * n * 4;                         // d_out_[2]
+    b += kStqCublasWorkspace;                               // d_blas_ws_
     if (!fp16_x) {
         b += d.fused_scratch_bytes;                         // d_fused_scr_
         b += d.fused_plan_bytes;                            // d_fused_plan_[2]

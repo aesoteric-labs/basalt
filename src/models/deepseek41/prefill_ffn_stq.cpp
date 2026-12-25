@@ -219,8 +219,9 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
     }
     if (tok_n > 0) cudaMemcpyAsync(tok_all_, tok_h, (size_t) tok_n * 4, cudaMemcpyHostToDevice, st);
     if (T * K > 0) cudaMemcpyAsync(map_, map_h, (size_t) T * K * 4, cudaMemcpyHostToDevice, st);
-    if (cublasSetStream(blas_, st) != CUBLAS_STATUS_SUCCESS) {
-        err = "deepseek41: cublasSetStream failed in STQ prefill";
+    if (cublasSetStream(blas_, st) != CUBLAS_STATUS_SUCCESS ||
+        cublasSetWorkspace(blas_, blas_ws_, prefillp::kStqCublasWorkspace) != CUBLAS_STATUS_SUCCESS) {
+        err = "deepseek41: cublasSetStream/Workspace failed in STQ prefill";
         return false;
     }
     const float one = 1.0f, zero = 0.0f;

@@ -686,7 +686,7 @@ void Session::close_prompt_path(bool reset_prompt, bool warm_for_decode, bool re
     if (short_prompt_) {
         if (prefill_) {
             prefill_->close_split_shares();
-            if (warm_for_decode) prefill_->clear_route_hist();
+            if (warm_for_decode || reset_prompt) prefill_->clear_route_hist();
             if (reset_prompt) {
                 prefill_->progress = nullptr;
                 prefill_->live = nullptr;

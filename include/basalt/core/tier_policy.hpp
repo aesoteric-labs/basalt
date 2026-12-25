@@ -727,6 +727,104 @@ inline int64_t reclaim_slots(uint64_t free_bytes, uint64_t room, uint64_t floor,
     return whole == lent ? lent : slots_beside(free_bytes, room + floor, one_each, lent);
 }
 
+/// One dynamic slot considered as a victim for prefill-histogram warming (free of CUDA so CPU tests drive it).
+struct PrefillWarmSlot {
+    int32_t slot = -1;
+    int32_t owner = -1;
+    uint64_t cap = 0;
+    bool busy = false;
+};
+
+/// One planned prefill-warm swap: promote `incoming` (pinned RAM expert) into dynamic `slot`, evicting `evicted`.
+struct PrefillWarmSwap {
+    int32_t slot = -1;
+    int32_t incoming = -1;
+    int32_t evicted = -1;
+};
+
+/// Plans dynamic-slot swaps for one layer from a prefill routing histogram `hrow` ([n_expert]): promotes the hottest
+/// pinned non-resident experts into cold (`looks == 0`) occupied slots in `dyn_slots` whose current owner has strictly
+/// lower histogram mass and whose capacity fits `blob_bytes[incoming]`. Ties among candidate victims break by lowest
+/// histogram mass, tightest fitting slot capacity, then oldest LRU `stamp`. Strictly respects `frozen` (no-op),
+/// never touches slots outside `dyn_slots` (protecting permanent homes), and caps output at `max_swaps` (0: uncapped).
+inline std::vector<PrefillWarmSwap> plan_prefill_warm_swaps(
+    bool frozen, int n_expert, const float* hrow, const uint8_t* eligible, const uint64_t* blob_bytes,
+    const uint16_t* looks, const uint64_t* stamp, const std::vector<PrefillWarmSlot>& dyn_slots, size_t max_swaps = 0) {
+    std::vector<PrefillWarmSwap> out;
+    if (frozen || !hrow || !eligible || !blob_bytes || !stamp || n_expert <= 0 || dyn_slots.empty()) return out;
+    std::vector<int32_t> cands;
+    for (int e = 0; e < n_expert; ++e) {
+        const float h = hrow[(size_t) e];
+        if (std::isfinite(h) && h > 0.0f && eligible[(size_t) e]) cands.push_back(e);
+    }
+    if (cands.empty()) return out;
+    std::stable_sort(cands.begin(), cands.end(), [&](int32_t a, int32_t b) {
+        return hrow[(size_t) a] > hrow[(size_t) b];
+    });
+    std::vector<uint8_t> taken(dyn_slots.size(), 0);
+    for (int32_t e : cands) {
+        if (max_swaps > 0 && out.size() >= max_swaps) break;
+        const float he = hrow[(size_t) e];
+        const uint64_t need = blob_bytes[(size_t) e];
+        size_t best_idx = dyn_slots.size();
+        float best_h = he;
+        uint64_t best_cap = ~0ull;
+        uint64_t best_st = ~0ull;
+        for (size_t i = 0; i < dyn_slots.size(); ++i) {
+            if (taken[i] || dyn_slots[i].busy) continue;
+            const int32_t o = dyn_slots[i].owner;
+            if (o < 0 || o >= n_expert) continue;
+            if (looks && looks[(size_t) o] != 0) continue;
+            const uint64_t cap = dyn_slots[i].cap;
+            if (cap < need) continue;
+            const float ho_raw = hrow[(size_t) o];
+            const float ho = std::isfinite(ho_raw) ? ho_raw : 0.0f;
+            if (!(ho < he)) continue;
+            const uint64_t st = stamp[(size_t) o];
+            bool take = false;
+            if (best_idx == dyn_slots.size()) take = true;
+            else if (ho != best_h) take = ho < best_h;
+            else if (cap != best_cap) take = cap < best_cap;
+            else take = st < best_st;
+            if (take) {
+                best_idx = i;
+                best_h = ho;
+                best_cap = cap;
+                best_st = st;
+            }
+        }
+        if (best_idx == dyn_slots.size()) continue;
+        taken[best_idx] = 1;
+        out.push_back({dyn_slots[best_idx].slot, e, dyn_slots[best_idx].owner});
+    }
+    return out;
+}
+
+/// Seeds per-layer lookup counts (`looks`, up to `[1, kLookCap / 2]`) and optional admission use counts (`uses`, up to
+/// `admit_uses - 1` for top prompt-hot experts at or above half peak frequency) from a prefill routing histogram `hrow`.
+/// Monotonic (never decreases existing counts) and a strict no-op when `frozen` is true.
+inline void seed_prefill_counts(bool frozen, int n_expert, const float* hrow, uint16_t* looks, uint16_t* uses,
+                                int admit_uses) {
+    if (frozen || !hrow || n_expert <= 0 || (!looks && !uses)) return;
+    float max_h = 0.0f;
+    for (int e = 0; e < n_expert; ++e) {
+        const float h = hrow[(size_t) e];
+        if (std::isfinite(h) && h > max_h) max_h = h;
+    }
+    if (max_h <= 0.0f) return;
+    const uint16_t look_cap = std::max<uint16_t>(1, kLookCap / 2);
+    const uint16_t hot_thresh = std::max<uint16_t>(1, (uint16_t) ((look_cap + 1) / 2));
+    const uint16_t use_seed = admit_uses > 1 ? (uint16_t) (admit_uses - 1) : 0;
+    for (int e = 0; e < n_expert; ++e) {
+        const float h = hrow[(size_t) e];
+        if (!std::isfinite(h) || h <= 0.0f) continue;
+        const uint16_t seeded =
+            (uint16_t) std::clamp<int>((int) ((h / max_h) * (float) look_cap + 0.5f), 1, (int) look_cap);
+        if (looks && looks[(size_t) e] < seeded) looks[(size_t) e] = seeded;
+        if (uses && use_seed > 0 && seeded >= hot_thresh && uses[(size_t) e] < use_seed) uses[(size_t) e] = use_seed;
+    }
+}
+
 /// The pinned expert of a layer to give up: the least recently used one not in `busy[0..n_busy)`; ties to the lowest id.
 /// `idx[e] >= 0` marks pinned experts, `stamp[e]` the last use. Returns -1 when none qualifies.
 inline int pick_victim(const int32_t* idx, const uint64_t* stamp, int n_expert, const int* busy, int n_busy) {

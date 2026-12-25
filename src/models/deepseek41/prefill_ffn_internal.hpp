@@ -285,6 +285,7 @@ private:
     basalt::prefill::mmq::Context ctx_;
     bool has_stq_ = false, all_stq_ = false;
     cublasHandle_t blas_ = nullptr;
+    void* blas_ws_ = nullptr;
     cudaStream_t dq_st_ = nullptr;
     uint16_t *dq_gu_[2][kStqDqBatch] = {}, *dq_dn_[2][kStqDqBatch] = {};
     int stq_dq_batch_ = 1;

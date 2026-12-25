@@ -391,12 +391,7 @@ bool PrefillImpl::chunk_batch(const BatchSegment* segs, const int* row0, int n_s
         hc_pre_rms_norm(cd.x2, cd.coef_a, kHcCoef, wf(il, "ffn_norm.weight"), T, (int) n, g_.rms_eps, cd.cur,
                         cd.normed, st);
         const float* bias = wf(il, "exp_probs_b.bias");
-        if (T >= 256 && n % 32 == 0) {
-            kernels::f32_rows_dot(cd.normed, wf(il, "ffn_gate_inp.weight"), cd.rlogits, T, g_.n_expert, (int64_t) n, st);
-            router_select(cd.rlogits, bias, T, ra, cd.ids, cd.rw, st);
-        } else {
-            router(cd.normed, wf(il, "ffn_gate_inp.weight"), bias, T, ra, cd.rlogits, cd.ids, cd.rw, st);
-        }
+        run_router(il, cd.normed, bias, T, ra, cd, st);
         if (cd.ffn) {
             cd.ffn->prepare_routed(il, T, cd.ids, st, cd.normed);
             if (!cd.ffn->shared(il, T, cd.normed, cd.sh, st, err)) return fail(err);

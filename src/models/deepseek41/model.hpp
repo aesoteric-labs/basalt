@@ -67,7 +67,7 @@ constexpr int kMaxSplitCards = ctxp::kMaxSplitCards;
 /// The drafter's weights ride with the card that runs it (context_policy.hpp's choose_drafter_card): its scratch takes
 /// this much beside them whatever the session count.
 constexpr uint64_t kDrafterScratch = 1ull << 30;
-/// The device bytes `name` takes as it loads (the tensor loop's own roundings: the BF16 routers widen to F32).
+/// The device bytes `name` takes as it loads (0 for host/file-only tables like token_embd and per_layer_token_embd).
 uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t);
 /// The device bytes the drafter's weights take on its card (its scratch is kDrafterScratch beside them): the dspark
 /// section's tensors at their payload sizes, each expert matrix scaled to the kept experts when a ranking profile trims
