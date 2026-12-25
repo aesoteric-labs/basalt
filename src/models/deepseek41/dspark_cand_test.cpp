@@ -1,6 +1,8 @@
 // src/models/deepseek41/dspark_cand_test.cpp - CPU unit tests for candidate-scoped DSpark Markov indexing,
-// order-independent top-k / argmax equivalence, overflow fallback guards, and P2P feature-tap coalescing.
+// order-independent top-k / argmax equivalence, overflow fallback guards, P2P feature-tap coalescing,
+// DSpark slab layout/overlay, dynamic GPU expert LRU policy, and VRAM budget accounting.
 #include "models/deepseek41/dspark_cand_policy.hpp"
+#include "models/deepseek41/dspark_policy.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -276,12 +278,240 @@ void test_tap_span_coalescing_and_p2p_gate() {
     CHECK(!can_overlap_remote_tap_gather(/*stage=*/2, /*drafter_card=*/2, spans, 0));
 }
 
+void test_slab_builder_alignment_and_overlay() {
+    // Empty slab takes 0 bytes.
+    {
+        DsparkSlabBuilder empty;
+        CHECK(empty.total_bytes() == 0);
+        CHECK(DsparkSlabBuilder::align_up(0) == 0);
+        CHECK(DsparkSlabBuilder::align_up(1) == 256);
+        CHECK(DsparkSlabBuilder::align_up(256) == 256);
+        CHECK(DsparkSlabBuilder::align_up(257) == 512);
+    }
+
+    // Sequential reservations are 256B aligned and strictly non-overlapping, plus 256B tail guard.
+    {
+        DsparkSlabBuilder sb;
+        const size_t a = sb.reserve(100);
+        const size_t b = sb.reserve(512);
+        const size_t c = sb.reserve(1);
+        CHECK(a == 0);
+        CHECK(b == 256);
+        CHECK(c == 768);
+        CHECK((a % 256) == 0 && (b % 256) == 0 && (c % 256) == 0);
+        CHECK(sb.total_bytes() == 1024 + DsparkSlabBuilder::kTailGuard);
+    }
+
+    // Mutually exclusive body/head overlay reuses the same base offset and sizes to max(branch1, branch2).
+    {
+        DsparkSlabBuilder sb;
+        const size_t persistent = sb.reserve(4096);
+        sb.begin_overlay();
+        const size_t body_a = sb.reserve(18 * 1024 * 1024);
+        const size_t body_b = sb.reserve(2 * 1024 * 1024);
+        const size_t body_end = sb.offset;
+        sb.next_overlay_branch();
+        const size_t head_logits = sb.reserve(20 * 1024 * 1024);
+        const size_t head_col = sb.reserve(4 * 1024 * 1024);
+        const size_t head_end = sb.offset;
+        sb.end_overlay();
+        const size_t after = sb.reserve(512);
+
+        CHECK(persistent == 0);
+        CHECK(body_a == 4096 && head_logits == 4096);
+        CHECK(body_b == body_a + 18 * 1024 * 1024);
+        CHECK(head_col == head_logits + 20 * 1024 * 1024);
+        CHECK(after == std::max(body_end, head_end));
+        CHECK(sb.total_bytes() == after + 512 + DsparkSlabBuilder::kTailGuard);
+        // Overlay saves the entire smaller branch (20 MiB).
+        const size_t no_overlay = 4096 + 20 * 1024 * 1024 + 24 * 1024 * 1024 + 512 + DsparkSlabBuilder::kTailGuard;
+        CHECK(no_overlay - sb.total_bytes() == 20 * 1024 * 1024);
+    }
+}
+
+void test_expert_lru_hit_miss_eviction_promotion() {
+    // 1. Pre-seeding preserves hotness rank: rank 0 gets highest tick, coldest seeded slot is evicted first.
+    {
+        DsparkExpertLru lru;
+        lru.init(/*cap=*/4, /*n_exp=*/128, /*admit_thresh=*/2, /*max_prom=*/2);
+        lru.seed({10, 20, 30, 40, 50});
+        CHECK(lru.slot(10) == 0);
+        CHECK(lru.slot(20) == 1);
+        CHECK(lru.slot(30) == 2);
+        CHECK(lru.slot(40) == 3);
+        CHECK(lru.slot(50) == -1);
+
+        // One-shot cold scan must NOT evict any seeded expert (admit_threshold = 2).
+        std::vector<DsparkExpertPromotion> promos;
+        const int32_t cold_once[6] = {50, 51, 52, -1, 200, 50};   // duplicate 50, dead -1, OOB 200
+        lru.process_block(cold_once, 6, promos);
+        CHECK(promos.empty());
+        CHECK(lru.hits == 0 && lru.misses == 3);   // 50, 51, 52 deduplicated
+        CHECK(lru.slot(40) == 3);                  // coldest still resident
+
+        // Second miss on 50 and 51 promotes both (up to max_promote_per_block = 2), evicting 40 then 30.
+        const int32_t second_miss[4] = {10, 50, 51, 52};
+        lru.process_block(second_miss, 4, promos);
+        CHECK(promos.size() == 2);
+        CHECK(promos[0].expert == 50 && promos[0].slot == 3 && promos[0].evicted == 40);
+        CHECK(promos[1].expert == 51 && promos[1].slot == 2 && promos[1].evicted == 30);
+        CHECK(lru.slot(50) == 3 && lru.slot(51) == 2);
+        CHECK(lru.slot(40) == -1 && lru.slot(30) == -1);
+        CHECK(lru.slot(10) == 0 && lru.slot(20) == 1);
+        CHECK(lru.promotions == 2 && lru.evictions == 2);
+
+        // Next block hits 20 (refreshing its tick above 10) and misses 52 (3rd miss) -> evicts 10, NOT 20!
+        const int32_t protect_hit[2] = {20, 52};
+        lru.process_block(protect_hit, 2, promos);
+        CHECK(promos.size() == 1);
+        CHECK(promos[0].expert == 52 && promos[0].evicted == 10 && promos[0].slot == 0);
+        CHECK(lru.slot(20) == 1 && lru.slot(10) == -1 && lru.slot(52) == 0);
+    }
+
+    // 2. Unseeded cache fills empty slots first before evicting anything.
+    {
+        DsparkExpertLru lru;
+        lru.init(/*cap=*/2, /*n_exp=*/16, /*admit_thresh=*/1, /*max_prom=*/2);
+        std::vector<DsparkExpertPromotion> promos;
+        const int32_t b1[2] = {7, 9};
+        lru.process_block(b1, 2, promos);
+        CHECK(promos.size() == 2);
+        CHECK(promos[0].expert == 7 && promos[0].slot == 0 && promos[0].evicted == -1);
+        CHECK(promos[1].expert == 9 && promos[1].slot == 1 && promos[1].evicted == -1);
+        CHECK(lru.evictions == 0 && lru.promotions == 2);
+    }
+
+    // 3. capacity == 0 (100% host-mapped): zero promotions, zero evictions, misses counted cleanly.
+    {
+        DsparkExpertLru lru;
+        lru.init(/*cap=*/0, /*n_exp=*/128);
+        lru.seed({1, 2, 3});
+        std::vector<DsparkExpertPromotion> promos;
+        const int32_t b[3] = {1, 2, 3};
+        lru.process_block(b, 3, promos);
+        lru.process_block(b, 3, promos);
+        CHECK(promos.empty());
+        CHECK(lru.hits == 0 && lru.misses == 6 && lru.promotions == 0);
+    }
+
+    // 3b. capacity == 1 clamps max_promote_per_block to 1 so two misses in one block never self-evict.
+    {
+        DsparkExpertLru lru;
+        lru.init(/*cap=*/1, /*n_exp=*/16, /*admit_thresh=*/1, /*max_prom=*/2);
+        std::vector<DsparkExpertPromotion> promos;
+        const int32_t b[2] = {3, 5};
+        lru.process_block(b, 2, promos);
+        CHECK(promos.size() == 1);
+        CHECK(promos[0].expert == 3 && promos[0].slot == 0 && promos[0].evicted == -1);
+        CHECK(lru.slot(3) == 0 && lru.slot(5) == -1);
+    }
+
+    // 4. capacity == 128 (full VRAM): every expert hits immediately, zero misses.
+    {
+        DsparkExpertLru lru;
+        lru.init(/*cap=*/128, /*n_exp=*/128);
+        lru.seed({});
+        std::vector<DsparkExpertPromotion> promos;
+        std::vector<int32_t> all(128);
+        std::iota(all.begin(), all.end(), 0);
+        lru.process_block(all.data(), 128, promos);
+        CHECK(promos.empty());
+        CHECK(lru.hits == 128 && lru.misses == 0);
+    }
+}
+
+void test_auto_cache_and_vram_accounting() {
+    constexpr uint64_t GiB = 1ull << 30;
+    constexpr uint64_t MiB = 1ull << 20;
+
+    // Auto-cache tiers across GPU VRAM classes.
+    CHECK(dspark_auto_cache(12 * GiB) == 8);
+    CHECK(dspark_auto_cache(32 * GiB) == 16);
+    CHECK(dspark_auto_cache(60 * GiB) == 20);
+    CHECK(dspark_auto_cache(128 * GiB) == 128);
+    CHECK(dspark_auto_cache(180 * GiB) == 128);
+
+    // Flag resolution semantics: 0 -> all 128, -1 -> auto, 1..128 -> explicit clamped.
+    CHECK(dspark_resolve_cache_cap(0, 32 * GiB) == 128);
+    CHECK(dspark_resolve_cache_cap(-1, 60 * GiB) == 20);
+    CHECK(dspark_resolve_cache_cap(-1, 32 * GiB) == 16);
+    CHECK(dspark_resolve_cache_cap(24, 60 * GiB) == 24);
+    CHECK(dspark_resolve_cache_cap(200, 60 * GiB) == 128);
+
+    // Static fallback rounds up to multiple of 32 for router warp width.
+    CHECK(dspark_static_fallback_keep(0) == 32);
+    CHECK(dspark_static_fallback_keep(16) == 32);
+    CHECK(dspark_static_fallback_keep(20) == 32);
+    CHECK(dspark_static_fallback_keep(33) == 64);
+    CHECK(dspark_static_fallback_keep(128) == 128);
+
+    // Exact DeepSeek-V4.1 DSpark geometry VRAM accounting:
+    // Each routed MXFP4 matrix = 2304 * (5120 / 32) * 17 = 6,266,880 B (5.977 MiB).
+    // Markov w1 + w2 = 2 * 129,280 * 256 * 2 = 132,382,720 B (126.25 MiB).
+    constexpr uint64_t kExpMat = 2304ull * 160ull * 17ull;
+    constexpr uint64_t kMarkov = 2ull * 129280ull * 256ull * 2ull;
+    CHECK(kExpMat == 6266880ull);
+    CHECK(kMarkov == 132382720ull);
+
+    DsparkVramBudgetInput base_in;
+    base_in.dense_weight_slab_bytes = 420ull * MiB;
+    base_in.markov_total_bytes = kMarkov;
+    base_in.expert_mat_bytes = kExpMat;
+    base_in.head_copy_bytes = 600ull * MiB;
+    base_in.scratch_slab_bytes = 40ull * MiB;
+    base_in.graph_overhead_bytes = 64ull * MiB;
+    base_in.n_stages = 3;
+    base_in.n_experts = 128;
+
+    // Old static-32 VRAM Markov baseline vs new LRU-20 mapped-Markov slab.
+    DsparkVramBudgetInput old_in = base_in;
+    old_in.cache_cap = 32;
+    old_in.markov_mapped = false;
+    old_in.head_on_main = true;
+    const DsparkVramBreakdown old_b = dspark_compute_vram_breakdown(old_in);
+
+    DsparkVramBudgetInput new20_in = base_in;
+    new20_in.cache_cap = 20;
+    new20_in.markov_mapped = true;
+    new20_in.head_on_main = true;
+    const DsparkVramBreakdown new20_b = dspark_compute_vram_breakdown(new20_in);
+
+    DsparkVramBudgetInput new16_in = new20_in;
+    new16_in.cache_cap = 16;
+    const DsparkVramBreakdown new16_b = dspark_compute_vram_breakdown(new16_in);
+
+    // Reclaimed VRAM from Markov mapping + LRU experts alone (before ~60 MiB slab/overlay savings):
+    // 20 slots/stage: ~126 MiB + ~645 MiB = ~772 MiB reclaimed!
+    // 16 slots/stage: ~126 MiB + ~861 MiB = ~987 MiB reclaimed!
+    const uint64_t saved20_mib = (old_b.vram_weights_bytes - new20_b.vram_weights_bytes) / MiB;
+    const uint64_t saved16_mib = (old_b.vram_weights_bytes - new16_b.vram_weights_bytes) / MiB;
+    CHECK(saved20_mib >= 760 && saved20_mib <= 785);
+    CHECK(saved16_mib >= 975 && saved16_mib <= 1000);
+    // Host mapped RAM holds Markov (126 MiB) + 3x128 experts (6,885 MiB).
+    CHECK(new20_b.host_mapped_bytes > 6900ull * MiB && new20_b.host_mapped_bytes < 7100ull * MiB);
+
+    // Full 128 VRAM residency uses 0 host bytes for experts (only 126.25 MiB for mapped Markov).
+    DsparkVramBudgetInput full_in = new20_in;
+    full_in.cache_cap = 128;
+    const DsparkVramBreakdown full_b = dspark_compute_vram_breakdown(full_in);
+    CHECK(full_b.host_mapped_bytes == kMarkov);
+
+    // Non-head placement adds output.weight copy to weight_slab.
+    DsparkVramBudgetInput other_in = new20_in;
+    other_in.head_on_main = false;
+    const DsparkVramBreakdown other_b = dspark_compute_vram_breakdown(other_in);
+    CHECK(other_b.vram_weights_bytes >= new20_b.vram_weights_bytes + 600ull * MiB);
+}
+
 }  // namespace
 
 int main() {
     test_overflow_predicate();
     test_markov_and_topk_permutation_invariance();
     test_tap_span_coalescing_and_p2p_gate();
+    test_slab_builder_alignment_and_overlay();
+    test_expert_lru_hit_miss_eviction_promotion();
+    test_auto_cache_and_vram_accounting();
     if (g_fail) return 1;
     std::printf("ds41_dspark_cand_test: ok\n");
     return 0;

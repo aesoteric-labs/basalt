@@ -90,7 +90,8 @@ public:
 
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
         if (row.id == model::Flag::draft_experts) {
-            o.draft_experts = (int) value.number;
+            o.draft_experts = value.number < 0 ? -1 : (int) value.number;
+            draft_experts_given_ = true;
             return true;
         }
         if (row.id == model::Flag::dfly_model || row.id == model::Flag::dfly2_model) {
@@ -125,8 +126,9 @@ public:
                                UINT32_MAX);
             return 2;
         }
-        if (o.draft_experts < 0 || o.draft_experts > 128 || o.draft_experts % 32 != 0) {
-            basalt::log::error("basalt deepseek41", "--draft-experts %d: 32, 64, 96 or 128, or 0 for all", o.draft_experts);
+        if (!draft_experts_given_) o.draft_experts = -1;
+        if (o.draft_experts < -1 || o.draft_experts > 128) {
+            basalt::log::error("basalt deepseek41", "--draft-experts %d: -1 (auto), 0 (all 128), or 1..128 (GPU LRU slots/stage)", o.draft_experts);
             return 2;
         }
         core::ModelFile file;
@@ -217,6 +219,9 @@ public:
         return {{"<\xef\xbd\x9c" "end\xe2\x96\x81of\xe2\x96\x81sentence\xef\xbd\x9c>"}, "<\xef\xbd\x9cUser\xef\xbd\x9c>",
                 "<\xef\xbd\x9c" "deepseek_image\xef\xbd\x9c>", "", "", ""};   // its User token opens no reply
     }
+
+private:
+    mutable bool draft_experts_given_ = false;
 };
 
 }  // namespace

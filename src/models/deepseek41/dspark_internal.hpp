@@ -25,6 +25,7 @@
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "models/deepseek41/dspark_cand_policy.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
+#include "models/deepseek41/dspark_policy.hpp"
 #include "models/deepseek41/graph_cache_policy.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
@@ -64,7 +65,11 @@ struct Stage {
     float *hc_ffn_fn = nullptr, *hc_ffn_scale = nullptr, *hc_ffn_base = nullptr;
     float *router = nullptr, *router_bias = nullptr;
     uint16_t* ring = nullptr;   ///< [kWindowSlots][512] fp16
-    int n_exp = kExperts;       ///< routed experts kept, the router's choices
+    int n_exp = kExperts;       ///< routed experts active in the router
+    const void** d_gate_ptrs = nullptr;  ///< [kExperts] device pointer table when dynamic LRU is active
+    const void** d_up_ptrs = nullptr;
+    const void** d_down_ptrs = nullptr;
+    DsparkExpertLru lru;
 };
 
 }  // namespace dspark_detail
@@ -85,6 +90,27 @@ struct DsparkDrafter::Impl {
     int64_t staged_pos0 = -1;
     bool staging_used = false;   // ev_staged has been recorded
     std::vector<void*> allocs;
+    void* weight_slab = nullptr;
+    void* expert_cache_slab = nullptr;
+    void* scratch_slab = nullptr;
+    uint16_t* w1_host = nullptr;
+    uint16_t* w2_host = nullptr;
+    bool markov_mapped = false;
+    uint8_t* experts_host = nullptr;
+    const uint8_t* experts_host_dev = nullptr;
+    size_t exp_mat_bytes = 0;
+    size_t exp_mat_stride = 0;
+    size_t host_stage_mat_off[kStages][3] = {};
+    int cache_cap = kExperts;
+    bool use_expert_lru = false;
+    const void** h_stage_ptrs[kStages] = {};
+    int32_t* h_routed_ids = nullptr;
+    int32_t* h_routed_ids_dev = nullptr;
+    cudaStream_t promote_st = nullptr;
+    cudaEvent_t promote_ev[kStages] = {};
+    bool promote_pending_wait[kStages] = {};
+    bool promote_inflight[kStages] = {};
+    std::vector<DsparkExpertPromotion> promo_scratch;
     std::vector<int> target_layers;
     int32_t mask_id = 0;
     Stage stage[kStages];
@@ -186,8 +212,21 @@ struct DsparkDrafter::Impl {
     }
     bool upload(const void* src, size_t bytes, void** dst, size_t pad = 0);
     bool load(const core::FileRange& section, const std::string& ranking, int keep, std::string& err);
+    std::vector<std::vector<int>> ranked_experts(const std::string& ranking, int cap, std::string& why);
     std::vector<std::vector<int>> kept_experts(const std::string& ranking, int asked);
     bool read(const core::FileRange& section, const std::string& ranking, int keep_asked, std::string& err);
+    uint8_t* vram_expert_mat(int l, int slot, int m) const {
+        return static_cast<uint8_t*>(expert_cache_slab) +
+               ((size_t) (l * cache_cap + slot) * 3 + (size_t) m) * exp_mat_stride;
+    }
+    const uint8_t* host_expert_mat(int l, int e, int m) const {
+        return experts_host + host_stage_mat_off[l][m] + (size_t) e * exp_mat_bytes;
+    }
+    const uint8_t* host_dev_expert_mat(int l, int e, int m) const {
+        return experts_host_dev + host_stage_mat_off[l][m] + (size_t) e * exp_mat_bytes;
+    }
+    void wait_expert_promotions();
+    void update_expert_cache(int pairs_per_stage);
     uint16_t* ring_of(int w, int l);
     void bind(int w);
     void project(const float* f, const int32_t* pos, int n, uint16_t* const* rows, int slots, cudaStream_t s);
@@ -229,15 +268,24 @@ struct DsparkDrafter::Impl {
             const GraphInstantiateResult ir = instantiate_with_oom_fallback(
                 oom_graph_warned, ci,
                 [&]() {
-                    const cudaError_t e = cudaGraphInstantiateWithFlags(&exec, g, 0);
+                    const cudaError_t e =
+                        cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority);
                     if (e != cudaSuccess) {
                         if (exec) {
                             (void) cudaGraphExecDestroy(exec);
                             exec = nullptr;
                         }
                         (void) cudaGetLastError();
+                        return e;
                     }
-                    return e;
+                    const cudaError_t ue = cudaGraphUpload(exec, st);
+                    if (ue != cudaSuccess) {
+                        (void) cudaGraphExecDestroy(exec);
+                        exec = nullptr;
+                        (void) cudaGetLastError();
+                        return ue;
+                    }
+                    return cudaSuccess;
                 },
                 [](cudaError_t e) { return e == cudaSuccess; },
                 [](cudaError_t e) { return e == cudaErrorMemoryAllocation; },

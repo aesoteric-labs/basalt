@@ -10,27 +10,195 @@ DsparkDrafter::DsparkDrafter(std::unique_ptr<Impl> i) : p_(std::move(i)) {}
 DsparkDrafter::~DsparkDrafter() {
     const Impl& d = *p_;
     if (d.blocks == 0) return;
+    if (d.use_expert_lru) {
+        uint64_t hits = 0, misses = 0, promos = 0;
+        for (int l = 0; l < kStages; ++l) {
+            hits += d.stage[l].lru.hits;
+            misses += d.stage[l].lru.misses;
+            promos += d.stage[l].lru.promotions;
+        }
+        const uint64_t total = hits + misses;
+        const double pct = total > 0 ? 100.0 * (double) hits / (double) total : 0.0;
+        basalt::log::info("basalt deepseek41",
+                          "drafter: %lld blocks, %.2f ms each (stages %.2f, head %.2f), expert-lru hit=%.1f%% (%llu/%llu, %llu promos)",
+                          (long long) d.blocks, (d.ms_body + d.ms_head) / (double) d.blocks,
+                          d.ms_body / (double) d.blocks, d.ms_head / (double) d.blocks, pct,
+                          (unsigned long long) hits, (unsigned long long) total, (unsigned long long) promos);
+        return;
+    }
     basalt::log::info("basalt deepseek41", "drafter: %lld blocks, %.2f ms each (stages %.2f, head %.2f)", (long long) d.blocks,
                       (d.ms_body + d.ms_head) / (double) d.blocks, d.ms_body / (double) d.blocks, d.ms_head / (double) d.blocks);
 }
 
-std::vector<std::vector<int>> dspark_kept_experts(const std::vector<std::pair<int32_t, int32_t>>& ranked, int stages, int experts,
-                                                  int keep) {
+std::vector<std::vector<int>> dspark_ranked_experts(const std::vector<std::pair<int32_t, int32_t>>& ranked, int stages,
+                                                    int experts, int keep) {
     std::vector<std::vector<int>> out((size_t) stages);
+    if (stages <= 0 || experts <= 0 || keep <= 0) return out;
+    const int lim = std::min(keep, experts);
     std::vector<uint8_t> taken((size_t) stages * (size_t) experts, 0);
     const auto take = [&](int s, int e) {
-        if (s < 0 || s >= stages || e < 0 || e >= experts || (int) out[(size_t) s].size() >= keep) return;
+        if (s < 0 || s >= stages || e < 0 || e >= experts || (int) out[(size_t) s].size() >= lim) return;
         uint8_t& t = taken[(size_t) s * (size_t) experts + (size_t) e];
         if (t) return;
         t = 1;
         out[(size_t) s].push_back(e);
     };
     for (const auto& [s, e] : ranked) take(s, e);
-    for (int s = 0; s < stages; ++s) {
+    for (int s = 0; s < stages; ++s)
         for (int e = 0; e < experts; ++e) take(s, e);
-        std::sort(out[(size_t) s].begin(), out[(size_t) s].end());
-    }
     return out;
+}
+
+std::vector<std::vector<int>> dspark_kept_experts(const std::vector<std::pair<int32_t, int32_t>>& ranked, int stages, int experts,
+                                                  int keep) {
+    std::vector<std::vector<int>> out = dspark_ranked_experts(ranked, stages, experts, keep);
+    for (int s = 0; s < stages; ++s) std::sort(out[(size_t) s].begin(), out[(size_t) s].end());
+    return out;
+}
+
+void DsparkDrafter::Impl::wait_expert_promotions() {
+    if (!use_expert_lru || !promote_st) return;
+    for (int l = 0; l < kStages; ++l) {
+        if (!promote_pending_wait[l]) continue;
+        (void) cudaStreamWaitEvent(st, promote_ev[l], 0);
+        promote_pending_wait[l] = false;
+    }
+}
+
+void DsparkDrafter::Impl::update_expert_cache(int pairs_per_stage) {
+    if (!use_expert_lru || !h_routed_ids || pairs_per_stage <= 0) return;
+    const size_t stage_stride = (size_t) batch_cap * kT * kUsed;
+    const int n_read = std::min(pairs_per_stage, (int) stage_stride);
+    for (int l = 0; l < kStages; ++l) {
+        if (promote_inflight[l]) {
+            if (promote_pending_wait[l]) {
+                (void) cudaEventSynchronize(promote_ev[l]);
+                promote_pending_wait[l] = false;
+            }
+            promote_inflight[l] = false;
+        }
+        stage[l].lru.process_block(h_routed_ids + (size_t) l * stage_stride, n_read, promo_scratch);
+        if (promo_scratch.empty() || !promote_st) continue;
+        for (const DsparkExpertPromotion& pr : promo_scratch) {
+            if (pr.evicted >= 0) {
+                for (int m = 0; m < 3; ++m)
+                    h_stage_ptrs[l][(size_t) m * kExperts + (size_t) pr.evicted] = host_dev_expert_mat(l, pr.evicted, m);
+            }
+            for (int m = 0; m < 3; ++m) {
+                uint8_t* dst = vram_expert_mat(l, pr.slot, m);
+                (void) cudaMemcpyAsync(dst, host_expert_mat(l, pr.expert, m), exp_mat_bytes, cudaMemcpyHostToDevice,
+                                       promote_st);
+                h_stage_ptrs[l][(size_t) m * kExperts + (size_t) pr.expert] = dst;
+            }
+        }
+        (void) cudaMemcpyAsync(stage[l].d_gate_ptrs, h_stage_ptrs[l], (size_t) 3 * kExperts * sizeof(void*),
+                               cudaMemcpyHostToDevice, promote_st);
+        (void) cudaEventRecord(promote_ev[l], promote_st);
+        promote_pending_wait[l] = true;
+        promote_inflight[l] = true;
+    }
+}
+
+uint16_t* DsparkDrafter::Impl::ring_of(int w, int l) {
+    if (w == live) return stage[l].ring;
+    const size_t ring = (size_t) kWindowSlots * kLatent;
+    return store + ((size_t) w * kStages + l) * ring;
+}
+
+void DsparkDrafter::Impl::bind(int w) {
+    if (w == live) return;
+    const size_t ring = (size_t) kWindowSlots * kLatent;
+    for (int l = 0; l < kStages; ++l) {
+        cudaMemcpyAsync(store + ((size_t) live * kStages + l) * ring, stage[l].ring, ring * 2, cudaMemcpyDeviceToDevice, st);
+        cudaMemcpyAsync(stage[l].ring, store + ((size_t) w * kStages + l) * ring, ring * 2, cudaMemcpyDeviceToDevice, st);
+    }
+    live = w;
+}
+
+void DsparkDrafter::Impl::project(const float* f, const int32_t* pos, int n, uint16_t* const* rows, int slots, cudaStream_t s) {
+    const size_t ff = (size_t) kN * target_layers.size();
+    kernels::native_quantize_q8_1(f, xq, (int) ff, n, s);
+    kernels::native_mmvq(fc.type, fc.p, xq, mainx, (int) ff, kN, n, s);
+    rms_norm_rows(mainx, enc_norm, n, kN, kEps, mainxn, s);
+    kernels::native_quantize_q8_1(mainxn, xq, kN, n, s);
+    for (int l = 0; l < kStages; ++l) {
+        kernels::native_mmvq(stage[l].wkv.type, stage[l].wkv.p, xq, kvraw, kN, kLatent, n, s);
+        dspark_kv_rope(kvraw, stage[l].kv_norm, pos, n, kEps, freq, nullptr, rows[l], slots, s);
+    }
+}
+
+void DsparkDrafter::Impl::inject_staged(int w, int n) {
+    const size_t ff = (size_t) kN * target_layers.size();
+    cudaMemcpyAsync(feat, h_feat, (size_t) n * ff * 4, cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(dpos1, h_pos, (size_t) n * 4, cudaMemcpyHostToDevice, st);
+    uint16_t* const rings[kStages] = {ring_of(w, 0), ring_of(w, 1), ring_of(w, 2)};
+    project(feat, dpos1, n, rings, kWindowSlots, st);
+}
+
+void DsparkDrafter::Impl::after(cudaStream_t from, cudaStream_t to, cudaEvent_t ev) {
+    cudaEventRecord(ev, from);
+    cudaStreamWaitEvent(to, ev, 0);
+}
+
+bool DsparkDrafter::Impl::has_batch_graphs(int s) const {
+    if (s < 2 || s > kDsparkMaxBatchSlots) return false;
+    if (g_body_b[s]) return true;
+    for (cudaGraphExec_t e : g_head_b[s])
+        if (e) return true;
+    for (cudaGraphExec_t e : g_head_draw_b[s])
+        if (e) return true;
+    return false;
+}
+
+void DsparkDrafter::Impl::sync_graph_streams() {
+    core::OnDevice g(device);
+    if (br_st) (void) cudaStreamSynchronize(br_st);
+    if (st) (void) cudaStreamSynchronize(st);
+}
+
+bool DsparkDrafter::Impl::destroy_batch_graphs(int s, bool sync) {
+    if (s < 2 || s > kDsparkMaxBatchSlots || !has_batch_graphs(s)) return false;
+    core::OnDevice g(device);
+    if (sync) sync_graph_streams();
+    if (g_body_b[s]) {
+        (void) cudaGraphExecDestroy(g_body_b[s]);
+        g_body_b[s] = nullptr;
+    }
+    for (cudaGraphExec_t& e : g_head_b[s]) {
+        if (e) {
+            (void) cudaGraphExecDestroy(e);
+            e = nullptr;
+        }
+    }
+    for (cudaGraphExec_t& e : g_head_draw_b[s]) {
+        if (e) {
+            (void) cudaGraphExecDestroy(e);
+            e = nullptr;
+        }
+    }
+    return true;
+}
+
+void DsparkDrafter::Impl::touch_batch_size(int s) {
+    if (s < 2 || s > kDsparkMaxBatchSlots) return;
+    const int victim = batch_lru.touch(s);
+    if (victim >= 2) (void) destroy_batch_graphs(victim, /*sync=*/true);
+}
+
+bool DsparkDrafter::Impl::evict_other_batch_graphs(int keep_s) {
+    bool any = false;
+    bool synced = false;
+    for (;;) {
+        const int victim = batch_lru.pop_lru_other(keep_s);
+        if (victim < 0) break;
+        if (!has_batch_graphs(victim)) continue;
+        if (!synced) {
+            sync_graph_streams();
+            synced = true;
+        }
+        if (destroy_batch_graphs(victim, /*sync=*/false)) any = true;
+    }
+    return any;
 }
 
 std::unique_ptr<DsparkDrafter> DsparkDrafter::create(const DsModel& main, int device, const std::string& ranking, int keep,
@@ -287,6 +455,7 @@ bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, s
                 return false;
             }
         }
+        d.wait_expert_promotions();
         cudaEventRecord(d.ev0, d.st);
         if (!d.launch(d.g_body, [&] { d.run_body(); }, err)) return false;
         cudaEventRecord(d.ev_body, d.st);
@@ -318,6 +487,7 @@ bool DsparkDrafter::draft_end(DsparkDraft& out, std::string& err) {
         err = std::string("dspark draft: ") + cudaGetErrorString(e);
         return false;
     }
+    d.update_expert_cache(kT * kUsed);
     float body = 0, all = 0;
     cudaEventElapsedTime(&body, d.ev0, d.ev_body);
     cudaEventElapsedTime(&all, d.ev0, d.ev1);
@@ -424,6 +594,7 @@ bool DsparkDrafter::draft_batch(const DsparkBatchItem* items, int count, DsparkD
                     if (!impl.has_batch_graphs(s)) impl.batch_lru.erase(s);
                 }
             } lru_guard{d, S};
+            d.wait_expert_promotions();
             cudaEventRecord(d.ev0, d.st);
             if (!d.launch(d.g_body_b[S], [&] { d.run_body_batch(S); }, err, S)) return false;
             cudaEventRecord(d.ev_body, d.st);
@@ -438,6 +609,7 @@ bool DsparkDrafter::draft_batch(const DsparkBatchItem* items, int count, DsparkD
                 err = std::string("dspark draft_batch: ") + cudaGetErrorString(se);
                 return false;
             }
+            d.update_expert_cache(S * kT * kUsed);
             float body = 0, all = 0;
             cudaEventElapsedTime(&body, d.ev0, d.ev_body);
             cudaEventElapsedTime(&all, d.ev0, d.ev1);

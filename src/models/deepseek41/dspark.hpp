@@ -22,6 +22,7 @@
 namespace basalt::models::deepseek41 {
 
 class DsModel;
+struct Pack;
 
 constexpr int kDsparkBlock = 5;     ///< rows of a block: the anchor and four mask tokens
 constexpr int kDsparkWindow = 128;  ///< positions before the block a stage attends
@@ -63,14 +64,28 @@ struct DsparkBatchItem {
 std::vector<std::vector<int>> dspark_kept_experts(const std::vector<std::pair<int32_t, int32_t>>& ranked, int stages, int experts,
                                                   int keep);
 
+/// The experts each of `stages` stages prioritizes for GPU LRU cache seeding: its first `keep` in the ranked
+/// (stage, expert) pairs, topped up in index order, preserving most-routed-first order.
+std::vector<std::vector<int>> dspark_ranked_experts(const std::vector<std::pair<int32_t, int32_t>>& ranked, int stages,
+                                                    int experts, int keep);
+
+/// Exact DSpark VRAM footprint estimate (weights + expert cache slab, and total including scratch slab + graph
+/// headroom) for both head-card placement (`head_on_main = true`) and non-head-card placement (`output.weight` copy).
+/// Accounts for zero-copy mapped Markov tables, contiguous slab packing, and the dynamic GPU LRU cache.
+bool dspark_vram_bytes(const Pack& pack, int draft_experts, int sessions, uint64_t avail_vram,
+                       uint64_t& weights_head, uint64_t& total_head,
+                       uint64_t& weights_other, uint64_t& total_other, std::string& err);
+
 class DsparkDrafter {
 public:
     ~DsparkDrafter();
 
-    /// Loads the pack's dspark/gguf section onto `device` (weights, a window ring per stage, scratch). Null with `err` set
-    /// on failure.
-    /// `ranking` (the format of data/profiles, a pair per stage and expert, most routed first): each stage keeps its `keep`
-    /// most routed experts (0: all) and the router picks among them; without the file every expert loads.
+    /// Loads the pack's dspark/gguf section onto `device` (weights slab, expert cache slab, scratch slab). Null with
+    /// `err` set on failure.
+    /// `ranking` (the format of data/profiles, a pair per stage and expert, most routed first): seeds the per-stage
+    /// lossless GPU LRU cache with the hottest `keep` experts (`keep < 0`: auto-sized from free VRAM; `keep == 0` or
+    /// `128`: all 128 experts resident in VRAM; `1..127`: dynamic GPU LRU cache of `keep` slots/stage with zero-copy
+    /// mapped host RAM fallback across all 128 experts).
     /// `windows`: the sessions that will draft, each with a window of its own.
     static std::unique_ptr<DsparkDrafter> create(const DsModel& main, int device, const std::string& ranking, int keep,
                                                  int windows, std::string& err);
