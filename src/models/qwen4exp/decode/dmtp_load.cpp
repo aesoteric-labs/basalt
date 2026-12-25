@@ -19,7 +19,7 @@
 #include "basalt/models/qwen4exp/decode/dmtp_checks.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/kernels/dmtp_ops.hpp"
-#include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "basalt/kernels/q80p_vhead.hpp"
 
 #include <algorithm>
 #include <chrono>

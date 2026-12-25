@@ -5,7 +5,7 @@
 #define FZ_DEV_ONLY
 #include "hc_fused.cu"
 #define smem smem_dtc
-#include "dense_tc.cu"
+#include "../../../kernels/cuda/dense_tc.cu"
 #undef smem
 #define div_approx_ftz div_approx_ftz_rec
 #include "../../../kernels/cuda/gdn_window.cu"

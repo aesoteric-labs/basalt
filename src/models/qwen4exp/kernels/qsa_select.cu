@@ -5,7 +5,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/kernels/pdl.hpp"
-#include "smem_opt_in.cuh"
+#include "basalt/kernels/smem_opt_in.cuh"
 
 #include <cuda_runtime.h>
 

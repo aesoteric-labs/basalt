@@ -101,6 +101,20 @@ void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_
     launch_check();
 }
 
+void native_swiglu_clamped_quantize_q8_1(const float* gate, const float* up, float limit, void* x_q8_1,
+                                         int n_in, int ncols, void* stream) {
+    validate_quant_shape(n_in, ncols);
+    validate_pointer(gate);
+    validate_pointer(up);
+    validate_pointer(x_q8_1);
+    validate_stream(stream);
+    const int n_total = n_in * ncols;
+    const unsigned blocks = unsigned((std::size_t(n_total) + QUANT_THREADS - 1) / QUANT_THREADS);
+    launch_pdl(native_swiglu_clamped_quantize_q8_1_kernel, dim3(blocks), dim3(QUANT_THREADS), 0,
+               static_cast<cudaStream_t>(stream), gate, up, limit, static_cast<Q81Block*>(x_q8_1), n_total);
+    launch_check();
+}
+
 void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, QK);

@@ -1,4 +1,4 @@
-// src/models/qwen4exp/kernels/dense_tc.cu - see include/basalt/models/qwen4exp/kernels/dense_tc.hpp.
+// src/kernels/cuda/dense_tc.cu - see include/basalt/kernels/dense_tc.hpp.
 //
 // A tile is 16 MT rows; its 512-value chunks (two super-blocks of each row) are one ring slot each.  Warp w of a
 // tile takes m-tile (w / 4) % MT (16 rows) and half super-block w % 4 of every chunk (4 blocks of 32 values, whose
@@ -11,7 +11,7 @@
 // Persistent: block b takes tiles b, b + G, ...; their chunks stream through one ring of S slots (16-byte cp.async
 // per thread, issued S - 1 chunks ahead across tile boundaries, the first ones before the grid dependency wait:
 // weights are constant).  The q8_1 columns are read through L1.
-#include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+#include "basalt/kernels/dense_tc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -82,6 +82,32 @@ static void opt_in_check(cudaError_t e, const char* who) {
         basalt::log::error("basalt", "%s: shared-memory opt-in failed: %s", who, cudaGetErrorString(e));
         std::abort();
     }
+}
+
+// Bulk-copy / mbarrier kernels (one, tile, pair, wide, L2 prefetch) require compute capability 9.0+ at both build and
+// run time. Below 9.0, dense_tc runs the cp.async.cg ring path (split2 / split1) and dense_sk_q8 runs the MMA path.
+static bool has_bulk_copy() noexcept {
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 90
+    return false;
+#else
+    static std::atomic<signed char> known[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    signed char k = known[dev].load(std::memory_order_acquire);
+    if (k == 0) {
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        k = major >= 9 ? 1 : -1;
+        known[dev].store(k, std::memory_order_release);
+    }
+    return k > 0;
+#endif
 }
 
 // The live configuration: DEC_DTC2 2 | 4 | 8 | 16 and DEC_PAIR 2 | 4 | 16 (see src/core/verify/).
@@ -162,8 +188,10 @@ void launch_one(const void* w, const void* x, float* y, int n_in, int n_out, int
 // leave SMs idle, two warp groups per tile taking alternate 512-value halves of 1024.
 template<int TYPE>
 DenseTcLayout layout_of(const void* w, int n_in, int n_out) {
-    if (one_ok<TYPE>(w, n_in, n_out)) return DenseTcLayout::one;
-    if (((uintptr_t) w & 15) == 0 && 2 * 16 * (n_in / 256) * Fmt<TYPE>::SB <= 90 * 1024) return DenseTcLayout::tile;
+    if (has_bulk_copy()) {
+        if (one_ok<TYPE>(w, n_in, n_out)) return DenseTcLayout::one;
+        if (((uintptr_t) w & 15) == 0 && 2 * 16 * (n_in / 256) * Fmt<TYPE>::SB <= 90 * 1024) return DenseTcLayout::tile;
+    }
     return n_in % 1024 == 0 && (n_out + 15) / 16 < sm_count() ? DenseTcLayout::split2 : DenseTcLayout::split1;
 }
 
@@ -222,8 +250,8 @@ void launch_wide(PairMat m0, PairMat m1, const void* x, int n_in, int ncols, cud
 bool two_ctas(int pb, int n_in) { return 2 * (128 + pb + 16 * (n_in + 16) + 1024) <= 100 * 1024; }
 // the int8-row form takes the wide launch past kMaxCols columns where its tile fits in shared memory
 bool wide_ok(int type, const void* w, const void* x, int n_in) {
-    return type == kNativeI8Row && n_in % 512 == 0 && 128 + 24 * 1024 + 16 * (n_in + 16) <= 99 * 1024 && ((uintptr_t) w & 15) == 0 &&
-           ((uintptr_t) x & 3) == 0;
+    return has_bulk_copy() && type == kNativeI8Row && n_in % 512 == 0 &&
+           128 + 24 * 1024 + 16 * (n_in + 16) <= 99 * 1024 && ((uintptr_t) w & 15) == 0 && ((uintptr_t) x & 3) == 0;
 }
 // one matrix: the tree of the layout launch<kNativeI8Row> picks for the shape
 void launch_wide_one(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
@@ -326,6 +354,7 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
 }
 
 bool dense_tc_pair_supported(int t0, int t1, int n_in) noexcept {
+    if (!has_bulk_copy()) return false;
     auto ok = [&](int t) {
         return t == 12 || t == 13 || t == 14 || t == 21 || t == 23 || t == 11 || t == 42 || t == 8 || t == kNativeI8Row;
     };
@@ -388,6 +417,19 @@ void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const 
         dense_sk(w0, y0, n_out0, w1, y1, n_out1, x_q8_1, n_in, ncols, stream);
         return;
     }
+    if (!has_bulk_copy()) {
+        if (t0 == 8 && t1 == 8 && ncols > kMaxCols && dense_sk_q8_supported(n_in, ncols, n_out0, n_out1, w0, w1, x_q8_1)) {
+            const DenseTcLayout l0 = layout_of<8>(w0, n_in, n_out0);
+            const DenseTcLayout l1 = layout_of<8>(w1, n_in, n_out1);
+            if (l0 == l1) {
+                dense_sk_q8(l0, w0, y0, n_out0, w1, y1, n_out1, x_q8_1, n_in, ncols, stream);
+                return;
+            }
+        }
+        dense_tc(t0, w0, x_q8_1, y0, n_in, n_out0, ncols, stream);
+        dense_tc(t1, w1, x_q8_1, y1, n_in, n_out1, ncols, stream);
+        return;
+    }
     if (t0 == 8 && t1 == 8 && ncols > kMaxCols && dense_sk_q8_supported(n_in, ncols, n_out0, n_out1, w0, w1, x_q8_1)) {
         dense_sk_q8(DenseTcLayout::tile, w0, y0, n_out0, w1, y1, n_out1, x_q8_1, n_in, ncols, stream);
         return;
@@ -411,7 +453,7 @@ void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const 
 }
 
 void dense_tc_l2_prefetch(const void* w, size_t bytes, void* stream) {
-    if (((uintptr_t) w & 15) != 0 || bytes < 16) return;
+    if (!has_bulk_copy() || ((uintptr_t) w & 15) != 0 || bytes < 16) return;
     launch_pdl(dense_tc_l2_kernel, dim3(16), dim3(32), 0, (cudaStream_t) stream, (const uint8_t*) w, bytes);
 }
 

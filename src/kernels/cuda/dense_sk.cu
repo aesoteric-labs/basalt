@@ -1,4 +1,4 @@
-// src/models/qwen4exp/kernels/dense_sk.cu - int8-row projections of a decode window of any width: tiles of 1 to 8 tokens
+// src/kernels/cuda/dense_sk.cu - int8-row projections of a decode window of any width: tiles of 1 to 8 tokens
 // in one pass over the weights, and windows past 8 tokens in dense_sk_mma_kernel, the same arithmetic on tensor cores.
 // In the tile kernel a warp owns a weight row and every lane holds a contiguous run of it in registers before the
 // activations arrive (the loads are in flight beside the previous kernel's tail); the window's q8_1 rows are staged in shared memory
@@ -9,7 +9,7 @@
 // logical warp's blocks added in order (acc = fmaf(d_x, dot, acc)), the logical warps' sums in dense_tc's order, the row
 // scale last.  Logical warp w = 4 q + h owns blocks 16 c + 4 h .. + 3 of the 512-value chunks c = q, q + Q, .. (Q = 2
 // at K = 2048, the pair kernel; 6 at K = 4096, the one-matrix kernel's 24 logical warps).
-#include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+#include "basalt/kernels/dense_tc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
@@ -366,7 +366,7 @@ template <int CH>
 void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
     constexpr int NB = Chain<CH>::NB;
     // the tensor-core form past eight columns, the same bits; a projection of few rows keeps the tiles of eight up to 32
-    // columns (its weights read in more CTAs).  The tile shapes are the fastest measured on the RTX 5090 at each width.
+    // columns (its weights read in more CTAs).
     const int rows = n0 + n1;
     const bool by128 = n0 % 128 == 0 && n1 % 128 == 0;
     if (ncols > kMmaWideFrom && n0 % 64 == 0 && n1 % 64 == 0 && (rows > 2048 || ncols > 32)) {

@@ -1,4 +1,4 @@
-// src/models/qwen4exp/kernels/dense_tc_wide.cuh - the wide-window kernels of dense_tc.cu: the int8-row form for more
+// src/kernels/cuda/dense_tc_wide.cuh - the wide-window kernels of dense_tc.cu: the int8-row form for more
 // columns than one mma takes, in a launch of its own and over a matrix pair, with the partial-sum trees.
 #pragma once
 

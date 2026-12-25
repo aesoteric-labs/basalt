@@ -1,4 +1,4 @@
-// src/models/qwen4exp/kernels/dense_tc_pair.cuh - the matrix-pair kernel of dense_tc.cu (two matrices of one input in
+// src/kernels/cuda/dense_tc_pair.cuh - the matrix-pair kernel of dense_tc.cu (two matrices of one input in
 // one launch) and the L2 prefetch kernel.
 #pragma once
 

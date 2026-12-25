@@ -59,6 +59,10 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols,
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,
                                  int n_in, int ncols, void* stream);
 
+// Fused clamped SwiGLU (gate clamped above at limit, up clamped to [-limit, limit] when limit > 0) + Q8_1 quantize.
+void native_swiglu_clamped_quantize_q8_1(const float* gate, const float* up, float limit, void* x_q8_1,
+                                         int n_in, int ncols, void* stream);
+
 // Up to three row ranges of one Q8_0 matrix in one launch, each with its own input and output: segment i is rows
 // [row0[i], row0[i] + n_out[i]) of `weights` times x[i] (ncols columns), written to y[i] as native_q8_0_mmvq(that range,
 // x[i], y[i], n_in, n_out[i], ncols) writes it, the same bits. Shapes whose own calls would take different kernels run

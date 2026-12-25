@@ -3,8 +3,8 @@
 src/models/qwen4exp/kernels/dec_moe_prelude.cuh ../../../kernels/cuda/iq_kernels.cu
 src/models/qwen4exp/kernels/dec_moe_prelude.cuh ../../../kernels/cuda/gdn_window.cu
 src/models/qwen4exp/kernels/mid_chain.cu hc_fused.cu
-src/models/qwen4exp/kernels/mid_chain.cu dense_tc.cu
+src/models/qwen4exp/kernels/mid_chain.cu ../../../kernels/cuda/dense_tc.cu
 src/models/qwen4exp/kernels/mid_chain.cu ../../../kernels/cuda/gdn_window.cu
-src/models/qwen4exp/kernels/qsa_mid.cu dense_tc.cu
+src/models/qwen4exp/kernels/qsa_mid.cu ../../../kernels/cuda/dense_tc.cu
 src/models/qwen4exp/kernels/hc_fused_a3b.cu hc_fused.cu
 src/models/qwen4exp/kernels/mid_chain_a3b.cu mid_chain.cu

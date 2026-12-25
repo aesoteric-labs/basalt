@@ -1,6 +1,6 @@
 #include "common.hpp"
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
-#include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "basalt/kernels/q80p_vhead.hpp"
 #include "basalt/kernels/q80_screen.hpp"
 
 namespace basalt::core {

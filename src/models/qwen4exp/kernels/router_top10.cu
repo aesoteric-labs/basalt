@@ -39,7 +39,7 @@
 //     produces - computed in ONE parallel pass over the experts instead of k serial ones.  It is O(n^2)
 //     comparisons and that is the right trade here: n = 512 and every comparison is independent.
 #include "basalt/models/qwen4exp/kernels/router_top10.hpp"
-#include "smem_opt_in.cuh"
+#include "basalt/kernels/smem_opt_in.cuh"
 
 #include <cuda_runtime.h>
 
