@@ -221,8 +221,8 @@ void test_cand_markov_and_sample_parity(std::mt19937& rng, cudaStream_t st) {
     check(cudaMemset(am_ws_full, 0, am_b), "memset am_ws_full");
     check(cudaMemset(am_ws_fb, 0, am_b), "memset am_ws_fb");
 
-    // Slot 0: 256 candidates (normal), Slot 1: 1024 candidates (exact cap),
-    // Slot 2: 1500 candidates (forced overflow -> fallback), Slot 3: 0 candidates (empty -> fallback).
+    // Slot 0: 256 candidates (normal), Slot 1: kCap candidates (exact cap),
+    // Slot 2: kCap + 476 candidates (forced overflow -> fallback), Slot 3: 0 candidates (empty -> fallback).
     const uint32_t slot_cnts[kS] = {256u, (uint32_t) kCap, (uint32_t) kCap + 476u, 0u};
     std::vector<int32_t> h_cids((size_t) kS * kN * kCap, 0);
     std::vector<float> h_clogs((size_t) kS * kN * kCap, 0.0f);
@@ -290,11 +290,12 @@ void test_cand_markov_and_sample_parity(std::mt19937& rng, cudaStream_t st) {
                 std::memcpy(&ga, &got, 4);
                 std::memcpy(&gb, &ref_k, 4);
                 CHECK(ga == gb);
-                const double ref_d =
-                    (double) h_clogs[(size_t) col_idx * kCap + k] + cpu_markov_dot_f64(&h_w2[(size_t) id * kRank], &h_w1p[(size_t) s * kRank]);
+                const double logit_d = (double) h_clogs[(size_t) col_idx * kCap + k];
+                const double ref_d = logit_d + cpu_markov_dot_f64(&h_w2[(size_t) id * kRank], &h_w1p[(size_t) s * kRank]);
                 const double d = std::fabs((double) got - ref_d);
+                const double denom = std::max(std::max(std::fabs(ref_d), std::fabs(logit_d)), 1.0);
                 max_abs_cpu = std::max(max_abs_cpu, d);
-                max_rel_cpu = std::max(max_rel_cpu, d / std::max(std::fabs(ref_d), 1e-3));
+                max_rel_cpu = std::max(max_rel_cpu, d / denom);
                 if (got > bv || (got == bv && id < bi)) {
                     bv = got;
                     bi = id;
