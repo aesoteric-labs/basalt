@@ -353,6 +353,25 @@ public:
     /// Marks the point on `main` after which the last fetch()'s non-evicting scratch slots may be overwritten by a
     /// subsequent layer's fetch(). No-op when fetch_scratch is 0 or the last fetch used no scratch slot.
     void release_fetch(cudaStream_t main);
+    /// True when this tier holds pinned RAM experts (used as a static graph-capture guard for speculative prefetch).
+    bool has_ram_experts() const { return homes_.ram > 0; }
+    /// True when `layer` can run lossless non-evicting async H2D prefetch into `fetch_scratch_` ahead of true routing.
+    bool prefetch_eligible(int layer) const {
+        return !s_.diag_tier_frozen && !reads_.is_open() && !tier_failed_ && homes_.ram > 0 &&
+               fetch_scratch_ != nullptr && fetch_scratch_banks_ > 0 && fetch_scratch_bank_bytes_ > 0 &&
+               layer >= 0 && layer < n_layers_ && peer_for(layer) == nullptr && !layer_all_on_main(layer);
+    }
+    /// Kicks off non-blocking async PCIe H2D copies of predicted off-card pinned RAM experts for `layer` into the
+    /// active `fetch_scratch_` bank on `fetch_stream_`, without modifying VRAM LRU residency or evicting any slot.
+    /// True misses that match a prefetched expert are consumed directly in `fetch_rows()` with zero extra H2D wait.
+    int prefetch_predicted(int layer, const int32_t* pred_ids, int n_pred);
+    /// Discards any unconsumed speculative prefetch metadata (no sync; safe on window/layer boundaries).
+    void clear_prefetch() {
+        prefetch_layer_ = -1;
+        prefetch_bank_ = -1;
+        prefetch_count_ = 0;
+        prefetch_used_bytes_ = 0;
+    }
     /// Queues the pinned misses the CPU computed that missed before within kPromoteWindow tokens for a copy into the
     /// VRAM tier (side stream, off the token path, in pieces).
     void promote(int layer, const Lookup& lk);
@@ -728,6 +747,12 @@ private:
     int fetch_queue_idx_[kMaxK] = {};
     bool fetch_queue_protect_lru_ = false;
     bool fetch_queue_single_miss_ = false;
+    int prefetch_layer_ = -1;
+    int prefetch_bank_ = -1;
+    int prefetch_count_ = 0;
+    uint64_t prefetch_used_bytes_ = 0;
+    int32_t prefetch_exp_[kMaxK] = {};
+    uint8_t* prefetch_ptr_[kMaxK] = {};
     cudaEvent_t gap_ev_ = nullptr;          ///< the main stream's point the pumped pieces start behind
     bool gap_marked_ = false;               ///< gap_ev_ was recorded for the next pump
     uint64_t tick_ = 0;

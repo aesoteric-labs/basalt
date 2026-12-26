@@ -421,9 +421,11 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
         }
         for (int i = 0; i < v.n; ++i) card_segs[i] = seg(i)->op_[(size_t) c].get();
         op_[(size_t) c]->begin_token(v.reqs[0].pos, R);
+        pred_tier_ = nullptr;
         if (graphed) {
             if (!op_[(size_t) c]->stage_batch_attn(v.n, card_segs, r0, nr, host_pos, R, st, err_)) return false;
             op_[(size_t) c]->prepare_dev_moe_window(st);
+            prepare_pred_window(c, st);
             cur_bg = bgraphs_[(size_t) c].get();
             card_cap_att0 = cur_bg->capture_attempts;
             card_cap_ms0 = cur_bg->capture_ms_total;

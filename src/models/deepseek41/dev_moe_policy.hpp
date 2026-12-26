@@ -11,6 +11,7 @@ inline constexpr int kDevMoeMaxEntries = 512;   ///< max R * K routed entries pe
 inline constexpr int kDevMoeMaxExperts = 512;   ///< max experts per layer (DeepSeek-V4.1 = 384)
 inline constexpr int kDevMoeMaxGridGroups = 128;
 inline constexpr int kDevStatusStride = 8;      ///< uint64_t stride per card-local layer (64 B cache line)
+inline constexpr int kDevPredMaxMisses = 64;    ///< max unique predicted off-card expert IDs published per layer
 
 inline constexpr uint32_t dev_moe_next_gen(uint32_t cur) noexcept {
     const uint32_t next = cur + 1u;
@@ -122,6 +123,68 @@ inline void dev_moe_build_ref_plan(const int32_t* ids, int n_entries, int k, con
         out.ent_dst[at] = j;
         out.ent_tok[at] = j / k;
     }
+}
+
+/// True when a DeepSeek-V4.1 layer and window width can run pre-attention lookahead expert prefetch inside the graph.
+inline constexpr bool dev_moe_pred_eligible(int n_embd, int n_expert, int n_used, int n_rows, int batch_rows,
+                                            bool pred_ready, bool ptab_ready, bool has_ram_experts,
+                                            bool has_peers, bool frozen) noexcept {
+    if (!pred_ready || !ptab_ready || !has_ram_experts || has_peers || frozen) return false;
+    if (n_embd <= 0 || n_expert <= 0 || n_expert > kDevMoeMaxExperts) return false;
+    if (n_used <= 0 || n_used > 8) return false;
+    if (n_rows <= 0 || n_rows > batch_rows) return false;
+    return n_rows * n_used <= kDevMoeMaxEntries;
+}
+
+/// Pure CPU reference for `ds41_pred_filter_stage`: extracts unique off-card predicted experts (`ptab[eid] == 0`),
+/// ranks them by descending occurrence count then ascending first occurrence, writes up to `max_out` IDs into
+/// `out_ids`, and returns `(out_written, total_unique_misses)`.
+inline void dev_moe_filter_pred_misses(const int32_t* pred_ids, int n_entries, const uint64_t* ptab, int n_expert,
+                                       int32_t* out_ids, int max_out, int& out_written, int& out_total) noexcept {
+    out_written = 0;
+    out_total = 0;
+    if (!pred_ids || !ptab || n_entries <= 0 || n_entries > kDevMoeMaxEntries || n_expert <= 0 ||
+        n_expert > kDevMoeMaxExperts || max_out < 0)
+        return;
+    int32_t cnt[kDevMoeMaxExperts] = {};
+    int32_t first[kDevMoeMaxExperts];
+    for (int e = 0; e < n_expert; ++e) first[e] = 0x7fffffff;
+    for (int j = 0; j < n_entries; ++j) {
+        const int32_t eid = pred_ids[j];
+        if (eid >= 0 && eid < n_expert && ptab[eid] == 0ull) {
+            ++cnt[eid];
+            if (j < first[eid]) first[eid] = j;
+        }
+    }
+    int32_t list_id[kDevMoeMaxExperts];
+    int32_t list_cnt[kDevMoeMaxExperts];
+    int32_t list_first[kDevMoeMaxExperts];
+    int total = 0;
+    for (int e = 0; e < n_expert; ++e) {
+        if (cnt[e] > 0) {
+            list_id[total] = e;
+            list_cnt[total] = cnt[e];
+            list_first[total] = first[e];
+            ++total;
+        }
+    }
+    const int n_out = total < max_out ? total : max_out;
+    for (int o = 0; o < n_out; ++o) {
+        int best = o;
+        for (int j = o + 1; j < total; ++j) {
+            if (list_cnt[j] > list_cnt[best] ||
+                (list_cnt[j] == list_cnt[best] && list_first[j] < list_first[best]))
+                best = j;
+        }
+        if (best != o) {
+            std::swap(list_id[best], list_id[o]);
+            std::swap(list_cnt[best], list_cnt[o]);
+            std::swap(list_first[best], list_first[o]);
+        }
+        if (out_ids != nullptr) out_ids[o] = list_id[o];
+    }
+    out_written = n_out;
+    out_total = total;
 }
 
 }  // namespace basalt::models::deepseek41

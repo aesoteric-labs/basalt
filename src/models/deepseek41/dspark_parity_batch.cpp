@@ -166,6 +166,8 @@ void dspark_parity_batch(std::mt19937& rng, std::normal_distribution<float>& nd,
         }
 
         // 3b2. Pointer-table MXFP4 MoE (mixed VRAM + mapped pinned host RAM pointers) + dspark_record_routed_ids
+        check(basalt::core::device_copy(dbid.p, bids.data(), bids.size() * sizeof(int32_t), cudaMemcpyHostToDevice),
+              "ptr moe restore ids");
         {
             const size_t gu_e_bytes = (size_t) kFF * mxfp4_row_bytes(kIn);
             const size_t d_e_bytes = (size_t) kOut * mxfp4_row_bytes(kFF);

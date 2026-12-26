@@ -304,29 +304,61 @@ int main() {
                 CHECK(th.ram_bytes() == 0);
                 CHECK(th.fetch_scratch_bytes() == 0);
             }
-            auto verify_homes = [&]() {
+            auto verify_initial_homes = [&]() {
                 int n_dev_h = 0;
                 std::vector<uint8_t> buf(L_xl.bytes);
                 for (int l = 0; l < k3Layers; ++l) {
                     const auto& ly = v3_layers[(size_t) l];
                     for (int e = 0; e < kExperts; ++e) {
                         const core::ExpertTier::Source src = th.locate(l, e);
+                        const uint64_t sz = ly.expert_bytes[(size_t) e];
+                        const uint8_t* want = v3_data.data() + ly.offset + ly.expert_offset[(size_t) e];
                         if (e < n_vram) {
                             CHECK(src.dev != nullptr && (!all_vram || src.pinned == nullptr));
                             if (!src.dev) continue;
                             ++n_dev_h;
-                            const uint64_t sz = ly.expert_bytes[(size_t) e];
-                            const uint8_t* want = v3_data.data() + ly.offset + ly.expert_offset[(size_t) e];
                             CHECK(cudaMemcpy(buf.data(), src.dev, sz, cudaMemcpyDeviceToHost) == cudaSuccess);
                             CHECK(std::memcmp(buf.data(), want, sz) == 0);
                         } else {
                             CHECK(src.dev == nullptr && src.pinned != nullptr);
+                            if (src.pinned) CHECK(std::memcmp(src.pinned, want, sz) == 0);
                         }
                     }
                 }
                 CHECK(n_dev_h == k3Layers * n_vram);
             };
-            verify_homes();
+            auto verify_post_swap_homes = [&]() {
+                int n_dev_h = 0;
+                std::vector<uint8_t> buf(L_xl.bytes);
+                for (int l = 0; l < k3Layers; ++l) {
+                    const auto& ly = v3_layers[(size_t) l];
+                    int layer_vram = 0;
+                    int layer_ram = 0;
+                    for (int e = 0; e < kExperts; ++e) {
+                        const core::ExpertTier::Source src = th.locate(l, e);
+                        const uint64_t sz = ly.expert_bytes[(size_t) e];
+                        const uint8_t* want = v3_data.data() + ly.offset + ly.expert_offset[(size_t) e];
+                        if (src.dev != nullptr) {
+                            ++layer_vram;
+                            ++n_dev_h;
+                            CHECK(cudaMemcpy(buf.data(), src.dev, sz, cudaMemcpyDeviceToHost) == cudaSuccess);
+                            CHECK(std::memcmp(buf.data(), want, sz) == 0);
+                        } else {
+                            CHECK(src.pinned != nullptr);
+                            if (src.pinned) {
+                                ++layer_ram;
+                                CHECK(std::memcmp(src.pinned, want, sz) == 0);
+                            }
+                        }
+                    }
+                    CHECK(layer_vram == n_vram);
+                    CHECK(layer_ram == kExperts - n_vram);
+                }
+                CHECK(n_dev_h == k3Layers * n_vram);
+                CHECK(th.slots() == (int64_t) k3Layers * n_vram);
+                CHECK(th.slots_by_card()[0].bytes == exact_b);
+            };
+            verify_initial_homes();
             Lcg rh{all_vram ? 13579u : 98765u};
             for (int t = 0; t < 100; ++t) {
                 th.begin_token(1);
@@ -352,7 +384,7 @@ int main() {
                     }
                 }
             }
-            if (!all_vram) { th.settle(); verify_homes(); }
+            if (!all_vram) { th.settle(); verify_post_swap_homes(); }
             std::printf("expert_tier_v8_3class_test: %s ok (vram=%llu == exact=%llu < uniform=%llu)\n",
                         cname, (unsigned long long) actual_h, (unsigned long long) exact_b, (unsigned long long) uniform_h);
         };

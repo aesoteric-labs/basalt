@@ -182,12 +182,99 @@ void test_ref_plan_cases() {
     }
 }
 
+void test_pred_prefetch_policy_and_filter() {
+    // 1. Eligibility guards: zero-overhead bypass when VRAM holds all experts (has_ram_experts=false),
+    //    peer mode (has_peers=true), frozen tier, missing ptab/pred scratch, or invalid geometry.
+    CHECK(ds::dev_moe_pred_eligible(5120, 384, 8, 1, 64, true, true, true, false, false));
+    CHECK(ds::dev_moe_pred_eligible(5120, 384, 8, 64, 64, true, true, true, false, false));
+    CHECK(!ds::dev_moe_pred_eligible(5120, 384, 8, 24, 64, true, true, false, false, false));   // off_card_share == 0
+    CHECK(!ds::dev_moe_pred_eligible(5120, 384, 8, 24, 64, true, true, true, true, false));     // peer mode
+    CHECK(!ds::dev_moe_pred_eligible(5120, 384, 8, 24, 64, true, true, true, false, true));     // frozen
+    CHECK(!ds::dev_moe_pred_eligible(5120, 384, 8, 24, 64, false, true, true, false, false));   // !pred_ready
+    CHECK(!ds::dev_moe_pred_eligible(5120, 384, 8, 24, 64, true, false, true, false, false));   // !ptab_ready
+    CHECK(!ds::dev_moe_pred_eligible(5120, 384, 8, 0, 64, true, true, true, false, false));
+    CHECK(!ds::dev_moe_pred_eligible(5120, 384, 8, 65, 64, true, true, true, false, false));
+
+    // 2. All-hit layer -> zero predicted off-card misses.
+    constexpr int n_exp = 384;
+    std::vector<uint64_t> all_res(n_exp, 0x10000ull);
+    {
+        const int32_t ids[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+        int32_t out[ds::kDevPredMaxMisses] = {};
+        int written = -1, total = -1;
+        ds::dev_moe_filter_pred_misses(ids, 8, all_res.data(), n_exp, out, ds::kDevPredMaxMisses, written, total);
+        CHECK(written == 0 && total == 0);
+    }
+
+    // 3. Partial residency + duplicates + dropped (-1) + OOB: ranked by descending frequency, tie-broken by first index.
+    {
+        std::vector<uint64_t> partial = all_res;
+        partial[10] = 0ull;   // freq 2, first=1
+        partial[25] = 0ull;   // freq 3, first=2
+        partial[7] = 0ull;    // freq 2, first=0 (beats 10 on tie)
+        partial[300] = 0ull;  // freq 1, first=6
+        const int32_t ids[12] = {7, 10, 25, 99, -1, 25, 300, 10, 7, 25, 500, -3};
+        int32_t out[ds::kDevPredMaxMisses] = {};
+        int written = 0, total = 0;
+        ds::dev_moe_filter_pred_misses(ids, 12, partial.data(), n_exp, out, ds::kDevPredMaxMisses, written, total);
+        CHECK(written == 4 && total == 4);
+        CHECK(out[0] == 25 && out[1] == 7 && out[2] == 10 && out[3] == 300);
+
+        // Truncation at max_out = 2 keeps top-2 most-shared off-card misses while reporting exact total.
+        int32_t top2[2] = {};
+        ds::dev_moe_filter_pred_misses(ids, 12, partial.data(), n_exp, top2, 2, written, total);
+        CHECK(written == 2 && total == 4 && top2[0] == 25 && top2[1] == 7);
+    }
+
+    // 4. Randomized stress against brute-force reference + lossless hit/miss bookkeeping check.
+    std::mt19937 rng(0xB412u);
+    for (int R : {1, 4, 16, 32, 64}) {
+        const int n_entries = R * 8;
+        std::vector<uint64_t> ptab(n_exp, 0ull);
+        for (int e = 0; e < n_exp; ++e)
+            if ((rng() % 100u) < 45u) ptab[(size_t) e] = 0x300000ull + (uint64_t) e * 4096ull;   // 45% VRAM tier
+        std::vector<int32_t> pred_ids((size_t) n_entries);
+        for (int j = 0; j < n_entries; ++j) pred_ids[(size_t) j] = (int32_t) (rng() % (unsigned) n_exp);
+        int32_t out[ds::kDevPredMaxMisses] = {};
+        int written = 0, total = 0;
+        ds::dev_moe_filter_pred_misses(pred_ids.data(), n_entries, ptab.data(), n_exp, out, ds::kDevPredMaxMisses,
+                                       written, total);
+        CHECK(written == std::min(total, ds::kDevPredMaxMisses));
+        std::vector<int> freq(n_exp, 0), first(n_exp, n_entries + 1);
+        for (int j = 0; j < n_entries; ++j) {
+            const int e = pred_ids[(size_t) j];
+            if (ptab[(size_t) e] == 0ull) {
+                ++freq[(size_t) e];
+                if (j < first[(size_t) e]) first[(size_t) e] = j;
+            }
+        }
+        int expected_total = 0;
+        for (int e = 0; e < n_exp; ++e) expected_total += freq[(size_t) e] > 0;
+        CHECK(total == expected_total);
+        for (int o = 0; o < written; ++o) {
+            CHECK(out[o] >= 0 && out[o] < n_exp && ptab[(size_t) out[o]] == 0ull && freq[(size_t) out[o]] > 0);
+            if (o > 0) {
+                const int a = out[o - 1], b = out[o];
+                CHECK(freq[(size_t) a] > freq[(size_t) b] ||
+                      (freq[(size_t) a] == freq[(size_t) b] && first[(size_t) a] < first[(size_t) b]));
+            }
+        }
+        // Pack status word round-trip for mapped-host publication.
+        const uint32_t gen = ds::dev_moe_next_gen((uint32_t) R);
+        const uint64_t status = ds::dev_moe_pack_status(gen, (uint32_t) written, (uint32_t) total);
+        CHECK(ds::dev_moe_status_gen(status) == gen);
+        CHECK(ds::dev_moe_status_misses(status) == (uint32_t) written);
+        CHECK(ds::dev_moe_status_groups(status) == (uint32_t) total);
+    }
+}
+
 }  // namespace
 
 int main() {
     test_status_encoding_and_gen();
     test_eligibility_and_grid();
     test_ref_plan_cases();
+    test_pred_prefetch_policy_and_filter();
     if (g_fail != 0) {
         std::fprintf(stderr, "ds41_dev_moe_policy_test: %d failure(s)\n", g_fail);
         return 1;

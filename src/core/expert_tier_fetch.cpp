@@ -19,6 +19,72 @@ int ExpertTier::fetch_rows(int layer, Lookup& lk, const int* start, bool pipelin
     return fetch_impl(layer, lk, nullptr, start, pipeline_waves, multi_chunk);
 }
 
+int ExpertTier::prefetch_predicted(int layer, const int32_t* pred_ids, int n_pred) {
+    clear_prefetch();
+    if (!prefetch_eligible(layer) || !pred_ids || n_pred <= 0 || fetch_scratch_used_) return 0;
+    const uint64_t budget = core::policy::prefetch_byte_budget(fetch_scratch_bank_bytes_, fetch_scratch_max_blob_);
+    if (budget == 0) return 0;
+    const int bank = fetch_scratch_bank_;
+    uint8_t* const bank_base = fetch_scratch_ + (size_t) bank * (size_t) fetch_scratch_bank_bytes_;
+    void* dsts[kMaxK];
+    const void* srcs[kMaxK];
+    size_t sizes[kMaxK];
+    int32_t exps[kMaxK];
+    uint8_t* ptrs[kMaxK];
+    int n_pf = 0;
+    uint64_t off = 0;
+    const size_t layer_base = (size_t) layer * (size_t) n_expert_;
+    for (int i = 0; i < n_pred && n_pf < kMaxK; ++i) {
+        const int32_t e = pred_ids[i];
+        if (e < 0 || e >= n_expert_) continue;
+        const size_t idx = layer_base + (size_t) e;
+        if (res_[idx] >= 0 || !pinned(layer, e) || inflight_[idx] != 0) continue;
+        bool dup = false;
+        for (int j = 0; j < n_pf; ++j)
+            if (exps[j] == e) { dup = true; break; }
+        if (dup) continue;
+        const uint64_t e_bytes = blob_bytes_at(layer, e);
+        const uint64_t aligned = (e_bytes + 255ull) & ~uint64_t(255u);
+        if (e_bytes == 0 || off + aligned > budget) continue;
+        uint8_t* dst = bank_base + (size_t) off;
+        const uint8_t* src = ram_ptr(layer, e);
+        if (!src) continue;
+        dsts[n_pf] = dst;
+        srcs[n_pf] = src;
+        sizes[n_pf] = (size_t) e_bytes;
+        exps[n_pf] = e;
+        ptrs[n_pf] = dst;
+        off += aligned;
+        ++n_pf;
+    }
+    if (n_pf == 0) return 0;
+    if (fetch_scratch_released_[bank]) {
+        cudaStreamWaitEvent(fetch_stream_, fetch_done_ev_[bank], 0);
+        fetch_scratch_released_[bank] = false;
+    }
+    const cudaError_t ce = core::copy_blobs_h2d(dsts, srcs, sizes, (size_t) n_pf, fetch_stream_, /*background=*/false);
+    if (ce != cudaSuccess) {
+        basalt::log::warn(s_.area.c_str(), "tier prefetch layer %d copy: %s", layer, cudaGetErrorString(ce));
+        (void) cudaGetLastError();
+        return 0;
+    }
+    if (cudaEventRecord(fetch_ev_, fetch_stream_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    (void) cudaStreamQuery(fetch_stream_);
+    cudaStreamWaitEvent(copy_stream_, fetch_ev_, 0);
+    prefetch_layer_ = layer;
+    prefetch_bank_ = bank;
+    prefetch_count_ = n_pf;
+    prefetch_used_bytes_ = off;
+    for (int i = 0; i < n_pf; ++i) {
+        prefetch_exp_[i] = exps[i];
+        prefetch_ptr_[i] = ptrs[i];
+    }
+    return n_pf;
+}
+
 bool ExpertTier::earns_fetch_slot(int layer, const Lookup& lk, int i) const {
     if (s_.admit_uses > 0 && !lk.again[i]) return false;
     if (s_.admit_margin > 0 && !looks_.empty()) {
@@ -43,8 +109,42 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     fetch_queue_n_ = 0;
     fetch_queue_pos_ = 0;
     // with the RAM tier caching the file the bus stays with the reads and the promotions
-    if (s_.diag_tier_frozen || reads_.is_open()) return 0;
+    if (s_.diag_tier_frozen || reads_.is_open()) {
+        clear_prefetch();
+        return 0;
+    }
     const bool use_scratch = fetch_scratch_ != nullptr && fetch_scratch_banks_ > 0 && fetch_scratch_bank_bytes_ > 0;
+    const int bank = fetch_scratch_bank_;
+    // Consume any in-flight speculative prefetch for `(layer, bank)` before pricing remaining unpredicted misses.
+    const bool have_pf = use_scratch && prefetch_layer_ == layer && prefetch_bank_ == bank && prefetch_count_ > 0;
+    const int pf_count = have_pf ? prefetch_count_ : 0;
+    const uint64_t pf_used_bytes = have_pf ? prefetch_used_bytes_ : 0ull;
+    int pf_hits = 0;
+    int started = 0;
+    if (have_pf) {
+        for (int i = 0; i < lk.k; ++i) {
+            if (lk.dev[i] || lk.peer[i] || lk.dropped[i]) continue;
+            const int32_t e = lk.experts[i];
+            for (int p = 0; p < pf_count; ++p) {
+                if (prefetch_exp_[p] == e) {
+                    lk.dev[i] = prefetch_ptr_[p];
+                    lk.host[i] = nullptr;
+                    lk.fetched[i] = true;
+                    lk.scratch[i] = true;
+                    lk.fetch_wave[i] = 1;
+                    add_counter(cpu_, -1);
+                    add_counter(fetched_, 1);
+                    ++pf_hits;
+                    ++started;
+                    break;
+                }
+            }
+        }
+    }
+    clear_prefetch();
+    uint64_t scratch_off = pf_hits > 0 ? pf_used_bytes : 0ull;
+    const uint64_t avail_bank_bytes =
+        fetch_scratch_bank_bytes_ > scratch_off ? fetch_scratch_bank_bytes_ - scratch_off : 0ull;
     int np = 0, nf = 0;
     uint64_t miss_bytes = 0, max_miss_blob = 0;
     const auto eligible = [&](int i) {
@@ -65,7 +165,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     const int win_tok = window_tokens_.load(std::memory_order_relaxed);
     const int regime = core::policy::bus_regime(win_tok);
     const bool protect_lru = s_.admit_uses > 0 || win_tok >= 4;
-    const bool single_miss_scratch = use_scratch && np == 1 && nf == 0 && win_tok < 4;
+    const bool single_miss_scratch = use_scratch && (np + pf_hits) == 1 && nf == 0 && win_tok < 4;
     fetch_queue_protect_lru_ = protect_lru;
     fetch_queue_single_miss_ = single_miss_scratch;
     core::PeerExperts* pc = peer_for(layer);   // this layer's second card: it computes the experts it fetches
@@ -73,8 +173,9 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                            fetch_scratch_bank_bytes_ >= max_miss_blob;
     const float share = bus_share_[regime].load(std::memory_order_relaxed);
     const uint32_t obs = bus_obs_[regime].load(std::memory_order_relaxed);
+    const uint64_t cap_bank_bytes = can_multi ? fetch_scratch_bank_bytes_ : avail_bank_bytes;
     const int measured = !pc
-        ? core::policy::minimax_bus_count(np, nf, use_scratch, miss_bytes, fetch_scratch_bank_bytes_,
+        ? core::policy::minimax_bus_count(np, nf, use_scratch, miss_bytes, cap_bank_bytes,
                                           bus_ms_per_mib_, cpu_ms_per_exp_[regime], can_multi, max_miss_blob)
         : -1;
     int left = measured >= 0 ? measured : core::policy::adaptive_bus_count(np, nf, share);
@@ -115,10 +216,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
             return lk.again[a] && !lk.again[b];
         });
     }
-    int started = 0;
     int far_started = 0;
-    const int bank = fetch_scratch_bank_;
-    uint64_t scratch_off = 0;
     struct FetchItem {
         int lk_idx = -1;
         int expert = -1;
@@ -204,16 +302,25 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         add_counter(cpu_, -1);
         add_counter(fetched_, 1);
     }
-    fetch_scratch_used_ = scratch_off > 0;
+    fetch_scratch_used_ = scratch_off > 0 || pf_hits > 0;
     if (n_h2d > 0) {
         size_t total_h2d_bytes = 0;
         for (size_t k = 0; k < n_h2d; ++k) total_h2d_bytes += h2d_bytes[k];
-        const int wave1 = (pipeline_waves && fetch_wave1_ev_) ? core::policy::fetch_wave1_count((int) n_h2d) : 0;
+        // When prefetched hits are already in flight on `fetch_stream_` (Wave 1), signal `fetch_wave1_ev_` right
+        // before starting unpredicted misses (Wave 2) so GPU compute on prefetched hits overlaps Wave 2 PCIe H2D.
+        const bool pf_wave1 = pf_hits > 0 && pipeline_waves && fetch_wave1_ev_ != nullptr;
+        const int wave1 = pf_wave1 ? 0
+                                   : ((pipeline_waves && fetch_wave1_ev_) ? core::policy::fetch_wave1_count((int) n_h2d) : 0);
         for (size_t k = 0; k < n_h2d; ++k)
-            lk.fetch_wave[h2d_items[k].lk_idx] = (wave1 > 0 && k >= (size_t) wave1) ? 2 : 1;
+            lk.fetch_wave[h2d_items[k].lk_idx] = (pf_wave1 || (wave1 > 0 && k >= (size_t) wave1)) ? 2 : 1;
         begin_fetch_h2d(bank);
         cudaError_t ce = cudaSuccess;
-        if (wave1 > 0) {
+        if (pf_wave1) {
+            ce = cudaEventRecord(fetch_wave1_ev_, fetch_stream_);
+            if (ce == cudaSuccess) (void) cudaStreamQuery(fetch_stream_);
+            if (ce == cudaSuccess)
+                ce = core::copy_blobs_h2d(h2d_dst, h2d_src, h2d_bytes, n_h2d, fetch_stream_, /*background=*/false);
+        } else if (wave1 > 0) {
             ce = core::copy_blobs_h2d(h2d_dst, h2d_src, h2d_bytes, (size_t) wave1, fetch_stream_, /*background=*/false);
             if (ce == cudaSuccess) {
                 ce = cudaEventRecord(fetch_wave1_ev_, fetch_stream_);
@@ -264,7 +371,8 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                 basalt::log::error(s_.area.c_str(), "tier fetch rollback sync: %s", cudaGetErrorString(drain));
                 mark_tier_failed();
             }
-            fetch_scratch_used_ = false;
+            fetch_scratch_used_ = pf_hits > 0;
+            if (pf_hits > 0) fetch_waves_ = 1;
         } else {
             for (size_t k = 0; k < n_h2d; ++k) {
                 const FetchItem& it = h2d_items[k];
@@ -291,13 +399,13 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                 }
             }
             if (started > 0) {
-                bool has_w1 = false, has_w2 = false;
+                bool has_w1 = pf_hits > 0, has_w2 = false;
                 for (size_t k = 0; k < n_h2d; ++k) {
                     const uint8_t w = lk.fetch_wave[h2d_items[k].lk_idx];
                     if (w == 1) has_w1 = true;
                     else if (w == 2) has_w2 = true;
                 }
-                if (wave1 > 0 && has_w1 && has_w2) {
+                if ((pf_wave1 || wave1 > 0) && has_w1 && has_w2) {
                     fetch_waves_ = 2;
                 } else {
                     fetch_waves_ = 1;
@@ -309,8 +417,10 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                 fetch_queue_pos_ = fetch_queue_n_ = 0;
             }
         }
+    } else if (pf_hits > 0) {
+        fetch_waves_ = 1;
     }
-    if (started) {
+    if (started > 0 && (n_h2d > 0 || pf_hits == 0)) {
         cudaEventRecord(fetch_ev_, fetch_stream_);
         (void) cudaStreamQuery(fetch_stream_);   // submit the copies now: the driver can hold queued work until a query
         cudaStreamWaitEvent(copy_stream_, fetch_ev_, 0);   // keep background promotions behind this layer's critical-path fetch

@@ -661,6 +661,17 @@ inline int fetch_wave1_count(int n_h2d, int min_count = kFetchWave2MinCount, int
     return wave1_target < n_h2d ? wave1_target : n_h2d - 1;
 }
 
+/// Byte budget of one `fetch_scratch_` bank reserved for speculative lookahead prefetch: uses up to 75% of the bank
+/// (at least one full `max_blob` when the bank holds one), leaving the remaining 25% of the same bank immediately
+/// available for unpredicted true misses without spilling into a second multi-chunk pass.
+inline uint64_t prefetch_byte_budget(uint64_t bank_bytes, uint64_t max_blob_bytes) {
+    if (bank_bytes == 0 || max_blob_bytes == 0 || bank_bytes < max_blob_bytes) return 0;
+    const uint64_t three_quarters = ((bank_bytes * 3ull) / 4ull) & ~uint64_t(255u);
+    const uint64_t one_blob = (max_blob_bytes + 255ull) & ~uint64_t(255u);
+    const uint64_t cap = std::min(bank_bytes & ~uint64_t(255u), std::max(three_quarters, one_blob));
+    return cap >= max_blob_bytes ? cap : (bank_bytes & ~uint64_t(255u));
+}
+
 /// The second card's share is queued before its plan, so its grouped kernels run this many groups side by side and stride
 /// over the rest: about the experts a window of `n_tok` rows sends it.
 inline int64_t peer_groups(int n_tok) { return 2 * (int64_t) n_tok + 1; }
