@@ -78,6 +78,7 @@ ScratchOffsets plan_scratch_slab(int batch_cap, int mws_rows, size_t n_windows, 
     o.mainx = sb.reserve(kInjectRows * (size_t) kN * sizeof(float));
     o.mainxn = sb.reserve(kInjectRows * (size_t) kN * sizeof(float));
     o.kvraw = sb.reserve(Rows * kLatent * sizeof(float));
+    o.hc_ws = sb.reserve(hc_mixes_workspace_floats(cap_rows) * sizeof(float));
     const size_t xq_bytes = std::max<size_t>({kernels::native_q8_1_bytes((int) ff, kInjectRows),
                                                kernels::native_q8_1_bytes(kN, std::max(cap_rows, 8)),
                                                attn_out_scratch_bytes(cap_rows), 1 << 16});
@@ -121,7 +122,6 @@ ScratchOffsets plan_scratch_slab(int batch_cap, int mws_rows, size_t n_windows, 
     o.coef_a = sb.reserve((size_t) cap_rows * kHcCoef * sizeof(float));
     o.coef_f[0] = sb.reserve((size_t) cap_rows * kHcCoef * sizeof(float));
     o.coef_f[1] = sb.reserve((size_t) cap_rows * kHcCoef * sizeof(float));
-    o.hc_ws = sb.reserve(hc_mixes_workspace_floats(cap_rows) * sizeof(float));
     o.rlogits = sb.reserve((size_t) cap_rows * kExperts * sizeof(float));
     o.rw = sb.reserve((size_t) cap_rows * kUsed * sizeof(float));
     o.ids = sb.reserve((size_t) cap_rows * kUsed * sizeof(int32_t));
@@ -196,7 +196,8 @@ bool dspark_vram_bytes(const Pack& pack, int draft_experts, int sessions, uint64
         uint64_t markov_bytes = 0;
         uint64_t exp_mat_bytes = 0;
         for (const TensorInfo& t : g.tensors()) {
-            const uint64_t b = (uint64_t) dspark_tensor_bytes(t);
+            uint64_t b = (uint64_t) dspark_tensor_bytes(t);
+            if (is_hc_fn_f32(t.name, (int) t.type, b)) b = hc8_matrix_bytes(t.elements());
             if (t.name == "markov_w1.weight" || t.name == "markov_w2.weight") {
                 markov_bytes += DsparkSlabBuilder::align_up(b);
                 continue;
@@ -384,13 +385,14 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
     int dev = 0;
     cudaGetDevice(&dev);
     const uint64_t data_base = section.offset + g->data_start();
-    const auto queue_dev = [&](uint64_t at, size_t bytes, void* dst) {
+    const auto queue_dev = [&](uint64_t at, size_t bytes, void* dst, core::Conv conv = core::Conv::Copy) {
         core::LoadItem it;
         it.file = file;
         it.off = data_base + at;
         it.bytes = bytes;
         it.dev = dst;
         it.device = dev;
+        it.conv = conv;
         reads->add(it);
     };
 
@@ -513,6 +515,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         int* target_type = nullptr;
         const std::vector<int>* gather_rows = nullptr;
         size_t row_bytes = 0;
+        core::Conv conv = core::Conv::Copy;
     };
     std::vector<DenseSpec> dense_specs;
     dense_specs.reserve(96);
@@ -536,6 +539,17 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         }
         const size_t b = dspark_tensor_bytes(*t);
         dense_specs.push_back({t, b, wb.reserve(b), reinterpret_cast<void**>(&p), nullptr, nullptr, 0});
+        return true;
+    };
+    auto plan_hc8 = [&](const std::string& n, void*& p, size_t expect) -> bool {
+        const TensorInfo* t = find(n);
+        if (!t) return false;
+        if (t->type != 0 || t->elements() != expect) {
+            err = "dspark: " + n + " is not the expected fp32 tensor";
+            return false;
+        }
+        dense_specs.push_back({t, dspark_tensor_bytes(*t), wb.reserve((size_t) hc8_matrix_bytes(expect)), &p, nullptr,
+                               nullptr, 0, core::Conv::F32ToQ8_0});
         return true;
     };
     auto plan_rows = [&](const std::string& n, float*& p, size_t row_floats, const std::vector<int>* k) -> bool {
@@ -569,10 +583,10 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
                   plan_ft(b + "attn_sinks.weight", s.sinks, 64) &&
                   plan_ft(b + "attn_norm.weight", s.attn_norm, kN) &&
                   plan_ft(b + "ffn_norm.weight", s.ffn_norm, kN) &&
-                  plan_ft(b + "hc_attn_fn.weight", s.hc_attn_fn, 20480 * 24) &&
+                  plan_hc8(b + "hc_attn_fn.weight", s.hc_attn_fn, 20480 * 24) &&
                   plan_ft(b + "hc_attn_scale.weight", s.hc_attn_scale, 3) &&
                   plan_ft(b + "hc_attn_base.weight", s.hc_attn_base, 24) &&
-                  plan_ft(b + "hc_ffn_fn.weight", s.hc_ffn_fn, 20480 * 24) &&
+                  plan_hc8(b + "hc_ffn_fn.weight", s.hc_ffn_fn, 20480 * 24) &&
                   plan_ft(b + "hc_ffn_scale.weight", s.hc_ffn_scale, 3) &&
                   plan_ft(b + "hc_ffn_base.weight", s.hc_ffn_base, 24) &&
                   plan_rows(b + "ffn_gate_inp.weight", s.router, (size_t) kN, kp) &&
@@ -614,6 +628,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         err = "dspark: out of device memory (weight slab)";
         return false;
     }
+    std::vector<std::pair<void*, int64_t>> hc8_repack;
     for (const DenseSpec& ds : dense_specs) {
         void* dst = slab_ptr<uint8_t>(weight_slab, ds.slab_off);
         *ds.target_ptr = dst;
@@ -623,8 +638,15 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
                           static_cast<uint8_t*>(dst) + i * ds.row_bytes);
             }
         } else {
-            queue_dev(ds.ti->offset, ds.bytes, dst);
+            queue_dev(ds.ti->offset, ds.bytes, dst, ds.conv);
+            if (ds.conv == core::Conv::F32ToQ8_0) hc8_repack.emplace_back(dst, (int64_t) (ds.bytes / 128));
         }
+    }
+    if (!hc8_repack.empty()) {
+        reads->after_reads([dev, list = std::move(hc8_repack)](std::string& aerr) -> bool {
+            core::OnDevice here(dev);
+            return hc8_repack_q8_0_inplace(list.data(), list.size(), aerr);
+        });
     }
     if (!head_on_main) {
         head.p = slab_ptr<uint8_t>(weight_slab, head_copy_off);

@@ -151,6 +151,15 @@ private:
         const DevTensor* t = m_.tensor(layer, suffix);
         return t ? (const float*) t->ptr : nullptr;
     }
+    void run_hc_mixes_prompt(const float* x, int il, const char* fn_name, const char* scale_name, const char* base_name,
+                             int T, const HcArgs& hca, Card& cd, float* coef, cudaStream_t st) {
+        const DevTensor* fn = m_.tensor(il, fn_name);
+        if (fn && fn->hc8)
+            hc_mixes_hc8_prompt(x, fn->ptr, wf(il, scale_name), wf(il, base_name), T, hca, cd.hc_ws, coef, st);
+        else
+            hc_mixes_prompt(x, fn ? (const float*) fn->ptr : nullptr, wf(il, scale_name), wf(il, base_name), T, hca,
+                            cd.hc_ws, coef, st);
+    }
     void run_router(int il, const float* x, const float* bias, int n_tokens, const RouterArgs& ra, Card& cd,
                     cudaStream_t st) const {
         const DevTensor* g = m_.tensor(il, "ffn_gate_inp.weight");

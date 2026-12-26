@@ -79,6 +79,14 @@ void convert(Conv conv, const uint8_t* src, uint64_t n, uint8_t* out) {
             }
             break;
         }
+        case Conv::F32ToQ8_0: {
+            float f[32];
+            for (uint64_t b = 0; b < n / 128; ++b) {
+                std::memcpy(f, src + b * 128, 128);
+                quantize_f32_q8_0(f, 32, out + b * 34);
+            }
+            break;
+        }
     }
 }
 
@@ -90,6 +98,7 @@ uint64_t conv_unit(Conv c) {   // the bytes of one source element (of a block, f
         case Conv::Bf16ToF32: return 2;
         case Conv::Bf16ToQ8_0:
         case Conv::Bf16ToQ4_0: return 64;
+        case Conv::F32ToQ8_0: return 128;
         default: return 1;
     }
 }
@@ -104,6 +113,7 @@ uint64_t conv_out_bytes(Conv conv, uint64_t in) {
         case Conv::Bf16ToF32: return in * 2;
         case Conv::Bf16ToQ8_0: return in / 64 * 34;
         case Conv::Bf16ToQ4_0: return in / 64 * 18;
+        case Conv::F32ToQ8_0: return in / 128 * 34;
         default: return in;
     }
 }
@@ -145,6 +155,44 @@ void quantize_bf16_q4_0(const uint16_t* bf16, uint64_t n, uint8_t* blocks) {
             const int lo = std::min(15, (int) (int8_t) (x[i] * id + 8.5f));
             const int hi = std::min(15, (int) (int8_t) (x[16 + i] * id + 8.5f));
             o[2 + i] = (uint8_t) (lo | (hi << 4));
+        }
+    }
+}
+
+void quantize_f32_q8_0(const float* f32, uint64_t n, uint8_t* blocks) {
+    for (uint64_t b = 0; b < n / 32; ++b) {
+        const float* x = f32 + b * 32;
+        float amax = 0.0f;
+        for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(x[i]));
+        const float d = amax / 127.0f;
+        const uint16_t dh = basalt::kernels::f16_from_f32(d);
+        const float dq = basalt::kernels::f32_from_f16(dh);
+        const float id = dq != 0.0f ? 1.0f / dq : 0.0f;
+        uint8_t* o = blocks + b * 34;
+        std::memcpy(o, &dh, 2);
+        for (int i = 0; i < 32; ++i) {
+            const long q = std::lround(x[i] * id);
+            o[2 + i] = (uint8_t) (int8_t) (q > 127 ? 127 : q < -127 ? -127 : q);
+        }
+    }
+}
+
+void quantize_f32_hc8(const float* f32, uint64_t n, uint8_t* hc8) {
+    const uint64_t nb = n / 32;
+    uint8_t* codes = hc8;
+    uint8_t* scales = hc8 + nb * 32;
+    for (uint64_t b = 0; b < nb; ++b) {
+        const float* x = f32 + b * 32;
+        float amax = 0.0f;
+        for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(x[i]));
+        const float d = amax / 127.0f;
+        const uint16_t dh = basalt::kernels::f16_from_f32(d);
+        const float dq = basalt::kernels::f32_from_f16(dh);
+        const float id = dq != 0.0f ? 1.0f / dq : 0.0f;
+        std::memcpy(scales + b * 2, &dh, 2);
+        for (int i = 0; i < 32; ++i) {
+            const long q = std::lround(x[i] * id);
+            codes[b * 32 + (uint64_t) i] = (uint8_t) (int8_t) (q > 127 ? 127 : q < -127 ? -127 : q);
         }
     }
 }

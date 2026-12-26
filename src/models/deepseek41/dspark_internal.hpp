@@ -62,8 +62,9 @@ struct W {
 struct Stage {
     W wq_a, wq_b, wkv, wo_a, wo_b, sh_gate, sh_up, sh_down, gate_exps, up_exps, down_exps;
     float *q_norm = nullptr, *kv_norm = nullptr, *sinks = nullptr, *attn_norm = nullptr, *ffn_norm = nullptr;
-    float *hc_attn_fn = nullptr, *hc_attn_scale = nullptr, *hc_attn_base = nullptr;
-    float *hc_ffn_fn = nullptr, *hc_ffn_scale = nullptr, *hc_ffn_base = nullptr;
+    void *hc_attn_fn = nullptr, *hc_ffn_fn = nullptr;
+    float *hc_attn_scale = nullptr, *hc_attn_base = nullptr;
+    float *hc_ffn_scale = nullptr, *hc_ffn_base = nullptr;
     float *router = nullptr, *router_bias = nullptr;
     uint16_t* ring = nullptr;   ///< [kWindowSlots][512] fp16
     int n_exp = kExperts;       ///< routed experts active in the router

@@ -362,8 +362,8 @@ bool PrefillImpl::chunk_batch(const BatchSegment* segs, const int* row0, int n_s
             if (segs[i].layer_tap) segs[i].layer_tap(il, cd.x + (size_t) row0[i] * 4 * n, segs[i].n_tokens, st);
 
         // Shared attention pre-mix and RMSNorm across all T tokens.
-        hc_mixes_prompt(cd.x, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"),
-                        wf(il, "hc_attn_base.weight"), T, hca, cd.hc_ws, cd.coef_a, st);
+        run_hc_mixes_prompt(cd.x, il, "hc_attn_fn.weight", "hc_attn_scale.weight", "hc_attn_base.weight", T, hca, cd,
+                            cd.coef_a, st);
         if (pre_prev) {
             hc_pre_rms_norm(cd.x, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, cd.cur,
                             cd.normed, st);
@@ -383,13 +383,12 @@ bool PrefillImpl::chunk_batch(const BatchSegment* segs, const int* row0, int n_s
         cudaEventRecord(ev_[(size_t) il * 3 + 1], st);
         if (!replicate_kv_after_batch(card, il, segs, row0, n_segs, T)) return false;
 
-        // Shared post-attention hc_post, FFN mix/norm, router, shared FFN, and routed FFN (single PCIe sweep).
-        hc_post(cd.attn, cd.x, cd.coef_a, kHcCoef, T, (int) n, cd.x2, st);
+        // Shared post-attention hc_post + FFN pre-collapse/norm, FFN mix, router, shared FFN, and routed FFN.
         float* coef_f = cd.coef_f[il & 1];
-        hc_mixes_prompt(cd.x2, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"),
-                        wf(il, "hc_ffn_base.weight"), T, hca, cd.hc_ws, coef_f, st);
-        hc_pre_rms_norm(cd.x2, cd.coef_a, kHcCoef, wf(il, "ffn_norm.weight"), T, (int) n, g_.rms_eps, cd.cur,
-                        cd.normed, st);
+        hc_post_pre_rms_norm(cd.attn, cd.x, cd.coef_a, kHcCoef, wf(il, "ffn_norm.weight"), T, (int) n, g_.rms_eps,
+                             cd.x2, cd.cur, cd.normed, st);
+        run_hc_mixes_prompt(cd.x2, il, "hc_ffn_fn.weight", "hc_ffn_scale.weight", "hc_ffn_base.weight", T, hca, cd,
+                            coef_f, st);
         const float* bias = wf(il, "exp_probs_b.bias");
         run_router(il, cd.normed, bias, T, ra, cd, st);
         if (cd.ffn) {

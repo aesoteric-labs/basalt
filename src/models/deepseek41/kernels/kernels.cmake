@@ -7,7 +7,7 @@ target_include_directories(deepseek41_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
 target_link_libraries(deepseek41_kernels PUBLIC kernels ${_gpu_runtime_target})
 set_target_properties(deepseek41_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 
-foreach(_t router_parity norm_parity hc_parity engram_parity attn_index_parity prefill_index_parity)
+foreach(_t router_parity norm_parity hc_parity hc8_parity engram_parity attn_index_parity prefill_index_parity)
   if(BUILD_TESTING AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/models/deepseek41/kernels/${_t}.cpp)
     add_executable(ds41_${_t} src/models/deepseek41/kernels/${_t}.cpp)
     target_include_directories(ds41_${_t} PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src)

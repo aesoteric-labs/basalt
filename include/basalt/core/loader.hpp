@@ -34,6 +34,7 @@ enum class Conv : uint8_t {
     Bf16ToF32,   ///< bf16 -> f32, exact
     Bf16ToQ8_0,  ///< bf16 -> ggml's block_q8_0 (34 bytes per 32 elements), rounded as quantize_bf16_q8_0
     Bf16ToQ4_0,  ///< bf16 -> ggml's block_q4_0 (18 bytes per 32 elements), rounded as quantize_bf16_q4_0
+    F32ToQ8_0,   ///< f32 -> ggml's block_q8_0 (34 bytes per 32 elements), rounded as quantize_f32_q8_0
 };
 
 /// The bytes a converted range of `in` file bytes takes at its destination.
@@ -46,6 +47,12 @@ void quantize_bf16_q8_0(const uint16_t* bf16, uint64_t n, uint8_t* blocks);
 /// d = m / -8 stored as fp16 (m the value of the largest magnitude), q = min(15, trunc(x / d + 8.5)); values 0..15 of a
 /// block in the low nibbles, 16..31 in the high ones.
 void quantize_bf16_q4_0(const uint16_t* bf16, uint64_t n, uint8_t* blocks);
+/// `n` f32 values (a multiple of 32) -> ggml's block_q8_0 (34 bytes per 32 elements): per 32 values d = amax / 127
+/// stored as fp16 (`dh`), q = clamp(lround(x / f32(dh)), -127, 127).
+void quantize_f32_q8_0(const float* f32, uint64_t n, uint8_t* blocks);
+/// `n` f32 values (a multiple of 32) -> planar repacked hc8 (`n` int8 codes followed by `n / 32` fp16 scales),
+/// bit-exact to `quantize_f32_q8_0` followed by `kernels::hc8_repack_q8_0`.
+void quantize_f32_hc8(const float* f32, uint64_t n, uint8_t* hc8);
 
 struct LoadItem {
     static constexpr uint64_t kOut = ~0ull;   ///< `count`: what the item adds to the bar is its destination bytes

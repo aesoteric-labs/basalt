@@ -134,6 +134,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/gqa_attn.cu
                         src/kernels/cuda/nvfp4_planes.cu
                         src/kernels/cuda/mhc.cu
+                        src/kernels/cuda/mhc_hc8.cu
                         src/kernels/cuda/mhc_plain.cu
                         src/kernels/cuda/router.cu
                         src/kernels/cuda/route_tail_skip.cu

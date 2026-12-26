@@ -18,11 +18,18 @@ namespace basalt::models::deepseek41 {
 
 // The hyper-connection kernels are shared (basalt/kernels/mhc.hpp).
 using kernels::HcArgs;
+using kernels::hc8_matrix_bytes;
+using kernels::hc8_repack_q8_0;
+using kernels::hc8_repack_q8_0_inplace;
 using kernels::hc_mixes;
+using kernels::hc_mixes_hc8;
+using kernels::hc_mixes_hc8_prompt;
 using kernels::hc_mixes_prompt;
 using kernels::hc_mixes_workspace_floats;
 using kernels::hc_post;
 using kernels::hc_pre;
+using kernels::kHc8BlockBytes;
+using kernels::kHc8Group;
 using kernels::kHcCoef;
 using kernels::kHcMult;
 using kernels::kHcSplits;
@@ -37,6 +44,7 @@ using kernels::router_select;
 // ---- row norms ------------------------------------------------------------------------------------------------
 
 // The row norms are shared (basalt/kernels/row_norm.hpp).
+using kernels::hc_post_pre_rms_norm;
 using kernels::hc_pre_rms_norm;
 using kernels::rms_norm_rows;
 

@@ -7,6 +7,7 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/ram_table.hpp"
+#include "basalt/kernels/mhc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -46,8 +47,21 @@ struct DevTensor {
     int type = 0;
     uint64_t bytes = 0;
     int device = 0;
+    bool hc8 = false;
     std::vector<uint64_t> shape;
 };
+
+/// True when `name` is a layer's `hc_attn_fn.weight` or `hc_ffn_fn.weight` projection.
+inline bool is_hc_fn_name(const std::string& name) {
+    if (name.compare(0, 4, "blk.") != 0) return false;
+    const size_t dot = name.find('.', 4);
+    if (dot == std::string::npos) return false;
+    const std::string_view suf(name.data() + dot + 1, name.size() - dot - 1);
+    return suf == "hc_attn_fn.weight" || suf == "hc_ffn_fn.weight";
+}
+inline bool is_hc_fn_f32(const std::string& name, int type, uint64_t bytes) {
+    return is_hc_fn_name(name) && type == 0 && bytes >= 128 && (bytes % 128) == 0;
+}
 
 /// y[c][r] = W[r] . x[c] for `ncols` float columns, quantized through `scratch_q8_1`, whatever W's type.
 inline void dense_f32(const DevTensor& w, const float* x, void* scratch_q8_1, float* y, int n_in, int n_out, int ncols,
