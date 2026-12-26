@@ -150,6 +150,55 @@ __device__ __forceinline__ void vrescore_cert_rescored_one(VrescoreSlabCert& s, 
     if (err > 0.0f) atomicMax(&s.me_bits[cc], __float_as_uint(err));
 }
 
+__device__ __forceinline__ void vscore_finish_col(VScratch* vs, int c, int lane, bool bad = false) {
+    unsigned run = 0, row_v = 0, max_row_v = 0;
+    int row = -1, max_row = -1;
+#pragma unroll
+    for (int i = VHIST / 32 - 1; i >= 0; --i) {
+        const unsigned vi = __ldcg(&vs->hist[c][i * 32 + lane]);
+        const unsigned ti = __reduce_add_sync(0xffffffffu, vi);
+        if (max_row < 0 && ti > 0u) { max_row = i; max_row_v = vi; }
+        if (row < 0) {
+            if (run + ti >= (unsigned) VKEEP) { row = i; row_v = vi; }
+            else run += ti;
+        }
+    }
+    int bin = -1;
+    if (row >= 0) {
+        unsigned suf = row_v;   // this bin's count and those of the bins above it in the row
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const unsigned u = __shfl_down_sync(0xffffffffu, suf, o);
+            if (lane + o < 32) suf += u;
+        }
+        const unsigned m = __ballot_sync(0xffffffffu, run + suf >= (unsigned) VKEEP);
+        bin = row * 32 + 31 - __clz((int) m);
+    }
+    int max_bin = -1;
+    if (max_row >= 0) {
+        const unsigned mm = __ballot_sync(0xffffffffu, max_row_v > 0u);
+        max_bin = max_row * 32 + 31 - __clz((int) mm);
+    }
+    if (lane == 0) {   // fewer than VKEEP maxima, the lowest bin, or non-finite input: every row
+        const float th = (bin > 0 && !bad) ? (float) (bin - VHIST / 2) / VBIN - VDELTA : __int_as_float(0xff800000);
+        vs->thr[c] = th;
+        VheadColCert& cert = vs->cert[c];
+        cert.thr = th;
+        cert.m_ref = (max_bin >= 0 && !bad) ? (float) (max_bin + 1 - VHIST / 2) / VBIN : 0.0f;
+        cert.max_pruned_proxy = __int_as_float(0xff800000);
+        cert.max_pos_err = 0.0f;
+        cert.z_rescored = 0.0;
+        cert.z_pruned = 0.0;
+        cert.sum_err = 0.0;
+        cert.sum_sq_err = 0.0;
+        cert.n_pruned = 0u;
+        cert.n_rescored = 0u;
+        cert.overflow = (max_bin >= 0 && !bad) ? 0u : 1u;
+        cert.pad = 0u;
+    }
+    for (int i = lane; i < VHIST; i += 32) vs->hist[c][i] = 0u;
+}
+
 __device__ __forceinline__ void vrescore_cert_flush(const VrescoreSlabCert& s, VScratch* vs, int c0, int sc,
                                                     int sc_from, int tid) {
     if (tid >= sc_from && tid < sc) {

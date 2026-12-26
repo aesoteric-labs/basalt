@@ -543,11 +543,11 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         if (!head || !head->ptr) return fail("deepseek41: missing output.weight");
         if (can_use_vhead(T, logits_out != nullptr)) {
             kernels::native_quantize_q8_1(normed_, head_q8_, (int) n, T, st);
-            vhead_run(head->type, m_.vhead_proxy(), head->ptr, head_q8_, logits_, (int) n, g_.n_vocab, T, m_.vhead_ws(),
-                      st);
+            vhead_run(head->type, m_.head_is_q80p(), m_.vhead_proxy(), head->ptr, head_q8_, logits_, (int) n,
+                      g_.n_vocab, T, m_.vhead_ws(), st);
             head_vstate_.record(true, T);
         } else {
-            dense_f32(*head, normed_, q8_, logits_, (int) n, g_.n_vocab, T, st);
+            head_exact_f32(*head, m_.head_is_q80p(), normed_, q8_, logits_, (int) n, g_.n_vocab, T, st);
             head_vstate_.record(false, T);
         }
         for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
@@ -558,7 +558,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
                     kernels::pdl_state().plain = 1;
                 }
                 const kernels::VheadColCert* certs =
-                    use_vhead_topp_sampler() ? vhead_certs(head->type, m_.vhead_ws()) : nullptr;
+                    use_vhead_topp_sampler() ? vhead_certs(head->type, m_.head_is_q80p(), m_.vhead_ws()) : nullptr;
                 if (certs && kernels::sample_vhead_topp(logits_, T, g_.n_vocab, sampling_, certs, 0, am_dev_, st)) {
                     used_vhead_topp = true;
                 } else {
@@ -573,7 +573,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         } else if (next) {
             if (draw_kernel_) {
                 const kernels::VheadColCert* certs =
-                    use_vhead_topp_sampler() ? vhead_certs(head->type, m_.vhead_ws()) : nullptr;
+                    use_vhead_topp_sampler() ? vhead_certs(head->type, m_.head_is_q80p(), m_.vhead_ws()) : nullptr;
                 if (certs && kernels::sample_vhead_topp(logits_, 1, g_.n_vocab, sampling_, certs, 0, am_dev_, st)) {
                     used_vhead_topp = true;
                 } else {

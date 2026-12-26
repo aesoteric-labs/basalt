@@ -18,6 +18,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/kernels/q80_vhead.hpp"
+#include "basalt/kernels/q80p_vhead.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/models/deepseek41/attn.hpp"
@@ -118,7 +119,8 @@ struct DsparkDrafter::Impl {
     Stage stage[kStages];
     W fc, head;
     bool head_on_main = false;     // true when head shares main's output.weight & vhead_proxy() on head_dev
-    void* owned_vproxy = nullptr;  // 2-bit Q6_K/Q8_0 proxy on drafter's own card when !head_on_main (freed in ~Impl)
+    bool head_is_q80p = false;     // true when head.p is packed in-place as q80p bit planes (0 MiB proxy)
+    void* owned_vproxy = nullptr;  // 2-bit Q6_K/fallback Q8_0 proxy on drafter's own card when !head_on_main (freed in ~Impl)
     float *enc_norm = nullptr, *out_norm = nullptr, *conf_w = nullptr;
     uint16_t *w1 = nullptr, *w2 = nullptr;
     float* freq = nullptr;

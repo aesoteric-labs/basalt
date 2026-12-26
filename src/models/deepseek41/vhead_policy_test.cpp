@@ -298,19 +298,32 @@ int main() {
     // 4. Supported head types, pre-allocation headroom gating (vhead_prealloc_fits), and post-tier fallback
     //    (vhead_proxy_fits)
     {
-        // Supported output.weight GGML types (Q6_K=14, Q8_0=8)
+        // Supported output.weight GGML types (Q6_K=14, Q8_0=8) and in-place q80p selection (0 MiB proxy)
         CHECK(vhead_type_supported(14));   // Q6_K
         CHECK(vhead_type_supported(8));    // Q8_0
         CHECK(!vhead_type_supported(30));  // BF16
         CHECK(!vhead_type_supported(13));  // Q5_K
 
+        CHECK(vhead_uses_inplace_q80p(8, 5120, 129280));
+        CHECK(vhead_uses_inplace_q80p(8, 2560, 129280));
+        CHECK(vhead_uses_inplace_q80p(8, 2048, 129280));
+        CHECK(!vhead_uses_inplace_q80p(14, 5120, 129280));   // Q6_K still uses external 2-bit proxy
+        CHECK(!vhead_uses_inplace_q80p(30, 5120, 129280));   // BF16 unsupported
+        CHECK(!vhead_uses_inplace_q80p(8, 4096, 129280));    // unsupported NB=128 falls back cleanly
+        CHECK(!vhead_uses_inplace_q80p(8, 5120, 129281));    // n_vocab not multiple of 4
+        CHECK(!vhead_uses_inplace_q80p(8, 5120, 0));
+
         constexpr uint64_t kMiB = 1ull << 20;
         constexpr uint64_t kGiB = 1ull << 30;
-        // 5120 x 129280 proxy (206,848,000 B = 197.27 MiB) + main ws (256 KiB) + DSpark ws (256 KiB) + 8 sessions
-        constexpr uint64_t kNeed5120 = 206848000ull + 512ull * 1024ull + 8ull * 20480ull;
+        // External 5120 x 129280 proxy (206,848,000 B = 197.27 MiB) + main ws (266 KiB) + DSpark ws (266 KiB) + 8 sessions
+        constexpr uint64_t kWsAndSessions = 2ull * 272384ull + 8ull * 20480ull;
+        constexpr uint64_t kNeed5120 = 206848000ull + kWsAndSessions;
+        // In-place q80p: 0 MiB proxy (reclaims 206,848,000 B = 197.27 MiB!)
+        constexpr uint64_t kNeed5120Inplace = kWsAndSessions;
+        CHECK(kNeed5120 - kNeed5120Inplace == 206848000ull);
 
         // 4a. Pre-allocation gate (vhead_prealloc_fits): enables on large partial-residency GPUs (<= 2% expert VRAM),
-        //     stays off on tight 24 GiB cards and when explicit_tier_cap is set.
+        //     stays off on tight 24 GiB cards for external proxy, and fits even on tight 24 GiB cards for 0-MiB q80p.
         {
             // Local 3x48 GiB A6000 Stage 2: ~35 GiB expert VRAM (~0.56% cost) -> fits
             VheadPreallocBudget local3x;
@@ -327,10 +340,13 @@ int main() {
             nebius1x.free_bytes = nebius1x.free_floor + nebius1x.homes_reserve + 75 * kGiB;
             CHECK(vhead_prealloc_fits(nebius1x));
 
-            // Tight 24 GiB single GPU: ~8 GiB expert VRAM (< 50 * 198 MiB = 9.67 GiB) -> off (0 displaced slots)
+            // Tight 24 GiB single GPU: ~8 GiB expert VRAM (< 50 * 198 MiB = 9.67 GiB) -> external proxy off,
+            // but 0-MiB in-place q80p (< 1 MiB scratch) fits easily!
             VheadPreallocBudget tight24 = local3x;
             tight24.free_bytes = tight24.free_floor + tight24.homes_reserve + 8 * kGiB;
             CHECK(!vhead_prealloc_fits(tight24));
+            tight24.need_bytes = kNeed5120Inplace;
+            CHECK(vhead_prealloc_fits(tight24));
 
             // Explicit tier cap (--expert-cache / --diag-tier-vram) -> defers to post-tier check
             VheadPreallocBudget capped = local3x;

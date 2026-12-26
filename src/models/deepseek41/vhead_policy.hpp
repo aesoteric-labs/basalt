@@ -8,8 +8,16 @@
 
 namespace basalt::models::deepseek41 {
 
-/// True for output.weight GGML types backed by a 2-bit proxy two-stage verify head (Q6_K=14, Q8_0=8).
+/// True for output.weight GGML types backed by a two-stage verify head (Q6_K=14, Q8_0=8).
 inline bool vhead_type_supported(int head_type) { return head_type == 14 || head_type == 8; }
+
+/// True when `output.weight` is Q8_0 at a geometry supported by in-place bit-planed `q80p_vhead_cert`
+/// (0 extra proxy bytes: `q80p_pack` rewrites `output.weight` in place and screens via the contiguous 2-bit top plane).
+inline bool vhead_uses_inplace_q80p(int head_type, int n_embd, int n_vocab) {
+    const int nb = n_embd / 32;
+    return head_type == 8 && n_embd > 0 && (n_embd % 32) == 0 && (nb == 64 || nb == 80 || nb == 160) &&
+           n_vocab > 0 && (n_vocab % 4) == 0 && n_vocab <= (1 << 18);
+}
 
 struct VheadEligibility {
     bool want_logits = false;

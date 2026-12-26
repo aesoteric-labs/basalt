@@ -218,7 +218,7 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
     auto* lead = static_cast<Session*>(v.ss[0]);
     const DevTensor* head = m_.tensor("output.weight");
     const kernels::VheadColCert* certs =
-        (head && use_vhead_topp_sampler()) ? vhead_certs(head->type, m_.vhead_ws()) : nullptr;
+        (head && use_vhead_topp_sampler()) ? vhead_certs(head->type, m_.head_is_q80p(), m_.vhead_ws()) : nullptr;
     if (h > 1) {
         if (draw_kernel_) {
             if (sampling_.n_drawn > 0 &&
@@ -677,8 +677,9 @@ bool Session::compute_batch_use_vhead(const model::BatchView& v, int R) const {
     }
     const DevTensor* head = m_.tensor("output.weight");
     return v.n <= kMaxRows &&
-           vhead_batch_eligible(m_.vhead_proxy() != nullptr, m_.vhead_ws() != nullptr, q8_ != nullptr,
-                                head && vhead_supported(head->type, n, g_.n_vocab, R), slots, ns);
+           vhead_batch_eligible(m_.head_is_q80p() || m_.vhead_proxy() != nullptr, m_.vhead_ws() != nullptr,
+                                q8_ != nullptr,
+                                head && vhead_supported(head->type, m_.head_is_q80p(), n, g_.n_vocab, R), slots, ns);
 }
 
 bool Session::run_batch_head_body(int R, bool use_vhead, void* st) {
@@ -687,9 +688,10 @@ bool Session::run_batch_head_body(int R, bool use_vhead, void* st) {
     const int n = (int) g_.n_embd;
     if (use_vhead) {
         kernels::native_quantize_q8_1(normed_, q8_, n, R, st);
-        vhead_run(head->type, m_.vhead_proxy(), head->ptr, q8_, blogits_, n, g_.n_vocab, R, m_.vhead_ws(), st);
+        vhead_run(head->type, m_.head_is_q80p(), m_.vhead_proxy(), head->ptr, q8_, blogits_, n, g_.n_vocab, R,
+                  m_.vhead_ws(), st);
     } else {
-        dense_f32(*head, normed_, q8_, blogits_, n, g_.n_vocab, R, st);
+        head_exact_f32(*head, m_.head_is_q80p(), normed_, q8_, blogits_, n, g_.n_vocab, R, st);
     }
     return true;
 }

@@ -13,10 +13,16 @@
 // other entry holds its upper bound, below all K of them.
 #pragma once
 
+#include "basalt/kernels/vhead_cands.hpp"
+#include "basalt/kernels/vhead_cert.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
 namespace basalt::kernels {
+
+/// Widest column count the certified in-place verify head (`q80p_vhead_cert`) accepts in a single call.
+inline constexpr int kQ80pVheadMaxCols = 64;
 
 bool q80p_supported(int n_in, int ncols);
 /// Rows [0, n) of a Q8_0 head of n_in values a row rewritten as planes, in place.
@@ -66,5 +72,20 @@ bool q80p_vhead_link_failed(const void* link);
 /// Loads the kernels of the two-stage head and its split on the current device: their first launch must not wait for a
 /// module load behind a kernel that waits for another card.
 void q80p_vhead_prepare();
+
+/// Certified in-place two-stage verify head over bit-planed `Q8_0` weights (`q80p_pack`, 0 extra proxy bytes) for
+/// `1..kQ80pVheadMaxCols` columns. Stage 1 screens using only the fp16 scales and contiguous 2-bit `top` plane
+/// (`bits 6..7`, 10/34 of the matrix) to produce approximate logits, thresholds, and histogram shift references;
+/// Stage 2 rescores every row `!(y < thr)` bitwise identically to `q80p_mmvq`, populates `VheadColCert` inside
+/// `scratch`, and optionally exports rescored `(row, exact_logit)` pairs into `cands` (`VheadCandOut`).
+size_t q80p_vhead_cert_scratch_bytes();
+bool q80p_vhead_cert_supported(int n_in, int n_out, int ncols);
+void q80p_vhead_cert_prepare(int n_in);
+void q80p_vhead_cert(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
+                     void* scratch, void* stream, const int* col_from = nullptr,
+                     const VheadCandOut* cands = nullptr);
+/// Device pointer to the per-column `VheadColCert[kQ80pVheadMaxCols]` summary written inside `scratch` by
+/// `q80p_vhead_cert`.
+const VheadColCert* q80p_vhead_certs(const void* scratch);
 
 }  // namespace basalt::kernels

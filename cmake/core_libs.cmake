@@ -118,6 +118,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/q6k_vhead.cu
                         src/kernels/cuda/q80_vhead.cu
                         src/kernels/cuda/q80p_vhead.cu
+                        src/kernels/cuda/q80p_vhead_cert.cu
                         src/kernels/cuda/q80_screen.cu
                         src/kernels/cuda/dense_tc.cu
                         src/kernels/cuda/dense_sk.cu
@@ -185,6 +186,7 @@ set_source_files_properties(src/kernels/cuda/native_mmvq.cu
     src/kernels/cuda/q6k_vhead.cu
     src/kernels/cuda/q80_vhead.cu
     src/kernels/cuda/q80p_vhead.cu
+    src/kernels/cuda/q80p_vhead_cert.cu
     src/kernels/cuda/q80_screen.cu
     src/models/qwen4exp/kernels/native_gr_norm.cu
     src/models/qwen4exp/kernels/native_moe.cu
@@ -211,6 +213,7 @@ if(BASALT_PEER_ARCH_FLAGS)
   set_property(SOURCE
       src/models/qwen4exp/kernels/q5k_head.cu
       src/kernels/cuda/q80p_vhead.cu
+      src/kernels/cuda/q80p_vhead_cert.cu
       src/models/qwen4exp/kernels/cvec.cu
       src/kernels/cuda/native_mmvq.cu
       src/kernels/cuda/native_mmvq_mx.cu

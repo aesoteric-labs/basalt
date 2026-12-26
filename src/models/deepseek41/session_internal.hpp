@@ -21,6 +21,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/kernels/q80_vhead.hpp"
+#include "basalt/kernels/q80p_vhead.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
@@ -74,22 +75,32 @@ constexpr int kStqStepTailTokens = prefillp::kStqStepTailTokens;
 
 constexpr int kMaxWindow = kMaxT;   // rows one session's decode window verifies
 
-inline bool vhead_supported(int head_type, int n_in, int n_out, int ncols) {
+inline bool vhead_supported(int head_type, bool head_is_q80p, int n_in, int n_out, int ncols) {
+    if (head_is_q80p) return kernels::q80p_vhead_cert_supported(n_in, n_out, ncols);
     if (head_type == 14) return kernels::q6k_vhead_supported(n_in, n_out, ncols);
     if (head_type == 8) return kernels::q80_vhead_supported(n_in, n_out, ncols);
     return false;
 }
 
-inline void vhead_run(int head_type, const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_in,
-                      int n_out, int ncols, void* scratch, void* stream) {
-    if (head_type == 14) kernels::q6k_vhead(proxy, weights, x_q8_1, y, n_in, n_out, ncols, scratch, stream);
+inline void vhead_run(int head_type, bool head_is_q80p, const void* proxy, const void* weights, const void* x_q8_1,
+                      float* y, int n_in, int n_out, int ncols, void* scratch, void* stream) {
+    if (head_is_q80p) kernels::q80p_vhead_cert(weights, x_q8_1, y, n_in, n_out, ncols, scratch, stream);
+    else if (head_type == 14) kernels::q6k_vhead(proxy, weights, x_q8_1, y, n_in, n_out, ncols, scratch, stream);
     else kernels::q80_vhead(proxy, weights, x_q8_1, y, n_in, n_out, ncols, scratch, stream);
 }
 
-inline const kernels::VheadColCert* vhead_certs(int head_type, const void* scratch) {
+inline const kernels::VheadColCert* vhead_certs(int head_type, bool head_is_q80p, const void* scratch) {
+    if (head_is_q80p) return kernels::q80p_vhead_certs(scratch);
     if (head_type == 14) return kernels::q6k_vhead_certs(scratch);
     if (head_type == 8) return kernels::q80_vhead_certs(scratch);
     return nullptr;
+}
+
+inline void head_exact_f32(const DevTensor& head, bool head_is_q80p, const float* x, void* scratch_q8_1, float* y,
+                           int n_in, int n_out, int ncols, void* stream) {
+    kernels::native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
+    if (head_is_q80p) kernels::q80p_mmvq(head.ptr, scratch_q8_1, y, n_in, n_out, ncols, stream);
+    else ds41_dense_proj(head.type, head.ptr, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
 // The window rows every session's windows share on one card (DsModel::window_rows): windows run one at a time, each to

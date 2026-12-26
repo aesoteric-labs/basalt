@@ -225,10 +225,13 @@ void DsparkDrafter::attach_vhead_proxy(bool allow_owned) {
     Impl& d = *p_;
     core::OnDevice g(d.device);
     if (d.head.type != 14 && d.head.type != 8) return;
-    const size_t wsb =
-        d.head.type == 14 ? kernels::q6k_vhead_scratch_bytes() : kernels::q80_vhead_scratch_bytes();
+    const int V = d.main.geo().n_vocab;
     if (d.head_on_main) {
-        if (!d.main.vhead_proxy() || d.vhead_ws) return;
+        d.head_is_q80p = d.main.head_is_q80p();
+        if ((!d.head_is_q80p && !d.main.vhead_proxy()) || d.vhead_ws) return;
+        const size_t wsb = d.head_is_q80p   ? kernels::q80p_vhead_cert_scratch_bytes()
+                           : d.head.type == 14 ? kernels::q6k_vhead_scratch_bytes()
+                                               : kernels::q80_vhead_scratch_bytes();
         if (cudaMalloc(&d.vhead_ws, wsb) != cudaSuccess || cudaMemset(d.vhead_ws, 0, wsb) != cudaSuccess) {
             if (d.vhead_ws) {
                 cudaFree(d.vhead_ws);
@@ -238,8 +241,31 @@ void DsparkDrafter::attach_vhead_proxy(bool allow_owned) {
         }
         return;
     }
-    if (!allow_owned || d.owned_vproxy || !d.head.p) return;
-    const int V = d.main.geo().n_vocab;
+    if (!allow_owned || d.head_is_q80p || d.owned_vproxy || !d.head.p) return;
+    if (d.head.type == 8 && kernels::q80p_vhead_cert_supported(kN, V, 1)) {
+        const size_t wsb = kernels::q80p_vhead_cert_scratch_bytes();
+        if (cudaMalloc(&d.vhead_ws, wsb) != cudaSuccess || cudaMemset(d.vhead_ws, 0, wsb) != cudaSuccess) {
+            if (d.vhead_ws) {
+                cudaFree(d.vhead_ws);
+                d.vhead_ws = nullptr;
+            }
+            cudaGetLastError();
+            return;
+        }
+        kernels::q80p_pack(d.head.p, kN, V, nullptr);
+        kernels::q80p_vhead_cert_prepare(kN);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            cudaFree(d.vhead_ws);
+            d.vhead_ws = nullptr;
+            cudaGetLastError();
+            return;
+        }
+        d.head_is_q80p = true;
+        basalt::log::info("basalt deepseek41", "dspark q80p_vhead in-place: 0 MiB proxy on GPU %d", d.device);
+        return;
+    }
+    const size_t wsb =
+        d.head.type == 14 ? kernels::q6k_vhead_scratch_bytes() : kernels::q80_vhead_scratch_bytes();
     const bool ok_shape = d.head.type == 14 ? kernels::q6k_vhead_supported(kN, V, 1)
                                             : kernels::q80_vhead_supported(kN, V, 1);
     if (!ok_shape) return;
