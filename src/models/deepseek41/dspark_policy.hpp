@@ -69,14 +69,12 @@ inline constexpr uint64_t dspark_cuda_granule(uint64_t bytes) {
 /// Automatic per-stage GPU LRU cache slot count for DSpark's 128 routed MXFP4 experts given `avail_vram_bytes`
 /// free on the drafter card after main-model dense weights.
 /// - >= 128 GiB free: full 128/128 VRAM residency (abundant VRAM)
-/// - >=  48 GiB free: 20/128 LRU slots per stage (~1,076 MiB VRAM, lossless via mapped host fallback)
-/// - >=  16 GiB free: 16/128 LRU slots per stage (~861 MiB VRAM, lossless via mapped host fallback)
-/// -  <  16 GiB free:  8/128 LRU slots per stage (~430 MiB VRAM, leaves maximum VRAM for main model)
+/// - >=  48 GiB free: 10/128 LRU slots per stage (~538 MiB VRAM, lossless via mapped host fallback)
+/// -  <  48 GiB free:  8/128 LRU slots per stage (~430 MiB VRAM, leaves maximum VRAM for main model)
 inline constexpr int dspark_auto_cache(uint64_t avail_vram_bytes, int n_experts = 128) {
     int cap = 8;
     if (avail_vram_bytes >= (128ull << 30)) cap = n_experts;
-    else if (avail_vram_bytes >= (48ull << 30)) cap = 20;
-    else if (avail_vram_bytes >= (16ull << 30)) cap = 16;
+    else if (avail_vram_bytes >= (48ull << 30)) cap = 10;
     return cap > n_experts ? n_experts : cap;
 }
 

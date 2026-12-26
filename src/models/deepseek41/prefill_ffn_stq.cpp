@@ -430,7 +430,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
             return a.L.d_type < b.L.d_type;
         });
     }
-    const int64_t chunk_rows = std::min<int64_t>(kStqChunkRows, max_rows_);
+    const int64_t chunk_rows = std::min<int64_t>(stq_chunk_rows_, max_rows_);
     for (size_t i = 0; i < other_large.size();) {
         const kernels::NativeExpertLayout& L0 = other_large[i].L;
         int m = 0;

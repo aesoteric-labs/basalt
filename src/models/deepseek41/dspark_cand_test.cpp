@@ -424,17 +424,20 @@ void test_auto_cache_and_vram_accounting() {
     constexpr uint64_t GiB = 1ull << 30;
     constexpr uint64_t MiB = 1ull << 20;
 
-    // Auto-cache tiers across GPU VRAM classes.
+    // Auto-cache tiers across GPU VRAM classes (monotonic: 8 -> 10 -> 128).
     CHECK(dspark_auto_cache(12 * GiB) == 8);
-    CHECK(dspark_auto_cache(32 * GiB) == 16);
-    CHECK(dspark_auto_cache(60 * GiB) == 20);
+    CHECK(dspark_auto_cache(32 * GiB) == 8);
+    CHECK(dspark_auto_cache(47 * GiB) == 8);
+    CHECK(dspark_auto_cache(48 * GiB) == 10);
+    CHECK(dspark_auto_cache(60 * GiB) == 10);
+    CHECK(dspark_auto_cache(85 * GiB) == 10);
     CHECK(dspark_auto_cache(128 * GiB) == 128);
     CHECK(dspark_auto_cache(180 * GiB) == 128);
 
     // Flag resolution semantics: 0 -> all 128, -1 -> auto, 1..128 -> explicit clamped.
     CHECK(dspark_resolve_cache_cap(0, 32 * GiB) == 128);
-    CHECK(dspark_resolve_cache_cap(-1, 60 * GiB) == 20);
-    CHECK(dspark_resolve_cache_cap(-1, 32 * GiB) == 16);
+    CHECK(dspark_resolve_cache_cap(-1, 60 * GiB) == 10);
+    CHECK(dspark_resolve_cache_cap(-1, 32 * GiB) == 8);
     CHECK(dspark_resolve_cache_cap(24, 60 * GiB) == 24);
     CHECK(dspark_resolve_cache_cap(200, 60 * GiB) == 128);
 
@@ -480,13 +483,24 @@ void test_auto_cache_and_vram_accounting() {
     new16_in.cache_cap = 16;
     const DsparkVramBreakdown new16_b = dspark_compute_vram_breakdown(new16_in);
 
-    // Reclaimed VRAM from Markov mapping + LRU experts alone (before ~60 MiB slab/overlay savings):
-    // 20 slots/stage: ~126 MiB + ~645 MiB = ~772 MiB reclaimed!
-    // 16 slots/stage: ~126 MiB + ~861 MiB = ~987 MiB reclaimed!
+    DsparkVramBudgetInput new10_in = new20_in;
+    new10_in.cache_cap = 10;
+    const DsparkVramBreakdown new10_b = dspark_compute_vram_breakdown(new10_in);
+
+    DsparkVramBudgetInput new8_in = new20_in;
+    new8_in.cache_cap = 8;
+    const DsparkVramBreakdown new8_b = dspark_compute_vram_breakdown(new8_in);
+
+    // Reclaimed VRAM from Markov mapping + LRU experts alone (before slab/overlay savings):
+    // 20 -> 10 slots/stage reclaims exactly 538 MiB; 16 -> 8 slots/stage reclaims 430 MiB.
     const uint64_t saved20_mib = (old_b.vram_weights_bytes - new20_b.vram_weights_bytes) / MiB;
     const uint64_t saved16_mib = (old_b.vram_weights_bytes - new16_b.vram_weights_bytes) / MiB;
+    const uint64_t saved20_to_10_mib = (new20_b.vram_weights_bytes - new10_b.vram_weights_bytes) / MiB;
+    const uint64_t saved16_to_8_mib = (new16_b.vram_weights_bytes - new8_b.vram_weights_bytes) / MiB;
     CHECK(saved20_mib >= 760 && saved20_mib <= 785);
     CHECK(saved16_mib >= 975 && saved16_mib <= 1000);
+    CHECK(saved20_to_10_mib == 538);
+    CHECK(saved16_to_8_mib == 430);
     // Host mapped RAM holds Markov (126 MiB) + 3x128 experts (6,885 MiB).
     CHECK(new20_b.host_mapped_bytes > 6900ull * MiB && new20_b.host_mapped_bytes < 7100ull * MiB);
 

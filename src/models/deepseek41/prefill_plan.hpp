@@ -36,7 +36,8 @@ constexpr int kStepPrompt = 12;                    // a prompt this short reads 
 constexpr int kStepTailTokens = 48;                // short prompt/tail threshold for decode-window fallback without lending on MMQ packs
 constexpr int kStqStepTailTokens = 256;            // wider decode-window fallback threshold on STQ/EXL3 packs to avoid VRAM tier lend churn
 constexpr int kShortPrompt = 2048;                 // a prompt this short takes no staged groups and reads beside a tier's copies
-constexpr int kShortChunk = 1024;                  // ... in chunks of this many tokens
+constexpr int kShortChunk = 1024;                  // ... in chunks of this many tokens (MMQ packs)
+constexpr int kStqShortChunk = 512;                // standing short-prompt chunk size for STQ/EXL3 packs beside the VRAM tier
 constexpr double kPreRouteCycles = 4.3e6;           // main card SM-cycles a token takes in a layer before its routing (MMQ dense)
 constexpr double kPreRouteCyclesMxfp8 = 1.5e6;      // main card SM-cycles a token takes before routing (MXFP8 dense, measured)
 constexpr int64_t kAheadPairs = 50000;              // (token, slot) pairs from which a chunk stages its groups ahead: past a short chunk
@@ -64,9 +65,14 @@ struct Dims {
     bool all_stq = false;             // true when every routed layer is STQ/EXL3 (xq1_/xq2_ drop MMQ stage_rows sizing)
 };
 
-/// Standing short-prompt chunk size reserved beside the VRAM expert tier: STQ/EXL3 packs use kShortPrompt (2048)
-/// because their staging ring holds one expert instead of 32; MMQ keeps kShortChunk (1024).
-inline int short_chunk(const Dims& d) { return d.stq_dq_bytes > 0 ? kShortPrompt : kShortChunk; }
+/// Standing short-prompt chunk size reserved beside the VRAM expert tier: STQ/EXL3 packs keep a compact
+/// kStqShortChunk (512) standing workspace so freed VRAM converts into resident decode expert slots (longer prompts
+/// borrow bounded VMM slices on demand); MMQ keeps kShortChunk (1024).
+inline int short_chunk(const Dims& d) { return d.stq_dq_bytes > 0 ? kStqShortChunk : kShortChunk; }
+
+/// Maximum prompt length that stays on the standing zero-lend `short_prompt_` path: kStqShortChunk (512) for
+/// STQ/EXL3 packs so prompts above 512 tokens use bounded VMM lending for single-pass sweeps, kShortPrompt (2048) for MMQ.
+inline int short_prompt_limit(const Dims& d) { return d.stq_dq_bytes > 0 ? kStqShortChunk : kShortPrompt; }
 
 /// Smallest power-of-two chunk in `[min_chunk, max_chunk]` holding `tokens` in one pass (capped at `max_chunk`).
 inline int target_chunk(int tokens, int max_chunk = kMaxChunk, int min_chunk = kMinChunk) {
@@ -95,12 +101,13 @@ inline int concurrent_chunk(const Dims& d, bool can_bounded_lend, int active_dec
 
 /// Minimum acceptable chunk for pre-emergency `make_prefill_fit()` attempts.
 /// On STQ/EXL3 packs with bounded tier lending, prevents silent halving below `min(target_chunk(tokens), kGridChunk)`
-/// (capped at `short_chunk(d)` for `tokens <= kShortPrompt` and `kGridChunk` above) so the caller borrows a bounded
-/// VMM slice instead of paying repeated RAM-expert sweeps. On MMQ packs, keeps `short_chunk(d)` (1024) as the ceiling
-/// so 1025..2048-token prompts stay on the standing 1024-token workspace beside the full VRAM tier.
+/// (capped at `short_chunk(d)` for `tokens <= short_prompt_limit(d)` and `kGridChunk` above) so the caller borrows a
+/// bounded VMM slice instead of paying repeated RAM-expert sweeps. On MMQ packs, keeps `short_chunk(d)` (1024) as the
+/// ceiling so 1025..2048-token prompts stay on the standing 1024-token workspace beside the full VRAM tier.
 inline int min_prefill_chunk(const Dims& d, int tokens, bool can_bounded_lend) {
     if (!can_bounded_lend) return kMinChunk;
-    const int cap_ceil = tokens <= kShortPrompt ? short_chunk(d) : (d.stq_dq_bytes > 0 ? kGridChunk : kShortChunk);
+    const int cap_ceil =
+        tokens <= short_prompt_limit(d) ? short_chunk(d) : (d.stq_dq_bytes > 0 ? kGridChunk : kShortChunk);
     return std::min(target_chunk(tokens), cap_ceil);
 }
 
@@ -108,20 +115,21 @@ inline int min_prefill_chunk(const Dims& d, int tokens, bool can_bounded_lend) {
 /// `plan_tokens` without teardown and reallocation.
 /// - Solo workspaces (`!short_prompt && !between_hold`) were already sized to the largest chunk that fits: always
 ///   reuse them so multi-chunk solo prompts never thrash teardown/reallocation or discard prefetched Engram reads.
-/// - `between_hold` workspaces stay open across consecutive `between` chunks and trailing `<= kShortPrompt` chunks
-///   (never dropping without reclaiming into a `short_prompt` chunk, which would leak lent tier segments); only drop
-///   them when transitioning back to solo (`!between && plan_tokens > kShortPrompt`) for a wider chunk.
-/// - Standing `short_prompt` workspaces drop when `plan_tokens > kShortPrompt` or when `current_cap` is smaller than
-///   `min(target_chunk(plan_tokens), short_chunk(d))`.
+/// - `between_hold` workspaces stay open across consecutive `between` chunks and trailing `<= short_prompt_limit(d)`
+///   chunks (never dropping without reclaiming into a `short_prompt` chunk, which would leak lent tier segments); only
+///   drop them when transitioning back to solo (`!between && plan_tokens > short_prompt_limit(d)`) for a wider chunk.
+/// - Standing `short_prompt` workspaces drop when `plan_tokens > short_prompt_limit(d)` or when `current_cap` is
+///   smaller than `min(target_chunk(plan_tokens), short_chunk(d))`.
 inline bool reuse_prompt_workspace(const Dims& d, int current_cap, int plan_tokens, bool short_prompt,
                                    bool between_hold, bool between) {
     if (current_cap <= 0) return false;
+    const int short_lim = short_prompt_limit(d);
     if (short_prompt) {
-        if (plan_tokens > kShortPrompt) return false;
+        if (plan_tokens > short_lim) return false;
         return current_cap >= std::min(target_chunk(plan_tokens), short_chunk(d));
     }
     if (between_hold) {
-        if (between || plan_tokens <= kShortPrompt) return true;
+        if (between || plan_tokens <= short_lim) return true;
         return current_cap >= target_chunk(plan_tokens);
     }
     return true;
@@ -156,15 +164,36 @@ inline int64_t stage_rows(int64_t n_used, int chunk) {
     return rows < least ? least : rows > kStageRows ? kStageRows : rows;
 }
 
-constexpr uint64_t kStqMinGuBytes = 64ull << 20;   // floor for pure STQ/EXL3 gate/up scratch (also backs fused small-expert batches)
-constexpr uint64_t kStqCublasWorkspace = 8ull << 20;   // bounded cuBLAS workspace for STQ FP16 GEMMs (main + peer)
+constexpr uint64_t kStqMinGuBytes = 64ull << 20;        // floor for pure STQ/EXL3 gate/up scratch (also backs fused small-expert batches)
+constexpr uint64_t kStqShortMinGuBytes = 32ull << 20;   // compact gate/up scratch floor for short STQ chunks (<= kStqShortChunk)
+constexpr uint64_t kStqCublasWorkspace = 8ull << 20;    // bounded cuBLAS workspace for STQ FP16 GEMMs (main + peer)
+constexpr int kAttnBatchSub = 1024;                     // dense attention sub-chunk width for full prompt workspaces
+constexpr int kAttnBatchShortSub = 512;                 // compact attention sub-chunk width for <= 512-token workspaces
+constexpr uint64_t kAttnIndexBudget = 160ull << 20;     // indexer workspace budget for full prompt workspaces
+constexpr uint64_t kAttnShortIndexBudget = 48ull << 20; // compact indexer workspace budget for <= 512-token workspaces
 
-/// Gate/up scratch size for pure STQ/EXL3 prefill workspaces: covers kShortPrompt cuBLAS sub-chunks, kShortChunk
-/// shared-expert MMQ sub-chunks, and batched fused small-expert scratch without sizing to full MMQ stage_rows.
-inline uint64_t stq_gu_bytes(const Dims& d) {
-    const uint64_t stq_chunk = (uint64_t) kShortPrompt * (uint64_t) d.n_ff_exp * 8ull;
-    const uint64_t shared = (uint64_t) kShortChunk * (uint64_t) (d.n_ff_exp * std::max<int64_t>(d.n_shared, 1)) * 8ull;
-    return std::max({stq_chunk, shared, kStqMinGuBytes});
+/// Batched-attention fixed workspace bytes for a workspace of capacity `chunk` tokens, scaled from the full
+/// `kAttnBatchSub` value in `Dims::attn_fixed_bytes` when `chunk < kAttnBatchSub` (matching `attn_batch.cpp`).
+inline uint64_t attn_fixed_for_chunk(uint64_t attn_fixed_full, int chunk) {
+    if (attn_fixed_full == 0 || chunk >= kAttnBatchSub) return attn_fixed_full;
+    if (attn_fixed_full <= kAttnIndexBudget) return attn_fixed_full;
+    const int sub = std::clamp(chunk, 1, kAttnBatchShortSub);
+    const uint64_t non_idx = attn_fixed_full - kAttnIndexBudget;
+    // Scales linear sub-chunk buffers and adds 256 KiB slack to upper-bound fixed kWindow stage tail in Fp8 and Fp16.
+    return (non_idx * (uint64_t) sub + (uint64_t) (kAttnBatchSub - 1)) / (uint64_t) kAttnBatchSub +
+           (256ull << 10) + kAttnShortIndexBudget;
+}
+
+/// Gate/up scratch size for pure STQ/EXL3 prefill workspaces: covers min(chunk, kShortPrompt) cuBLAS sub-chunks,
+/// min(chunk, kShortChunk) shared-expert MMQ sub-chunks, and batched fused small-expert scratch without sizing to
+/// full MMQ stage_rows.
+inline uint64_t stq_gu_bytes(const Dims& d, int chunk = kShortPrompt) {
+    const int stq_c = std::clamp(chunk, 1, kShortPrompt);
+    const int sh_c = std::clamp(chunk, 1, kShortChunk);
+    const uint64_t stq_chunk = (uint64_t) stq_c * (uint64_t) d.n_ff_exp * 8ull;
+    const uint64_t shared = (uint64_t) sh_c * (uint64_t) (d.n_ff_exp * std::max<int64_t>(d.n_shared, 1)) * 8ull;
+    const uint64_t floor_gu = chunk <= kStqShortChunk ? kStqShortMinGuBytes : kStqMinGuBytes;
+    return std::max({stq_chunk, shared, floor_gu});
 }
 
 /// Device bytes that do not: the expert launch buffers and the staged blobs, the attention's sub-chunk buffers.
@@ -173,21 +202,23 @@ inline uint64_t fixed_bytes(const Dims& d, int chunk) {
     uint64_t q8 = (uint64_t) d.n_embd * R * 36 / 32 + (uint64_t) d.n_ff_exp * R * 36 / 32;
     uint64_t gu = R * (uint64_t) d.n_ff_exp * 8;
     if (d.all_stq && d.stq_dq_bytes > 0) {
-        // Pure STQ/EXL3 packs only use xq1_/xq2_/gu_ for FP16 GEMM sub-chunks (kShortPrompt), shared/dense MMQ
-        // sub-chunks (kShortChunk), and fused small-expert scratch (bounded by stq_gu_bytes).
+        // Pure STQ/EXL3 packs only use xq1_/xq2_/gu_ for FP16 GEMM sub-chunks (min(chunk, kShortPrompt)),
+        // shared/dense MMQ sub-chunks (min(chunk, kShortChunk)), and fused small-expert scratch.
+        const int stq_c = std::clamp(chunk, 1, kShortPrompt);
+        const int sh_c = std::clamp(chunk, 1, kShortChunk);
         const uint64_t pad512 = 511ull;
         const uint64_t q1_cols = ((uint64_t) std::max(d.n_embd, d.engram_cols) + pad512) & ~pad512;
         const uint64_t q2_cols = ((uint64_t) (d.n_ff_exp * std::max<int64_t>(d.n_shared, 1)) + pad512) & ~pad512;
-        const uint64_t xq1 = std::max<uint64_t>((uint64_t) kShortChunk * q1_cols * 36 / 32,
-                                                (uint64_t) kShortPrompt * (uint64_t) d.n_embd * 2);
-        const uint64_t xq2 = std::max<uint64_t>((uint64_t) kShortChunk * q2_cols * 36 / 32,
-                                                (uint64_t) kShortPrompt * (uint64_t) d.n_ff_exp * 2);
+        const uint64_t xq1 = std::max<uint64_t>((uint64_t) sh_c * q1_cols * 36 / 32,
+                                                (uint64_t) stq_c * (uint64_t) d.n_embd * 2);
+        const uint64_t xq2 = std::max<uint64_t>((uint64_t) sh_c * q2_cols * 36 / 32,
+                                                (uint64_t) stq_c * (uint64_t) d.n_ff_exp * 2);
         q8 = xq1 + xq2;
-        gu = stq_gu_bytes(d);
+        gu = stq_gu_bytes(d, chunk);
     }
-    // STQ/EXL3 prefill stages one expert per ring slot (not kStageExperts=32 for MMQ), freeing ~960 MiB/card.
+    // STQ/EXL3 prefill stages one expert per ring slot (not kStageExperts=32 for MMQ), freeing staging VRAM.
     const uint64_t stage_exp = d.stq_dq_bytes > 0 ? 1ull : (uint64_t) kStageExperts;
-    return q8 + gu + 2 * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes +
+    return q8 + gu + 2 * (d.expert_blob_bytes * stage_exp + R * 4) + attn_fixed_for_chunk(d.attn_fixed_bytes, chunk) +
            d.stq_dq_bytes;
 }
 

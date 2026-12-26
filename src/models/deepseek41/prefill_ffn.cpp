@@ -73,27 +73,32 @@ bool PrefillFfnImpl::init(std::string& err) {
     const size_t E = (size_t) cap_ * K, R = (size_t) max_rows_, ff = (size_t) g_.n_ff_exp;
     const size_t bnd_cap = 2 * (size_t) g_.n_expert + 16;
     // the largest q8 buffer either product reads; xq_tok_ holds the chunk's quantized inputs once per layer.
-    // For STQ/EXL3 packs xq1_/xq2_ also double as the FP16 activation buffers for kStqChunkRows rows. When every
-    // routed layer is STQ/EXL3, MMQ only runs on kSharedRows sub-chunks (shared expert and dense_rows), avoiding
+    // For STQ/EXL3 packs xq1_/xq2_ also double as the FP16 activation buffers for stq_chunk_rows_ rows. When every
+    // routed layer is STQ/EXL3, MMQ only runs on shared_rows_ sub-chunks (shared expert and dense_rows), avoiding
     // allocating R-row MMQ staging buffers that are never read.
+    shared_rows_ = std::clamp(cap_, 1, kSharedRows);
+    stq_chunk_rows_ = std::clamp(cap_, 1, kStqChunkRows);
     const int64_t nf_shared = (int64_t) g_.n_ff_exp * std::max(g_.n_shared, 1);
     const int64_t engram_cols = (int64_t) m_.pack().engram.hash.n_cols() * 256;
     const int64_t q1_cols = std::max<int64_t>(g_.n_embd, engram_cols);
     const size_t xq1_bytes = all_stq_
-        ? std::max<size_t>(mmq::q8_bytes(kSharedRows, q1_cols), (size_t) kStqChunkRows * n * 2)
-        : std::max<size_t>(mmq::q8_bytes((int64_t) R, g_.n_embd), has_stq_ ? (size_t) kStqChunkRows * n * 2 : 0);
+        ? std::max<size_t>(mmq::q8_bytes(shared_rows_, q1_cols), (size_t) stq_chunk_rows_ * n * 2)
+        : std::max<size_t>(mmq::q8_bytes((int64_t) R, g_.n_embd), has_stq_ ? (size_t) stq_chunk_rows_ * n * 2 : 0);
     const size_t xq2_bytes = all_stq_
-        ? std::max<size_t>(mmq::q8_bytes(kSharedRows, nf_shared), (size_t) kStqChunkRows * ff * 2)
-        : std::max<size_t>(mmq::q8_bytes((int64_t) R, g_.n_ff_exp), has_stq_ ? (size_t) kStqChunkRows * ff * 2 : 0);
+        ? std::max<size_t>(mmq::q8_bytes(shared_rows_, nf_shared), (size_t) stq_chunk_rows_ * ff * 2)
+        : std::max<size_t>(mmq::q8_bytes((int64_t) R, g_.n_ff_exp), has_stq_ ? (size_t) stq_chunk_rows_ * ff * 2 : 0);
     xq1_bytes_ = xq1_bytes;
     bool ok = dev(xq1_, xq1_bytes) && dev(xq2_, xq2_bytes) &&
               (all_stq_ ? dev(x_f16_, (size_t) cap_ * n * sizeof(uint16_t))
                         : (dev(xq_tok_, mmq::q8_bytes((int64_t) cap_, g_.n_embd)) &&
                            (!has_stq_ || dev(x_f16_, (size_t) cap_ * n * sizeof(uint16_t)))));
+    const size_t min_gu = cap_ <= prefillp::kStqShortChunk
+        ? (size_t) prefillp::kStqShortMinGuBytes
+        : (size_t) prefillp::kStqMinGuBytes;
     const size_t gu_bytes = (all_stq_ && has_stq_)
-        ? std::max<size_t>({(size_t) kStqChunkRows * 2 * ff * 4,
-                            (size_t) kSharedRows * 2 * (size_t) nf_shared * 4,
-                            (size_t) prefillp::kStqMinGuBytes})
+        ? std::max<size_t>({(size_t) stq_chunk_rows_ * 2 * ff * 4,
+                            (size_t) shared_rows_ * 2 * (size_t) nf_shared * 4,
+                            min_gu})
         : R * 2 * ff * 4;
     ok = ok && dev(gu_, gu_bytes);
     ok = ok && dev(ident_, E * 4) && dev(rows_, E * n * 4) && dev(map_, E * 4) && dev(sbnd_, 8 * 4) &&
@@ -564,10 +569,10 @@ bool PrefillFfnImpl::shared(int il, int T, const float* x, float* out, void* str
         return false;
     }
     float* sg = gu_;
-    float* su = gu_ + (size_t) kSharedRows * nf;
-    // the three dense products over sub-chunks of kSharedRows tokens
-    for (int t0 = 0; t0 < T; t0 += kSharedRows) {
-        const int nc = std::min(kSharedRows, T - t0);
+    float* su = gu_ + (size_t) shared_rows_ * nf;
+    // the three dense products over sub-chunks of shared_rows_ tokens
+    for (int t0 = 0; t0 < T; t0 += shared_rows_) {
+        const int nc = std::min(shared_rows_, T - t0);
         const int32_t b[2] = {0, nc};
         put_words(b, sbnd_, 2, stream);
         mmq::quantize(x + (size_t) t0 * n, nullptr, xq1_, gt->type, n, n, nc, stream);
@@ -594,9 +599,9 @@ void PrefillFfnImpl::set_split_stq(StqPeerPrefill* peer, const prefill::ShareRat
 bool PrefillFfnImpl::dense_rows(const void* w, int type, int rows, int cols, const float* x, int T, float* out, void* stream) {
     core::OnDevice here(device_);
     namespace mmq = basalt::prefill::mmq;
-    if (!mmq::fits(type, rows) || mmq::q8_bytes(kSharedRows, cols) > xq1_bytes_) return false;
-    for (int t0 = 0; t0 < T; t0 += kSharedRows) {
-        const int nc = std::min(kSharedRows, T - t0);
+    if (!mmq::fits(type, rows) || mmq::q8_bytes(shared_rows_, cols) > xq1_bytes_) return false;
+    for (int t0 = 0; t0 < T; t0 += shared_rows_) {
+        const int nc = std::min(shared_rows_, T - t0);
         const int32_t b[2] = {0, nc};
         put_words(b, sbnd_, 2, stream);
         mmq::quantize(x + (size_t) t0 * cols, nullptr, xq1_, type, cols, cols, nc, stream);

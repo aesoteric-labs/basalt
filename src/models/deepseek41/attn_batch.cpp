@@ -32,19 +32,20 @@ int kv_source(int il) {
 }
 IndexMode index_mode(int il) { return il == 20 ? IndexMode::Level1 : il > 20 ? IndexMode::Level2 : IndexMode::Full; }
 
-constexpr int kSub = 1024;   // tokens per dense sub-chunk
-constexpr int kMqaT = kSub;  // single fused sparse-attention launch per sub-chunk (zero workspace)
-constexpr int kStageSlots = kSub + kWindow;   // staged window ring: a sub-chunk plus the rows before it
+constexpr int kSub = 1024;                    // maximum tokens per dense sub-chunk
+constexpr int kShortSub = 512;                // compact sub-chunk threshold for standing short-prompt workspaces
 constexpr int kFixedTailSlots = 8;            // cached distinct tail-size index buffers (zero host/dev races across batched segments)
-constexpr size_t kIndexBudget = 160u << 20;   // bytes of indexer workspace
+constexpr size_t kIndexBudget = 160u << 20;   // bytes of indexer workspace for full prompt workspaces
+constexpr size_t kShortIndexBudget = 48u << 20;   // compact indexer workspace for <= kShortSub workspaces
 
 // Device bytes of the buffers that do not grow with the chunk, in the order init allocates them.
 struct Sizes {
     size_t xq, kvraw, qr, q, attn, oa, ident, stage, mws, cws, iws, fixed;
 };
-Sizes sizes(CacheFormat f) {
+Sizes sizes(CacheFormat f, int sub, size_t index_budget) {
     namespace mmq = basalt::prefill::mmq;
-    const size_t S = kSub;
+    const size_t S = (size_t) sub;
+    const size_t stage_slots = (size_t) (sub + kWindow);
     Sizes z;
     z.xq = std::max({mmq::q8_bytes((int64_t) S, kAttnEmbd), mmq::q8_bytes((int64_t) S, kAttnQRank),
                      mmq::q8_bytes((int64_t) S * kAttnGroups, kAttnGroupIn),
@@ -54,10 +55,10 @@ Sizes sizes(CacheFormat f) {
     z.q = z.attn = S * kAttnHeads * kAttnHeadDim * 4;
     z.oa = S * kAttnGroups * kAttnOutRank * 4;
     z.ident = S * 4;
-    z.stage = (size_t) kStageSlots * win_row_bytes(f);
+    z.stage = stage_slots * win_row_bytes(f);
     z.mws = 256;
-    z.cws = compress_batch_workspace_bytes(kSub);
-    z.iws = kIndexBudget;
+    z.cws = compress_batch_workspace_bytes(sub);
+    z.iws = index_budget;
     z.fixed = (size_t) (kAttnGroups * S + 16) * 4;   // each of the two sub-chunk sizes' index arrays
     return z;
 }
@@ -67,7 +68,8 @@ constexpr size_t kTokenBytes = 4 * (5 + kTopK + 1 + kMaxCandBlocks + 1);
 class Impl final : public AttnBatch {
 public:
     Impl(const DsModel& m, const AttnCaches& c, int cap, int max_pos)
-        : m_(m), g_(m.geo()), c_(c), cap_(cap), max_pos_(max_pos) {
+        : m_(m), g_(m.geo()), c_(c), cap_(cap), sub_(std::clamp(cap, 1, kSub)), stage_slots_(sub_ + kWindow),
+          index_budget_(cap <= kShortSub ? kShortIndexBudget : kIndexBudget), max_pos_(max_pos) {
         if (c.device >= 0) {
             dev_ = c.device;
         } else {
@@ -93,8 +95,8 @@ public:
 
     bool init(std::string& err) {
         namespace mmq = basalt::prefill::mmq;
-        const size_t C = (size_t) cap_, S = kSub;
-        const Sizes z = sizes(c_.format);
+        const size_t C = (size_t) cap_, S = (size_t) sub_;
+        const Sizes z = sizes(c_.format, sub_, index_budget_);
         bool ok = alloc(&xq_, z.xq) && alloc(&kvraw_, z.kvraw) && alloc(&qr_, z.qr) && alloc(&q_, z.q) &&
                   alloc(&attn_, z.attn) && alloc(&oa_, z.oa) && alloc(&ident_, z.ident) && alloc(&stage_, z.stage) &&
                   alloc(&mws_, z.mws) && alloc(&cws_, z.cws) && alloc(&iws_, z.iws) &&
@@ -201,8 +203,8 @@ public:
             return false;
         }
         if (chunk_pos0_ != pos0 || chunk_n_ != T) upload_positions(pos0, T, (cudaStream_t) stream);
-        for (int s0 = 0; s0 < T; s0 += kSub)
-            if (!compress_sub(c_, il, x + (size_t) s0 * kAttnEmbd, d_pos_ + s0, std::min(kSub, T - s0), stream, err)) return false;
+        for (int s0 = 0; s0 < T; s0 += sub_)
+            if (!compress_sub(c_, il, x + (size_t) s0 * kAttnEmbd, d_pos_ + s0, std::min(sub_, T - s0), stream, err)) return false;
         return true;
     }
 
@@ -262,9 +264,9 @@ private:
     void select_fixed(int S, void* stream) {
         cudaStream_t st = (cudaStream_t) stream;
         Fixed* slot = nullptr;
-        if (S == kSub) {
+        if (S == sub_) {
             slot = &fixed_full_;
-            if (slot->S != kSub) upload_fixed(*slot, kSub, st);
+            if (slot->S != sub_) upload_fixed(*slot, sub_, st);
         } else {
             for (Fixed& f : fixed_tail_) {
                 if (f.S == S) {
@@ -314,8 +316,8 @@ private:
 
     bool run_with_caches(const AttnCaches& caches, int il, int64_t pos0, int row0, int T, const float* x, float* out,
                          void* stream, std::string& err) {
-        for (int s0 = 0; s0 < T; s0 += kSub) {
-            const int S = std::min(kSub, T - s0);
+        for (int s0 = 0; s0 < T; s0 += sub_) {
+            const int S = std::min(sub_, T - s0);
             const float* xs = x + (size_t) s0 * kAttnEmbd;
             select_fixed(S, stream);
             if (!dense_in(caches, il, row0 + s0, S, xs, stream, err)) return false;
@@ -426,8 +428,8 @@ private:
         uint8_t* ring = (*caches.ring)[(size_t) il];
 
         const int64_t lo = std::max<int64_t>(0, p0 - (kWindow - 1));
-        window_stage_copy(ring, (uint8_t*) stage_, kStageSlots, lo, (int) (p0 - lo), caches.format, stream);
-        kv_window_stage(kvraw_, (const float*) kvn->ptr, d_pos, S, g_.rms_eps, caches.freq[kind], (uint8_t*) stage_, kStageSlots, ring,
+        window_stage_copy(ring, (uint8_t*) stage_, stage_slots_, lo, (int) (p0 - lo), caches.format, stream);
+        kv_window_stage(kvraw_, (const float*) kvn->ptr, d_pos, S, g_.rms_eps, caches.freq[kind], (uint8_t*) stage_, stage_slots_, ring,
                         std::max(0, S - kWindowSlots), caches.format, stream);
 
         int sel = 0;
@@ -442,9 +444,9 @@ private:
                     err = "deepseek41: layer " + std::to_string(il) + " lacks indexer tensors";
                     return false;
                 }
-                // tokens per indexer call: the score buffers of a call (rows x tokens) stay inside the workspace
+                // tokens per indexer call: the score buffers of a call (rows x tokens) stay inside index_budget_
                 const size_t rows = (size_t) ((p0 + S) / ratio) + 1;
-                const int index_tokens = (int) std::max<size_t>(16, std::min<size_t>(kSub, (kIndexBudget - 4096) /
+                const int index_tokens = (int) std::max<size_t>(1, std::min<size_t>((size_t) sub_, (index_budget_ - 4096) /
                     ((kIdxHeads * kIdxDim + kIdxHeads) * 4 + rows * 9)));
                 for (int g0 = 0; g0 < S; g0 += index_tokens) {
                     const int n = std::min(index_tokens, S - g0);
@@ -470,13 +472,13 @@ private:
         }
         (void) pos_last;
 
-        for (int l0 = 0; l0 < S; l0 += kMqaT) {
+        for (int l0 = 0; l0 < S; l0 += sub_) {
             MqaArgs a;
-            a.n_tokens = std::min(kMqaT, S - l0);
+            a.n_tokens = std::min(sub_, S - l0);
             a.q = q_ + (size_t) l0 * kAttnHeads * kAttnHeadDim;
             a.win = stage_;
             a.win_type = caches.format == CacheFormat::Fp8 ? LatentType::Fp8 : LatentType::F16;
-            a.win_cap = kStageSlots;
+            a.win_cap = stage_slots_;
             a.win_start = d_start + l0;
             a.win_n = d_n + l0;
             if (ratio) {
@@ -509,7 +511,9 @@ private:
     const Geometry& g_;
     AttnCaches c_;
     int dev_ = 0;
-    int cap_, max_pos_;
+    int cap_, sub_, stage_slots_;
+    size_t index_budget_;
+    int max_pos_;
     int64_t chunk_pos0_ = -1;
     int chunk_n_ = 0;
     Fixed fixed_full_;
@@ -532,8 +536,10 @@ private:
 
 }  // namespace
 
-uint64_t attn_batch_fixed_bytes(CacheFormat format) {
-    const Sizes z = sizes(format);
+uint64_t attn_batch_fixed_bytes(CacheFormat format, int max_tokens) {
+    const int sub = std::clamp(max_tokens, 1, kSub);
+    const size_t ibudget = max_tokens <= kShortSub ? kShortIndexBudget : kIndexBudget;
+    const Sizes z = sizes(format, sub, ibudget);
     return z.xq + z.kvraw + z.qr + z.q + z.attn + z.oa + z.ident + z.stage + z.mws + z.cws + z.iws +
            (1 + kFixedTailSlots) * z.fixed;
 }

@@ -590,7 +590,7 @@ void Session::open_prompt_path(int n_tokens) {
     // the tiers open at their normal size before anything else takes the cards; the workspaces size to what is left
     core::ExpertTier* t = ops_->expert_tier(e);
     if (!t || prefill_) return;
-    short_prompt_ = n_tokens <= prefillp::kShortPrompt;   // its workspaces fit beside the copies
+    short_prompt_ = n_tokens <= prefillp::short_prompt_limit(m_.prompt_dims());   // its workspaces fit beside the copies
     if (short_prompt_) return;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);

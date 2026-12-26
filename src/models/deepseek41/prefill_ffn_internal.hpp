@@ -266,6 +266,8 @@ private:
     std::vector<std::vector<int>> pf_list_;
     std::vector<int64_t> pf_base_;             // [layer] the ring order's first piece of the layer
     int cap_;
+    int shared_rows_ = kSharedRows;
+    int stq_chunk_rows_ = kStqChunkRows;
     const int device_;    // the card this runs on (the main device with one card)
     const int tier_lo_;   // the global layer its tier's layer 0 covers: a tier call's index is il - tier_lo_
     const int tier_n_;    // number of layers in this card's tier

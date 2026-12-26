@@ -335,14 +335,17 @@ int main() {
             CHECK(ws1m_f16 > ws1m_f8 + 55 * M);
             CHECK(workspace_bytes(4096, F8) <= workspace_bytes(4096, F16));
 
-            // Multi-chunk fetch_scratch_slots: 160 MiB/bank ([8, 16], strictly above 80 MiB baseline) on single-GPU fast PCIe
+            // Multi-chunk fetch_scratch_slots: 96 MiB/bank ([7, 14], strictly above 80 MiB baseline) on single-GPU fast PCIe
             CHECK(fetch_scratch_slots(0, true, 63.0e9) == 0);
-            CHECK(fetch_scratch_slots(20 * M, true, 63.0e9) == 8);      // 160 MiB/bank vs 320 MiB/bank (+320 MiB saved)
+            CHECK(fetch_scratch_slots(20 * M, true, 63.0e9) == 7);
             CHECK(fetch_scratch_slots(20 * M, true, 31.5e9) == 6);      // Gen4 stays at 80 MiB baseline
             CHECK(fetch_scratch_slots(20 * M, false, 63.0e9) == 6);     // multi-GPU stays at 80 MiB baseline
-            CHECK(fetch_scratch_slots(13500000ull, true, 63.0e9) == 12);
-            CHECK(fetch_scratch_slots(8 * M, true, 63.0e9) == 16);
-            CHECK(fetch_scratch_slots(5 * M, true, 63.0e9) == 16);
+            CHECK(fetch_scratch_slots(13500000ull, true, 63.0e9) == 7); // 90 MiB/bank vs 154 MiB/bank (+128 MiB saved)
+            CHECK(fetch_scratch_slots(12 * M, true, 63.0e9) == 8);      // 96 MiB/bank vs 156 MiB/bank (+120 MiB saved)
+            CHECK(fetch_scratch_slots(8 * M, true, 63.0e9) == 12);      // 96 MiB/bank (strictly above 10-slot baseline)
+            CHECK(fetch_scratch_slots(5 * M, true, 63.0e9) == 14);      // 70 MiB/bank (strictly above 12-slot baseline)
+            for (uint64_t b : {5 * M, 8 * M, 10 * M, 12 * M, uint64_t{13500000}, 16 * M, 20 * M})
+                CHECK(fetch_scratch_slots(b, true, 63.0e9) > fetch_scratch_slots(b, true, 31.5e9));
         }
     }
 

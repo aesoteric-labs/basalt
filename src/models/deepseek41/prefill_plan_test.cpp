@@ -436,7 +436,9 @@ int main() {
         Dims stq = d;
         stq.stq_dq_bytes = 167ull << 20;
         CHECK(short_chunk(mmq) == kShortChunk);
-        CHECK(short_chunk(stq) == kShortPrompt);
+        CHECK(short_chunk(stq) == kStqShortChunk);
+        CHECK(short_prompt_limit(mmq) == kShortPrompt);
+        CHECK(short_prompt_limit(stq) == kStqShortChunk);
 
         const uint64_t x_f16_1024 = 1024ull * 5120ull * 2ull;   // 10 MiB
         // Split mode (peer_list empty, fused_peer_bytes == 0) with small RAM experts must NOT set peer_f16_ok
@@ -483,9 +485,31 @@ int main() {
         ds_2304.n_ff_exp = 2304;
         ds_2304.n_shared = 1;
         CHECK(stq_gu_bytes(ds_2304) == kStqMinGuBytes);
+        CHECK(stq_gu_bytes(ds_2304, kStqShortChunk) == kStqShortMinGuBytes);
         Dims ds_2304_mixed = ds_2304;
         ds_2304_mixed.all_stq = false;
         CHECK(fixed_bytes(ds_2304_mixed, kShortPrompt) - fixed_bytes(ds_2304, kShortPrompt) > (300ull << 20));
+        // Compact attn_fixed_for_chunk: unchanged at >= 1024; scales sub-chunk buffers and indexer budget at <= 512.
+        const uint64_t attn_full = 522095696ull;   // ~497.9 MiB Fp8 attn_batch_fixed_bytes(1024)
+        CHECK(attn_fixed_for_chunk(0, 512) == 0);
+        CHECK(attn_fixed_for_chunk(attn_full, 1024) == attn_full);
+        CHECK(attn_fixed_for_chunk(attn_full, 2048) == attn_full);
+        const uint64_t attn_512 = attn_fixed_for_chunk(attn_full, 512);
+        const uint64_t attn_256 = attn_fixed_for_chunk(attn_full, 256);
+        CHECK(attn_512 < attn_full - (280ull << 20));
+        CHECK(attn_256 < attn_512);
+        // Verify compact standing short_chunk (512) reclaims > 900 MiB vs prior 2048-token standing workspace.
+        Dims ds_real = ds_2304;
+        ds_real.n_expert = 384;
+        ds_real.expert_blob_bytes = 14ull << 20;
+        ds_real.attn_fixed_bytes = attn_full;
+        ds_real.attn_token_bytes = 10268;
+        ds_real.engram_row_bytes = 2048;
+        ds_real.stq_dq_bytes = 2ull * (3ull * 5120ull * 2304ull * 2ull) + kStqCublasWorkspace;
+        const uint64_t ws_2048 = workspace_bytes(ds_real, kShortPrompt);
+        const uint64_t ws_512 = workspace_bytes(ds_real, short_chunk(ds_real));
+        CHECK(ws_2048 - ws_512 > (940ull << 20));
+        CHECK(ws_512 < (650ull << 20));
     }
 
     // Concurrent STQ chunk sizing, anti-halving floor, workspace reuse, and split StqPeerPrefill headroom
@@ -515,42 +539,43 @@ int main() {
         CHECK(target_chunk(8192) == 8192);
         CHECK(target_chunk(50000) == kMaxChunk);
 
-        // Concurrent chunk size: 4096 for STQ with bounded lending when no decoders are active (without changing
-        // resting short_chunk=2048); falls back to short_chunk without bounded lending, and MMQ stays at 1024.
-        CHECK(short_chunk(stq) == kShortPrompt);
+        // Concurrent chunk size: 4096 for STQ with bounded lending when no decoders are active (while keeping
+        // compact resting short_chunk=512); falls back to short_chunk without bounded lending, and MMQ stays at 1024.
+        CHECK(short_chunk(stq) == kStqShortChunk);
         CHECK(concurrent_chunk(stq, /*can_bounded_lend=*/true) == kGridChunk);
         CHECK(concurrent_chunk(stq, /*can_bounded_lend=*/true, /*active_decoders=*/0) == kGridChunk);
         CHECK(concurrent_chunk(stq, /*can_bounded_lend=*/true, /*active_decoders=*/0, /*ema_tok_per_s=*/700.0) ==
               kGridChunk);
-        CHECK(concurrent_chunk(stq, /*can_bounded_lend=*/false) == kShortPrompt);
+        CHECK(concurrent_chunk(stq, /*can_bounded_lend=*/false) == kStqShortChunk);
         CHECK(concurrent_chunk(mmq, /*can_bounded_lend=*/true) == kShortChunk);
         CHECK(concurrent_chunk(mmq, /*can_bounded_lend=*/false) == kShortChunk);
 
-        // Concurrency-aware scaling: cold defaults before EMA warms (1-2 decoders -> 2048, 3+ -> 1536),
-        // hardware-adaptive EMA time-budget clamping in [512, base_cap] once warmed.
-        CHECK(concurrent_chunk(stq, true, 1) == 2048);
-        CHECK(concurrent_chunk(stq, true, 2) == 2048);
-        CHECK(concurrent_chunk(stq, true, 3) == 1536);
-        CHECK(concurrent_chunk(stq, true, 6) == 1536);
+        // Concurrency-aware scaling: cold defaults before EMA warms (1-2 decoders -> 1024, 3+ -> 512),
+        // hardware-adaptive EMA time-budget clamping in [256, base_cap] once warmed (600ms low / 300ms high).
+        CHECK(concurrent_chunk(stq, true, 1) == 1024);
+        CHECK(concurrent_chunk(stq, true, 2) == 1024);
+        CHECK(concurrent_chunk(stq, true, 3) == 512);
+        CHECK(concurrent_chunk(stq, true, 6) == 512);
         CHECK(concurrent_chunk(mmq, true, 1) == kShortChunk);
-        CHECK(concurrent_chunk(mmq, true, 6) == kShortChunk);
-        // Slower prefill rate (~900 tok/s): targets <= 1200ms (1-2 dec) / <= 1000ms (3+ dec), quantized to 256.
-        CHECK(concurrent_chunk(stq, true, 1, 900.0) == 1024);
-        CHECK(concurrent_chunk(stq, true, 2, 900.0) == 1024);
-        CHECK(concurrent_chunk(stq, true, 3, 900.0) == 768);
-        CHECK(concurrent_chunk(stq, true, 6, 900.0) == 768);
-        // Very slow rate clamps at kMinConcurrentSlice (512) rather than fragmenting smaller.
+        CHECK(concurrent_chunk(mmq, true, 6) == 512);
+        // Slower prefill rate (~900 tok/s): targets <= 600ms (1-2 dec -> 512) / <= 300ms (3+ dec -> 256), quantized to 256.
+        CHECK(concurrent_chunk(stq, true, 1, 900.0) == 512);
+        CHECK(concurrent_chunk(stq, true, 2, 900.0) == 512);
+        CHECK(concurrent_chunk(stq, true, 3, 900.0) == 256);
+        CHECK(concurrent_chunk(stq, true, 6, 900.0) == 256);
+        // Very slow rate clamps at kMinConcurrentSlice (256) rather than fragmenting smaller.
         CHECK(concurrent_chunk(stq, true, 1, 200.0) == basalt::model::kMinConcurrentSlice);
         CHECK(concurrent_chunk(stq, true, 6, 200.0) == basalt::model::kMinConcurrentSlice);
-        // Faster prefill rate (~2500 tok/s) naturally takes larger slices within the same latency budget.
-        CHECK(concurrent_chunk(stq, true, 1, 2500.0) == 2816);
-        CHECK(concurrent_chunk(stq, true, 3, 2500.0) == 2304);
+        // Faster prefill rate (~2500 tok/s) takes larger slices within the tightened latency budget.
+        CHECK(concurrent_chunk(stq, true, 1, 2500.0) == 1280);
+        CHECK(concurrent_chunk(stq, true, 3, 2500.0) == 512);
+        CHECK(concurrent_chunk(stq, true, 3, 2600.0) == 768);
         // Very fast rate clamps cleanly at base_cap (kGridChunk = 4096).
-        CHECK(concurrent_chunk(stq, true, 1, 4500.0) == kGridChunk);
-        CHECK(concurrent_chunk(stq, true, 6, 4500.0) == kGridChunk);
+        CHECK(concurrent_chunk(stq, true, 1, 8000.0) == kGridChunk);
+        CHECK(concurrent_chunk(stq, true, 6, 15000.0) == kGridChunk);
         // Non-finite or non-positive EMA falls back to cold defaults.
-        CHECK(concurrent_chunk(stq, true, 2, -100.0) == 2048);
-        CHECK(concurrent_chunk(stq, true, 4, std::numeric_limits<double>::quiet_NaN()) == 1536);
+        CHECK(concurrent_chunk(stq, true, 2, -100.0) == 1024);
+        CHECK(concurrent_chunk(stq, true, 4, std::numeric_limits<double>::quiet_NaN()) == 512);
 
         // Short cached-prefix decode-window fallback threshold (no VRAM tier lend): <= 256 on STQ, <= 48 on MMQ.
         CHECK(kStqStepTailTokens == 256);
@@ -572,8 +597,11 @@ int main() {
         CHECK(!use_step_tail_no_lend(mmq, 49));
         CHECK(!use_step_tail_no_lend(mmq, 128));
 
-        // Anti-halving floor: prevents silent 2048->1024 and 2800/4096->1024/256 halving on STQ when bounded lend is on;
+        // Anti-halving floor: prevents silent halving above short_prompt_limit (512) on STQ when bounded lend is on;
         // keeps MMQ capped at kShortChunk (1024) so 1025..2048-token MMQ prompts stay on the standing 1024 workspace.
+        CHECK(min_prefill_chunk(stq, 400, true) == 512);
+        CHECK(min_prefill_chunk(stq, 512, true) == 512);
+        CHECK(min_prefill_chunk(stq, 800, true) == 1024);
         CHECK(min_prefill_chunk(stq, 1500, true) == 2048);
         CHECK(min_prefill_chunk(stq, 2048, true) == 2048);
         CHECK(min_prefill_chunk(stq, 2800, true) == 4096);
@@ -603,23 +631,26 @@ int main() {
         CHECK(reuse_prompt_workspace(stq, 8192, 30000, /*short_prompt=*/false, /*between_hold=*/false, /*between=*/false));
         CHECK(reuse_prompt_workspace(stq, 4096, 30000, /*short_prompt=*/false, /*between_hold=*/false, /*between=*/false));
         // - between_hold stays open across consecutive between chunks (even on tight-VRAM fallback cap=1024) and
-        //   trailing <= kShortPrompt chunks (never leaking lent tier segments into short_prompt).
+        //   trailing <= short_prompt_limit chunks (never leaking lent tier segments into short_prompt).
         CHECK(reuse_prompt_workspace(stq, 4096, 4096, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/true));
         CHECK(reuse_prompt_workspace(stq, 1024, 4096, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/true));
-        CHECK(reuse_prompt_workspace(stq, 4096, 1200, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/false));
-        CHECK(reuse_prompt_workspace(stq, 1024, 1500, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/false));
-        // - between_hold drops only when transitioning back to solo (!between && plan_tokens > kShortPrompt) for a wider chunk.
+        CHECK(reuse_prompt_workspace(stq, 4096, 512, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/false));
+        CHECK(reuse_prompt_workspace(stq, 1024, 400, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/false));
+        // - between_hold drops only when transitioning back to solo (!between && plan_tokens > short_prompt_limit) for a wider chunk.
+        CHECK(!reuse_prompt_workspace(stq, 1024, 1500, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/false));
         CHECK(!reuse_prompt_workspace(stq, 4096, 8192, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/false));
         CHECK(!reuse_prompt_workspace(stq, 4096, 30000, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/false));
         CHECK(reuse_prompt_workspace(stq, 4096, 3200, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/false));
-        // - short_prompt: STQ requires >= min(target, 2048); MMQ stays at standing 1024 for 1025..2048 tokens.
-        CHECK(reuse_prompt_workspace(stq, 2048, 1500, /*short_prompt=*/true, /*between_hold=*/false, /*between=*/false));
-        CHECK(!reuse_prompt_workspace(stq, 1024, 1500, /*short_prompt=*/true, /*between_hold=*/false, /*between=*/false));
-        CHECK(!reuse_prompt_workspace(stq, 2048, 2800, /*short_prompt=*/true, /*between_hold=*/false, /*between=*/false));
+        // - short_prompt: STQ keeps standing 512 workspace for <= 512 and drops for > 512; MMQ stays at 1024 for <= 2048.
+        CHECK(reuse_prompt_workspace(stq, 512, 400, /*short_prompt=*/true, /*between_hold=*/false, /*between=*/false));
+        CHECK(reuse_prompt_workspace(stq, 512, 512, /*short_prompt=*/true, /*between_hold=*/false, /*between=*/false));
+        CHECK(!reuse_prompt_workspace(stq, 256, 400, /*short_prompt=*/true, /*between_hold=*/false, /*between=*/false));
+        CHECK(!reuse_prompt_workspace(stq, 512, 600, /*short_prompt=*/true, /*between_hold=*/false, /*between=*/false));
+        CHECK(!reuse_prompt_workspace(stq, 512, 1500, /*short_prompt=*/true, /*between_hold=*/false, /*between=*/false));
         CHECK(reuse_prompt_workspace(mmq, 1024, 1500, /*short_prompt=*/true, /*between_hold=*/false, /*between=*/false));
         CHECK(reuse_prompt_workspace(mmq, 1024, 2048, /*short_prompt=*/true, /*between_hold=*/false, /*between=*/false));
         CHECK(!reuse_prompt_workspace(mmq, 512, 1500, /*short_prompt=*/true, /*between_hold=*/false, /*between=*/false));
-        CHECK(!reuse_prompt_workspace(stq, 0, 1024, /*short_prompt=*/false, /*between_hold=*/false, /*between=*/false));
+        CHECK(!reuse_prompt_workspace(stq, 0, 512, /*short_prompt=*/false, /*between_hold=*/false, /*between=*/false));
 
         // Split StqPeerPrefill headroom + lend_bytes(split_peer=true): leaves every card with enough free VRAM after
         // workspace allocation to open StqPeerPrefill at full active+reduce + FP32 + 2048 chunk_rows AND keep shares

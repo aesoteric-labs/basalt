@@ -66,7 +66,7 @@ public:
 /// released with the others, and counted with them (attn_batch_fixed_bytes + attn_batch_token_bytes per token).
 std::unique_ptr<AttnBatch> make_attn_batch(const DsModel& model, const AttnCaches& caches, int max_tokens, int max_positions,
                                            std::string& err);
-uint64_t attn_batch_fixed_bytes(CacheFormat format);
+uint64_t attn_batch_fixed_bytes(CacheFormat format, int max_tokens = 1024);
 uint64_t attn_batch_token_bytes();
 
 }  // namespace basalt::models::deepseek41

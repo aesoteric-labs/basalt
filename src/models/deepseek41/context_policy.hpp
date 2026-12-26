@@ -431,14 +431,14 @@ inline uint64_t cache_bytes(int64_t positions, const std::vector<int>& ratios, C
 inline int mws_cap_rows(int batch_rows) { return std::clamp((batch_rows + 1) / 2, kDecodeTokens / 2 + 1, 16); }
 
 /// Per-bank PCIe fetch-scratch slot count for DeepSeek-V4.1. Because routed_shared_window() streams overflow misses
-/// across both banks with multi_chunk=true, single-GPU high-bandwidth PCIe hosts saturate the bus at 160 MiB/bank
-/// ([8, 16] slots, strictly above the 80 MiB baseline so double-buffered ext_reserve stays active) while reclaiming
-/// ~320 MiB for resident VRAM expert slots. Multi-GPU and standard PCIe hosts keep the 80 MiB ([6, 12]) baseline.
+/// across both banks with multi_chunk=true, single-GPU high-bandwidth PCIe hosts saturate the bus at 96 MiB/bank
+/// ([7, 14] slots, strictly above the 80 MiB baseline so double-buffered ext_reserve stays active) while reclaiming
+/// additional VRAM for resident expert slots. Multi-GPU and standard PCIe hosts keep the 80 MiB ([6, 12]) baseline.
 inline int fetch_scratch_slots(uint64_t max_blob_bytes, bool single_gpu, double link_bytes) {
     if (max_blob_bytes == 0) return 0;
     const int base = (int) std::clamp<uint64_t>((80ull << 20) / max_blob_bytes, 6ull, 12ull);
     if (!single_gpu || link_bytes < 40.0e9) return base;
-    const int fast = (int) std::clamp<uint64_t>((160ull << 20) / max_blob_bytes, 8ull, 16ull);
+    const int fast = (int) std::clamp<uint64_t>((96ull << 20) / max_blob_bytes, 7ull, 14ull);
     return std::max(fast, base + 1);
 }
 

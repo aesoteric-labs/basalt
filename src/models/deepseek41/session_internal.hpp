@@ -271,7 +271,7 @@ public:
     std::vector<CardKv> kv_unmapped_by_card() const override;
     // While other slots decode, STQ/EXL3 packs with bounded tier lending (VMM partial lend or permanent homes) read in
     // kGridChunk (4096) slices so a single RAM-expert sweep amortizes over 4K tokens without taking resting decode
-    // VRAM slots; otherwise fall back to short_chunk (2048 for STQ/EXL3, 1024 for MMQ). While no other slot is
+    // VRAM slots; otherwise fall back to short_chunk (512 for STQ/EXL3, 1024 for MMQ). While no other slot is
     // decoding, keep the wider kHomeChunk grid (8192).
     int prefill_window_rows() const override { return prefillp::concurrent_chunk(m_.prompt_dims(), can_bounded_lend()); }
     int prefill_alone_rows() const override { return prefillp::kHomeChunk; }

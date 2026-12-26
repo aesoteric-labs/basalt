@@ -190,23 +190,23 @@ void prompt_windows() {
         // PrefillSlicePacer: ignores short tails, warms on first valid chunk, adapts smoothly across throughput shifts.
         basalt::model::PrefillSlicePacer pacer;
         check(pacer.slice_cap(4096, 0) == 4096, "pacer keeps full cap with 0 active decoders");
-        check(pacer.slice_cap(4096, 1) == 2048 && pacer.slice_cap(4096, 2) == 2048,
-              "pacer cold fallback uses 2048 for 1-2 active decoders");
-        check(pacer.slice_cap(4096, 3) == 1536 && pacer.slice_cap(4096, 6) == 1536,
-              "pacer cold fallback uses 1536 for 3+ active decoders");
-        pacer.observe(200, 1000.0);   // too short (< 512 tokens) -> ignored
+        check(pacer.slice_cap(4096, 1) == 1024 && pacer.slice_cap(4096, 2) == 1024,
+              "pacer cold fallback uses 1024 for 1-2 active decoders");
+        check(pacer.slice_cap(4096, 3) == 512 && pacer.slice_cap(4096, 6) == 512,
+              "pacer cold fallback uses 512 for 3+ active decoders");
+        pacer.observe(200, 1000.0);   // too short (< 256 tokens) -> ignored
         pacer.observe(1024, 0.0);     // non-positive elapsed -> ignored
         check(pacer.ema_tok_per_s == 0.0, "pacer ignores short tails and zero-ms samples");
-        pacer.observe(1024, 1024.0);  // 1000 tok/s
+        pacer.observe(256, 256.0);    // 1000 tok/s (256-token concurrent slice updates EMA cleanly)
         check(pacer.slice_cap(4096, 0) == 4096, "warm pacer still keeps full 4096 with 0 active decoders");
-        check(pacer.slice_cap(4096, 1) == 1024 && pacer.slice_cap(4096, 3) == 768,
-              "warm pacer at 1000 tok/s yields 1024 (1-2 dec) and 768 (3+ dec)");
+        check(pacer.slice_cap(4096, 1) == 512 && pacer.slice_cap(4096, 3) == 256,
+              "warm pacer at 1000 tok/s yields 512 (1-2 dec) and 256 (3+ dec)");
         // Respect base_cap smaller than kMinConcurrentSlice (never expands above base_cap).
-        check(pacer.slice_cap(256, 3) == 256 && pacer.slice_cap(0, 3) == 0,
+        check(pacer.slice_cap(128, 3) == 128 && pacer.slice_cap(0, 3) == 0,
               "pacer never expands above base_cap or non-positive cap");
         // Adapt upward on faster hardware (~2600 tok/s).
         for (int i = 0; i < 12; ++i) pacer.observe(2048, 788.0);
-        check(pacer.slice_cap(4096, 1) >= 2816 && pacer.slice_cap(4096, 3) >= 2304,
+        check(pacer.slice_cap(4096, 1) >= 1536 && pacer.slice_cap(4096, 3) >= 768,
               "pacer scales slice up cleanly on faster throughput");
     }
     {
