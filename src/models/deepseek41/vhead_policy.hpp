@@ -2,24 +2,14 @@
 // state. Free of CUDA so a CPU unit test drives the exact predicates and fallback transitions directly.
 #pragma once
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
 
 namespace basalt::models::deepseek41 {
 
-/// True for output.weight GGML types backed by a two-stage verify head (Q6_K=14 external proxy, Q8_0=8 in-place q80p).
+/// True for output.weight GGML types backed by a 2-bit proxy two-stage verify head (Q6_K=14, Q8_0=8).
 inline bool vhead_type_supported(int head_type) { return head_type == 14 || head_type == 8; }
-/// True when the verify head packs output.weight in place with zero external proxy VRAM (Q8_0 bit-planed q80p).
-inline bool vhead_type_in_place(int head_type) { return head_type == 8; }
-
-/// Exact top-k list length `keep` passed to in-place `q80p_vhead` (1 for greedy/argmax, top_k clamped to [1, max_keep]).
-inline int vhead_keep_len(bool draw_kernel, bool greedy, int top_k, int n_vocab, int max_keep = 64) {
-    if (!draw_kernel || greedy) return 1;
-    const int k = (top_k > 0 && top_k < n_vocab) ? top_k : n_vocab;
-    return std::clamp(k, 1, std::max(1, max_keep));
-}
 
 struct VheadEligibility {
     bool want_logits = false;
@@ -35,17 +25,16 @@ struct VheadEligibility {
     bool greedy = false;
     bool narrow_top_k = false;
     bool cert_top_p = false;
-    bool supports_cert_top_p = true;
 };
 
-/// True when a session's head pass may run through the two-stage verify head (external 2-bit Q6_K proxy or in-place
-/// bit-planed Q8_0 q80p) rather than full-vocab exact head projection.
+/// True when a session's head pass may run through the two-stage verify head (2-bit proxy screening + exact Q6_K or
+/// Q8_0 rescoring of top candidates) rather than full-vocab exact native_mmvq.
 inline bool vhead_eligible(const VheadEligibility& e) {
     if (e.want_logits || !e.has_proxy || !e.has_ws || !e.has_q8 || !e.shape_supported) return false;
     if (!e.draw_kernel) return true;
     if (e.bias_on || e.has_penalties || e.has_allow_mask) return false;
     if (e.greedy || e.narrow_top_k) return true;
-    return e.supports_cert_top_p && e.cert_top_p && !e.has_extra_filters;
+    return e.cert_top_p && !e.has_extra_filters;
 }
 
 struct VheadBatchSlot {

@@ -20,7 +20,7 @@
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q6k_vhead.hpp"
-#include "basalt/kernels/q80p_vhead.hpp"
+#include "basalt/kernels/q80_vhead.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
@@ -74,12 +74,19 @@ constexpr int kMaxWindow = kMaxT;   // rows one session's decode window verifies
 
 inline bool vhead_supported(int head_type, int n_in, int n_out, int ncols) {
     if (head_type == 14) return kernels::q6k_vhead_supported(n_in, n_out, ncols);
-    if (head_type == 8) return kernels::q80p_supported(n_in, ncols);
+    if (head_type == 8) return kernels::q80_vhead_supported(n_in, n_out, ncols);
     return false;
+}
+
+inline void vhead_run(int head_type, const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_in,
+                      int n_out, int ncols, void* scratch, void* stream) {
+    if (head_type == 14) kernels::q6k_vhead(proxy, weights, x_q8_1, y, n_in, n_out, ncols, scratch, stream);
+    else kernels::q80_vhead(proxy, weights, x_q8_1, y, n_in, n_out, ncols, scratch, stream);
 }
 
 inline const kernels::VheadColCert* vhead_certs(int head_type, const void* scratch) {
     if (head_type == 14) return kernels::q6k_vhead_certs(scratch);
+    if (head_type == 8) return kernels::q80_vhead_certs(scratch);
     return nullptr;
 }
 
@@ -364,7 +371,6 @@ private:
     // session_decode.cpp
     core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }   // on the head card
     bool can_use_vhead(int ncols, bool want_logits) const;
-    int head_vhead_keep() const;
     bool use_vhead_topp_sampler() const;
     bool ensure_exact_head_on(cudaStream_t st, std::string& err);
     bool ensure_exact_head(std::string& err);
@@ -534,7 +540,6 @@ private:
     void sync_rewind(int64_t pos, int64_t min_keep = 0);
     // session_batch.cpp
     bool compute_batch_use_vhead(const model::BatchView& v, int R) const;
-    int compute_batch_vhead_keep(const model::BatchView& v) const;
     bool run_batch_head_body(int R, bool use_vhead, void* st);
     bool run_batch_head(const model::BatchView& v, int R, void* st);
     bool run_batch_final_head(const model::BatchView& v, int R, bool allow_external_evict);

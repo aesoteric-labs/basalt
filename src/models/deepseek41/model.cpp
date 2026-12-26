@@ -22,7 +22,7 @@
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/q6k_vhead.hpp"
-#include "basalt/kernels/q80p_vhead.hpp"
+#include "basalt/kernels/q80_vhead.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "models/deepseek41/attn_batch.hpp"
@@ -75,8 +75,7 @@ struct VheadHeadInfo {
     const DevTensor* head = nullptr;
     size_t proxy_bytes = 0;
     size_t ws_bytes = 0;
-    bool in_place = false;
-    bool ok() const { return head && ws_bytes > 0 && (in_place || proxy_bytes > 0); }
+    bool ok() const { return head && proxy_bytes > 0 && ws_bytes > 0; }
 };
 
 VheadHeadInfo inspect_vhead_head(const DsModel& m) {
@@ -84,12 +83,14 @@ VheadHeadInfo inspect_vhead_head(const DsModel& m) {
     const int n_embd = (int) m.geo().n_embd;
     const int64_t n_vocab = m.geo().n_vocab;
     if (!head || !head->ptr || !vhead_type_supported(head->type)) return {};
-    if (vhead_type_in_place(head->type)) {
-        if (!kernels::q80p_supported(n_embd, 1)) return {};
-        return {head, 0, kernels::q80p_vhead_scratch_bytes(), true};
-    }
-    if (!kernels::q6k_vhead_supported(n_embd, n_vocab, 1)) return {};
-    return {head, kernels::q6k_vproxy_bytes(n_embd, n_vocab), kernels::q6k_vhead_scratch_bytes(), false};
+    const bool ok_shape = head->type == 14 ? kernels::q6k_vhead_supported(n_embd, n_vocab, 1)
+                                           : kernels::q80_vhead_supported(n_embd, n_vocab, 1);
+    if (!ok_shape) return {};
+    return {head,
+            head->type == 14 ? kernels::q6k_vproxy_bytes(n_embd, n_vocab)
+                             : kernels::q80_vproxy_bytes(n_embd, n_vocab),
+            head->type == 14 ? kernels::q6k_vhead_scratch_bytes()
+                             : kernels::q80_vhead_scratch_bytes()};
 }
 
 bool alloc_vhead_buffers(int dev, size_t pb, size_t wsb, void*& proxy, void*& ws) {
@@ -815,12 +816,13 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         r = {model::Status::Error, "deepseek41: cannot query the free device memory: " + why};
         return false;
     };
-    // Pre-allocate the optional external Q6_K 2-bit proxy on the head card before kv_pool_.set_budget() and
-    // ExpertTier::open() when headroom allows; Q8_0 heads pack in place during attach() with 0 proxy VRAM.
+    // Pre-allocate the optional 2-bit verify-head proxy on the head card before kv_pool_.set_budget() and
+    // ExpertTier::open() when the head card has ample expert VRAM headroom (>= 50x proxy size, <= 2% of expert VRAM),
+    // so kv_pool_, homes, copies, and fetch scratch see exact remaining VRAM with zero drift.
     if (r.ok()) {
         const VheadHeadInfo vh = inspect_vhead_head(*this);
         uint64_t free_b = 0;
-        if (vh.ok() && !vh.in_place && card_free(head_card(), free_b)) {
+        if (vh.ok() && card_free(head_card(), free_b)) {
             const uint64_t q8b = session_vhead_bytes((int) pack_.geo.n_embd);
             const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
             const uint64_t dspark_wsb = (!shared_drafter_.expired() && drafter_card() == head_card()) ? vh.ws_bytes : 0;
@@ -934,28 +936,7 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
         b.proxy_bytes = need_bytes;
         return vhead_proxy_fits(b);
     };
-    if (vh.ok() && vh.in_place) {
-        core::OnDevice here(vh.head->device);
-        const size_t ws_al = (vh.ws_bytes + 255u) & ~size_t(255u);
-        if (cudaMalloc(&vhead_ws_, ws_al + 256u) == cudaSuccess && cudaMemset(vhead_ws_, 0, ws_al + 256u) == cudaSuccess) {
-            kernels::q80p_pack(vh.head->ptr, (int) pack_.geo.n_embd, pack_.geo.n_vocab, nullptr);
-            if (cudaDeviceSynchronize() == cudaSuccess) {
-                head_q80p_ = true;
-                vhead_keep_d_ = reinterpret_cast<int*>(static_cast<uint8_t*>(vhead_ws_) + ws_al);
-                kernels::q80p_vhead_prepare();
-                basalt::log::info("basalt deepseek41", "q80p_vhead in-place on GPU %d (0 MiB proxy)", vh.head->device);
-                for (auto& s : sessions)
-                    if (s) attach_session_vhead(*s);
-            } else {
-                cudaFree(vhead_ws_);
-                vhead_ws_ = nullptr;
-                cudaGetLastError();
-            }
-        } else {
-            if (vhead_ws_) { cudaFree(vhead_ws_); vhead_ws_ = nullptr; }
-            cudaGetLastError();
-        }
-    } else if (vh.ok()) {
+    if (vh.ok()) {
         const size_t q8b = session_vhead_bytes((int) pack_.geo.n_embd);
         const uint64_t dspark_wsb = (!shared_drafter_.expired() && drafter_card() == head_card()) ? vh.ws_bytes : 0;
         const uint64_t need = (uint64_t) vh.proxy_bytes + (uint64_t) vh.ws_bytes + dspark_wsb +
@@ -965,9 +946,13 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
                                 alloc_vhead_buffers(vh.head->device, vh.proxy_bytes, vh.ws_bytes, vhead_proxy_, vhead_ws_));
         if (have_bufs) {
             core::OnDevice here(vh.head->device);
-            kernels::q6k_vproxy_pack(vh.head->ptr, (int) pack_.geo.n_embd, pack_.geo.n_vocab, vhead_proxy_, nullptr);
+            if (vh.head->type == 14)
+                kernels::q6k_vproxy_pack(vh.head->ptr, (int) pack_.geo.n_embd, pack_.geo.n_vocab, vhead_proxy_, nullptr);
+            else
+                kernels::q80_vproxy_pack(vh.head->ptr, (int) pack_.geo.n_embd, pack_.geo.n_vocab, vhead_proxy_, nullptr);
             if (cudaDeviceSynchronize() == cudaSuccess) {
-                basalt::log::info("basalt deepseek41", "q6k_vhead proxy: %.0f MiB on GPU %d",
+                basalt::log::info("basalt deepseek41", "%s proxy: %.0f MiB on GPU %d",
+                                  vh.head->type == 14 ? "q6k_vhead" : "q80_vhead",
                                   (double) vh.proxy_bytes / (1024.0 * 1024.0), vh.head->device);
                 for (auto& s : sessions)
                     if (s) attach_session_vhead(*s);
@@ -982,7 +967,7 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
     }
     if (std::shared_ptr<DsparkDrafter> d = shared_drafter_.lock()) {
         const bool allow_owned = vh.ok() && drafter_card() != head_card() &&
-                                 (vh.in_place || can_fit_vhead(drafter_card(), (uint64_t) vh.proxy_bytes + (uint64_t) vh.ws_bytes));
+                                 can_fit_vhead(drafter_card(), (uint64_t) vh.proxy_bytes + (uint64_t) vh.ws_bytes);
         d->attach_vhead_proxy(allow_owned);
     }
     return {};

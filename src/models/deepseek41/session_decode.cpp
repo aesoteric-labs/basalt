@@ -239,7 +239,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
 bool Session::can_use_vhead(int ncols, bool want_logits) const {
     VheadEligibility e;
     e.want_logits = want_logits;
-    e.has_proxy = m_.head_q80p() || m_.vhead_proxy() != nullptr;
+    e.has_proxy = m_.vhead_proxy() != nullptr;
     e.has_ws = m_.vhead_ws() != nullptr;
     e.has_q8 = head_q8_ != nullptr;
     const DevTensor* head = m_.tensor("output.weight");
@@ -259,17 +259,11 @@ bool Session::can_use_vhead(int ncols, bool want_logits) const {
     const bool full_vocab = sampling_.top_k <= 0 || sampling_.top_k >= g_.n_vocab;
     e.cert_top_p = full_vocab && (sampling_.top_p < 1.0f || sampling_.min_p > 0.0f) &&
                    sampling_.min_keep <= kernels::kVheadTopPCandMax && g_.n_vocab <= 64 * 4096;
-    e.supports_cert_top_p = !m_.head_q80p();
     return vhead_eligible(e);
 }
 
-int Session::head_vhead_keep() const {
-    const bool greedy = sampling_.greedy || sampling_.temperature <= 0.0f;
-    return vhead_keep_len(draw_kernel_, greedy, sampling_.top_k, (int) g_.n_vocab, kernels::kQ80pKeepMax);
-}
-
 bool Session::use_vhead_topp_sampler() const {
-    if (m_.head_q80p() || !head_vstate_.approx || !draw_kernel_) return false;
+    if (!head_vstate_.approx || !draw_kernel_) return false;
     if (sampling_.greedy || sampling_.temperature <= 0.0f) return false;
     return kernels::sampler_list_len(sampling_.top_k, g_.n_vocab) > kernels::kSamplerNarrowMax;
 }
@@ -282,10 +276,7 @@ bool Session::ensure_exact_head_on(cudaStream_t st, std::string& err) {
                 e = "deepseek41: cannot recompute exact head logits";
                 return false;
             }
-            if (m_.head_q80p())
-                kernels::q80p_mmvq(head->ptr, head_q8_, logits_, (int) g_.n_embd, g_.n_vocab, n_rows, st);
-            else
-                kernels::native_mmvq(head->type, head->ptr, head_q8_, logits_, (int) g_.n_embd, g_.n_vocab, n_rows, st);
+            kernels::native_mmvq(head->type, head->ptr, head_q8_, logits_, (int) g_.n_embd, g_.n_vocab, n_rows, st);
             if (cudaPeekAtLastError() != cudaSuccess) {
                 e = std::string("deepseek41: exact head recompute failed: ") + cudaGetErrorString(cudaGetLastError());
                 return false;

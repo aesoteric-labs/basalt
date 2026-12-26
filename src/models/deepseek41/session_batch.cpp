@@ -599,19 +599,8 @@ bool Session::compute_batch_use_vhead(const model::BatchView& v, int R) const {
     }
     const DevTensor* head = m_.tensor("output.weight");
     return v.n <= kMaxRows &&
-           vhead_batch_eligible(m_.head_q80p() || m_.vhead_proxy() != nullptr, m_.vhead_ws() != nullptr, q8_ != nullptr,
+           vhead_batch_eligible(m_.vhead_proxy() != nullptr, m_.vhead_ws() != nullptr, q8_ != nullptr,
                                 head && vhead_supported(head->type, n, g_.n_vocab, R), slots, ns);
-}
-
-int Session::compute_batch_vhead_keep(const model::BatchView& v) const {
-    int keep = 1;
-    const int ns = std::min(v.n, kMaxRows);
-    for (int i = 0; i < ns; ++i) {
-        if (v.head[i] <= 0) continue;
-        const Session* s = static_cast<const Session*>(v.ss[i]);
-        keep = std::max(keep, s->head_vhead_keep());
-    }
-    return std::clamp(keep, 1, kernels::kQ80pKeepMax);
 }
 
 bool Session::run_batch_head_body(int R, bool use_vhead, void* st) {
@@ -620,14 +609,7 @@ bool Session::run_batch_head_body(int R, bool use_vhead, void* st) {
     const int n = (int) g_.n_embd;
     if (use_vhead) {
         kernels::native_quantize_q8_1(normed_, q8_, n, R, st);
-        if (m_.head_q80p()) {
-            kernels::q80p_vhead(head->ptr, q8_, blogits_, n, g_.n_vocab, R, m_.vhead_keep_dev(), m_.vhead_ws(), st);
-        } else {
-            kernels::q6k_vhead(m_.vhead_proxy(), head->ptr, q8_, blogits_, n, g_.n_vocab, R, m_.vhead_ws(), st);
-        }
-    } else if (m_.head_q80p()) {
-        kernels::native_quantize_q8_1(normed_, q8_, n, R, st);
-        kernels::q80p_mmvq(head->ptr, q8_, blogits_, n, g_.n_vocab, R, st);
+        vhead_run(head->type, m_.vhead_proxy(), head->ptr, q8_, blogits_, n, g_.n_vocab, R, m_.vhead_ws(), st);
     } else {
         dense_f32(*head, normed_, q8_, blogits_, n, g_.n_vocab, R, st);
     }
@@ -638,11 +620,6 @@ bool Session::run_batch_head(const model::BatchView& v, int R, void* st) {
     batch_vhead_topp_sessions_.clear();
     const bool use_vhead = compute_batch_use_vhead(v, R);
     batch_head_approx_ = use_vhead;
-    if (use_vhead && m_.head_q80p()) {
-        const int keep = compute_batch_vhead_keep(v);
-        put_words(&keep, m_.vhead_keep_dev(), 1, st);
-        kernels::pdl_state().plain = 1;
-    }
     return run_batch_head_body(R, use_vhead, st);
 }
 
@@ -659,11 +636,6 @@ bool Session::run_batch_final_head(const model::BatchView& v, int R, bool allow_
     }
     const bool use_vhead = compute_batch_use_vhead(v, R);
     batch_head_approx_ = use_vhead;
-    if (use_vhead && m_.head_q80p()) {
-        const int keep = compute_batch_vhead_keep(v);
-        put_words(&keep, m_.vhead_keep_dev(), 1, stream_);
-        kernels::pdl_state().plain = 1;
-    }
     if (use_batch_graphs_ && !any_dfly && R >= 1 && R <= m_.batch_rows() && R <= kMaxRows) {
         CardBatchGraphs& bg = *bgraphs_[(size_t) head_];
         const int att0 = bg.capture_attempts;

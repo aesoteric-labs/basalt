@@ -7,7 +7,6 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/kernels/q80p_vhead.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/deepseek41/attn.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
@@ -530,10 +529,9 @@ struct DflyDrafter::Impl {
         // corrected = z[slot] + mlp_delta + attn_delta
         dfly_add_three(z_slot, hc_mlp_delta, hc_attn_delta, kN, corrected, st);
 
-        // Shared target LM head (in-place q80p when active, else native_mmvq)
+        // Shared target LM head (exact native_mmvq, matching upstream c6fb553ee)
         kernels::native_quantize_q8_1(corrected, sh_q1, kN, 1, st);
-        if (main.head_q80p()) kernels::q80p_mmvq(head_ptr, sh_q1, logits, kN, V, 1, st);
-        else kernels::native_mmvq(head_type, head_ptr, sh_q1, logits, kN, V, 1, st);
+        kernels::native_mmvq(head_type, head_ptr, sh_q1, logits, kN, V, 1, st);
 
         const int j = slot - 1;
         if (block_drawn) {

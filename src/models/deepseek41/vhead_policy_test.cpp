@@ -184,31 +184,6 @@ int main() {
             CHECK(!vhead_eligible(e));
         }
 
-        // In-place q80p mode (supports_cert_top_p == false): greedy and narrow top_k eligible, full-vocab top_p falls back
-        {
-            VheadEligibility e = base;
-            e.supports_cert_top_p = false;
-            CHECK(vhead_eligible(e));
-            e.greedy = false;
-            e.narrow_top_k = true;
-            CHECK(vhead_eligible(e));
-            e.narrow_top_k = false;
-            e.cert_top_p = true;
-            CHECK(!vhead_eligible(e));
-        }
-
-        // In-place type and keep-length helpers
-        CHECK(vhead_type_in_place(8));
-        CHECK(!vhead_type_in_place(14));
-        CHECK(!vhead_type_in_place(30));
-        CHECK(vhead_keep_len(/*draw_kernel=*/false, false, 40, 129280) == 1);
-        CHECK(vhead_keep_len(/*draw_kernel=*/true, /*greedy=*/true, 40, 129280) == 1);
-        CHECK(vhead_keep_len(true, false, 1, 129280) == 1);
-        CHECK(vhead_keep_len(true, false, 40, 129280) == 40);
-        CHECK(vhead_keep_len(true, false, 64, 129280) == 64);
-        CHECK(vhead_keep_len(true, false, 100, 129280) == 64);
-        CHECK(vhead_keep_len(true, false, 0, 129280) == 64);
-
         // Q8_0 dense Tensor Core dispatch policy across all DeepSeek-V4.1 projection shapes and widths
         {
             // n_in % 512 == 0 (attn_kv 5120->512, attn_q_a 5120->1280, wo_b 8192->5120, shexp gate/up 5120->2304)
