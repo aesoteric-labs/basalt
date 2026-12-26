@@ -25,6 +25,7 @@
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/kernels/mqa_chunk.cuh"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/q8_1_fm.cuh"
 #include "cache_rows.cuh"
 #include "mqa_tc.cuh"
 
@@ -183,18 +184,29 @@ mqa_tc_kernel(MqaArgs a, int total_tiles, int n_splits, __half* o_part, float* m
             sparse ? a.comp_limit[t] : 0,
         };
     }
+    const int qpos_val = (kFused || a.apply_q_rope) ? a.pos[t] : 0;
+    if (a.apply_q_rope && threadIdx.x < kAttnRopeDim / 2) {
+        float c, s;
+        mqa_tc::mqa_tc_sincos(qpos_val, a.rope.step[threadIdx.x], a.rope.mscale, false, c, s);
+        sm.sp[2 * threadIdx.x] = c;
+        sm.sp[2 * threadIdx.x + 1] = s;
+    }
     __syncthreads();
     const int tile_beg = kFused ? 0 : (slot * total_tiles) / n_splits;
     const int tile_end = kFused ? total_tiles : ((slot + 1) * total_tiles) / n_splits;
     const float* q_ptr = a.q + ((size_t) t * kAttnHeads + head0) * kAttnHeadDim;
     float acc[8][4];
     const bool had_keys = mqa_tc_loop<kPacked, kFused>(sm, q_ptr, a.scale, tile_beg, tile_end,
-                                                       kFused ? (a.sinks + head0) : nullptr, acc);
-    float* out_h0 = kFused ? (a.out + ((size_t) t * kAttnHeads + head0) * kAttnHeadDim) : nullptr;
+                                                       kFused ? (a.sinks + head0) : nullptr, a.apply_q_rope, acc);
+    float* out_h0 = (kFused && a.out) ? (a.out + ((size_t) t * kAttnHeads + head0) * kAttnHeadDim) : nullptr;
+    kernels::Q81Fm* out_q8_h0 =
+        (kFused && a.out_q8)
+            ? (static_cast<kernels::Q81Fm*>(a.out_q8) + ((size_t) t * kAttnHeads + head0) * (kAttnHeadDim / 32))
+            : nullptr;
     float* mlp0 = kFused ? nullptr : (ml + (((size_t) t * kAttnHeads + head0) * n_splits + slot) * 2);
     __half* o0 = kFused ? nullptr : (o_part + (((size_t) t * kAttnHeads + head0) * n_splits + slot) * kAttnHeadDim);
-    mqa_tc_epilogue<kFused>(sm, had_keys, acc, kFused ? a.pos[t] : 0, a.rope, out_h0, mlp0, (size_t) n_splits * 2, o0,
-                            (size_t) n_splits * kAttnHeadDim);
+    mqa_tc_epilogue<kFused>(sm, had_keys, acc, kFused ? qpos_val : 0, a.rope, out_h0, out_q8_h0, mlp0,
+                            (size_t) n_splits * 2, o0, (size_t) n_splits * kAttnHeadDim);
 }
 
 template <bool kPacked, bool kFused>
@@ -223,18 +235,29 @@ mqa_tc_batch_kernel(MqaBatchArgs a, int row0, int total_tiles, int n_splits, __h
             sparse ? sg.dpos[3 * a.pos_stride + lt] : 0,
         };
     }
+    const int qpos_val = (kFused || a.apply_q_rope) ? a.qpos[gr] : 0;
+    if (a.apply_q_rope && threadIdx.x < kAttnRopeDim / 2) {
+        float c, s;
+        mqa_tc::mqa_tc_sincos(qpos_val, a.rope.step[threadIdx.x], a.rope.mscale, false, c, s);
+        sm.sp[2 * threadIdx.x] = c;
+        sm.sp[2 * threadIdx.x + 1] = s;
+    }
     __syncthreads();
     const int tile_beg = kFused ? 0 : (slot * total_tiles) / n_splits;
     const int tile_end = kFused ? total_tiles : ((slot + 1) * total_tiles) / n_splits;
     const float* q_ptr = a.q + ((size_t) gr * kAttnHeads + head0) * kAttnHeadDim;
     float acc[8][4];
     const bool had_keys = mqa_tc_loop<kPacked, kFused>(sm, q_ptr, a.scale, tile_beg, tile_end,
-                                                       kFused ? (a.sinks + head0) : nullptr, acc);
-    float* out_h0 = kFused ? (a.out + ((size_t) gr * kAttnHeads + head0) * kAttnHeadDim) : nullptr;
+                                                       kFused ? (a.sinks + head0) : nullptr, a.apply_q_rope, acc);
+    float* out_h0 = (kFused && a.out) ? (a.out + ((size_t) gr * kAttnHeads + head0) * kAttnHeadDim) : nullptr;
+    kernels::Q81Fm* out_q8_h0 =
+        (kFused && a.out_q8)
+            ? (static_cast<kernels::Q81Fm*>(a.out_q8) + ((size_t) gr * kAttnHeads + head0) * (kAttnHeadDim / 32))
+            : nullptr;
     float* mlp0 = kFused ? nullptr : (ml + (((size_t) local_r * kAttnHeads + head0) * n_splits + slot) * 2);
     __half* o0 = kFused ? nullptr : (o_part + (((size_t) local_r * kAttnHeads + head0) * n_splits + slot) * kAttnHeadDim);
-    mqa_tc_epilogue<kFused>(sm, had_keys, acc, kFused ? a.qpos[gr] : 0, a.rope, out_h0, mlp0, (size_t) n_splits * 2, o0,
-                            (size_t) n_splits * kAttnHeadDim);
+    mqa_tc_epilogue<kFused>(sm, had_keys, acc, kFused ? qpos_val : 0, a.rope, out_h0, out_q8_h0, mlp0,
+                            (size_t) n_splits * 2, o0, (size_t) n_splits * kAttnHeadDim);
 }
 
 template <bool kPacked, bool kFused>
@@ -264,18 +287,52 @@ mqa_tc_batch_dev_kernel(MqaBatchDevArgs a, int row0, int total_tiles, int n_spli
             sparse ? dpos[3 * a.pos_stride + lt] : 0,
         };
     }
+    const int qpos_val = (kFused || a.apply_q_rope) ? a.qpos[gr] : 0;
+    if (a.apply_q_rope && threadIdx.x < kAttnRopeDim / 2) {
+        float c, s;
+        mqa_tc::mqa_tc_sincos(qpos_val, a.rope.step[threadIdx.x], a.rope.mscale, false, c, s);
+        sm.sp[2 * threadIdx.x] = c;
+        sm.sp[2 * threadIdx.x + 1] = s;
+    }
     __syncthreads();
     const int tile_beg = kFused ? 0 : (slot * total_tiles) / n_splits;
     const int tile_end = kFused ? total_tiles : ((slot + 1) * total_tiles) / n_splits;
     const float* q_ptr = a.q + ((size_t) gr * kAttnHeads + head0) * kAttnHeadDim;
     float acc[8][4];
     const bool had_keys = mqa_tc_loop<kPacked, kFused>(sm, q_ptr, a.scale, tile_beg, tile_end,
-                                                       kFused ? (a.sinks + head0) : nullptr, acc);
-    float* out_h0 = kFused ? (a.out + ((size_t) gr * kAttnHeads + head0) * kAttnHeadDim) : nullptr;
+                                                       kFused ? (a.sinks + head0) : nullptr, a.apply_q_rope, acc);
+    float* out_h0 = (kFused && a.out) ? (a.out + ((size_t) gr * kAttnHeads + head0) * kAttnHeadDim) : nullptr;
+    kernels::Q81Fm* out_q8_h0 =
+        (kFused && a.out_q8)
+            ? (static_cast<kernels::Q81Fm*>(a.out_q8) + ((size_t) gr * kAttnHeads + head0) * (kAttnHeadDim / 32))
+            : nullptr;
     float* mlp0 = kFused ? nullptr : (ml + (((size_t) local_r * kAttnHeads + head0) * n_splits + slot) * 2);
     __half* o0 = kFused ? nullptr : (o_part + (((size_t) local_r * kAttnHeads + head0) * n_splits + slot) * kAttnHeadDim);
-    mqa_tc_epilogue<kFused>(sm, had_keys, acc, kFused ? a.qpos[gr] : 0, a.rope, out_h0, mlp0, (size_t) n_splits * 2, o0,
-                            (size_t) n_splits * kAttnHeadDim);
+    mqa_tc_epilogue<kFused>(sm, had_keys, acc, kFused ? qpos_val : 0, a.rope, out_h0, out_q8_h0, mlp0,
+                            (size_t) n_splits * 2, o0, (size_t) n_splits * kAttnHeadDim);
+}
+
+__device__ __forceinline__ void fill_q_rope_cs(float* q_cs, int qpos, const RopeTable& rope, int tid) {
+    if (tid < kAttnRopeDim / 2) {
+        float s, c;
+        sincosf((float) qpos * rope.step[tid], &s, &c);
+        q_cs[2 * tid] = c * rope.mscale;
+        q_cs[2 * tid + 1] = s * rope.mscale;
+    }
+}
+
+__device__ __forceinline__ float4 apply_q_rope_f4(float4 v, int e4, const float* q_cs) {
+    if (e4 >= kAttnNopeDim / 4) {
+        const int p0 = (e4 - kAttnNopeDim / 4) * 2;
+        const float c0 = q_cs[2 * p0], s0 = q_cs[2 * p0 + 1];
+        const float c1 = q_cs[2 * p0 + 2], s1 = q_cs[2 * p0 + 3];
+        const float vx = v.x * c0 - v.y * s0;
+        const float vy = v.x * s0 + v.y * c0;
+        const float vz = v.z * c1 - v.w * s1;
+        const float vw = v.z * s1 + v.w * c1;
+        v = make_float4(vx, vy, vz, vw);
+    }
+    return v;
 }
 
 // Blocks [0, n_win) are window chunks (rows of type W, indexing the ring), the rest compressed chunks (rows of type C,
@@ -294,8 +351,10 @@ __global__ void __launch_bounds__(kBlockThreads) mqa_partial_kernel(MqaArgs a, i
 
     __shared__ float4 qs[HB * kAttnHeadDim / 4];
     __shared__ float sc[HB][kAttnChunk];
+    __shared__ float q_cs[kAttnRopeDim];
     __shared__ int rowid[kAttnChunk];
 
+    if (a.apply_q_rope) fill_q_rope_cs(q_cs, a.pos[t], a.rope, tid);
     int r = -1;
     if (tid < kAttnChunk) {
         const int j = c * kAttnChunk + tid;
@@ -324,7 +383,11 @@ __global__ void __launch_bounds__(kBlockThreads) mqa_partial_kernel(MqaArgs a, i
     }
 
     const float4* qg = reinterpret_cast<const float4*>(a.q + ((size_t) t * kAttnHeads + head0) * kAttnHeadDim);
-    for (int i = tid; i < HB * kAttnHeadDim / 4; i += kBlockThreads) qs[i] = qg[i];
+    for (int i = tid; i < HB * kAttnHeadDim / 4; i += kBlockThreads) {
+        float4 v = qg[i];
+        if (a.apply_q_rope) v = apply_q_rope_f4(v, i & 127, q_cs);
+        qs[i] = v;
+    }
     __syncthreads();
 
     float* o0 = o_part + (((size_t) t * kAttnHeads + head0) * n_chunks_total + slot) * kAttnHeadDim;
@@ -349,8 +412,10 @@ __global__ void __launch_bounds__(kBlockThreads) mqa_partial_batch_kernel(MqaBat
 
     __shared__ float4 qs[HB * kAttnHeadDim / 4];
     __shared__ float sc[HB][kAttnChunk];
+    __shared__ float q_cs[kAttnRopeDim];
     __shared__ int rowid[kAttnChunk];
 
+    if (a.apply_q_rope) fill_q_rope_cs(q_cs, a.qpos[gr], a.rope, tid);
     int r = -1;
     if (tid < kAttnChunk) {
         const int j = c * kAttnChunk + tid;
@@ -382,7 +447,11 @@ __global__ void __launch_bounds__(kBlockThreads) mqa_partial_batch_kernel(MqaBat
     }
 
     const float4* qg = reinterpret_cast<const float4*>(a.q + ((size_t) gr * kAttnHeads + head0) * kAttnHeadDim);
-    for (int i = tid; i < HB * kAttnHeadDim / 4; i += kBlockThreads) qs[i] = qg[i];
+    for (int i = tid; i < HB * kAttnHeadDim / 4; i += kBlockThreads) {
+        float4 v = qg[i];
+        if (a.apply_q_rope) v = apply_q_rope_f4(v, i & 127, q_cs);
+        qs[i] = v;
+    }
     __syncthreads();
 
     float* o0 = o_part + (((size_t) local_r * kAttnHeads + head0) * n_chunks_total + slot) * kAttnHeadDim;
@@ -408,8 +477,10 @@ mqa_partial_batch_dev_kernel(MqaBatchDevArgs a, int row0, int n_win, int n_chunk
 
     __shared__ float4 qs[HB * kAttnHeadDim / 4];
     __shared__ float sc[HB][kAttnChunk];
+    __shared__ float q_cs[kAttnRopeDim];
     __shared__ int rowid[kAttnChunk];
 
+    if (a.apply_q_rope) fill_q_rope_cs(q_cs, a.qpos[gr], a.rope, tid);
     int r = -1;
     if (tid < kAttnChunk) {
         const int j = c * kAttnChunk + tid;
@@ -441,7 +512,11 @@ mqa_partial_batch_dev_kernel(MqaBatchDevArgs a, int row0, int n_win, int n_chunk
     }
 
     const float4* qg = reinterpret_cast<const float4*>(a.q + ((size_t) gr * kAttnHeads + head0) * kAttnHeadDim);
-    for (int i = tid; i < HB * kAttnHeadDim / 4; i += kBlockThreads) qs[i] = qg[i];
+    for (int i = tid; i < HB * kAttnHeadDim / 4; i += kBlockThreads) {
+        float4 v = qg[i];
+        if (a.apply_q_rope) v = apply_q_rope_f4(v, i & 127, q_cs);
+        qs[i] = v;
+    }
     __syncthreads();
 
     float* o0 = o_part + (((size_t) local_r * kAttnHeads + head0) * n_chunks_total + slot) * kAttnHeadDim;
@@ -454,7 +529,7 @@ mqa_partial_batch_dev_kernel(MqaBatchDevArgs a, int row0, int n_win, int n_chunk
 
 __global__ void __launch_bounds__(256) mqa_merge_kernel(const float* o_part, const float* ml, int n_chunks,
                                                         const float* sinks, const int32_t* pos, RopeTable rope,
-                                                        float* out) {
+                                                        float* out, kernels::Q81Fm* out_q8) {
     kernels::pdl_wait();
     kernels::pdl_launch_dependents();
     const int h = blockIdx.x, t = blockIdx.y;
@@ -465,13 +540,15 @@ __global__ void __launch_bounds__(256) mqa_merge_kernel(const float* o_part, con
     float acc0 = o[0].x, acc1 = o[0].y;
     const int d = 2 * tid;
     if (d >= kAttnNopeDim) rotate_pair(acc0, acc1, (float) pos[t], rope.step[(d - kAttnNopeDim) / 2], rope.mscale, true);
-    reinterpret_cast<float2*>(out + head * kAttnHeadDim)[tid] = make_float2(acc0, acc1);
+    if (out != nullptr) reinterpret_cast<float2*>(out + head * kAttnHeadDim)[tid] = make_float2(acc0, acc1);
+    if (out_q8 != nullptr)
+        kernels::q8_1_store_fm_pair(acc0, acc1, out_q8, head * (kAttnHeadDim / 32) + (size_t) (tid >> 4), tid & 15);
 }
 
 // Merge of normalized FP16 split-K partials with the sink, then inverse RoPE.
 __global__ void __launch_bounds__(256) mqa_merge_fp16_kernel(const __half* o_part, const float* ml, int n_chunks,
                                                              const float* sinks, const int32_t* pos, RopeTable rope,
-                                                             float* out) {
+                                                             float* out, kernels::Q81Fm* out_q8) {
     kernels::pdl_wait();
     kernels::pdl_launch_dependents();
     const int h = blockIdx.x, t = blockIdx.y;
@@ -499,7 +576,9 @@ __global__ void __launch_bounds__(256) mqa_merge_fp16_kernel(const __half* o_par
     acc1 *= inv;
     const int d = 2 * tid;
     if (d >= kAttnNopeDim) rotate_pair(acc0, acc1, (float) pos[t], rope.step[(d - kAttnNopeDim) / 2], rope.mscale, true);
-    reinterpret_cast<float2*>(out + head * kAttnHeadDim)[tid] = make_float2(acc0, acc1);
+    if (out != nullptr) reinterpret_cast<float2*>(out + head * kAttnHeadDim)[tid] = make_float2(acc0, acc1);
+    if (out_q8 != nullptr)
+        kernels::q8_1_store_fm_pair(acc0, acc1, out_q8, head * (kAttnHeadDim / 32) + (size_t) (tid >> 4), tid & 15);
 }
 
 void check_launch(const char* what) {
@@ -600,7 +679,7 @@ void launch_tc_single(const MqaArgs& a, int total_tiles, int n_splits, float* wo
                         a, total_tiles, n_splits, o_part, ml);
     check_launch("mqa_tc_partial");
     kernels::launch_pdl(mqa_merge_fp16_kernel, dim3(kAttnHeads, a.n_tokens), dim3(256), 0, s, o_part, ml, n_splits,
-                        a.sinks, a.pos, a.rope, a.out);
+                        a.sinks, a.pos, a.rope, a.out, static_cast<kernels::Q81Fm*>(a.out_q8));
     check_launch("mqa_merge_fp16");
 }
 
@@ -622,8 +701,12 @@ void launch_tc_batch(const MqaBatchArgs& a, int ws_cap, int total_tiles, int max
         kernels::launch_pdl(mqa_tc_batch_kernel<kPacked, false>, dim3(kGroups, tr, n_splits), dim3(kBlockThreads), 0, s,
                             a, r0, total_tiles, n_splits, o_part, ml);
         check_launch("mqa_tc_partial_batch");
+        float* out_t = a.out ? (a.out + (size_t) r0 * kAttnHeads * kAttnHeadDim) : nullptr;
+        kernels::Q81Fm* out_q8_t =
+            a.out_q8 ? (static_cast<kernels::Q81Fm*>(a.out_q8) + (size_t) r0 * kAttnHeads * (kAttnHeadDim / 32))
+                     : nullptr;
         kernels::launch_pdl(mqa_merge_fp16_kernel, dim3(kAttnHeads, tr), dim3(256), 0, s, o_part, ml, n_splits, a.sinks,
-                            a.qpos + r0, a.rope, a.out + (size_t) r0 * kAttnHeads * kAttnHeadDim);
+                            a.qpos + r0, a.rope, out_t, out_q8_t);
         check_launch("mqa_merge_fp16");
     }
 }
@@ -646,8 +729,12 @@ void launch_tc_batch_dev(const MqaBatchDevArgs& a, int ws_cap, int total_tiles, 
         kernels::launch_pdl(mqa_tc_batch_dev_kernel<kPacked, false>, dim3(kGroups, tr, n_splits), dim3(kBlockThreads),
                             0, s, a, r0, total_tiles, n_splits, o_part, ml);
         check_launch("mqa_tc_partial_batch_dev");
+        float* out_t = a.out ? (a.out + (size_t) r0 * kAttnHeads * kAttnHeadDim) : nullptr;
+        kernels::Q81Fm* out_q8_t =
+            a.out_q8 ? (static_cast<kernels::Q81Fm*>(a.out_q8) + (size_t) r0 * kAttnHeads * (kAttnHeadDim / 32))
+                     : nullptr;
         kernels::launch_pdl(mqa_merge_fp16_kernel, dim3(kAttnHeads, tr), dim3(256), 0, s, o_part, ml, n_splits, a.sinks,
-                            a.qpos + r0, a.rope, a.out + (size_t) r0 * kAttnHeads * kAttnHeadDim);
+                            a.qpos + r0, a.rope, out_t, out_q8_t);
         check_launch("mqa_merge_fp16");
     }
 }
@@ -662,6 +749,8 @@ void sparse_mqa(const MqaArgs& a, float* workspace, void* stream) {
     if (a.n_tokens < 1 || a.n_tokens > kAttnMaxTokens) throw std::invalid_argument("sparse_mqa: n_tokens");
     if (a.n_sel > 512 || a.n_sel < 0) throw std::invalid_argument("sparse_mqa: n_sel");
     if (a.win_cap < 1) throw std::invalid_argument("sparse_mqa: win_cap");
+    if (!a.out && !a.out_q8) throw std::invalid_argument("sparse_mqa: null out and out_q8");
+    if (!a.pos) throw std::invalid_argument("sparse_mqa: null pos");
     cudaStream_t s = (cudaStream_t) stream;
     const bool sparse = a.sel != nullptr && a.n_sel > 0;
     const int eff_sel = sparse ? a.n_sel : 0;
@@ -688,7 +777,7 @@ void sparse_mqa(const MqaArgs& a, float* workspace, void* stream) {
     else if (w == LatentType::F32 && c == LatentType::F32) launch_partial<RowF32, RowF32>(a, nw, n_chunks, o_part, ml, s);
     else throw std::invalid_argument("sparse_mqa: latent types");
     kernels::launch_pdl(mqa_merge_kernel, dim3(kAttnHeads, a.n_tokens), dim3(256), 0, s, o_part, ml, n_chunks, a.sinks,
-                        a.pos, a.rope, a.out);
+                        a.pos, a.rope, a.out, static_cast<kernels::Q81Fm*>(a.out_q8));
     check_launch("mqa_merge");
 }
 
@@ -697,6 +786,8 @@ void sparse_mqa_batch(const MqaBatchArgs& a, int ws_cap, float* workspace, void*
     if (a.n_segs < 1 || a.n_segs > kAttnMaxRows) throw std::invalid_argument("sparse_mqa_batch: n_segs");
     if (a.n_sel > 512 || a.n_sel < 0) throw std::invalid_argument("sparse_mqa_batch: n_sel");
     if (a.win_cap < 1 || a.pos_stride < 1 || ws_cap < 1) throw std::invalid_argument("sparse_mqa_batch: bad stride/cap");
+    if (!a.out && !a.out_q8) throw std::invalid_argument("sparse_mqa_batch: null out and out_q8");
+    if (!a.qpos) throw std::invalid_argument("sparse_mqa_batch: null qpos");
     const bool sparse = a.sel != nullptr && a.n_sel > 0;
     for (int r = 0; r < a.n_rows; ++r) {
         const int si = a.row_seg[r];
@@ -730,8 +821,12 @@ void sparse_mqa_batch(const MqaBatchArgs& a, int ws_cap, float* workspace, void*
         if (w == LatentType::F16 && c == LatentType::F32) launch_partial_batch<RowF16, RowF32>(a, r0, tr, nw, n_chunks, o_part, ml, s);
         else if (w == LatentType::F32 && c == LatentType::F32) launch_partial_batch<RowF32, RowF32>(a, r0, tr, nw, n_chunks, o_part, ml, s);
         else throw std::invalid_argument("sparse_mqa_batch: latent types");
+        float* out_t = a.out ? (a.out + (size_t) r0 * kAttnHeads * kAttnHeadDim) : nullptr;
+        kernels::Q81Fm* out_q8_t =
+            a.out_q8 ? (static_cast<kernels::Q81Fm*>(a.out_q8) + (size_t) r0 * kAttnHeads * (kAttnHeadDim / 32))
+                     : nullptr;
         kernels::launch_pdl(mqa_merge_kernel, dim3(kAttnHeads, tr), dim3(256), 0, s, o_part, ml, n_chunks, a.sinks,
-                            a.qpos + r0, a.rope, a.out + (size_t) r0 * kAttnHeads * kAttnHeadDim);
+                            a.qpos + r0, a.rope, out_t, out_q8_t);
         check_launch("mqa_merge");
     }
 }
@@ -740,6 +835,8 @@ void sparse_mqa_batch_dev(const MqaBatchDevArgs& a, int ws_cap, float* workspace
     if (a.n_rows < 1 || a.n_rows > kAttnMaxRows) throw std::invalid_argument("sparse_mqa_batch_dev: n_rows");
     if (a.n_sel > 512 || a.n_sel < 0) throw std::invalid_argument("sparse_mqa_batch_dev: n_sel");
     if (a.win_cap < 1 || a.pos_stride < 1 || ws_cap < 1) throw std::invalid_argument("sparse_mqa_batch_dev: bad stride/cap");
+    if (!a.out && !a.out_q8) throw std::invalid_argument("sparse_mqa_batch_dev: null out and out_q8");
+    if (!a.qpos) throw std::invalid_argument("sparse_mqa_batch_dev: null qpos");
     const bool sparse = a.sel != nullptr && a.n_sel > 0;
     if (!a.seg_win || !a.seg_dpos || !a.row_seg || !a.row_local || (sparse && !a.seg_comp))
         throw std::invalid_argument("sparse_mqa_batch_dev: null device table");
@@ -769,8 +866,12 @@ void sparse_mqa_batch_dev(const MqaBatchDevArgs& a, int ws_cap, float* workspace
         if (w == LatentType::F16 && c == LatentType::F32) launch_partial_batch_dev<RowF16, RowF32>(a, r0, tr, nw, n_chunks, o_part, ml, s);
         else if (w == LatentType::F32 && c == LatentType::F32) launch_partial_batch_dev<RowF32, RowF32>(a, r0, tr, nw, n_chunks, o_part, ml, s);
         else throw std::invalid_argument("sparse_mqa_batch_dev: latent types");
+        float* out_t = a.out ? (a.out + (size_t) r0 * kAttnHeads * kAttnHeadDim) : nullptr;
+        kernels::Q81Fm* out_q8_t =
+            a.out_q8 ? (static_cast<kernels::Q81Fm*>(a.out_q8) + (size_t) r0 * kAttnHeads * (kAttnHeadDim / 32))
+                     : nullptr;
         kernels::launch_pdl(mqa_merge_kernel, dim3(kAttnHeads, tr), dim3(256), 0, s, o_part, ml, n_chunks, a.sinks,
-                            a.qpos + r0, a.rope, a.out + (size_t) r0 * kAttnHeads * kAttnHeadDim);
+                            a.qpos + r0, a.rope, out_t, out_q8_t);
         check_launch("mqa_merge");
     }
 }

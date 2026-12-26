@@ -81,6 +81,8 @@ void q_path(const void* x_q8_1, const QPathWeights& w, int n_tokens, const int32
 void q_latent(const void* x_q8_1, const QPathWeights& w, int n_tokens, float* qr, void* qr_q8_1, void* stream);
 /// In-place RMS norm + q8_1 quantization of pre-projected query latent qr[n_tokens][kAttnQRank].
 void q_norm_q8_1(float* qr, const float* q_norm, float rms_eps, int n_tokens, void* qr_q8_1, void* stream);
+/// Unrotated query head projection `q = wq_b . qr_q8_1` (for callers fusing forward RoPE into sparse_mqa).
+void q_heads_proj(const QPathWeights& w, int n_tokens, const void* qr_q8_1, float* q, void* stream);
 void q_heads(const QPathWeights& w, int n_tokens, const int32_t* pos, const RopeTable& rope, const void* qr_q8_1,
              float* q, void* stream);
 
@@ -110,9 +112,11 @@ struct MqaArgs {
     const int32_t* comp_limit = nullptr;               ///< [T]: visible rows (ids at or above are masked)
     const float* sinks = nullptr;                      ///< [64]
     float scale = 0.044194174f;                        ///< 512^-0.5
-    const int32_t* pos = nullptr;                      ///< [T] absolute positions (inverse RoPE)
+    const int32_t* pos = nullptr;                      ///< [T] absolute positions (forward Q RoPE & inverse RoPE)
     RopeTable rope;                                    ///< the layer's flavour (the window rows' and queries')
-    float* out = nullptr;                              ///< [T][64][512], inverse RoPE applied
+    float* out = nullptr;                              ///< [T][64][512], inverse RoPE applied (may be null if out_q8)
+    void* out_q8 = nullptr;                            ///< optional fused q8_1 output [T * 64 * 16] Q8_1 blocks
+    bool apply_q_rope = false;                         ///< apply forward RoPE to dims 448..511 of `q` on load
 };
 
 /// Floats of workspace sparse_mqa needs.
@@ -143,9 +147,11 @@ struct MqaBatchArgs {
     const float* q = nullptr;                          ///< [n_rows][64][512]
     const int32_t* sel = nullptr;                      ///< [n_rows][n_sel]; null or n_sel == 0: window only
     const float* sinks = nullptr;                      ///< [64]
-    const int32_t* qpos = nullptr;                     ///< [n_rows] absolute positions (inverse RoPE)
+    const int32_t* qpos = nullptr;                     ///< [n_rows] absolute positions (forward Q RoPE & inverse RoPE)
     RopeTable rope;
-    float* out = nullptr;                              ///< [n_rows][64][512]
+    float* out = nullptr;                              ///< [n_rows][64][512] (may be null if out_q8)
+    void* out_q8 = nullptr;                            ///< optional fused q8_1 output [n_rows * 64 * 16] Q8_1 blocks
+    bool apply_q_rope = false;                         ///< apply forward RoPE to dims 448..511 of `q` on load
     MqaBatchSeg seg[kAttnMaxRows];
     uint8_t row_seg[kAttnMaxRows] = {};
     uint8_t row_local[kAttnMaxRows] = {};
@@ -170,9 +176,11 @@ struct MqaBatchDevArgs {
     const float* q = nullptr;                          ///< [n_rows][64][512]
     const int32_t* sel = nullptr;                      ///< [n_rows][n_sel]; null or n_sel == 0: window only
     const float* sinks = nullptr;                      ///< [64]
-    const int32_t* qpos = nullptr;                     ///< [n_rows] absolute positions (inverse RoPE)
+    const int32_t* qpos = nullptr;                     ///< [n_rows] absolute positions (forward Q RoPE & inverse RoPE)
     RopeTable rope;
-    float* out = nullptr;                              ///< [n_rows][64][512]
+    float* out = nullptr;                              ///< [n_rows][64][512] (may be null if out_q8)
+    void* out_q8 = nullptr;                            ///< optional fused q8_1 output [n_rows * 64 * 16] Q8_1 blocks
+    bool apply_q_rope = false;                         ///< apply forward RoPE to dims 448..511 of `q` on load
     const void* const* seg_win = nullptr;              ///< device ptr: [kAttnMaxRows] per-segment ring pointer
     const void* const* seg_comp = nullptr;             ///< device ptr: [kAttnMaxRows] per-segment comp_kv pointer (null when n_sel == 0)
     const int32_t* const* seg_dpos = nullptr;          ///< device ptr: [kAttnMaxRows] per-segment dpos base pointer
@@ -199,5 +207,9 @@ size_t attn_out_scratch_floats(int n_tokens);
 /// `oa_scratch`: attn_out_scratch_floats.
 void attn_out(const float* attn, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch,
               float* out, void* stream);
+/// Same as `attn_out`, consuming pre-quantized Q8_1 `attn` blocks in `xq_scratch` (from sparse_mqa's fused `out_q8`
+/// epilogue) and fusing Q8_1 quantization of `oa` into `wo_a_grouped` when supported (storing Q8_1 blocks in
+/// `oa_scratch` before `wo_b`).
+void attn_out_q8(const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch, float* out, void* stream);
 
 }  // namespace basalt::models::deepseek41

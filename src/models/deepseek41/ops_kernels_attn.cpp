@@ -275,7 +275,7 @@ bool KernelOps::attention_rows_full_graph(int il, int R, const float* x, float* 
         iba.out_n = idn_;
         indexer_rank_batch_dev(iba, qr_, d_hdr->wpos, idx_iq_, idx_iw_, iws_, iws_bytes_, br_[1]);
     }
-    q_heads(qw, R, d_hdr->wpos, rope_[kind], xq2_, q_, stream);
+    q_heads_proj(qw, R, xq2_, q_, stream);
     if (!after(br_[0], ms, br_ev_[4]) || ((compressing || indexing) && !after(br_[1], ms, br_ev_[5])))
         return failed("attention branch");
     kernels::pdl_state().plain = 1;
@@ -293,7 +293,9 @@ bool KernelOps::attention_rows_full_graph(int il, int R, const float* x, float* 
     ba.sinks = (const float*) sk->ptr;
     ba.qpos = d_hdr->wpos;
     ba.rope = rope_[kind];
-    ba.out = attn_;
+    ba.out = nullptr;
+    ba.out_q8 = xq_;
+    ba.apply_q_rope = true;
     ba.seg_win = d_rings;
     ba.seg_comp = (ratio && kv_slot >= 0) ? reinterpret_cast<const void* const*>(d_hdr->comp_kv[kv_slot]) : nullptr;
     ba.seg_dpos = d_hdr->dpos_base;
@@ -301,7 +303,7 @@ bool KernelOps::attention_rows_full_graph(int il, int R, const float* x, float* 
     ba.row_local = d_hdr->row_local;
     sparse_mqa_batch_dev(ba, mws_cap_, mws_, stream);
     AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};
-    attn_out(attn_, ow, R, xq_, oa_, out, stream);
+    attn_out_q8(ow, R, xq_, oa_, out, stream);
     m_.apply_proj_edit(il, ProjEditSite::AttnWoB, out, R, stream);
     return true;
 }
@@ -372,7 +374,6 @@ bool KernelOps::attention_rows_pre_graph(int il, int R, const float* x, void* st
 bool KernelOps::attention_rows_mid_eager(int il, int n_segs, LayerOps* const* segs, const int* row0, const int* nr,
                                          int R, const float* x, void* stream, std::string& err) {
     const int ratio = g_.compress_ratio[(size_t) il];
-    const int kind = ratio ? 1 : 0;
     const int ks = ratio ? kv_source(il) : -1;
     const bool compressing = ratio && ks == il;
     const bool indexing = ratio && index_source(il) == il;
@@ -456,7 +457,7 @@ bool KernelOps::attention_rows_mid_eager(int il, int n_segs, LayerOps* const* se
     }
     kernels::pdl_state().plain = 1;
     QPathWeights qw{qa->ptr, qa->type, (const float*) qan->ptr, qb->ptr, qb->type, g_.rms_eps};
-    q_heads(qw, R, d_hdr->wpos, rope_[kind], xq2_, q_, stream);
+    q_heads_proj(qw, R, xq2_, q_, stream);
     if ((compressing || indexing) && !after(br_[1], ms, br_ev_[5])) return failed("attention branch");
     kernels::pdl_state().plain = 1;
     return true;
@@ -493,7 +494,9 @@ bool KernelOps::attention_rows_post_graph(int il, int R, float* out, void* strea
     ba.sinks = (const float*) sk->ptr;
     ba.qpos = d_hdr->wpos;
     ba.rope = rope_[kind];
-    ba.out = attn_;
+    ba.out = nullptr;
+    ba.out_q8 = xq_;
+    ba.apply_q_rope = true;
     ba.seg_win = d_rings;
     ba.seg_comp = (ratio && kv_slot >= 0) ? reinterpret_cast<const void* const*>(d_hdr->comp_kv[kv_slot]) : nullptr;
     ba.seg_dpos = d_hdr->dpos_base;
@@ -501,7 +504,7 @@ bool KernelOps::attention_rows_post_graph(int il, int R, float* out, void* strea
     ba.row_local = d_hdr->row_local;
     sparse_mqa_batch_dev(ba, mws_cap_, mws_, stream);
     AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};
-    attn_out(attn_, ow, R, xq_, oa_, out, stream);
+    attn_out_q8(ow, R, xq_, oa_, out, stream);
     m_.apply_proj_edit(il, ProjEditSite::AttnWoB, out, R, stream);
     return true;
 }
@@ -641,7 +644,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
             }
         }
     }
-    q_heads(qw, R, qpos, rope_[kind], xq2_, q_, stream);
+    q_heads_proj(qw, R, xq2_, q_, stream);
     if (!after(br_[0], ms, br_ev_[4]) || ((compressing || indexing) && !after(br_[1], ms, br_ev_[5])))
         return failed("attention branch");
     kernels::pdl_state().plain = 1;
@@ -666,7 +669,9 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         a.sinks = (const float*) sk->ptr;
         a.pos = dp;
         a.rope = rope_[kind];
-        a.out = attn_;
+        a.out = nullptr;
+        a.out_q8 = xq_;
+        a.apply_q_rope = true;
         sparse_mqa(a, mws_, stream);
     } else {
         MqaBatchArgs ba;
@@ -682,7 +687,9 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         ba.sinks = (const float*) sk->ptr;
         ba.qpos = qpos;
         ba.rope = rope_[kind];
-        ba.out = attn_;
+        ba.out = nullptr;
+        ba.out_q8 = xq_;
+        ba.apply_q_rope = true;
         const int kv_src = ratio ? kv_source(il) : -1;
         for (int i = 0; i < n_segs; ++i) {
             ba.seg[i].win = seg[i]->ring_[il];
@@ -697,7 +704,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     }
 
     AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};
-    attn_out(attn_, ow, R, xq_, oa_, out, stream);
+    attn_out_q8(ow, R, xq_, oa_, out, stream);
     m_.apply_proj_edit(il, ProjEditSite::AttnWoB, out, R, stream);
     return true;
 }

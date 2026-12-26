@@ -41,4 +41,47 @@ __device__ __forceinline__ void q8_1_store_fm(float xi, Q81Fm* y, size_t ib, int
     if (lane == 0) y[ib].ds = q8_1_ds(d, sum);
 }
 
+/// Block `ib` of `y` from a half-warp: `lane16` (0..15) holds consecutive values `(2 * lane16, 2 * lane16 + 1)`.
+/// Replays the exact `q8_1_store_fm` butterfly tree (`o = 16, 8, 4, 2, 1`), producing bitwise identical bytes.
+__device__ __forceinline__ void q8_1_store_fm_pair(float v0, float v1, Q81Fm* y, size_t ib, int lane16) {
+    float amax = fm_max(fm_abs(v0), fm_abs(v1));
+    float s0 = v0, s1 = v1;
+#pragma unroll
+    for (int o = 8; o > 0; o >>= 1) {
+        amax = fm_max(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        s0 = fm_add(s0, __shfl_xor_sync(0xffffffffu, s0, o));
+        s1 = fm_add(s1, __shfl_xor_sync(0xffffffffu, s1, o));
+    }
+    const float sum = fm_add(s0, s1);
+    const float d = q8_1_finite(fm_div(amax, 127.0f));
+    y[ib].qs[2 * lane16] = q8_1_code_fm(v0, d, amax);
+    y[ib].qs[2 * lane16 + 1] = q8_1_code_fm(v1, d, amax);
+    if (lane16 == 0) y[ib].ds = q8_1_ds(d, sum);
+}
+
+/// Block `ib` of `y` from 4 consecutive lanes (`q4 = lane & 3`): lane `q4` holds elements `8*j + 2*q4` (`v0[j]`) and
+/// `8*j + 2*q4 + 1` (`v1[j]`) for `j = 0..3`. Replays the exact `q8_1_store_fm` butterfly tree, bitwise identical.
+__device__ __forceinline__ void q8_1_store_fm_quad(const float (&v0)[4], const float (&v1)[4], Q81Fm* y, size_t ib,
+                                                   int q4) {
+    float amax = fm_max(fm_abs(v0[0]), fm_abs(v1[0]));
+#pragma unroll
+    for (int j = 1; j < 4; ++j) amax = fm_max(amax, fm_max(fm_abs(v0[j]), fm_abs(v1[j])));
+    amax = fm_max(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fm_max(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    float se = fm_add(fm_add(v0[0], v0[2]), fm_add(v0[1], v0[3]));
+    float so = fm_add(fm_add(v1[0], v1[2]), fm_add(v1[1], v1[3]));
+    se = fm_add(se, __shfl_xor_sync(0xffffffffu, se, 2));
+    so = fm_add(so, __shfl_xor_sync(0xffffffffu, so, 2));
+    se = fm_add(se, __shfl_xor_sync(0xffffffffu, se, 1));
+    so = fm_add(so, __shfl_xor_sync(0xffffffffu, so, 1));
+    const float sum = fm_add(se, so);
+    const float d = q8_1_finite(fm_div(amax, 127.0f));
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        y[ib].qs[8 * j + 2 * q4] = q8_1_code_fm(v0[j], d, amax);
+        y[ib].qs[8 * j + 2 * q4 + 1] = q8_1_code_fm(v1[j], d, amax);
+    }
+    if (q4 == 0) y[ib].ds = q8_1_ds(d, sum);
+}
+
 }  // namespace basalt::kernels

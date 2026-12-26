@@ -2,6 +2,7 @@
 // 128 window rows and 512 selected rows, with the sink and the inverse RoPE), the packed cache rows bit for bit against
 // fp32 rows of their values, and the token's independence of the call's width. Prints microbench lines.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/deepseek41/attn.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "test_util.hpp"
@@ -721,6 +722,153 @@ int main() {
                 sparse_mqa_batch_dev(bad, kMaxT, ws8.p, gs);
             } catch (const std::invalid_argument&) { threw = true; }
             v.expect(threw, "sparse_mqa_batch_dev rejects win_cap < 1");
+        }
+        // Fused Q-RoPE + fused Q8_1 epilogue parity across exact FP32, TC split-K, and TC single-pass (solo, batch,
+        // batch_dev, CUDA graph replay, and unfused vs fused microbench).
+        {
+            namespace K = basalt::kernels;
+            const auto check_fused_single = [&](const char* lbl, LatentType wt, LatentType ct, int T, int n_sel,
+                                                int wn_val) {
+                constexpr int kComp = 400;
+                const RopeTable rope = n_sel ? rope_table_compressed() : rope_table_window();
+                auto q_raw = dstest::randn((size_t) T * kAttnHeads * kAttnHeadDim, 1400u + (uint32_t) T * 13u + (uint32_t) n_sel, 0.5f);
+                auto w_raw = dstest::randn((size_t) kWindowSlots * kAttnHeadDim, 1401u + (uint32_t) wt);
+                auto c_raw = dstest::randn((size_t) kComp * kAttnHeadDim, 1402u + (uint32_t) ct);
+                Dev<uint8_t> dw(device_rows(w_raw, wt)), dc(device_rows(c_raw, ct));
+                std::vector<int32_t> sel((size_t) T * std::max(n_sel, 1), -1), lim(T, kComp), wstart(T, 17),
+                    wn(T, wn_val), pos(T);
+                std::mt19937 rg(1403u + (uint32_t) T);
+                for (int t = 0; t < T; ++t) {
+                    pos[t] = 4096 + t * 53;
+                    for (int j = 0; j < n_sel; ++j) sel[(size_t) t * n_sel + j] = (j % 11 == 0) ? -1 : (int32_t) (rg() % kComp);
+                }
+                Dev<float> dq_raw(q_raw), dq_rot(q_raw), dout((size_t) T * kAttnHeads * kAttnHeadDim),
+                    dout_both((size_t) T * kAttnHeads * kAttnHeadDim), dws(sparse_mqa_workspace_floats(T, n_sel));
+                Dev<int32_t> dsel(sel), dlim(lim), dws0(wstart), dwn(wn), dpos(pos);
+                const size_t q8_b = K::native_q8_1_bytes(kAttnHeads * kAttnHeadDim, T);
+                Dev<uint8_t> dq8_ref(q8_b), dq8_only(q8_b), dq8_both(q8_b);
+                rope_rows(dq_rot.p, T * kAttnHeads, kAttnHeadDim, kAttnHeads, dpos.p, rope, false, gs);
+                MqaArgs ref{};
+                ref.n_tokens = T; ref.q = dq_rot.p; ref.win = dw.p; ref.win_type = wt; ref.win_cap = kWindowSlots;
+                ref.win_start = dws0.p; ref.win_n = dwn.p; ref.comp = dc.p; ref.comp_type = ct;
+                ref.sel = n_sel ? dsel.p : nullptr; ref.n_sel = n_sel; ref.comp_limit = dlim.p;
+                ref.sinks = dsinks.p; ref.pos = dpos.p; ref.rope = rope; ref.out = dout.p;
+                sparse_mqa(ref, dws.p, gs);
+                K::native_quantize_q8_1(dout.p, dq8_ref.p, kAttnHeads * kAttnHeadDim, T, gs);
+                MqaArgs f_only = ref;
+                f_only.q = dq_raw.p; f_only.out = nullptr; f_only.out_q8 = dq8_only.p; f_only.apply_q_rope = true;
+                sparse_mqa(f_only, dws.p, gs);
+                MqaArgs f_both = f_only;
+                f_both.out = dout_both.p; f_both.out_q8 = dq8_both.p;
+                sparse_mqa(f_both, dws.p, gs);
+                Dev<uint8_t> dq8_from_both(q8_b);
+                K::native_quantize_q8_1(dout_both.p, dq8_from_both.p, kAttnHeads * kAttnHeadDim, T, gs);
+                dstest::check(cudaStreamSynchronize(gs), "fused mqa single sync");
+                const auto q_after = dq_raw.down();
+                const auto h_ref = dout.down(), h_both = dout_both.down();
+                const bool q_unmut = std::memcmp(q_after.data(), q_raw.data(), q_raw.size() * sizeof(float)) == 0;
+                const bool tc = (wt == LatentType::Fp8 && (n_sel == 0 || ct == LatentType::Fp4)) ||
+                                (wt == LatentType::F16 && (n_sel == 0 || ct == LatentType::F16));
+                const auto rope_err = dstest::compare(h_both, h_ref, 1e-2);
+                const bool f32_ok = tc ? (std::isfinite(rope_err.rms_rel) && rope_err.rms_rel < 1e-5) : (h_ref == h_both);
+                const auto hq_only = dq8_only.down(), hq_both = dq8_both.down(), hq_fb = dq8_from_both.down();
+                const bool q8_eq = (hq_only == hq_both) && (hq_both == hq_fb) && (tc || hq_both == dq8_ref.down());
+                std::printf("fused mqa %-22s T=%d sel=%3d wn=%3d: q_rope=%s (rms %.2e) q8_1=%s q_unmut=%s\n", lbl, T,
+                            n_sel, wn_val, f32_ok ? (tc ? "ok" : "bitwise") : "DIFF", rope_err.rms_rel,
+                            q8_eq ? "bitwise" : "DIFF", q_unmut ? "yes" : "NO");
+                v.expect(q_unmut && f32_ok && q8_eq, lbl);
+            };
+            check_fused_single("f32 sparse", LatentType::F32, LatentType::F32, 3, 256, 64);
+            check_fused_single("fp8/fp4 split-K", LatentType::Fp8, LatentType::Fp4, 1, 512, 128);
+            check_fused_single("fp8/fp4 T4", LatentType::Fp8, LatentType::Fp4, 4, 512, 128);
+            check_fused_single("fp8 win single-pass", LatentType::Fp8, LatentType::Fp4, 8, 0, 128);
+            check_fused_single("fp16 win single-pass", LatentType::F16, LatentType::F16, 8, 0, 128);
+            check_fused_single("fp8 empty keys", LatentType::Fp8, LatentType::Fp4, 8, 0, 0);
+
+            // Batch & batch_dev fused Q-RoPE + Q8_1 parity (R=1, 8, 32, 64) + CUDA graph capture + microbench.
+            for (int R : {1, 8, 32, 64}) {
+                const int n_segs = std::min(R, 8), per_seg = R / n_segs;
+                constexpr int kComp = 600, kSel = 512;
+                const RopeTable rope = rope_table_compressed();
+                std::mt19937 rg(1600u + (uint32_t) R);
+                auto q_raw = dstest::randn((size_t) R * kAttnHeads * kAttnHeadDim, 1601u + (uint32_t) R, 0.5f);
+                std::vector<int32_t> sel((size_t) R * kSel, -1), qpos(R);
+                std::deque<Dev<uint8_t>> dwin, dcomp;
+                std::deque<Dev<int32_t>> ddpos;
+                for (int s = 0; s < n_segs; ++s) {
+                    auto wr = dstest::randn((size_t) kWindowSlots * kAttnHeadDim, 1610u + (uint32_t) s);
+                    auto cr = dstest::randn((size_t) kComp * kAttnHeadDim, 1620u + (uint32_t) s);
+                    dwin.emplace_back(device_rows(wr, LatentType::Fp8));
+                    dcomp.emplace_back(device_rows(cr, LatentType::Fp4));
+                    std::vector<int32_t> dp(4 * kMaxT, 0);
+                    for (int t = 0; t < per_seg; ++t) {
+                        const int r = s * per_seg + t;
+                        dp[t] = 5000 + s * 97 + t;
+                        dp[kMaxT + t] = dp[t] - (kAttnWindow - 1);
+                        dp[2 * kMaxT + t] = kAttnWindow;
+                        dp[3 * kMaxT + t] = kComp * 3 / 4;
+                        qpos[r] = dp[t];
+                        for (int j = 0; j < kSel; ++j) sel[(size_t) r * kSel + j] = (j % 19 == 0) ? -1 : (int32_t) (rg() % kComp);
+                    }
+                    ddpos.emplace_back(dp);
+                }
+                Dev<float> dq_raw(q_raw), dq_rot(q_raw), dout((size_t) R * kAttnHeads * kAttnHeadDim);
+                Dev<int32_t> dsel(sel), dqpos(qpos);
+                const size_t q8_b = K::native_q8_1_bytes(kAttnHeads * kAttnHeadDim, R);
+                Dev<uint8_t> dq8_ref(q8_b), dq8_b(q8_b), dq8_dev(q8_b), dq8_g(q8_b);
+                std::vector<const void*> h_sw(n_segs), h_sc(n_segs);
+                std::vector<const int32_t*> h_sd(n_segs);
+                std::vector<uint8_t> h_rs(R), h_rl(R);
+                MqaBatchArgs ba{};
+                ba.n_rows = R; ba.n_segs = n_segs; ba.pos_stride = kMaxT; ba.win_cap = kWindowSlots;
+                ba.win_type = LatentType::Fp8; ba.comp_type = LatentType::Fp4; ba.n_sel = kSel;
+                ba.q = dq_rot.p; ba.sel = dsel.p; ba.sinks = dsinks.p; ba.qpos = dqpos.p; ba.rope = rope; ba.out = dout.p;
+                for (int s = 0; s < n_segs; ++s) {
+                    ba.seg[s] = {dwin[s].p, dcomp[s].p, ddpos[s].p};
+                    h_sw[s] = dwin[s].p; h_sc[s] = dcomp[s].p; h_sd[s] = ddpos[s].p;
+                    for (int t = 0; t < per_seg; ++t) {
+                        ba.row_seg[s * per_seg + t] = (uint8_t) s; ba.row_local[s * per_seg + t] = (uint8_t) t;
+                        h_rs[s * per_seg + t] = (uint8_t) s; h_rl[s * per_seg + t] = (uint8_t) t;
+                    }
+                }
+                Dev<const void*> d_sw(h_sw), d_sc(h_sc);
+                Dev<const int32_t*> d_sd(h_sd);
+                Dev<uint8_t> d_rs(h_rs), d_rl(h_rl);
+                MqaBatchDevArgs da{};
+                da.n_rows = R; da.pos_stride = kMaxT; da.win_cap = kWindowSlots;
+                da.win_type = LatentType::Fp8; da.comp_type = LatentType::Fp4; da.n_sel = kSel;
+                da.q = dq_raw.p; da.sel = dsel.p; da.sinks = dsinks.p; da.qpos = dqpos.p; da.rope = rope;
+                da.out = nullptr; da.out_q8 = dq8_dev.p; da.apply_q_rope = true;
+                da.seg_win = d_sw.p; da.seg_comp = d_sc.p; da.seg_dpos = d_sd.p; da.row_seg = d_rs.p; da.row_local = d_rl.p;
+                MqaBatchArgs ba_f = ba;
+                ba_f.q = dq_raw.p; ba_f.out = dout.p; ba_f.out_q8 = dq8_b.p; ba_f.apply_q_rope = true;
+                sparse_mqa_batch(ba_f, 32, ws32.p, gs);
+                K::native_quantize_q8_1(dout.p, dq8_ref.p, kAttnHeads * kAttnHeadDim, R, gs);
+                sparse_mqa_batch_dev(da, 32, ws32.p, gs);
+                cudaGraph_t gr = nullptr; cudaGraphExec_t ge = nullptr;
+                MqaBatchDevArgs da_g = da; da_g.out_q8 = dq8_g.p;
+                dstest::check(cudaStreamBeginCapture(gs, cudaStreamCaptureModeThreadLocal), "fused cap beg");
+                sparse_mqa_batch_dev(da_g, 32, ws32.p, gs);
+                dstest::check(cudaStreamEndCapture(gs, &gr), "fused cap end");
+                dstest::check(cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0), "fused cap inst");
+                dstest::check(cudaGraphLaunch(ge, gs), "fused cap run");
+                dstest::check(cudaStreamSynchronize(gs), "fused batch sync");
+                cudaGraphExecDestroy(ge); cudaGraphDestroy(gr);
+                const auto h_ref = dq8_ref.down(), h_b = dq8_b.down(), h_d = dq8_dev.down(), h_g = dq8_g.down();
+                const bool ok = h_ref == h_b && h_ref == h_d && h_ref == h_g;
+                const double us_unfused = dstest::bench_stream_us([&](void* st) {
+                    MqaBatchDevArgs du = da; du.q = dq_rot.p; du.out = dout.p; du.out_q8 = nullptr; du.apply_q_rope = false;
+                    rope_rows(dq_rot.p, R * kAttnHeads, kAttnHeadDim, kAttnHeads, dqpos.p, rope, false, st);
+                    sparse_mqa_batch_dev(du, 32, ws32.p, st);
+                    K::native_quantize_q8_1(dout.p, dq8_ref.p, kAttnHeads * kAttnHeadDim, R, st);
+                }, 60);
+                const double us_fused = dstest::bench_stream_us([&](void* st) {
+                    sparse_mqa_batch_dev(da, 32, ws32.p, st);
+                }, 60);
+                std::printf("fused batch_dev R=%2d: batch=dev=graph=ref %s | unfused %6.1f us vs fused %6.1f us (%.2fx)\n",
+                            R, ok ? "bitwise" : "DIFF", us_unfused, us_fused, us_unfused / us_fused);
+                v.expect(ok, "fused sparse_mqa_batch/dev/graph Q-RoPE + Q8_1 bitwise parity");
+            }
         }
         cudaStreamDestroy(gs);
     }

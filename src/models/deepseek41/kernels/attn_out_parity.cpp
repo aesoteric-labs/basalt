@@ -246,6 +246,121 @@ void run_q80_fast_wide(dstest::Verdict& v) {
                     T, max_abs, max_rel, rms_rel);
         v.expect(max_abs < 1e-3 && max_rel < 1e-4 && rms_rel < 1e-4, "wo_a_grouped fast-wide graph capture");
     }
+
+    // Fused Q8_1 epilogue parity for wo_a_grouped_q81 (exact T=1..8 for Q8_0/Q5_K/Q6_K, fast-wide T=9..64 for Q8_0,
+    // width/position invariance, end-to-end attn_out_q8 vs unfused, CUDA graph replay, and microbench).
+    {
+        // MXFP8 returns false cleanly (falls back to unfused quantize path in attn_out_q8).
+        Dev<uint8_t> dummy_q8(K::native_q8_1_bytes(kRows, 1));
+        v.expect(!wo_a_grouped_q81(46, dw.p, dummy_q8.p, dummy_q8.p, 1, g_stream), "wo_a_grouped_q81 rejects MXFP8");
+
+        // Exact T=1..8 bitwise parity for Q8_0, Q5_K, Q6_K + width independence.
+        for (int ty : {8, 13, 14}) {
+            const size_t bsz_t = ty == 14 ? 210 : ty == 13 ? 176 : 34;
+            const int elems_t = ty == 8 ? 32 : 256, nb_t = kAttnGroupIn / elems_t;
+            std::vector<uint8_t> wt((size_t) kRows * nb_t * bsz_t);
+            std::mt19937 gt(8100 + ty);
+            for (auto& b : wt) b = (uint8_t) gt();
+            for (size_t i = 0; i < (size_t) kRows * nb_t; ++i) {
+                uint8_t* b = &wt[i * bsz_t];
+                if (ty == 14) put_half(b + 208, 0.003f + 0.001f * (float) (gt() % 7));
+                else if (ty == 13) { put_half(b, 0.004f); put_half(b + 2, 0.002f); }
+                else put_half(b, 0.0002f + 0.0001f * (float) (gt() % 7));
+            }
+            Dev<uint8_t> dwt(wt.size());
+            dwt.up(wt);
+            const std::vector<float> attn8 = dstest::randn((size_t) 8 * kAttnHeads * kAttnHeadDim, 8200 + ty);
+            Dev<float> da8(attn8), oa8((size_t) 8 * kRows);
+            Dev<uint8_t> xq8(attn_out_scratch_bytes(8));
+            const size_t oq8_1 = K::native_q8_1_bytes(kRows, 1);
+            Dev<uint8_t> q8_ref(oq8_1 * 8), q8_fus(oq8_1 * 8), q8_solo(oq8_1 * 8);
+            K::native_quantize_q8_1(da8.p, xq8.p, kAttnHeads * kAttnHeadDim, 8, g_stream);
+            v.expect(wo_a_grouped(ty, dwt.p, xq8.p, oa8.p, 8, g_stream), "wo_a_grouped exact T=8");
+            K::native_quantize_q8_1(oa8.p, q8_ref.p, kRows, 8, g_stream);
+            v.expect(wo_a_grouped_q81(ty, dwt.p, xq8.p, q8_fus.p, 8, g_stream), "wo_a_grouped_q81 exact T=8");
+            for (int t = 0; t < 8; ++t) {
+                v.expect(wo_a_grouped_q81(ty, dwt.p, xq8.p + (size_t) t * tile_q8, q8_solo.p + (size_t) t * oq8_1, 1,
+                                          g_stream),
+                         "wo_a_grouped_q81 exact T=1");
+            }
+            dstest::check(cudaStreamSynchronize(g_stream), "sync fused exact");
+            const auto hr = q8_ref.down(), hf = q8_fus.down(), hs = q8_solo.down();
+            const bool same_q8 = (hr == hf), width_ok = (hf == hs);
+            std::printf("wo_a_grouped_q81 %-4s T=8: vs native_quantize_q8_1 %s, width-independent %s\n", type_name(ty),
+                        same_q8 ? "bitwise" : "DIFF", width_ok ? "yes" : "NO");
+            v.expect(same_q8 && width_ok, "wo_a_grouped_q81 exact bitwise & width-independent");
+        }
+
+        // Fast-wide Q8_0 fused Q8_1 parity across T = {9, 16, 32, 48, 64}, width/position invariance, graph & bench.
+        const std::vector<float> attn64 = dstest::randn((size_t) 64 * kAttnHeads * kAttnHeadDim, 8300);
+        Dev<float> da64(attn64);
+        Dev<uint8_t> xq64(attn_out_scratch_bytes(64));
+        K::native_quantize_q8_1(da64.p, xq64.p, kAttnHeads * kAttnHeadDim, 64, g_stream);
+        const size_t oq8_1 = K::native_q8_1_bytes(kRows, 1);
+        std::vector<uint8_t> tok0_ref;
+        for (int T : {9, 16, 32, 48, 64}) {
+            Dev<float> oa_f((size_t) T * kRows);
+            Dev<uint8_t> q8_ref(oq8_1 * (size_t) T), q8_fus(oq8_1 * (size_t) T);
+            K::native_mmvq_set_fast_wide(true);
+            v.expect(wo_a_grouped(type, dw.p, xq64.p, oa_f.p, T, g_stream), "fast-wide wo_a_grouped");
+            K::native_quantize_q8_1(oa_f.p, q8_ref.p, kRows, T, g_stream);
+            v.expect(wo_a_grouped_q81(type, dw.p, xq64.p, q8_fus.p, T, g_stream), "fast-wide wo_a_grouped_q81");
+            K::native_mmvq_set_fast_wide(prev_fw);
+            dstest::check(cudaStreamSynchronize(g_stream), "sync fused fast-wide");
+            const auto hr = q8_ref.down(), hf = q8_fus.down();
+            const bool eq = (hr == hf);
+            bool inv = true;
+            if (tok0_ref.empty()) tok0_ref.assign(hf.begin(), hf.begin() + (ptrdiff_t) oq8_1);
+            else inv = std::memcmp(tok0_ref.data(), hf.data(), oq8_1) == 0;
+            double us_unfus = 0.0, us_fus = 0.0;
+            if (T == 16 || T == 32 || T == 48 || T == 64) {
+                K::native_mmvq_set_fast_wide(true);
+                us_unfus = dstest::bench_stream_us([&](void* s) {
+                    wo_a_grouped(type, dw.p, xq64.p, oa_f.p, T, s);
+                    K::native_quantize_q8_1(oa_f.p, q8_ref.p, kRows, T, s);
+                });
+                us_fus = dstest::bench_stream_us([&](void* s) {
+                    wo_a_grouped_q81(type, dw.p, xq64.p, q8_fus.p, T, s);
+                });
+                K::native_mmvq_set_fast_wide(prev_fw);
+            }
+            std::printf("wo_a_grouped_q81 q8_0 fast-wide T=%2d: vs q8_1 %s, width-inv %s | unfused %6.1f vs fused %6.1f us\n",
+                        T, eq ? "bitwise" : "DIFF", inv ? "yes" : "NO", us_unfus, us_fus);
+            v.expect(eq && inv, "wo_a_grouped_q81 fast-wide bitwise & width-invariant");
+        }
+
+        // End-to-end attn_out_q8 vs attn_out (and CUDA graph capture at T=48).
+        constexpr int kObBlocks = kRows / 32;
+        std::vector<uint8_t> wob((size_t) kAttnEmbd * kObBlocks * bsz);
+        for (auto& b : wob) b = (uint8_t) g();
+        for (size_t i = 0; i < (size_t) kAttnEmbd * kObBlocks; ++i)
+            put_half(&wob[i * bsz], 0.0002f + 0.0001f * (float) (g() % 7));
+        Dev<uint8_t> dwob(wob.size());
+        dwob.up(wob);
+        AttnOutWeights ow{dw.p, type, dwob.p, type};
+        for (int T : {1, 8, 48}) {
+            Dev<float> oa_sc(attn_out_scratch_floats(T)), out_a((size_t) T * kAttnEmbd),
+                out_q8((size_t) T * kAttnEmbd), out_g((size_t) T * kAttnEmbd);
+            Dev<uint8_t> xq_sc(attn_out_scratch_bytes(T));
+            K::native_mmvq_set_fast_wide(T > 8);
+            attn_out(da64.p, ow, T, xq_sc.p, oa_sc.p, out_a.p, g_stream);
+            K::native_quantize_q8_1(da64.p, xq_sc.p, kAttnHeads * kAttnHeadDim, T, g_stream);
+            attn_out_q8(ow, T, xq_sc.p, oa_sc.p, out_q8.p, g_stream);
+            cudaGraph_t gr = nullptr; cudaGraphExec_t ge = nullptr;
+            dstest::check(cudaStreamBeginCapture(g_stream, cudaStreamCaptureModeThreadLocal), "attn_out_q8 cap beg");
+            attn_out_q8(ow, T, xq_sc.p, oa_sc.p, out_g.p, g_stream);
+            dstest::check(cudaStreamEndCapture(g_stream, &gr), "attn_out_q8 cap end");
+            dstest::check(cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0), "attn_out_q8 cap inst");
+            dstest::check(cudaGraphLaunch(ge, g_stream), "attn_out_q8 cap run");
+            K::native_mmvq_set_fast_wide(prev_fw);
+            dstest::check(cudaStreamSynchronize(g_stream), "sync attn_out_q8");
+            cudaGraphExecDestroy(ge); cudaGraphDestroy(gr);
+            const auto ha = out_a.down(), hq = out_q8.down(), hg = out_g.down();
+            const bool eq = (ha == hq && ha == hg);
+            std::printf("attn_out_q8 e2e q8_0 T=%2d: vs attn_out + graph %s\n", T, eq ? "bitwise" : "DIFF");
+            v.expect(eq, "attn_out_q8 matches attn_out and graph replay bitwise");
+        }
+    }
 }
 
 }  // namespace

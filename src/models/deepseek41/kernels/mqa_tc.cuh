@@ -21,6 +21,7 @@
 // SOFTWARE.
 #pragma once
 
+#include "basalt/kernels/q8_1_fm.cuh"
 #include "basalt/models/deepseek41/attn.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "cache_rows.cuh"
@@ -155,7 +156,8 @@ __device__ __forceinline__ void mqa_tc_load_tile(uint16_t* ks, int* row_ok, cons
 // Keeps Q in warp registers (q_frag[4][4]) so smem stays ~25.4 KiB with <= 80 regs and 0 B stack (3 blocks/SM).
 template <bool kPacked, bool kFused>
 __device__ __forceinline__ bool mqa_tc_loop(MqaTcSmem& sm, const float* q_ptr, float scale, int tile_beg,
-                                            int tile_end, const float* sinks_h0, float (&acc)[8][4]) {
+                                            int tile_end, const float* sinks_h0, bool apply_q_rope,
+                                            float (&acc)[8][4]) {
     const int tid = (int) threadIdx.x;
     const int w = tid >> 5, lane = tid & 31;
     const int id = lane >> 3, r8 = lane & 7;
@@ -184,14 +186,25 @@ __device__ __forceinline__ bool mqa_tc_loop(MqaTcSmem& sm, const float* q_ptr, f
     }
 
     // Load scaled Q [16, 512] into sm.ks -> warp registers q_frag[4][4], freeing sm.ks for KV tiles.
+    // When apply_q_rope is set, sm.sp[0..63] holds precomputed (cos*mscale, sin*mscale) for the 32 RoPE pairs.
     {
         const float4* qg4 = reinterpret_cast<const float4*>(q_ptr);
 #pragma unroll
         for (int i = tid; i < kTcHeads * (kAttnHeadDim / 4); i += kTcThreads) {
-            const float4 v = qg4[i];
+            float4 v = qg4[i];
+            const int h = i >> 7, e4 = i & 127;
+            if (apply_q_rope && e4 >= kAttnNopeDim / 4) {
+                const int p0 = (e4 - kAttnNopeDim / 4) * 2;
+                const float c0 = sm.sp[2 * p0], s0 = sm.sp[2 * p0 + 1];
+                const float c1 = sm.sp[2 * p0 + 2], s1 = sm.sp[2 * p0 + 3];
+                const float vx = v.x * c0 - v.y * s0;
+                const float vy = v.x * s0 + v.y * c0;
+                const float vz = v.z * c1 - v.w * s1;
+                const float vw = v.z * s1 + v.w * c1;
+                v.x = vx; v.y = vy; v.z = vz; v.w = vw;
+            }
             const __half2 h01 = __floats2half2_rn(v.x * scale, v.y * scale);
             const __half2 h23 = __floats2half2_rn(v.z * scale, v.w * scale);
-            const int h = i >> 7, e4 = i & 127;
             *reinterpret_cast<uint2*>(sm.ks + h * kTcLd + e4 * 4) =
                 make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
         }
@@ -319,33 +332,81 @@ __device__ __forceinline__ bool mqa_tc_loop(MqaTcSmem& sm, const float* q_ptr, f
     return true;
 }
 
+__device__ __forceinline__ void mqa_tc_sincos(int qpos, float step, float mscale, bool inverse, float& cs_c,
+                                              float& cs_s) {
+    constexpr double kTwoPi = 6.283185307179586476925286766559;
+    constexpr double kInvTwoPi = 0.15915494309189533576888376337251;
+    const double ang = (double) ((float) qpos * step);
+    const float red = (float) (ang - kTwoPi * rint(ang * kInvTwoPi));
+    __sincosf(red, &cs_s, &cs_c);
+    cs_c *= mscale;
+    cs_s *= inverse ? -mscale : mscale;
+}
+
 template <bool kFused>
 __device__ __forceinline__ void mqa_tc_epilogue(MqaTcSmem& sm, bool had_keys, const float (&acc)[8][4], int qpos,
-                                                const RopeTable& rope, float* out_h0, float* mlp0, size_t ml_head,
-                                                __half* o0, size_t o_head) {
+                                                const RopeTable& rope, float* out_h0, kernels::Q81Fm* out_q8_h0,
+                                                float* mlp0, size_t ml_head, __half* o0, size_t o_head) {
     const int tid = (int) threadIdx.x;
     const int w = tid >> 5, lane = tid & 31;
     const int row0 = lane >> 2, row1 = row0 + 8;
+    const int q4 = lane & 3;
     if constexpr (kFused) {
         (void) mlp0; (void) ml_head; (void) o0; (void) o_head;
         if (!had_keys) {
+            if (out_h0 != nullptr) {
 #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const int col = w * 64 + j * 8 + (lane & 3) * 2;
-                *reinterpret_cast<float2*>(out_h0 + (size_t) row0 * kAttnHeadDim + col) = make_float2(0.f, 0.f);
-                *reinterpret_cast<float2*>(out_h0 + (size_t) row1 * kAttnHeadDim + col) = make_float2(0.f, 0.f);
+                for (int j = 0; j < 8; ++j) {
+                    const int col = w * 64 + j * 8 + q4 * 2;
+                    *reinterpret_cast<float2*>(out_h0 + (size_t) row0 * kAttnHeadDim + col) = make_float2(0.f, 0.f);
+                    *reinterpret_cast<float2*>(out_h0 + (size_t) row1 * kAttnHeadDim + col) = make_float2(0.f, 0.f);
+                }
+            }
+            if (out_q8_h0 != nullptr) {
+                const float z[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+                for (int b = 0; b < 2; ++b) {
+                    const size_t ib0 = (size_t) row0 * (kAttnHeadDim / 32) + (size_t) (2 * w + b);
+                    const size_t ib1 = (size_t) row1 * (kAttnHeadDim / 32) + (size_t) (2 * w + b);
+                    kernels::q8_1_store_fm_quad(z, z, out_q8_h0, ib0, q4);
+                    kernels::q8_1_store_fm_quad(z, z, out_q8_h0, ib1, q4);
+                }
             }
             return;
         }
         const float inv0 = 1.f / sm.l_s[row0], inv1 = 1.f / sm.l_s[row1];
         if (w < 7) {
 #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const int col = w * 64 + j * 8 + (lane & 3) * 2;
-                *reinterpret_cast<float2*>(out_h0 + (size_t) row0 * kAttnHeadDim + col) =
-                    make_float2(acc[j][0] * inv0, acc[j][1] * inv0);
-                *reinterpret_cast<float2*>(out_h0 + (size_t) row1 * kAttnHeadDim + col) =
-                    make_float2(acc[j][2] * inv1, acc[j][3] * inv1);
+            for (int b = 0; b < 2; ++b) {
+                float v0[4], v1[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int jf = b * 4 + j;
+                    v0[j] = acc[jf][0] * inv0;
+                    v1[j] = acc[jf][1] * inv0;
+                    if (out_h0 != nullptr) {
+                        const int col = w * 64 + jf * 8 + q4 * 2;
+                        *reinterpret_cast<float2*>(out_h0 + (size_t) row0 * kAttnHeadDim + col) =
+                            make_float2(v0[j], v1[j]);
+                    }
+                }
+                if (out_q8_h0 != nullptr)
+                    kernels::q8_1_store_fm_quad(v0, v1, out_q8_h0,
+                                                (size_t) row0 * (kAttnHeadDim / 32) + (size_t) (2 * w + b), q4);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int jf = b * 4 + j;
+                    v0[j] = acc[jf][2] * inv1;
+                    v1[j] = acc[jf][3] * inv1;
+                    if (out_h0 != nullptr) {
+                        const int col = w * 64 + jf * 8 + q4 * 2;
+                        *reinterpret_cast<float2*>(out_h0 + (size_t) row1 * kAttnHeadDim + col) =
+                            make_float2(v0[j], v1[j]);
+                    }
+                }
+                if (out_q8_h0 != nullptr)
+                    kernels::q8_1_store_fm_quad(v0, v1, out_q8_h0,
+                                                (size_t) row1 * (kAttnHeadDim / 32) + (size_t) (2 * w + b), q4);
             }
             return;
         }
@@ -357,28 +418,48 @@ __device__ __forceinline__ void mqa_tc_epilogue(MqaTcSmem& sm, bool had_keys, co
             *reinterpret_cast<float4*>(stage + off) =
                 make_float4(acc[j][0] * inv0, acc[j][1] * inv0, acc[j][2] * inv1, acc[j][3] * inv1);
         }
-        constexpr double kTwoPi = 6.283185307179586476925286766559;
-        constexpr double kInvTwoPi = 0.15915494309189533576888376337251;
-        const double ang = (double) ((float) qpos * rope.step[lane]);
-        const float red = (float) (ang - kTwoPi * rint(ang * kInvTwoPi));
-        float cs_s, cs_c;
-        __sincosf(red, &cs_s, &cs_c);
-        cs_c *= rope.mscale;
-        cs_s *= -rope.mscale;
+        float cs_c, cs_s;
+        mqa_tc_sincos(qpos, rope.step[lane], rope.mscale, true, cs_c, cs_s);
 #pragma unroll 1
-        for (int j = 0; j < 8; ++j) {
-            const int pair = j * 4 + (lane & 3);
-            const float c = __shfl_sync(0xffffffffu, cs_c, pair);
-            const float s = __shfl_sync(0xffffffffu, cs_s, pair);
-            const float4 v = *reinterpret_cast<const float4*>(stage + (j * 32 + lane) * 4);
-            const int col = 7 * 64 + j * 8 + (lane & 3) * 2;
-            *reinterpret_cast<float2*>(out_h0 + (size_t) row0 * kAttnHeadDim + col) =
-                make_float2(v.x * c - v.y * s, v.x * s + v.y * c);
-            *reinterpret_cast<float2*>(out_h0 + (size_t) row1 * kAttnHeadDim + col) =
-                make_float2(v.z * c - v.w * s, v.z * s + v.w * c);
+        for (int b = 0; b < 2; ++b) {
+            float v0[4], v1[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int jf = b * 4 + j;
+                const int pair = jf * 4 + q4;
+                const float c = __shfl_sync(0xffffffffu, cs_c, pair);
+                const float s = __shfl_sync(0xffffffffu, cs_s, pair);
+                const float2 v = *reinterpret_cast<const float2*>(stage + (jf * 32 + lane) * 4);
+                v0[j] = v.x * c - v.y * s;
+                v1[j] = v.x * s + v.y * c;
+                if (out_h0 != nullptr) {
+                    const int col = 7 * 64 + jf * 8 + q4 * 2;
+                    *reinterpret_cast<float2*>(out_h0 + (size_t) row0 * kAttnHeadDim + col) = make_float2(v0[j], v1[j]);
+                }
+            }
+            if (out_q8_h0 != nullptr)
+                kernels::q8_1_store_fm_quad(v0, v1, out_q8_h0, (size_t) row0 * (kAttnHeadDim / 32) + (size_t) (14 + b),
+                                            q4);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int jf = b * 4 + j;
+                const int pair = jf * 4 + q4;
+                const float c = __shfl_sync(0xffffffffu, cs_c, pair);
+                const float s = __shfl_sync(0xffffffffu, cs_s, pair);
+                const float2 v = *reinterpret_cast<const float2*>(stage + (jf * 32 + lane) * 4 + 2);
+                v0[j] = v.x * c - v.y * s;
+                v1[j] = v.x * s + v.y * c;
+                if (out_h0 != nullptr) {
+                    const int col = 7 * 64 + jf * 8 + q4 * 2;
+                    *reinterpret_cast<float2*>(out_h0 + (size_t) row1 * kAttnHeadDim + col) = make_float2(v0[j], v1[j]);
+                }
+            }
+            if (out_q8_h0 != nullptr)
+                kernels::q8_1_store_fm_quad(v0, v1, out_q8_h0, (size_t) row1 * (kAttnHeadDim / 32) + (size_t) (14 + b),
+                                            q4);
         }
     } else {
-        (void) qpos; (void) rope; (void) out_h0;
+        (void) qpos; (void) rope; (void) out_h0; (void) out_q8_h0;
         if (!had_keys) {
             if (tid < kTcHeads) {
                 float* m = mlp0 + (size_t) tid * ml_head;
