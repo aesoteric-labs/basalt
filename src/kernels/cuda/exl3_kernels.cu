@@ -11,6 +11,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 
@@ -25,6 +26,7 @@
 #include "exl3_rows.cuh"
 #include "exl3_band_pair.cuh"
 #include "exl3_gu_swiglu.cuh"
+#include "exl3_down_out.cuh"
 #include "exl3_dequant.cuh"
 #include "exl3_launch.cuh"
 
@@ -54,12 +56,55 @@ NativeExpertLayout exl3_expert_layout(int gu_type, int d_type, int64_t n_embd, i
     return L;
 }
 
-// [2 cap][n_embd] of split gate and up inputs, [2 cap][n_ff] of their inner products, [cap][n_ff] of split down
-// inputs, [cap][n_embd] of its inner products
-size_t exl3_expert_scratch_bytes(int64_t cap, int64_t n_embd, int64_t n_ff) {
+namespace {
+
+struct Exl3ScratchPlan {
+    size_t s_xa, s_gu, s_ha, s_dn;
+    size_t gu_off_unfused;
+    size_t ha_off_unfused;
+    size_t dn_off_unfused;
+    size_t ha_off_fused;
+    size_t dn_off_fused_gu;
+    size_t total_bytes;
+};
+
+Exl3ScratchPlan plan_exl3_scratch(int64_t cap, int64_t n_embd, int64_t n_ff) {
     const size_t c = (size_t) cap, f = sizeof(float), h = sizeof(__half);
-    auto split = [&](size_t rows, int64_t n) { return 2 * al256(rows * (size_t) n * h) + al256(rows * (size_t) (n / kHad) * f); };
-    return split(2 * c, n_embd) + al256(2 * c * (size_t) n_ff * f) + split(c, n_ff) + al256(c * (size_t) n_embd * f);
+    auto split = [&](size_t rows, int64_t n) {
+        return 2 * al256(rows * (size_t) n * h) + al256(rows * (size_t) (n / kHad) * f);
+    };
+    Exl3ScratchPlan sp{};
+    sp.s_xa = split(2 * c, n_embd);
+    sp.s_gu = al256(2 * c * (size_t) n_ff * f);
+    sp.s_ha = split(c, n_ff);
+    sp.s_dn = al256(c * (size_t) n_embd * f);
+    // Non-overlapping lifetime aliasing across the PDL-serialized stages:
+    //   Unfused GU:  xa [0, s_xa) -> gu [max(s_xa, s_ha), +s_gu) -> ha [0, s_ha) -> dn [s_ha, +s_dn)
+    //   Fused GU:    xa [0, s_xa) -> ha [s_xa, +s_ha) -> dn [0, s_dn) (if unfused down; s_dn < s_xa always)
+    sp.ha_off_unfused = 0;
+    sp.gu_off_unfused = sp.s_ha <= sp.s_xa ? sp.s_xa : sp.s_ha;
+    sp.dn_off_unfused = sp.s_ha;
+    sp.ha_off_fused = sp.s_xa;
+    sp.dn_off_fused_gu = 0;
+    const size_t unfused_peak = std::max(sp.gu_off_unfused + sp.s_gu, sp.dn_off_unfused + sp.s_dn);
+    sp.total_bytes = std::max(sp.s_xa + sp.s_ha, unfused_peak);
+    return sp;
+}
+
+ActRef make_act_ref(uint8_t* base, size_t rows, int n) {
+    ActRef r;
+    const size_t hb = al256(rows * (size_t) n * sizeof(__half));
+    r.hi = (__half*) base;
+    r.lo = (__half*) (base + hb);
+    r.inv = (float*) (base + 2 * hb);
+    return r;
+}
+
+}  // namespace
+
+// Lifetime-aliased scratch bytes for exl3_expert_grouped / _v8 / _v8_dev.
+size_t exl3_expert_scratch_bytes(int64_t cap, int64_t n_embd, int64_t n_ff) {
+    return plan_exl3_scratch(cap, n_embd, n_ff).total_bytes;
 }
 
 void exl3_copy_rows(const float* x, float* y, int64_t n, void* stream) {
@@ -91,23 +136,13 @@ void exl3_expert_grouped(const NativeExpertLayout& L, const unsigned long long* 
     }
     cudaStream_t s = (cudaStream_t) stream;
     const int ne = (int) L.n_embd, nf = (int) L.n_ff;
-    const size_t c = (size_t) cap_entries, f = sizeof(float);
-    uint8_t* p = (uint8_t*) scratch;
-    auto split = [&](size_t rows, int n) {
-        ActRef r;
-        r.hi = (__half*) p;
-        p += al256(rows * (size_t) n * sizeof(__half));
-        r.lo = (__half*) p;
-        p += al256(rows * (size_t) n * sizeof(__half));
-        r.inv = (float*) p;
-        p += al256(rows * (size_t) (n / kHad) * f);
-        return r;
-    };
-    const ActRef xa = split(2 * c, ne);
-    float* gu = (float*) p;
-    p += al256(2 * c * (size_t) nf * f);
-    const ActRef ha = split(c, nf);
-    float* dn = (float*) p;
+    const size_t c = (size_t) cap_entries;
+    uint8_t* const p = (uint8_t*) scratch;
+    const Exl3ScratchPlan sp = plan_exl3_scratch(cap_entries, ne, nf);
+    const ActRef xa = make_act_ref(p, 2 * c, ne);
+    float* gu = (float*) (p + sp.gu_off_unfused);
+    const ActRef ha = make_act_ref(p + sp.ha_off_unfused, c, nf);
+    float* dn = (float*) (p + sp.dn_off_unfused);
     const size_t vec_off = L.bytes - cpu::exl3_vec_bytes(ne, nf);
     const unsigned gy = (unsigned) ((grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups);
     const unsigned ce = (unsigned) cap_entries;
@@ -143,30 +178,24 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
     }
     cudaStream_t s = (cudaStream_t) stream;
     const int ne = (int) n_embd, nf = (int) n_ff;
-    const size_t c = (size_t) cap_entries, f = sizeof(float);
-    uint8_t* p = (uint8_t*) scratch;
-    auto split = [&](size_t rows, int n) {
-        ActRef r;
-        r.hi = (__half*) p;
-        p += al256(rows * (size_t) n * sizeof(__half));
-        r.lo = (__half*) p;
-        p += al256(rows * (size_t) n * sizeof(__half));
-        r.inv = (float*) p;
-        p += al256(rows * (size_t) (n / kHad) * f);
-        return r;
-    };
-    const ActRef xa = split(2 * c, ne);
-    float* gu = (float*) p;
-    p += al256(2 * c * (size_t) nf * f);
-    const ActRef ha = split(c, nf);
-    float* dn = (float*) p;
+    const size_t c = (size_t) cap_entries;
+    uint8_t* const p = (uint8_t*) scratch;
+    const Exl3ScratchPlan sp = plan_exl3_scratch(cap_entries, ne, nf);
+    const ActRef xa = make_act_ref(p, 2 * c, ne);
+    const ActRef ha_fused = make_act_ref(p + sp.ha_off_fused, c, nf);
+    const ActRef ha_unfused = make_act_ref(p + sp.ha_off_unfused, c, nf);
+    float* gu = (float*) (p + sp.gu_off_unfused);
     const unsigned ce = (unsigned) cap_entries;
 
     exl3_in_kernel<<<dim3((unsigned) (2 * ne / kHad), ce), kHad, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, x, xa,
                                                                          0, grp_vec_off, ne, nf, (long long) cap_entries);
     PdlScope pdl(true);
-    if (!try_launch_pair_v8_gu_mid(grp_ptr, grp_start, gu_grp_idx, grp_vec_off, gu_buckets, n_gu_buckets, xa, ha,
-                                   (long long) cap_entries, ne, nf, swiglu_limit, s, max_group_rows)) {
+    const bool gu_fused = try_launch_pair_v8_gu_mid(grp_ptr, grp_start, gu_grp_idx, grp_vec_off, gu_buckets,
+                                                    n_gu_buckets, xa, ha_fused, (long long) cap_entries, ne, nf,
+                                                    swiglu_limit, s, max_group_rows);
+    const ActRef ha = gu_fused ? ha_fused : ha_unfused;
+    float* dn = (float*) (p + (gu_fused ? sp.dn_off_fused_gu : sp.dn_off_unfused));
+    if (!gu_fused) {
         if (!try_launch_pair_v8(grp_ptr, grp_start, gu_grp_idx, nullptr, gu_buckets, n_gu_buckets, xa, gu,
                                 (long long) cap_entries, 2, ne, nf, s, max_group_rows)) {
             for (int bi = 0; bi < n_gu_buckets; ++bi) {
@@ -182,20 +211,23 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
         launch_pdl(exl3_mid_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
                    (const float*) gu, ha, (size_t) 0, grp_vec_off, ne, nf, (long long) cap_entries, swiglu_limit);
     }
-    if (!try_launch_pair_v8(grp_ptr, grp_start, d_grp_idx, grp_down_off, d_buckets, n_d_buckets, ha, dn,
-                            (long long) cap_entries, 1, nf, ne, s, max_group_rows)) {
-        for (int bi = 0; bi < n_d_buckets; ++bi) {
-            const Exl3RateBucket& b = d_buckets[bi];
-            if (b.count <= 0) continue;
-            RowsArgs d{grp_ptr, grp_start, n_groups, ha, dn, 0, (size_t) 0, (long long) cap_entries, 1, nf, ne,
-                       d_grp_idx + b.off, grp_down_off, b.count};
-            const dim3 grid((unsigned) (ne / 16), (unsigned) b.count);
-            if (cpu::stq_pair_supported(b.type)) launch_pair_rows(cpu::stq_pair_n(b.type), grid, s, d);
-            else launch_rows(cpu::exl3_k2(b.type), grid, s, d);
+    if (!try_launch_pair_v8_down_out(grp_ptr, grp_start, d_grp_idx, ent_dst, grp_vec_off, grp_down_off, d_buckets,
+                                     n_d_buckets, ha, out, (long long) cap_entries, nf, ne, s, max_group_rows)) {
+        if (!try_launch_pair_v8(grp_ptr, grp_start, d_grp_idx, grp_down_off, d_buckets, n_d_buckets, ha, dn,
+                                (long long) cap_entries, 1, nf, ne, s, max_group_rows)) {
+            for (int bi = 0; bi < n_d_buckets; ++bi) {
+                const Exl3RateBucket& b = d_buckets[bi];
+                if (b.count <= 0) continue;
+                RowsArgs d{grp_ptr, grp_start, n_groups, ha, dn, 0, (size_t) 0, (long long) cap_entries, 1, nf, ne,
+                           d_grp_idx + b.off, grp_down_off, b.count};
+                const dim3 grid((unsigned) (ne / 16), (unsigned) b.count);
+                if (cpu::stq_pair_supported(b.type)) launch_pair_rows(cpu::stq_pair_n(b.type), grid, s, d);
+                else launch_rows(cpu::exl3_k2(b.type), grid, s, d);
+            }
         }
+        launch_pdl(exl3_out_kernel, dim3((unsigned) (ne / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
+                   ent_dst, (const float*) dn, out, (size_t) 0, grp_vec_off, ne, nf);
     }
-    launch_pdl(exl3_out_kernel, dim3((unsigned) (ne / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups, ent_dst,
-               (const float*) dn, out, (size_t) 0, grp_vec_off, ne, nf);
     check("exl3_expert_grouped_v8");
 }
 
@@ -235,7 +267,8 @@ unsigned exl3_expert_grouped_v8_dev_wide_mask(int64_t n_embd, int64_t n_ff, int6
     if (!need_wide) return 0u;
     const bool gu_fused = (long long) (n_ff / kHad) * gg64 >= 256;
     const bool gu_band = gu_fused || ((n_ff % 32 == 0) && ((long long) 2 * (n_ff / 32) * gg64 >= 256));
-    const bool dn_band = (n_embd % 32 == 0) && ((long long) (n_embd / 32) * gg64 >= 256);
+    const bool dn_fused = (long long) (n_embd / kHad) * gg64 >= 256;
+    const bool dn_band = dn_fused || ((n_embd % 32 == 0) && ((long long) (n_embd / 32) * gg64 >= 256));
     return (gu_band ? 1u : 0u) | (dn_band ? 2u : 0u);
 }
 
@@ -255,22 +288,19 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
     }
     cudaStream_t s = (cudaStream_t) stream;
     const int ne = (int) n_embd, nf = (int) n_ff;
-    const size_t c = (size_t) cap_entries, f = sizeof(float);
-    uint8_t* p = (uint8_t*) scratch;
-    auto take = [&](size_t bytes) {
-        uint8_t* r = p;
-        p += al256(bytes);
-        return r;
-    };
-    ActRef xa{(__half*) take(2 * c * (size_t) ne * 2), (__half*) take(2 * c * (size_t) ne * 2),
-              (float*) take(2 * c * (size_t) (ne / kHad) * f)};
-    ActRef ha{(__half*) take(c * (size_t) nf * 2), (__half*) take(c * (size_t) nf * 2),
-              (float*) take(c * (size_t) (nf / kHad) * f)};
-    float* gu = (float*) take(2 * c * (size_t) nf * f);
-    float* dn = (float*) take(c * (size_t) ne * f);
+    const size_t c = (size_t) cap_entries;
+    uint8_t* const p = (uint8_t*) scratch;
+    const Exl3ScratchPlan sp = plan_exl3_scratch(cap_entries, ne, nf);
     const unsigned ce = (unsigned) cap_entries;
     const unsigned gg = (unsigned) gg64;
     const bool need_wide = (max_group_rows > 4) || (max_group_rows <= 0 && cap_entries > 4);
+    const bool gu_fused = (long long) (nf / kHad) * gg >= 256;
+    const bool dn_fused = (long long) (ne / kHad) * gg >= 256;
+    const ActRef xa = make_act_ref(p, 2 * c, ne);
+    const ActRef ha = make_act_ref(p + (gu_fused ? sp.ha_off_fused : sp.ha_off_unfused), c, nf);
+    float* gu = (float*) (p + sp.gu_off_unfused);
+    float* dn = (float*) (p + (gu_fused ? sp.dn_off_fused_gu : sp.dn_off_unfused));
+
     auto launch_dev_mat = [&](const PairV8DevArgs& a, uint64_t wide_cond) {
         const bool use_band_pair = (a.n_out % 32 == 0) && ((long long) a.n_mat * (a.n_out / 32) * gg >= 256);
         const dim3 grid((unsigned) (a.n_mat * (a.n_out / (use_band_pair ? 32 : 16))), gg);
@@ -280,13 +310,12 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
         else if (nb % 6 == 0) launch_pair_v8_dev_w<6>(grid, s, a, use_band_pair, need_wide, wide_cond);
         else launch_pair_v8_dev_w<8>(grid, s, a, use_band_pair, need_wide, wide_cond);
     };
-    // Plain launch: exl3_in_stage has no pdl_wait and reads the plan arrays written before this call; the
-    // dependent stages below use launch_pdl inside the caller's PdlScope (and prefetch weights ahead of pdl_wait).
-    exl3_in_v8_dev_kernel<<<dim3((unsigned) (2 * ne / kHad), ce), kHad, 0, s>>>(
-        grp_ptr, grp_start, n_groups, ent_tok, ent_dst, ent_expert_ids, expert_descs, x, xa, ne, nf,
-        (long long) cap_entries);
-    pdl_state().plain = 0;   // plain exl3_in above already broke any incoming PDL chain; dependent stages chain via PDL
-    if ((long long) (nf / kHad) * gg >= 256) {
+    {
+        InV8DevArgs ia{grp_ptr, grp_start, n_groups, ent_tok, ent_dst, ent_expert_ids, expert_descs, x, xa, ne, nf,
+                       (long long) cap_entries};
+        launch_pdl(exl3_in_v8_dev_kernel, dim3((unsigned) (2 * ne / kHad), gg), dim3(kHad), 0, s, ia);
+    }
+    if (gu_fused) {
         PairV8DevGuMidArgs a{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, xa, ha,
                              (long long) cap_entries, ne, nf, swiglu_limit};
         const dim3 grid((unsigned) (nf / kHad), gg);
@@ -305,13 +334,24 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
                    n_groups, ent_dst, ent_expert_ids, expert_descs, (const float*) gu, ha, ne, nf,
                    (long long) cap_entries, swiglu_limit);
     }
-    {
-        PairV8DevArgs d{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, ha, dn,
-                        (long long) cap_entries, 1, nf, ne, 1};
-        launch_dev_mat(d, wide_cond_dn);
+    if (dn_fused) {
+        PairV8DevDownOutArgs d{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, ha, out,
+                               (long long) cap_entries, nf, ne};
+        const dim3 grid((unsigned) (ne / kHad), gg);
+        const int nb = nf / kHad;
+        if (nb % 4 == 0) launch_pair_down_out_v8_dev_w<4>(grid, s, d, need_wide, wide_cond_dn);
+        else if (nb % 5 == 0) launch_pair_down_out_v8_dev_w<5>(grid, s, d, need_wide, wide_cond_dn);
+        else if (nb % 6 == 0) launch_pair_down_out_v8_dev_w<6>(grid, s, d, need_wide, wide_cond_dn);
+        else launch_pair_down_out_v8_dev_w<8>(grid, s, d, need_wide, wide_cond_dn);
+    } else {
+        {
+            PairV8DevArgs d{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, ha, dn,
+                            (long long) cap_entries, 1, nf, ne, 1};
+            launch_dev_mat(d, wide_cond_dn);
+        }
+        launch_pdl(exl3_out_v8_dev_kernel, dim3((unsigned) (ne / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start,
+                   n_groups, ent_dst, ent_expert_ids, expert_descs, (const float*) dn, out, ne, nf);
     }
-    launch_pdl(exl3_out_v8_dev_kernel, dim3((unsigned) (ne / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
-               ent_dst, ent_expert_ids, expert_descs, (const float*) dn, out, ne, nf);
     check("exl3_expert_grouped_v8_dev");
 }
 
@@ -369,9 +409,18 @@ void preload_v8_nwarp() {
     cudaFuncAttributes attr{};
     (void) cudaFuncGetAttributes(&attr, exl3_pair_gu_mid_v8_narrow_kernel<NWARP>);
     (void) cudaFuncGetAttributes(&attr, exl3_pair_gu_mid_v8_wide_kernel<NWARP>);
+    (void) cudaFuncGetAttributes(&attr, exl3_pair_gu_mid_v8_dev_narrow_kernel<NWARP>);
+    (void) cudaFuncGetAttributes(&attr, exl3_pair_gu_mid_v8_dev_wide_kernel<NWARP>);
+    (void) cudaFuncGetAttributes(&attr, exl3_pair_down_out_v8_narrow_kernel<NWARP>);
+    (void) cudaFuncGetAttributes(&attr, exl3_pair_down_out_v8_wide_kernel<NWARP>);
+    (void) cudaFuncGetAttributes(&attr, exl3_pair_down_out_v8_dev_narrow_kernel<NWARP>);
+    (void) cudaFuncGetAttributes(&attr, exl3_pair_down_out_v8_dev_wide_kernel<NWARP>);
     (void) cudaFuncGetAttributes(&attr, exl3_pair_bands_v8_narrow_kernel<NWARP>);
     (void) cudaFuncGetAttributes(&attr, exl3_pair_bands_v8_wide_kernel<NWARP>);
+    (void) cudaFuncGetAttributes(&attr, exl3_pair_bands_v8_dev_narrow_kernel<NWARP>);
+    (void) cudaFuncGetAttributes(&attr, exl3_pair_bands_v8_dev_wide_kernel<NWARP>);
     (void) cudaFuncGetAttributes(&attr, exl3_pair_rows_v8_kernel<NWARP>);
+    (void) cudaFuncGetAttributes(&attr, exl3_pair_rows_v8_dev_kernel<NWARP>);
 #define X(N) (void) cudaFuncGetAttributes(&attr, exl3_rows_kernel<0, N, NWARP>);
     STQ_PAIR_RATES(X)
 #undef X
@@ -392,6 +441,9 @@ void exl3_preload_v8_kernels(int64_t n_embd, int64_t n_ff) {
     (void) cudaFuncGetAttributes(&attr, exl3_in_kernel);
     (void) cudaFuncGetAttributes(&attr, exl3_mid_kernel);
     (void) cudaFuncGetAttributes(&attr, exl3_out_kernel);
+    (void) cudaFuncGetAttributes(&attr, exl3_in_v8_dev_kernel);
+    (void) cudaFuncGetAttributes(&attr, exl3_mid_v8_dev_kernel);
+    (void) cudaFuncGetAttributes(&attr, exl3_out_v8_dev_kernel);
     if (n_embd > 0 && n_embd % kHad == 0) preload_v8_for_blocks(n_embd / kHad);
     if (n_ff > 0 && n_ff % kHad == 0) preload_v8_for_blocks(n_ff / kHad);
     (void) cudaGetLastError();

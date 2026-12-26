@@ -301,6 +301,12 @@ void launch(const void* wo_a, const void* xq, float* oa, kernels::Q81Fm* oa_q8, 
     }
 }
 
+constexpr int kQ80B = 34;       // Q8_0 block: fp16 scale + 32 int8 codes
+constexpr int kQ81B = 36;       // Q8_1 block: half2 (d, d * sum) + 32 int8 codes
+constexpr int kSbA = 8 * kQ80B; // 272 B = 17 x 16B (16B-aligned, odd bank stride in SMEM)
+constexpr int kSbB = 8 * kQ81B; // 288 B = 18 x 16B (16B-aligned)
+constexpr int kSbBStride = 304; // 19 x 16B (16B-aligned, odd bank stride in SMEM)
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void wo_a_mma_s8(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                             uint32_t b0, uint32_t b1) {
@@ -308,39 +314,102 @@ __device__ __forceinline__ void wo_a_mma_s8(int (&d)[4], uint32_t a0, uint32_t a
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0));
 }
+__device__ __forceinline__ uint32_t smem_ld32(const uint8_t* p) { return *reinterpret_cast<const uint32_t*>(p); }
+__device__ __forceinline__ uint32_t smem_ld32_b2(const uint8_t* p) {
+    const auto* q = reinterpret_cast<const uint16_t*>(p);
+    return uint32_t(q[0]) | (uint32_t(q[1]) << 16);
+}
+__device__ __forceinline__ void wo_a_cp16(void* dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                 :: "r"(unsigned(__cvta_generic_to_shared(dst))), "l"(src));
+}
+__device__ __forceinline__ void wo_a_cp16z(void* dst, const void* src, bool valid) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(unsigned(__cvta_generic_to_shared(dst))), "l"(src), "r"(valid ? 16 : 0));
+}
+__device__ __forceinline__ void wo_a_cp_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+template <int N> __device__ __forceinline__ void wo_a_cp_wait() {
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+}
 #endif
 
-template <int NTILES>
+template <int NTILES, int ST>
 constexpr size_t wo_a_q80_mma_smem_bytes() {
-    return size_t(8) * size_t(128 * NTILES) * sizeof(float);
+    constexpr size_t pipe = size_t(ST) * (size_t(32) * kSbA + size_t(8 * NTILES) * kSbBStride);
+    constexpr size_t part = size_t(8) * size_t(128 * NTILES) * sizeof(float);
+    return pipe > part ? pipe : part;
 }
 
-// Single-pass grouped Q8_0 Tensor Core MMA for n_tokens > 8 (fast-wide mode), 32 output rows per block
-// (2 row-groups x 4 K-warps) with optional fused Q8_1 epilogue. Each token sums 4 K-warp partials in a fixed order
-// independent of batch width and token position.
-// grid = (kAttnOutRank / 32, ceil(n_tokens / (8 * NTILES)), kAttnGroups), block = 256 (8 warps).
-template <int NTILES>
-__global__ void __launch_bounds__(256, 2)
-wo_a_grouped_q80_mma_kernel(const Q80Block* __restrict__ w, const Q81Block* x, float* __restrict__ y,
-                            kernels::Q81Fm* __restrict__ y_q8, int n_tokens) {
+// Single-pass grouped Q8_0 Tensor Core MMA stage (T = 1..64 under fast-wide): 32 output rows per block
+// (2 row-groups x 4 K-warps) with ST-stage 16B cp.async.cg SMEM pipelining (256-value super-blocks of 8 Q8_0 / Q8_1
+// blocks in bank-conflict-free odd-strided SMEM) and optional fused Q8_1 epilogue. Each K-warp visits the exact
+// ascending kbx = kwp, kwp + 4, ... sequence and sums the 4 K-warp partials in a fixed balanced tree independent of
+// batch width and token position.
+template <int NTILES, int ST>
+__device__ __forceinline__ void wo_a_grouped_q80_mma_stage(
+    unsigned bx, unsigned by, unsigned bz, unsigned tid_u, uint8_t* smem, const uint8_t* w, const uint8_t* x,
+    float* __restrict__ y, kernels::Q81Fm* __restrict__ y_q8, int n_tokens) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int BM = 32;
+    constexpr int BN = 8 * NTILES;
+    constexpr int kNb = kAttnGroupIn / 32;          // 128 Q8_0 / Q8_1 blocks
+    constexpr int kNSb = kAttnGroupIn / 256;        // 16 super-blocks of 8 blocks
+    constexpr int kChunksA = kSbA / 16;             // 17
+    constexpr int kChunksB = kSbB / 16;             // 18
+    constexpr size_t kWRowBytes = size_t(kNSb) * kSbA;
+    constexpr size_t kXRowBytes = size_t(kNb) * kQ81B;
+    constexpr int SLOTS = 128 * NTILES;
+    static_assert(kAttnOutRank % BM == 0 && kAttnGroupIn % 256 == 0 && ST >= 2, "wo_a_grouped_q80_mma geometry");
+
+    uint8_t* const sa = smem;                                       // [ST][BM][kSbA]
+    uint8_t* const sb = smem + size_t(ST) * BM * kSbA;              // [ST][BN][kSbBStride]
+
+    const int tid = int(tid_u);
+    const int wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int rgrp = wp >> 2;                       // 0: rows 0..15, 1: rows 16..31
+    const int kwp = wp & 3;                         // 0..3: K-block stride 4
+    const int row0 = int(bx) * BM;
+    const int c0 = int(by) * BN;
+    const int nc = min(BN, n_tokens - c0);
+    const int grp = int(bz);
+    const uint8_t* const w_base = w + (size_t(grp) * kAttnOutRank + size_t(row0)) * kWRowBytes;
+
+    auto load_a = [&](int st, int sb_i) {
+        const size_t sb_off = size_t(sb_i) * kSbA;
+        uint8_t* const d = sa + size_t(st) * BM * kSbA;
+#pragma unroll
+        for (int e = tid; e < BM * kChunksA; e += 256) {
+            const int r = e / kChunksA;
+            const int j = e - r * kChunksA;
+            wo_a_cp16(d + r * kSbA + j * 16, w_base + size_t(r) * kWRowBytes + sb_off + j * 16);
+        }
+    };
+    auto load_b = [&](int st, int sb_i) {
+        const size_t xb_off = size_t(sb_i) * kSbB;
+        uint8_t* const d = sb + size_t(st) * BN * kSbBStride;
+#pragma unroll
+        for (int e = tid; e < BN * kChunksB; e += 256) {
+            const int n = e / kChunksB;
+            const int j = e - n * kChunksB;
+            const bool valid = n < nc;
+            const int cg = c0 + (valid ? n : 0);
+            wo_a_cp16z(d + n * kSbBStride + j * 16,
+                       x + size_t(cg * kAttnGroups + grp) * kXRowBytes + xb_off + j * 16, valid);
+        }
+    };
+
+    // Prefetch first stage of constant weights before pdl_wait; activations load after pdl_wait.
+    load_a(0, 0);
     kernels::pdl_wait();
     kernels::pdl_launch_dependents();
-    constexpr int nb = kAttnGroupIn / 32;   // 128
-    constexpr int SLOTS = 128 * NTILES;
-    static_assert(kAttnOutRank % 32 == 0 && nb % 4 == 0, "wo_a_grouped_q80_mma geometry");
-    extern __shared__ float s_part[];   // [2 row-groups x 4 K-warps][SLOTS] = 4 * NTILES KiB
-    const int wp = int(threadIdx.x >> 5), lane = int(threadIdx.x & 31), g = lane >> 2, t = lane & 3;
-    const int rgrp = wp >> 2;           // 0: rows 0..15, 1: rows 16..31
-    const int kwp = wp & 3;             // 0..3: K-block stride 4
-    const int row0 = int(blockIdx.x) * 32;
-    const int row_base = row0 + rgrp * 16;
-    const int c0 = int(blockIdx.y) * (8 * NTILES);
-    const int nc = min(8 * NTILES, n_tokens - c0);
-    const int grp = int(blockIdx.z);
-    const Q80Block* wg = w + size_t(grp) * kAttnOutRank * nb;
-    const Q80Block* wa = wg + size_t(row_base + g) * nb;
-    const Q80Block* wb = wg + size_t(row_base + g + 8) * nb;
+    load_b(0, 0);
+    wo_a_cp_commit();
+#pragma unroll
+    for (int st = 1; st < ST - 1; ++st) {
+        load_a(st, st);
+        load_b(st, st);
+        wo_a_cp_commit();
+    }
 
     float acc[NTILES][4];
 #pragma unroll
@@ -351,33 +420,54 @@ wo_a_grouped_q80_mma_kernel(const Q80Block* __restrict__ w, const Q81Block* x, f
         acc[nt][3] = 0.0f;
     }
 
-    for (int kbx = kwp; kbx < nb; kbx += 4) {
-        const uint32_t a0 = uint32_t(load_int_b2(wa[kbx].qs, t));
-        const uint32_t a2 = uint32_t(load_int_b2(wa[kbx].qs, 4 + t));
-        const uint32_t a1 = uint32_t(load_int_b2(wb[kbx].qs, t));
-        const uint32_t a3 = uint32_t(load_int_b2(wb[kbx].qs, 4 + t));
-        const float da = __half2float(wa[kbx].d);
-        const float db = __half2float(wb[kbx].d);
+    const bool odd_j = (kwp & 1) != 0;
+#pragma unroll 1
+    for (int sb_i = 0; sb_i < kNSb; ++sb_i) {
+        wo_a_cp_wait<ST - 2>();
+        __syncthreads();
+        {
+            const int nx = sb_i + ST - 1;
+            if (nx < kNSb) {
+                load_a(nx % ST, nx);
+                load_b(nx % ST, nx);
+            }
+            wo_a_cp_commit();
+        }
+        const int st = sb_i % ST;
+        const uint8_t* const A = sa + size_t(st) * BM * kSbA;
+        const uint8_t* const B = sb + size_t(st) * BN * kSbBStride;
 #pragma unroll
-        for (int nt = 0; nt < NTILES; ++nt) {
-            const int cb = c0 + 8 * nt;
-            if (cb >= n_tokens) continue;
-            const int cg = cb + g;
-            const Q81Block* xg = cg < n_tokens ? x + size_t(cg * kAttnGroups + grp) * nb + kbx : nullptr;
-            const uint32_t b0 = xg ? uint32_t(reinterpret_cast<const int*>(xg->qs)[t]) : 0u;
-            const uint32_t b1 = xg ? uint32_t(reinterpret_cast<const int*>(xg->qs)[4 + t]) : 0u;
-            const float dx_g = xg ? __low2float(xg->ds) : 0.0f;
-            const float dx0 = __shfl_sync(0xffffffffu, dx_g, 8 * t);
-            const float dx1 = __shfl_sync(0xffffffffu, dx_g, 8 * t + 4);
-            int si[4];
-            wo_a_mma_s8(si, a0, a1, a2, a3, b0, b1);
-            acc[nt][0] = fmaf(da * dx0, float(si[0]), acc[nt][0]);
-            acc[nt][1] = fmaf(da * dx1, float(si[1]), acc[nt][1]);
-            acc[nt][2] = fmaf(db * dx0, float(si[2]), acc[nt][2]);
-            acc[nt][3] = fmaf(db * dx1, float(si[3]), acc[nt][3]);
+        for (int half = 0; half < 2; ++half) {
+            const int j = kwp + 4 * half;
+            const uint8_t* const bp0 = A + (rgrp * 16 + g) * kSbA + j * kQ80B;
+            const uint8_t* const bp1 = bp0 + 8 * kSbA;
+            const float da = __half2float(*reinterpret_cast<const __half*>(bp0));
+            const float db = __half2float(*reinterpret_cast<const __half*>(bp1));
+            const uint32_t a0 = odd_j ? smem_ld32(bp0 + 2 + 4 * t) : smem_ld32_b2(bp0 + 2 + 4 * t);
+            const uint32_t a2 = odd_j ? smem_ld32(bp0 + 18 + 4 * t) : smem_ld32_b2(bp0 + 18 + 4 * t);
+            const uint32_t a1 = odd_j ? smem_ld32(bp1 + 2 + 4 * t) : smem_ld32_b2(bp1 + 2 + 4 * t);
+            const uint32_t a3 = odd_j ? smem_ld32(bp1 + 18 + 4 * t) : smem_ld32_b2(bp1 + 18 + 4 * t);
+#pragma unroll
+            for (int nt = 0; nt < NTILES; ++nt) {
+                const uint8_t* const bt = B + (8 * nt + g) * kSbBStride + j * kQ81B;
+                const uint32_t b0 = smem_ld32(bt + 4 + 4 * t);
+                const uint32_t b1 = smem_ld32(bt + 20 + 4 * t);
+                const uint8_t* const bs = B + (8 * nt + 2 * t) * kSbBStride + j * kQ81B;
+                const float dx0 = __half2float(*reinterpret_cast<const __half*>(bs));
+                const float dx1 = __half2float(*reinterpret_cast<const __half*>(bs + kSbBStride));
+                int si[4];
+                wo_a_mma_s8(si, a0, a1, a2, a3, b0, b1);
+                acc[nt][0] = fmaf(da * dx0, float(si[0]), acc[nt][0]);
+                acc[nt][1] = fmaf(da * dx1, float(si[1]), acc[nt][1]);
+                acc[nt][2] = fmaf(db * dx0, float(si[2]), acc[nt][2]);
+                acc[nt][3] = fmaf(db * dx1, float(si[3]), acc[nt][3]);
+            }
         }
     }
+    wo_a_cp_wait<0>();
+    __syncthreads();
 
+    float* const s_part = reinterpret_cast<float*>(smem);
 #pragma unroll
     for (int nt = 0; nt < NTILES; ++nt) {
         if (c0 + 8 * nt >= n_tokens) continue;
@@ -404,17 +494,30 @@ wo_a_grouped_q80_mma_kernel(const Q80Block* __restrict__ w, const Q81Block* x, f
         if (y_q8 != nullptr) kernels::q8_1_store_fm(val, y_q8, flat / 32, lane);
     }
 #elif defined(__CUDA_ARCH__)
+    (void) bx; (void) by; (void) bz; (void) tid_u; (void) smem; (void) w; (void) x; (void) y; (void) y_q8;
+    (void) n_tokens;
     __trap();
 #endif
 }
 
-bool wo_a_q80_mma_ready() {
+// grid = (kAttnOutRank / 32, ceil(n_tokens / (8 * NTILES)), kAttnGroups), block = 256 (8 warps).
+template <int NTILES, int ST>
+__global__ void __launch_bounds__(256, NTILES <= 6 ? 2 : 1)
+wo_a_grouped_q80_mma_kernel(const uint8_t* w, const uint8_t* x, float* __restrict__ y,
+                            kernels::Q81Fm* __restrict__ y_q8, int n_tokens) {
+    extern __shared__ __align__(128) uint8_t smem[];
+    wo_a_grouped_q80_mma_stage<NTILES, ST>(blockIdx.x, blockIdx.y, blockIdx.z, threadIdx.x, smem, w, x, y, y_q8,
+                                           n_tokens);
+}
+
+// Returns: 0 = unavailable, 1 = NTILES in {1,2,4,6} ready (<= 48 KiB SMEM), 2 = NTILES=8 (> 48 KiB SMEM) also ready.
+int wo_a_q80_mma_ready() {
     static std::atomic<int> state[64];
     static std::mutex mu;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
         (void) cudaGetLastError();
-        return false;
+        return 0;
     }
     int v = state[dev].load(std::memory_order_acquire);
     if (v == 0) {
@@ -422,47 +525,58 @@ bool wo_a_q80_mma_ready() {
         v = state[dev].load(std::memory_order_relaxed);
         if (v == 0) {
             int major = 0;
-            cudaFuncAttributes f2{}, f4{}, f6{}, f8{};
+            cudaFuncAttributes f1{}, f2{}, f4{}, f6{}, f8{};
             const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                            cudaFuncGetAttributes(&f2, wo_a_grouped_q80_mma_kernel<2>) == cudaSuccess &&
-                            cudaFuncGetAttributes(&f4, wo_a_grouped_q80_mma_kernel<4>) == cudaSuccess &&
-                            cudaFuncGetAttributes(&f6, wo_a_grouped_q80_mma_kernel<6>) == cudaSuccess &&
-                            cudaFuncGetAttributes(&f8, wo_a_grouped_q80_mma_kernel<8>) == cudaSuccess &&
+                            cudaFuncGetAttributes(&f1, wo_a_grouped_q80_mma_kernel<1, 3>) == cudaSuccess &&
+                            cudaFuncGetAttributes(&f2, wo_a_grouped_q80_mma_kernel<2, 3>) == cudaSuccess &&
+                            cudaFuncGetAttributes(&f4, wo_a_grouped_q80_mma_kernel<4, 2>) == cudaSuccess &&
+                            cudaFuncGetAttributes(&f6, wo_a_grouped_q80_mma_kernel<6, 2>) == cudaSuccess &&
+                            cudaFuncGetAttributes(&f8, wo_a_grouped_q80_mma_kernel<8, 2>) == cudaSuccess &&
                             major >= 8 &&
-                            f2.ptxVersion >= 80 && f4.ptxVersion >= 80 &&
+                            f1.ptxVersion >= 80 && f2.ptxVersion >= 80 && f4.ptxVersion >= 80 &&
                             f6.ptxVersion >= 80 && f8.ptxVersion >= 80;
             if (!ok) {
                 (void) cudaGetLastError();
                 v = -1;
             } else {
-                v = 1;
+                constexpr int kSmem8 = int(wo_a_q80_mma_smem_bytes<8, 2>());
+                const bool ok8 = cudaFuncSetAttribute(wo_a_grouped_q80_mma_kernel<8, 2>,
+                                                      cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                      kSmem8) == cudaSuccess;
+                if (!ok8) (void) cudaGetLastError();
+                v = ok8 ? 2 : 1;
             }
             state[dev].store(v, std::memory_order_release);
         }
     }
-    return v > 0;
+    return v > 0 ? v : 0;
 }
 
 bool launch_wo_a_q80_mma(const void* wo_a, const void* xq, float* oa, kernels::Q81Fm* oa_q8, int n_tokens,
                          cudaStream_t s) {
-    if (!wo_a_q80_mma_ready()) return false;
-    const auto* w = static_cast<const Q80Block*>(wo_a);
-    const auto* x = static_cast<const Q81Block*>(xq);
+    if (n_tokens < 1 || ((uintptr_t) wo_a & 15u) != 0 || ((uintptr_t) xq & 15u) != 0) return false;
+    const int ready = wo_a_q80_mma_ready();
+    if (ready <= 0) return false;
+    const auto* w = static_cast<const uint8_t*>(wo_a);
+    const auto* x = static_cast<const uint8_t*>(xq);
     const unsigned gx = kAttnOutRank / 32;   // 32
     const unsigned gz = kAttnGroups;         // 8
-    auto go = [&](auto tag) -> bool {
-        constexpr int NT = decltype(tag)::value;
+    auto go = [&](auto nt_tag, auto st_tag) -> bool {
+        constexpr int NT = decltype(nt_tag)::value;
+        constexpr int ST = decltype(st_tag)::value;
         const unsigned gy = unsigned((n_tokens + 8 * NT - 1) / (8 * NT));
         if (gy > 65535u) return false;
-        kernels::launch_pdl(wo_a_grouped_q80_mma_kernel<NT>, dim3(gx, gy, gz), dim3(256),
-                            wo_a_q80_mma_smem_bytes<NT>(), s, w, x, oa, oa_q8, n_tokens);
+        kernels::launch_pdl(wo_a_grouped_q80_mma_kernel<NT, ST>, dim3(gx, gy, gz), dim3(256),
+                            wo_a_q80_mma_smem_bytes<NT, ST>(), s, w, x, oa, oa_q8, n_tokens);
         return true;
     };
     bool launched = false;
-    if (n_tokens <= 16) launched = go(std::integral_constant<int, 2>{});
-    else if (n_tokens <= 32) launched = go(std::integral_constant<int, 4>{});
-    else if (n_tokens <= 48) launched = go(std::integral_constant<int, 6>{});
-    else launched = go(std::integral_constant<int, 8>{});
+    if (n_tokens <= 8) launched = go(std::integral_constant<int, 1>{}, std::integral_constant<int, 3>{});
+    else if (n_tokens <= 16) launched = go(std::integral_constant<int, 2>{}, std::integral_constant<int, 3>{});
+    else if (n_tokens <= 32) launched = go(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
+    else if (n_tokens <= 48) launched = go(std::integral_constant<int, 6>{}, std::integral_constant<int, 2>{});
+    else if (ready >= 2) launched = go(std::integral_constant<int, 8>{}, std::integral_constant<int, 2>{});
+    else launched = go(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
     if (!launched) return false;
     const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) throw std::runtime_error(std::string("wo_a_grouped q80 mma: ") + cudaGetErrorString(err));
@@ -473,9 +587,10 @@ bool wo_a_grouped_impl(int type, const void* wo_a, const void* xq, float* oa, ke
                        void* stream) {
     const auto s = static_cast<cudaStream_t>(stream);
     if (type != 14 && type != 13 && type != 8) return false;
-    if (type == 8 && n_tokens > 8 && kernels::native_mmvq_fast_wide()) {
+    if (type == 8 && kernels::native_mmvq_fast_wide()) {
+        if (n_tokens < 1) throw std::invalid_argument("wo_a_grouped: tokens");
         if (launch_wo_a_q80_mma(wo_a, xq, oa, oa_q8, n_tokens, s)) return true;
-        // Pre-Ampere fallback: chunk in steps of kAttnMaxTokens (8).
+        // Pre-Ampere or unaligned fallback: chunk in steps of kAttnMaxTokens (8).
         const size_t tile_q8 = kernels::native_q8_1_bytes(kAttnHeads * kAttnHeadDim, 1);
         const size_t out_blocks = (size_t) (kAttnGroups * kAttnOutRank) / 32;
         for (int t0 = 0; t0 < n_tokens; t0 += kAttnMaxTokens) {

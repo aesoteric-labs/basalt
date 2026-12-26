@@ -976,6 +976,8 @@ int main(int argc, char** argv) {
             for (const auto& [groups, per] : {std::pair<int, int>{1, 1}, {10, 1}, {10, 4}, {40, 2}}) gpu_bench_pair(n, groups, per, s);
         for (const auto& [groups, per] : {std::pair<int, int>{8, 1}, {8, 4}, {32, 2}})
             gpu_bench_pair_v8_dev(2048, 512, groups, per, s);
+        for (const auto& [groups, per] : {std::pair<int, int>{6, 1}, {24, 1}, {48, 1}, {64, 2}, {128, 2}, {128, 3}})
+            gpu_bench_pair_v8_dev(5120, 2304, groups, per, s);
         return 0;
     }
     int failures = reference_checks();

@@ -117,19 +117,49 @@ __global__ void __launch_bounds__(kHad) exl3_in_kernel(const unsigned long long*
                   vec_off, grp_vec_off, n_embd, n_ff, cap);
 }
 
-__global__ void __launch_bounds__(kHad) exl3_in_v8_dev_kernel(const unsigned long long* __restrict__ grp_ptr,
-                                                              const int32_t* __restrict__ grp_start,
-                                                              const int32_t* __restrict__ n_groups,
-                                                              const int32_t* __restrict__ ent_tok,
-                                                              const int32_t* __restrict__ ent_dst,
-                                                              const int32_t* __restrict__ ent_expert_ids,
-                                                              const Exl3ExpertDesc* __restrict__ descs,
-                                                              const float* __restrict__ x, ActRef xa, int n_embd,
-                                                              int n_ff, long long cap) {
+struct InV8DevArgs {
+    const unsigned long long* grp_ptr;
+    const int32_t* grp_start;
+    const int32_t* n_groups;
+    const int32_t* ent_tok;
+    const int32_t* ent_dst;
+    const int32_t* ent_expert_ids;
+    const Exl3ExpertDesc* descs;
+    const float* x;
+    ActRef xa;
+    int n_embd, n_ff;
+    long long cap;
+};
+
+// Group-strided, PDL-chained input transform for exl3_expert_grouped_v8_dev:
+// Grid (2 n_embd / 128, grid_groups), 128 threads. Each block strides over active groups g, loads suh[i] once per
+// group (eliminating per-block group_of() binary search and duplicate suh loads across multi-token groups), and
+// transforms all entries [grp_start[g], grp_start[g + 1]) into xa.
+__device__ __forceinline__ void exl3_in_v8_dev_stage(unsigned bx, unsigned by, unsigned gy_stride, unsigned tx,
+                                                     float* sm, float* smax, const InV8DevArgs& a) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int nb = a.n_embd / kHad, m = (int) bx / nb, b = (int) bx % nb, i = b * kHad + (int) tx;
+    const int ng = *a.n_groups;
+    for (int g = (int) by; g < ng; g += (int) gy_stride) {
+        const int e0 = a.grp_start[g], e1 = a.grp_start[g + 1];
+        if (e0 >= e1) continue;
+        const int ex = a.ent_expert_ids[a.ent_dst[e0]];
+        if (ex < 0) continue;
+        const size_t vo = (size_t) a.descs[ex].vec_off;
+        const __half* suh = (const __half*) (a.grp_ptr[g] + vo) + (m ? a.n_embd + a.n_ff : 0);
+        const float suh_v = __half2float(suh[i]);
+        for (int e = e0; e < e1; ++e) {
+            const float v = fwht128(a.x[(size_t) a.ent_tok[e] * (size_t) a.n_embd + i] * suh_v, sm, (int) tx);
+            split128(v, smax, a.xa, (size_t) m * (size_t) a.cap + (size_t) e, a.n_embd, b, tx);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(kHad) exl3_in_v8_dev_kernel(InV8DevArgs a) {
     __shared__ float sm[kHad];
     __shared__ float smax[4];
-    exl3_in_stage(blockIdx.x, blockIdx.y, threadIdx.x, sm, smax, grp_ptr, grp_start, n_groups, ent_tok, x, xa,
-                  0, nullptr, n_embd, n_ff, cap, descs, ent_expert_ids, ent_dst);
+    exl3_in_v8_dev_stage(blockIdx.x, blockIdx.y, gridDim.y, threadIdx.x, sm, smax, a);
 }
 
 // h[e] = H (suh_d * silu(g) * u), split,  g = H (gate inner) * svh_g,  u = H (up inner) * svh_u.

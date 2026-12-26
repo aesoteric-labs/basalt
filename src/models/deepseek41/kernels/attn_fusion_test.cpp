@@ -119,7 +119,7 @@ void test_butterfly_trees() {
 }
 
 void test_mma_epilogue_bijection() {
-    for (int nt : {2, 4, 6, 8}) {
+    for (int nt : {1, 2, 4, 6, 8}) {
         const int nc = 8 * nt;
         const int slots = 128 * nt;
         std::vector<int> seen((size_t) slots, 0);
