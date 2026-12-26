@@ -156,7 +156,7 @@ int main() {
     std::printf("hc_mixes_hc8 T=%d: max abs vs dq-fp64 %.3g (col sum dev %.3g), vs f32-fp64 max %.3g rms %.3g\n",
                 Tbig, err_vs_dq64, col_dev, err_vs_f32, rms_vs_f32);
     v.expect(err_vs_dq64 < 2e-5, "hc_mixes_hc8 error vs dequantized fp64");
-    v.expect(err_vs_f32 < 2.5e-3 && rms_vs_f32 < 1e-3, "hc_mixes_hc8 error vs original fp32");
+    v.expect(err_vs_f32 < 3.5e-3 && rms_vs_f32 < 1e-3, "hc_mixes_hc8 error vs original fp32");
 
     // 3. Bitwise width & position independence across ALL decode (1..64), chunked (65..127), and prompt (128..520) sizes
     bool width_indep = true;

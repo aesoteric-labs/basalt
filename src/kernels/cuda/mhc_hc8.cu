@@ -1,8 +1,8 @@
 // src/kernels/cuda/mhc_hc8.cu - repacked 8-bit hyper-connection mixes (hc8) with fused Sinkhorn epilogue and
-// PDL pre-wait weight prefetch, plus fused hc_post + hc_pre + rms_norm_rows.
+// PDL, plus fused hc_post + hc_pre + rms_norm_rows.
 //
-// The planar hc8 layout (16-byte aligned int8 codes followed by one fp16 scale per 32 codes) and branchless i8x4
-// byte_perm conversion are adapted from Strata (MIT License).
+// The planar hc8 layout (16-byte aligned int8 codes followed by one fp16 scale per 32 codes), branchless i8x4
+// byte_perm conversion, and transposed warp reduction (tsum) are adapted from Strata (MIT License).
 // The mHC Sinkhorn and stream collapse/expansion formulas are adapted from llama.cpp (MIT License,
 // Copyright (c) 2023-2026 The ggml authors).
 #include "basalt/kernels/mhc.hpp"
@@ -73,6 +73,42 @@ __device__ __forceinline__ float warp_sum_rn(float v) {
     return v;
 }
 
+// Transposed butterfly reduction of S power-of-two slots over a warp: every slot uses the exact same __fadd_rn
+// xor-butterfly tree (16, 8, 4, 2, 1) as warp_sum_rn, leaving slot `lane >> tsum_sh(S)` in each lane.
+template <int S, int O>
+__device__ __forceinline__ float tsum_lvl(const float* v, int lane) {
+    if constexpr (O == 0) {
+        static_assert(S == 1, "every slot reduced");
+        return v[0];
+    } else if constexpr (S == 1) {
+        float x = v[0];
+#pragma unroll
+        for (int o = O; o > 0; o >>= 1) x = __fadd_rn(x, __shfl_xor_sync(0xffffffffu, x, o));
+        return x;
+    } else {
+        constexpr int H = S / 2;
+        float w[H];
+        const bool up = (lane & O) != 0;
+#pragma unroll
+        for (int j = 0; j < H; ++j) {
+            const float send = up ? v[j] : v[H + j];
+            const float keep = up ? v[H + j] : v[j];
+            w[j] = __fadd_rn(keep, __shfl_xor_sync(0xffffffffu, send, O));
+        }
+        return tsum_lvl<H, O / 2>(w, lane);
+    }
+}
+
+template <int S>
+__device__ __forceinline__ float tsum(const float (&v)[S], int lane) {
+    static_assert(S >= 1 && S <= 32 && (S & (S - 1)) == 0, "tsum slots must be power of two");
+    return tsum_lvl<S, 16>(v, lane);
+}
+
+__host__ __device__ constexpr int tsum_sh(int S) {
+    return S == 32 ? 0 : S == 16 ? 1 : S == 8 ? 2 : S == 4 ? 3 : S == 2 ? 4 : 5;
+}
+
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
     for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
@@ -126,9 +162,8 @@ hc8_repack_q8_0_kernel(const uint8_t* __restrict__ q8, uint8_t* __restrict__ out
 }
 
 // Single-launch decode hc8 mixes: S slices x 3 mix-groups (8 rows/CTA) x ceil(T/BT) tiles.
-// Constant hc8 weights are prefetched and decoded before pdl_wait(); producer activations `x`, workspace `ws`, and
-// arrival counter `cnt` are accessed strictly after pdl_wait(). The last arriving CTA per tile runs Sinkhorn for all
-// tokens in the tile (1 warp/token) and resets its counter to 0.
+// The winning CTA reduces slices in exact kHcSplits-grouped order (identical to hc8_mixes_prompt_partial_kernel +
+// hc8_coef_splits_kernel) so every token is bitwise identical across all widths T >= 1.
 template <int BT>
 __global__ void __launch_bounds__(kThreads)
 hc8_mixes_split_kernel(const int8_t* __restrict__ codes, const uint16_t* __restrict__ scales,
@@ -141,7 +176,6 @@ hc8_mixes_split_kernel(const int8_t* __restrict__ codes, const uint16_t* __restr
     const int mix = grp * kWarps + warp;
     const int col0 = slice * kSlice;
 
-    // Pre-wait constant weight prefetch (5 regs live across pdl_wait; decoded while x loads are in flight).
     const uint4 wq = __ldg(reinterpret_cast<const uint4*>(codes + (size_t) mix * flat + col0) + lane);
     const uint16_t wsc = __ldg(scales + (size_t) mix * (flat / kHc8Group) + slice * 16 + (lane >> 1));
 
@@ -158,17 +192,12 @@ hc8_mixes_split_kernel(const int8_t* __restrict__ codes, const uint16_t* __restr
     const int i4 = tid & 127, k0 = tid >> 7;
     const int dst_idx = (i4 & 3) * kXsStride4 + (i4 >> 2);
 
-    for (int k = k0; k < nt; k += 2) {
-        const float4 a = reinterpret_cast<const float4*>(x + (size_t) (t0 + k) * flat + col0)[i4];
-        xs4[k][dst_idx] = a;
-        if (grp == 0) {
-            float q = __fmul_rn(a.x, a.x);
-            q = __fmaf_rn(a.y, a.y, q);
-            q = __fmaf_rn(a.z, a.z, q);
-            q = __fmaf_rn(a.w, a.w, q);
-            q = warp_sum_rn(q);
-            if (lane == 0) red_ss[warp][k] = q;
-        }
+    constexpr int kPasses = (BT + 1) / 2;
+    float4 av[kPasses];
+#pragma unroll
+    for (int p = 0; p < kPasses; ++p) {
+        const int k = k0 + 2 * p;
+        if (k < nt) av[p] = reinterpret_cast<const float4*>(x + (size_t) (t0 + k) * flat + col0)[i4];
     }
     float wf[16];
     i8x4(wq.x, wf);
@@ -176,6 +205,23 @@ hc8_mixes_split_kernel(const int8_t* __restrict__ codes, const uint16_t* __restr
     i8x4(wq.z, wf + 8);
     i8x4(wq.w, wf + 12);
     const float sc = h2f(wsc);
+
+#pragma unroll
+    for (int p = 0; p < kPasses; ++p) {
+        const int k = k0 + 2 * p;
+        if (k < nt) {
+            const float4 a = av[p];
+            xs4[k][dst_idx] = a;
+            if (grp == 0) {
+                float q = __fmul_rn(a.x, a.x);
+                q = __fmaf_rn(a.y, a.y, q);
+                q = __fmaf_rn(a.z, a.z, q);
+                q = __fmaf_rn(a.w, a.w, q);
+                q = warp_sum_rn(q);
+                if (lane == 0) red_ss[warp][k] = q;
+            }
+        }
+    }
     __syncthreads();
 
     if (grp == 0 && tid < nt) {
@@ -185,15 +231,24 @@ hc8_mixes_split_kernel(const int8_t* __restrict__ codes, const uint16_t* __restr
         ws[((size_t) (t0 + tid) * n_slices + slice) * kSlots + kHcCoef] = ss;
     }
 
-    for (int k = 0; k < nt; ++k) {
-        const float4 x0 = xs4[k][lane];
-        const float4 x1 = xs4[k][kXsStride4 + lane];
-        const float4 x2 = xs4[k][2 * kXsStride4 + lane];
-        const float4 x3 = xs4[k][3 * kXsStride4 + lane];
-        float v = __fmul_rn(sc, dot16(wf, x0, x1, x2, x3));
-        v = warp_sum_rn(v);
-        if (lane == 0) ws[((size_t) (t0 + k) * n_slices + slice) * kSlots + mix] = v;
+    float v[BT];
+#pragma unroll
+    for (int k = 0; k < BT; ++k) v[k] = 0.f;
+#pragma unroll
+    for (int k = 0; k < BT; ++k) {
+        if (k < nt) {
+            const float4 x0 = xs4[k][lane];
+            const float4 x1 = xs4[k][kXsStride4 + lane];
+            const float4 x2 = xs4[k][2 * kXsStride4 + lane];
+            const float4 x3 = xs4[k][3 * kXsStride4 + lane];
+            v[k] = __fmul_rn(sc, dot16(wf, x0, x1, x2, x3));
+        }
     }
+    const float tot = tsum<BT>(v, lane);
+    constexpr int kSh = tsum_sh(BT);
+    const int k_out = lane >> kSh;
+    if ((lane & ((1 << kSh) - 1)) == 0 && k_out < nt)
+        ws[((size_t) (t0 + k_out) * n_slices + slice) * kSlots + mix] = tot;
 
     __syncthreads();
     __threadfence();
@@ -206,54 +261,84 @@ hc8_mixes_split_kernel(const int8_t* __restrict__ codes, const uint16_t* __restr
     if (warp >= nt) return;
     const int tok = t0 + warp;
     const float* tok_ws = ws + (size_t) tok * n_slices * kSlots;
+    const int sp_len = (n_slices % kHcSplits == 0) ? (n_slices / kHcSplits) : n_slices;
+    const int n_sp = n_slices / sp_len;
     float ss = 0.f;
-    for (int s = 0; s < n_slices; ++s) ss = __fadd_rn(ss, __ldcg(tok_ws + (size_t) s * kSlots + kHcCoef));
+    for (int sp = 0; sp < n_sp; ++sp) {
+        float sub = 0.f;
+        for (int k = 0; k < sp_len; ++k)
+            sub = __fadd_rn(sub, __ldcg(tok_ws + (size_t) (sp * sp_len + k) * kSlots + kHcCoef));
+        ss = __fadd_rn(ss, sub);
+    }
     float dot_lane = 0.f;
     if (lane < kHcCoef) {
-        for (int s = 0; s < n_slices; ++s) dot_lane = __fadd_rn(dot_lane, __ldcg(tok_ws + (size_t) s * kSlots + lane));
+        for (int sp = 0; sp < n_sp; ++sp) {
+            float sub = 0.f;
+            for (int k = 0; k < sp_len; ++k)
+                sub = __fadd_rn(sub, __ldcg(tok_ws + (size_t) (sp * sp_len + k) * kSlots + lane));
+            dot_lane = __fadd_rn(dot_lane, sub);
+        }
     }
     hc_coef_from_sums(dot_lane, ss, hc_scale, hc_base, flat, rms_eps, hc_eps, iters, coef + (size_t) tok * kHcCoef,
                       mix_s[warp]);
 }
 
-// Single-pass prompt hc8 mixes: 1 CTA per 8 tokens, 0 workspace, looping slices 0..n_slices-1 in exact order so
-// outputs are bitwise identical to hc8_mixes_split_kernel across all widths and token positions.
+// High-occupancy prompt hc8 partials: dim3(kHcSplits, ceil(T / 8)) saturates all SMs (256 CTAs at T=256, 512 at
+// T=512, 1024 at T=1024) with 17.7 KiB smem/CTA, register-only transposed warp reduction (tsum<8>), and zero tile
+// counter cap. Produces the exact kHcSplits partial sums summed by hc8_coef_splits_kernel (bitwise identical to
+// hc8_mixes_split_kernel across all T >= 1).
 __global__ void __launch_bounds__(kThreads)
-hc8_mixes_prompt_kernel(const int8_t* __restrict__ codes, const uint16_t* __restrict__ scales,
-                        const float* __restrict__ hc_scale, const float* __restrict__ hc_base, const float* x, int flat,
-                        int n_tokens, int n_slices, float rms_eps, float hc_eps, int iters, float* coef) {
+hc8_mixes_prompt_partial_kernel(const int8_t* __restrict__ codes, const uint16_t* __restrict__ scales, const float* x,
+                                int flat, int n_tokens, int sp_len, float* ws) {
     pdl_wait();
     pdl_launch_dependents();
 
     __shared__ __align__(16) float4 xs4[kMaxTileTok][4 * kXsStride4];
     __shared__ float red_ss[kWarps][kMaxTileTok];
-    __shared__ float dot_s[kMaxTileTok][kHcCoef];
-    __shared__ float ss_s[kMaxTileTok];
-    __shared__ float mix_s[kMaxTileTok][32];
 
     const int tid = (int) threadIdx.x;
     const int lane = tid & 31, warp = tid >> 5;
-    const int t0 = (int) blockIdx.x * kMaxTileTok;
+    const int split = (int) blockIdx.x;
+    const int t0 = (int) blockIdx.y * kMaxTileTok;
     const int nt = min(kMaxTileTok, n_tokens - t0);
     const int i4 = tid & 127, k0 = tid >> 7;
     const int dst_idx = (i4 & 3) * kXsStride4 + (i4 >> 2);
     const int n_groups = flat / kHc8Group;
+    const int slice0 = split * sp_len;
 
-    if (tid < kMaxTileTok * kHcCoef) dot_s[tid / kHcCoef][tid % kHcCoef] = 0.f;
-    if (tid < kMaxTileTok) ss_s[tid] = 0.f;
-    __syncthreads();
+    float dot_acc[kMixGroups] = {0.f, 0.f, 0.f};
+    float ss_acc = 0.f;
 
-    for (int slice = 0; slice < n_slices; ++slice) {
+    for (int k_sl = 0; k_sl < sp_len; ++k_sl) {
+        const int slice = slice0 + k_sl;
         const int col0 = slice * kSlice;
-        for (int k = k0; k < nt; k += 2) {
-            const float4 a = reinterpret_cast<const float4*>(x + (size_t) (t0 + k) * flat + col0)[i4];
-            xs4[k][dst_idx] = a;
-            float q = __fmul_rn(a.x, a.x);
-            q = __fmaf_rn(a.y, a.y, q);
-            q = __fmaf_rn(a.z, a.z, q);
-            q = __fmaf_rn(a.w, a.w, q);
-            q = warp_sum_rn(q);
-            if (lane == 0) red_ss[warp][k] = q;
+
+        // Issue all 4 float4 x loads per thread before storing/reducing to hide DRAM latency.
+        float4 av[4];
+        if (nt == kMaxTileTok) {
+#pragma unroll
+            for (int p = 0; p < 4; ++p)
+                av[p] = reinterpret_cast<const float4*>(x + (size_t) (t0 + k0 + 2 * p) * flat + col0)[i4];
+        } else {
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const int k = k0 + 2 * p;
+                if (k < nt) av[p] = reinterpret_cast<const float4*>(x + (size_t) (t0 + k) * flat + col0)[i4];
+            }
+        }
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int k = k0 + 2 * p;
+            if (k < nt) {
+                const float4 a = av[p];
+                xs4[k][dst_idx] = a;
+                float q = __fmul_rn(a.x, a.x);
+                q = __fmaf_rn(a.y, a.y, q);
+                q = __fmaf_rn(a.z, a.z, q);
+                q = __fmaf_rn(a.w, a.w, q);
+                q = warp_sum_rn(q);
+                if (lane == 0) red_ss[warp][k] = q;
+            }
         }
         __syncthreads();
 
@@ -261,7 +346,7 @@ hc8_mixes_prompt_kernel(const int8_t* __restrict__ codes, const uint16_t* __rest
             const int w0 = (tid & 1) * 4;
             const float ss = __fadd_rn(__fadd_rn(__fadd_rn(red_ss[w0][tid], red_ss[w0 + 1][tid]), red_ss[w0 + 2][tid]),
                                        red_ss[w0 + 3][tid]);
-            ss_s[tid] = __fadd_rn(ss_s[tid], ss);
+            ss_acc = __fadd_rn(ss_acc, ss);
         }
 
 #pragma unroll
@@ -275,28 +360,71 @@ hc8_mixes_prompt_kernel(const int8_t* __restrict__ codes, const uint16_t* __rest
             i8x4(wq.z, wf + 8);
             i8x4(wq.w, wf + 12);
             const float sc = h2f(wsc);
-            for (int k = 0; k < nt; ++k) {
-                const float4 x0 = xs4[k][lane];
-                const float4 x1 = xs4[k][kXsStride4 + lane];
-                const float4 x2 = xs4[k][2 * kXsStride4 + lane];
-                const float4 x3 = xs4[k][3 * kXsStride4 + lane];
-                float v = __fmul_rn(sc, dot16(wf, x0, x1, x2, x3));
-                v = warp_sum_rn(v);
-                if (lane == 0) dot_s[k][mix] = __fadd_rn(dot_s[k][mix], v);
+            float v[kMaxTileTok];
+            if (nt == kMaxTileTok) {
+#pragma unroll
+                for (int k = 0; k < kMaxTileTok; ++k) {
+                    const float4 x0 = xs4[k][lane];
+                    const float4 x1 = xs4[k][kXsStride4 + lane];
+                    const float4 x2 = xs4[k][2 * kXsStride4 + lane];
+                    const float4 x3 = xs4[k][3 * kXsStride4 + lane];
+                    v[k] = __fmul_rn(sc, dot16(wf, x0, x1, x2, x3));
+                }
+            } else {
+#pragma unroll
+                for (int k = 0; k < kMaxTileTok; ++k) {
+                    if (k < nt) {
+                        const float4 x0 = xs4[k][lane];
+                        const float4 x1 = xs4[k][kXsStride4 + lane];
+                        const float4 x2 = xs4[k][2 * kXsStride4 + lane];
+                        const float4 x3 = xs4[k][3 * kXsStride4 + lane];
+                        v[k] = __fmul_rn(sc, dot16(wf, x0, x1, x2, x3));
+                    } else {
+                        v[k] = 0.f;
+                    }
+                }
             }
+            const float tot = tsum<kMaxTileTok>(v, lane);
+            if ((lane & 3) == 0 && (lane >> 2) < nt) dot_acc[grp] = __fadd_rn(dot_acc[grp], tot);
         }
         __syncthreads();
     }
 
-    if (warp >= nt) return;
-    const float dot_lane = (lane < kHcCoef) ? dot_s[warp][lane] : 0.f;
-    hc_coef_from_sums(dot_lane, ss_s[warp], hc_scale, hc_base, flat, rms_eps, hc_eps, iters,
-                      coef + (size_t) (t0 + warp) * kHcCoef, mix_s[warp]);
+    if (tid < nt) ws[((size_t) (t0 + tid) * kHcSplits + split) * kSlots + kHcCoef] = ss_acc;
+    const int k_out = lane >> 2;
+    if ((lane & 3) == 0 && k_out < nt) {
+        float* part = ws + ((size_t) (t0 + k_out) * kHcSplits + split) * kSlots;
+#pragma unroll
+        for (int grp = 0; grp < kMixGroups; ++grp) part[grp * kWarps + warp] = dot_acc[grp];
+    }
 }
 
-// Fused hc_post + hc_pre + rms_norm_rows: prefetches constant norm weight `w` before pdl_wait(), then computes
-// updated streams `x_out` (optional), collapsed row `cur` (optional), and normed row `out` in one pass with the
-// exact arithmetic and reduction order of hc_post + hc_pre_rms_norm.
+__global__ void __launch_bounds__(128)
+hc8_coef_splits_kernel(const float* ws, const float* __restrict__ scale, const float* __restrict__ base, int flat,
+                       int n_tokens, float rms_eps, float hc_eps, int iters, float* __restrict__ coef) {
+    pdl_wait();
+    pdl_launch_dependents();
+    __shared__ float mix_s[4][32];
+    const int warp = (int) (threadIdx.x >> 5);
+    const int lane = (int) (threadIdx.x & 31);
+    const int tok = (int) blockIdx.x * 4 + warp;
+    if (tok >= n_tokens) return;
+    const float* tok_ws = ws + (size_t) tok * kHcSplits * kSlots;
+    float ss = 0.f;
+#pragma unroll
+    for (int sp = 0; sp < kHcSplits; ++sp) ss = __fadd_rn(ss, tok_ws[(size_t) sp * kSlots + kHcCoef]);
+    float dot_lane = 0.f;
+    if (lane < kHcCoef) {
+#pragma unroll
+        for (int sp = 0; sp < kHcSplits; ++sp) dot_lane = __fadd_rn(dot_lane, tok_ws[(size_t) sp * kSlots + lane]);
+    }
+    hc_coef_from_sums(dot_lane, ss, scale, base, flat, rms_eps, hc_eps, iters, coef + (size_t) tok * kHcCoef,
+                      mix_s[warp]);
+}
+
+// Fused hc_post + hc_pre + rms_norm_rows: computes updated streams `x_out` (optional), collapsed row `cur`
+// (optional), and normed row `out` in one PDL launch with the exact arithmetic and reduction order of
+// hc_post + hc_pre_rms_norm.
 __global__ void __launch_bounds__(kThreads)
 hc_post_pre_rms_norm_kernel(const float* __restrict__ w, int n, float eps, const float* f, const float* x,
                             const float* coef, int coef_stride, float* x_out, float* cur, float* out) {
@@ -464,31 +592,25 @@ void hc_mixes_hc8(const float* x, const void* hc_fn_hc8, const float* hc_scale, 
     const int flat = kHcMult * a.n_embd;
     if (flat % kSlice != 0 || flat / kSlice > kMaxSlices || a.sinkhorn_iters < 1)
         throw std::invalid_argument("hc_mixes_hc8: geometry");
+    if (!workspace) throw std::invalid_argument("hc_mixes_hc8: null workspace");
     const int n_slices = flat / kSlice;
     const auto* codes = static_cast<const int8_t*>(hc_fn_hc8);
     const auto* scales = reinterpret_cast<const uint16_t*>(codes + (size_t) kHcCoef * flat);
+    unsigned* cnt = reinterpret_cast<unsigned*>(workspace);
+    float* partials = workspace + kHc8CounterPadFloats;
     cudaStream_t st = (cudaStream_t) stream;
-    if (n_tokens >= 128) {
-        launch_pdl(hc8_mixes_prompt_kernel, dim3((n_tokens + kMaxTileTok - 1) / kMaxTileTok), dim3(kThreads), 0, st,
-                   codes, scales, hc_scale, hc_base, x, flat, n_tokens, n_slices, a.rms_eps, a.hc_eps, a.sinkhorn_iters,
-                   coef);
-    } else if (n_tokens <= kMaxSplitTok) {
-        if (!workspace) throw std::invalid_argument("hc_mixes_hc8: null workspace");
-        unsigned* cnt = reinterpret_cast<unsigned*>(workspace);
-        float* partials = workspace + kHc8CounterPadFloats;
-        launch_hc8_split_chunk(x, codes, scales, hc_scale, hc_base, n_tokens, flat, n_slices, a, partials, cnt, coef,
-                               st);
+    if (n_tokens >= 128 && (n_slices % kHcSplits) == 0) {
+        const int sp_len = n_slices / kHcSplits;
+        launch_pdl(hc8_mixes_prompt_partial_kernel, dim3(kHcSplits, (n_tokens + kMaxTileTok - 1) / kMaxTileTok),
+                   dim3(kThreads), 0, st, codes, scales, x, flat, n_tokens, sp_len, partials);
+        launch_pdl(hc8_coef_splits_kernel, dim3((n_tokens + 3) / 4), dim3(128), 0, st, partials, hc_scale, hc_base,
+                   flat, n_tokens, a.rms_eps, a.hc_eps, a.sinkhorn_iters, coef);
     } else {
-        // 65..127 tokens: two split-slice chunks of <= 64 tokens (fits existing hc_mixes_workspace_floats and
-        // saturates all SMs while staying bitwise identical to every other width).
-        if (!workspace) throw std::invalid_argument("hc_mixes_hc8: null workspace");
-        unsigned* cnt = reinterpret_cast<unsigned*>(workspace);
-        float* partials = workspace + kHc8CounterPadFloats;
-        launch_hc8_split_chunk(x, codes, scales, hc_scale, hc_base, kMaxSplitTok, flat, n_slices, a, partials, cnt,
-                               coef, st);
-        launch_hc8_split_chunk(x + (size_t) kMaxSplitTok * flat, codes, scales, hc_scale, hc_base,
-                               n_tokens - kMaxSplitTok, flat, n_slices, a, partials, cnt,
-                               coef + (size_t) kMaxSplitTok * kHcCoef, st);
+        for (int off = 0; off < n_tokens; off += kMaxSplitTok) {
+            const int chunk = (n_tokens - off < kMaxSplitTok) ? (n_tokens - off) : kMaxSplitTok;
+            launch_hc8_split_chunk(x + (size_t) off * flat, codes, scales, hc_scale, hc_base, chunk, flat, n_slices, a,
+                                   partials, cnt, coef + (size_t) off * kHcCoef, st);
+        }
     }
     if (!stream) cudaStreamSynchronize(nullptr);
 }
