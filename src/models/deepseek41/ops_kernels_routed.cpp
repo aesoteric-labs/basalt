@@ -440,9 +440,9 @@ bool KernelOps::routed_shared_window_impl(int il, int T, const float* w, float* 
     if (cpu || reading || scratch) tier_->promote(tl, lk);
     if (!peer_join.now(err)) return false;
     jw.raise();
-    tier_->mark_gap(st);   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
-    tier_->pump(-1, 2 + T);
     if (!handoff) {
+        tier_->mark_gap(st);   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
+        tier_->pump(-1, 2 + T);
         for (int r = 0; r < T * K; ++r) h_ids_[r] = kIdPending;
         sc_->ids_read = false;
     }

@@ -325,10 +325,9 @@ bool KernelOps::serve_dev_moe_stage(int il_lo, int il_hi, int T, const float* w,
         const int32_t* layer_ids = sc_->h_ids_stage + (size_t) li * (size_t) kLookupK;
         if (dev_moe_status_misses(word) == 0u) {
             // All-hit layer: GPU already ran exl3_expert_grouped_v8_dev + ds41_wsum_dev_all_hits and moved straight
-            // to layer il + 1 without blocking. Update exact LRU/hit accounting and advance background promotions.
+            // to layer il + 1 without blocking. Update exact LRU/hit accounting; promotions pump once after the stage.
             tier_->note_dev_all_hits(tl, layer_ids, n_entries);
             sc_->ids_read = true;
-            tier_->pump(-1, 2 + T);
             continue;
         }
         // Miss layer: GPU is running/finishing shared_impl + exl3_expert_grouped_v8_dev and will pause at
@@ -349,6 +348,9 @@ bool KernelOps::serve_dev_moe_stage(int il_lo, int il_hi, int T, const float* w,
         err = "deepseek41: whole-stage device wait timed out (" + kernels::wait_abort_text(ac) + ")";
         return false;
     }
+    // Order all queued promotions behind the whole-stage graph on `st` before launching copy_stream_ H2D work.
+    tier_->mark_gap(st);
+    tier_->pump(-1, (il_hi - il_lo) * (2 + T));
     abort_guard.armed = false;
     return true;
 }
