@@ -150,6 +150,7 @@ void ExpertTier::land_all() {
 }
 
 void ExpertTier::settle() {
+    clear_prefetch();
     std::string err;
     if (!await_reads(err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());
     // Drain fetch_stream_ before land_all() so compact-RAM apply() memcpys never race an in-flight H2D read.
@@ -164,6 +165,7 @@ void ExpertTier::settle() {
 }
 
 void ExpertTier::begin_token(int n_tokens) {
+    clear_prefetch();
     if (!uses_.empty() && core::policy::use_half_life(token_, (uint64_t) n_tokens))
         for (uint16_t& u : uses_) u >>= 1;
     if (!looks_.empty() && core::policy::crosses(token_, (uint64_t) n_tokens, (uint64_t) s_.victim_half_life))

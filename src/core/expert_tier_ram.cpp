@@ -282,6 +282,7 @@ void ExpertTier::open_fetch_scratch(bool after_reclaim) {
 }
 
 void ExpertTier::close_fetch_scratch() {
+    clear_prefetch();
     if (fetch_stream_) cudaStreamSynchronize(fetch_stream_);
     for (int i = 0; i < 2; ++i) {
         if (fetch_done_ev_[i]) {

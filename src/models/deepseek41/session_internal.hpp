@@ -28,7 +28,9 @@
 #include "models/deepseek41/attn_batch.hpp"
 #include "models/deepseek41/batch_graphs.hpp"
 #include "models/deepseek41/context_policy.hpp"
+#include "models/deepseek41/dev_moe.hpp"
 #include "models/deepseek41/dfly.hpp"
+#include "basalt/platform/compiler.hpp"
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_cand_policy.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
@@ -113,6 +115,14 @@ struct WindowRows {
     int32_t *h_cand[kHandoffSlots] = {}, *h_cand_n[kHandoffSlots] = {};
     uint8_t *h_kv_rep[kHandoffSlots] = {}, *h_ik_rep[kHandoffSlots] = {};
     float *h_feat = nullptr, *h_dfeat = nullptr;
+    // Per-card pre-attention speculative router prefetch scratch (~100 KiB total; reuses `moe_out` for normed input).
+    float *pred_rlogits = nullptr, *pred_rw = nullptr;
+    int32_t *pred_ids = nullptr;
+    uint32_t *d_pred_gen = nullptr;
+    int32_t *h_pred_ids = nullptr, *d_pred_ids_host = nullptr;
+    uint64_t *h_pred_status = nullptr, *d_pred_status = nullptr;
+    uint32_t pred_gen = 0;
+    int pred_il_lo = 0, pred_nl_card = 0;
     ~WindowRows() {
         core::OnDevice here(dev);
         for (void* p : dev_allocs) cudaFree(p);
@@ -132,6 +142,18 @@ struct WindowRows {
         if (cudaMallocHost(&v, count * sizeof(*p)) != cudaSuccess) return false;
         host_allocs.push_back(v);
         p = (P*) v;
+        return true;
+    }
+    template <class P>
+    bool host_mapped(P*& h, P*& d, size_t count) {
+        void *hv = nullptr, *dv = nullptr;
+        if (cudaHostAlloc(&hv, count * sizeof(*h), cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess)
+            return false;
+        host_allocs.push_back(hv);
+        std::memset(hv, 0, count * sizeof(*h));
+        if (cudaHostGetDevicePointer(&dv, hv, 0) != cudaSuccess) return false;
+        h = (P*) hv;
+        d = (P*) dv;
         return true;
     }
 };
@@ -549,10 +571,15 @@ private:
     bool batch_layers(const model::BatchView& v);
     bool batch_layers_stage(int stage, const model::BatchView& v);
     // session_batch_graphs.cpp
-    bool enqueue_batch_pre_attn(int il, int R, bool with_prev_tail, const HcArgs& hca);
+    void prepare_pred_window(int card, void* st);
+    bool can_capture_pred(int il, int R) const;
+    bool enqueue_pred_router(int il, int R, void* st);
+    void poll_and_prefetch_layer(int il);
+    bool enqueue_batch_pre_attn(int il, int R, bool with_prev_tail, bool do_pred, const HcArgs& hca);
     bool enqueue_batch_post_attn_ffn(int il, int R, bool dev_moe, const HcArgs& hca, const RouterArgs& ra);
-    bool enqueue_batch_layer_full(int il, int R, bool with_prev_tail, bool dev_moe, const HcArgs& hca, const RouterArgs& ra);
-    bool enqueue_batch_layer_pre(int il, int R, bool with_prev_tail, const HcArgs& hca);
+    bool enqueue_batch_layer_full(int il, int R, bool with_prev_tail, bool dev_moe, bool do_pred, const HcArgs& hca,
+                                  const RouterArgs& ra);
+    bool enqueue_batch_layer_pre(int il, int R, bool with_prev_tail, bool do_pred, const HcArgs& hca);
     bool enqueue_batch_layer_post(int il, int R, bool dev_moe, const HcArgs& hca, const RouterArgs& ra);
     bool run_batch_layer_graphed(int il, int R, const model::BatchView& v, LayerOps* const* segs, const int* r0,
                                  const int* nr, bool with_prev_tail, bool dev_moe, const HcArgs& hca, const RouterArgs& ra,
@@ -569,8 +596,8 @@ private:
     struct CardState {
         int dev = 0;
         cudaStream_t stream = nullptr, mix_st = nullptr, row_st = nullptr, eng_st = nullptr;
-        cudaEvent_t mix_ev[4] = {}, row_ev[2] = {}, eng_go = nullptr, feat_ev = nullptr, feat_xfer_ev = nullptr,
-                    stage_ev = nullptr;
+        cudaEvent_t mix_ev[4] = {}, row_ev[2] = {}, pred_ev[2] = {}, eng_go = nullptr, feat_ev = nullptr,
+                    feat_xfer_ev = nullptr, stage_ev = nullptr;
         std::vector<cudaEvent_t> eng_ev;
         float *x = nullptr, *x2 = nullptr, *cur = nullptr, *normed = nullptr, *attn_out = nullptr, *moe_out = nullptr,
               *sh_out = nullptr, *ffn_sum = nullptr, *coef_a = nullptr, *coef_f[2] = {nullptr, nullptr},
@@ -582,6 +609,7 @@ private:
         std::vector<cudaGraphExec_t> head_g, tail_g;
         float* dfeat = nullptr;
         core::ExpertTier* lossy = nullptr;
+        core::ExpertTier* pred_tier = nullptr;
         std::vector<void*> allocs;
         LayerOps* ops = nullptr;
     };
@@ -636,6 +664,8 @@ private:
     cudaEvent_t mix_ev_[4] = {};      // its fork and join points: attention sublayer, FFN sublayer
     cudaStream_t row_st_ = nullptr;   // the routed experts' rows, a branch beside the router
     cudaEvent_t row_ev_[2] = {};      // its fork and join
+    cudaEvent_t pred_ev_[2] = {};     // pre-attention speculative router lookahead fork and join on row_st_
+    core::ExpertTier* pred_tier_ = nullptr;   // non-null while current card window supports speculative expert prefetch
     LayerOps* ops_ = nullptr;                      // the layer state of the card that is current
     std::unique_ptr<LayerOps> op_[kMaxSplitCards]; // one per card, bound to its device and tier
     int nc_ = 1;                                   // the cards the run divides its layers over
