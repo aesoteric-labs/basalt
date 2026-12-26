@@ -412,10 +412,11 @@ inline bool should_use_draft_cost(bool reproducible, int max_window, bool split_
 /// window of `n` active slots and `R = n + d` total rows: t(n, R) = a + b R + c U(n + rho d), where
 /// U(x) = E (1 - (1 - k / E)^x) is the expected unique experts routed by `x` effective independent rows (E experts, k
 /// a row) and `rho` in (0, 1] models same-slot temporal expert locality across the `d` draft rows. (a, b, c) are fitted
-/// by exact active-set non-negative least squares (relative error, older windows fading) profiled over candidate `rho`
-/// values; the drafter's pass is a measured constant a round. Until the fit holds across distinct widths, rounds take
-/// full windows with paired structured probes at 0, 1/3, and 2/3 of available draft room so cached graph buckets warm and
-/// produce clean multi-width observations.
+/// by exact active-set non-negative least squares using unbiased deterministic feature/prediction IRLS scaling (so
+/// heteroscedastic miss variance cannot bias narrow-window intercepts downward) with scale-invariant ridge favoring the
+/// saturating unique-expert basis over collinear linear slope inflation, profiled over candidate `rho` values. Until the
+/// fit holds across distinct widths, rounds take full windows with paired structured probes at 0, 1/3, and 2/3 of
+/// available draft room; once calibrated, bounded periodic width refreshes prevent narrow-band selection-bias drift.
 /// Adapted from NInfer (Apache-2.0), src/models/common/speculative/cost_model.cpp and controller.cpp.
 class DraftCost {
 public:
@@ -441,23 +442,51 @@ public:
             obs_min_n_ = std::min(obs_min_n_, ns);
             obs_max_n_ = std::max(obs_max_n_, ns);
         }
-        // relative rows (features / ms against 1): every window weighs the same whatever its cost
-        for (int c = 0; c < kNumRhos; ++c) {
-            const double f[3] = {1.0 / ms, (double) rows / ms, uniq_eff(ns, rows, kRhos[c]) / ms};
-            for (int i = 0; i < 3; ++i) {
-                for (int j = 0; j < 3; ++j) m_[c][i][j] = kKeep * m_[c][i][j] + f[i] * f[j];
-                v_[c][i] = kKeep * v_[c][i] + f[i];
+        // Deterministic IRLS scaling: weight by the current model prediction (when fitted) or sqrt(rows) before
+        // calibration instead of dividing by the noisy observation `ms`, eliminating 1/ms^2 downward bias at narrow
+        // high-variance widths and damping isolated transient spikes. When several consecutive windows depart sharply
+        // from prediction (e.g. cold LRU warming up to steady-state hit rate), accelerate forgetting and schedule a
+        // bounded width re-probe so the model adapts quickly instead of remaining stuck on stale storm costs.
+        double scale = std::sqrt((double) rows);
+        double y_ms = ms;
+        double keep = kKeep;
+        if (ok_) {
+            const double pred = predict(ns, rows);
+            scale = std::max(1e-3, pred);
+            const bool shifted = ms < 0.75 * scale || ms > 1.35 * scale;
+            drift_streak_ = shifted ? (drift_streak_ + 1) : 0;
+            const bool refresh_faster = last_wide_refresh_ && ms < 0.85 * scale;
+            if (drift_streak_ >= 4 || refresh_faster) {
+                keep = 0.90;
+                if (n_probe_left_ == 0) {
+                    probe_n_ = ns;
+                    n_probe_left_ = 4;
+                }
+            } else {
+                y_ms = std::clamp(ms, 0.25 * scale, 2.5 * scale);
             }
         }
-        w_ = kKeep * w_ + 1.0;
+        last_wide_refresh_ = false;
+        const double inv_s = 1.0 / scale;
+        const double y = y_ms * inv_s;
+        for (int c = 0; c < kNumRhos; ++c) {
+            const double f[3] = {inv_s, (double) rows * inv_s, uniq_eff(ns, rows, kRhos[c]) * inv_s};
+            for (int i = 0; i < 3; ++i) {
+                for (int j = 0; j < 3; ++j) m_[c][i][j] = keep * m_[c][i][j] + f[i] * f[j];
+                v_[c][i] = keep * v_[c][i] + f[i] * y;
+            }
+            y2_[c] = keep * y2_[c] + y * y;
+        }
+        w_ = keep * w_ + 1.0;
         ++n_;
         fit();
     }
     /// Independent-row convenience overload (`n_slots == rows`).
     void observe(int rows, double ms) { observe(rows, rows, ms); }
-    /// The drafter's pass of a round took `ms`.
+    /// Fixed non-window per-round overhead (drafter pass + accept/commit/emit) took `ms`.
     void observe_draft(double ms) {
-        if (ms <= 0.0) return;
+        if (!(ms > 0.0) || !std::isfinite(ms)) return;
+        if (nd_ >= 4 && draft_ms_ > 0.0) ms = std::min(ms, std::max(draft_ms_ * 3.0, draft_ms_ + 25.0));
         draft_ms_ = nd_ == 0 ? ms : draft_ms_ + 0.1 * (ms - draft_ms_);
         ++nd_;
     }
@@ -512,6 +541,17 @@ public:
             if (!new_n && n_probe_left_ > 0 && n == probe_n_ && room > 0 && marg[0].first >= 0.5 && rounds_ % 2 == 0) {
                 take = n_probe_left_ > 2 ? room : room / 3;
                 --n_probe_left_;
+            } else if (!new_n && room > 0 && marg[0].first >= 0.5 && rounds_ % kRefreshEvery == 0) {
+                // Bounded periodic anchor refresh keeps both wide and narrow widths represented in the decaying
+                // Gram matrix so a transient miss spike cannot trap the controller in a narrow-band spiral.
+                if (take < room) {
+                    const bool probe_wide = (refresh_phase_ % 3 != 2);
+                    take = probe_wide ? room : (room / 3);
+                    last_wide_refresh_ = probe_wide;
+                } else if (refresh_phase_ % 2 == 1) {
+                    take = room / 3;
+                }
+                ++refresh_phase_;
             }
         }
         for (int m = 0; m < take; ++m) ++out[(size_t) marg[(size_t) m].second];
@@ -524,12 +564,15 @@ public:
         return b;
     }
 private:
-    static constexpr double kKeep = 0.995;   // an old window's weight fades by this a window
+    static constexpr double kKeep = 0.997;       // an old window's weight fades by this a window (half-life ~230)
+    static constexpr int64_t kRefreshEvery = 64; // periodic anchor probe cadence once calibrated
     static constexpr int kNumRhos = 5;
     static constexpr double kRhos[kNumRhos] = {0.20, 0.35, 0.50, 0.70, 1.00};
-    // Exact active-set 3-variable NNLS on unit-RMS scaled columns with a tiny scale-invariant relative ridge,
-    // enumerating all 7 non-empty active subsets so highly correlated (R, U) columns converge exactly.
-    bool solve_nnls(const double m[3][3], const double v[3], double out_p[3], double& out_mse) const {
+    // Exact active-set 3-variable NNLS on unit-RMS scaled columns with a scale-invariant relative ridge,
+    // enumerating all 7 non-empty active subsets so highly correlated (R, U) columns converge cleanly.
+    // On MoE models (e_ > 0), penalizes the linear slope `b` modestly above the saturating `U` basis so
+    // collinear miss jitter does not dump saturating expert cost into an inflated linear per-row slope.
+    bool solve_nnls(const double m[3][3], const double v[3], double y2, double out_p[3], double& out_obj) const {
         double norm[3], g[3][3], r[3];
         for (int i = 0; i < 3; ++i) norm[i] = m[i][i] > 0.0 ? std::sqrt(m[i][i] / w_) : 0.0;
         for (int i = 0; i < 3; ++i) {
@@ -537,6 +580,7 @@ private:
             for (int j = 0; j < 3; ++j)
                 g[i][j] = norm[i] > 0.0 && norm[j] > 0.0 ? m[i][j] / (norm[i] * norm[j]) : 0.0;
         }
+        const double reg[3] = {1e-6, (e_ > 0 && k_ > 0) ? 5e-3 : 1e-5, 1e-5};
         double best_obj = 1e300;
         bool found = false;
         double best_p[3] = {0.0, 0.0, 0.0};
@@ -555,7 +599,7 @@ private:
                 b[row] = r[idx[row]];
                 for (int col = 0; col < ks; ++col) {
                     a[row][col] = g[idx[row]][idx[col]];
-                    if (row == col) a[row][col] += w_ * (idx[row] == 0 ? 1e-6 : 1e-5);
+                    if (row == col) a[row][col] += w_ * reg[idx[row]];
                 }
             }
             bool singular = false;
@@ -586,10 +630,10 @@ private:
             if (!nonneg) continue;
             double x[3] = {0.0, 0.0, 0.0};
             for (int row = 0; row < ks; ++row) x[idx[row]] = sol[row];
-            double obj = w_;
+            double obj = y2;
             for (int i = 0; i < 3; ++i) {
                 obj -= 2.0 * x[i] * r[i];
-                obj += w_ * (i == 0 ? 1e-6 : 1e-5) * x[i] * x[i];
+                obj += w_ * reg[i] * x[i] * x[i];
                 for (int j = 0; j < 3; ++j) obj += x[i] * g[i][j] * x[j];
             }
             if (!found || obj < best_obj) {
@@ -599,27 +643,30 @@ private:
             }
         }
         if (!found || !(best_p[0] + best_p[1] + best_p[2] * uniq(1) > 0.0)) return false;
-        double mse = w_;
-        for (int i = 0; i < 3; ++i) {
-            mse -= 2.0 * best_p[i] * v[i];
-            for (int j = 0; j < 3; ++j) mse += best_p[i] * m[i][j] * best_p[j];
-        }
         for (int i = 0; i < 3; ++i) out_p[i] = best_p[i];
-        out_mse = mse;
+        out_obj = best_obj;
         return true;
     }
     void fit() {
         if (n_ < kMinWindows || w_ <= 0.0 || min_rows_ >= max_rows_) return;
         if (max_rows_ - min_rows_ < 2 && max_rows_ > 3) return;
-        double best_mse = 1e300;
+        const bool multi_n = obs_max_n_ > obs_min_n_;
+        // When only a single concurrency n has been observed, n and d are collinear so rho is unidentifiable:
+        // search from moderate same-slot locality (0.35, 0.50) outward and require a clear objective improvement
+        // before abandoning locality for rho = 1.00. Once multiple concurrencies are observed, exact ties keep rho = 1.0.
+        static constexpr int kMultiOrder[kNumRhos] = {4, 3, 2, 1, 0};
+        static constexpr int kSingleOrder[kNumRhos] = {1, 2, 0, 3, 4};
+        const int* order = multi_n ? kMultiOrder : kSingleOrder;
+        double best_obj = 1e300;
         double best_p[3] = {};
         int best_c = -1;
-        // Iterate from largest rho (independent rows) downward so exact ties keep rho = 1.0.
-        for (int c = kNumRhos - 1; c >= 0; --c) {
-            double p[3] = {}, mse = 0.0;
-            if (!solve_nnls(m_[c], v_[c], p, mse)) continue;
-            if (best_c < 0 || mse < best_mse - 1e-12) {
-                best_mse = mse;
+        for (int idx = 0; idx < kNumRhos; ++idx) {
+            const int c = order[idx];
+            double p[3] = {}, obj = 0.0;
+            if (!solve_nnls(m_[c], v_[c], y2_[c], p, obj)) continue;
+            const double margin = multi_n ? 1e-12 : std::max(1e-12, 0.002 * std::max(best_obj, 1e-6 * w_));
+            if (best_c < 0 || obj < best_obj - margin) {
+                best_obj = obj;
                 best_c = c;
                 for (int i = 0; i < 3; ++i) best_p[i] = p[i];
             }
@@ -631,12 +678,14 @@ private:
     }
     static constexpr int64_t kMinWindows = 24;
     int e_ = 0, k_ = 0;
-    double m_[kNumRhos][3][3] = {}, v_[kNumRhos][3] = {}, p_[3] = {}, w_ = 0.0;
+    double m_[kNumRhos][3][3] = {}, v_[kNumRhos][3] = {}, y2_[kNumRhos] = {}, p_[3] = {}, w_ = 0.0;
     double draft_ms_ = 0.0;
-    int64_t n_ = 0, nd_ = 0, rounds_ = 0, probes_ = 0;
+    int64_t n_ = 0, nd_ = 0, rounds_ = 0, probes_ = 0, refresh_phase_ = 0;
     int min_rows_ = 1 << 30, max_rows_ = 0;
     int obs_min_n_ = 0, obs_max_n_ = 0, probed_min_n_ = 0, probed_max_n_ = 0, probe_n_ = 0, n_probe_left_ = 0;
-    int best_rho_ = kNumRhos - 1;
+    int drift_streak_ = 0;
+    int best_rho_ = 1;
+    bool last_wide_refresh_ = false;
     bool ok_ = false;
 };
 
