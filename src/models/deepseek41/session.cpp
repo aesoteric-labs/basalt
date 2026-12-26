@@ -244,7 +244,7 @@ bool Session::init_card(int card, std::string& err) {
     // up on the compressor's layers (graph nodes keep their stream's priority)
     int least = 0, greatest = 0;
     if (cudaDeviceGetStreamPriorityRange(&least, &greatest) != cudaSuccess ||
-        cudaStreamCreateWithPriority(&stream_, cudaStreamDefault, greatest < least ? greatest + 1 : greatest) != cudaSuccess ||
+        cudaStreamCreateWithPriority(&stream_, cudaStreamNonBlocking, greatest < least ? greatest + 1 : greatest) != cudaSuccess ||
         cudaStreamCreateWithPriority(&mix_st_, cudaStreamNonBlocking, least) != cudaSuccess) {
         err = "cannot create a CUDA stream";
         return false;
@@ -401,6 +401,14 @@ bool Session::init_card(int card, std::string& err) {
         lp_buf_ = wr.lp_buf;
         am_dev_ = wr.am_dev;
         am_ws_ = wr.am_ws;
+        // Pre-allocate tiny per-session sampling/history staging on head_ eagerly so SplitPipe never triggers lazy
+        // cudaHostAlloc / cudaMalloc on the main thread while upstream stages spin in ds41_dev_moe_miss_wait.
+        if (h_drawn_ == nullptr) {
+            ok = ok && cudaHostAlloc((void**) &h_drawn_, sizeof(DrawnPack), cudaHostAllocPortable) == cudaSuccess;
+            if (ok && h_drawn_) std::memset(h_drawn_, 0, sizeof(DrawnPack));
+        }
+        if (d_drawn_ == nullptr) ok = ok && buf(d_drawn_, 1);
+        if (d_hist_ == nullptr) ok = ok && buf(d_hist_, (size_t) kHistoryCap * kMaxWindow);
     }
     for (size_t k = 0; ok && k < en.layers.size(); ++k) {
         float* d = nullptr;

@@ -885,6 +885,10 @@ bool KernelOps::ensure_tier(std::string& err) {
         basalt::log::warn("basalt deepseek41", "device residency table allocation failed: falling back to host-planned MoE");
     }
     tier_ = t;
+    // Initialize the whole-stage doorbell eagerly during single-threaded model load: calling cudaHostAlloc /
+    // cudaMalloc / kernel preloads lazily on one SplitPipe stage while another stage spins in ds41_dev_moe_miss_wait
+    // deadlocks inside the CUDA runtime memory-management lock.
+    if (sc_->dev_moe_ready) ensure_stage_doorbell();
     shared = {std::move(t), h_x_, h_rows_};
     stage_guard.active = false;
     return true;

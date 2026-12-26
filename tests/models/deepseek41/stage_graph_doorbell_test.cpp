@@ -1,6 +1,7 @@
 // tests/models/deepseek41/stage_graph_doorbell_test.cpp - GPU parity and deadlock/abort safety test for DeepSeek-V4.1
 // whole-stage CUDA graphs: multi-layer GPU doorbell (all-hit bypass + miss handoff on side stream + host abort +
 // watchdog wait_abort bound), CardBatchGraphs StageSlot OOM/held-capture lifecycle, and device-indirect dspark_hc_mean_dev.
+#include "basalt/core/dma_batch.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include "models/deepseek41/batch_graphs.hpp"
 #include "models/deepseek41/dev_moe.hpp"
@@ -367,6 +368,144 @@ void test_whole_stage_doorbell_and_abort(int dev, cudaStream_t st) {
     CHECK(cudaStreamDestroy(miss_st) == cudaSuccess);
 }
 
+// 6. Concurrent graph capture/upload/destroy + fetch_stream_ batched DMA (copy_blobs_h2d) while miss_wait spins:
+// verifies the SplitPipe hot path (zero cudaHostAlloc/cudaMalloc on worker threads) completes with zero stall.
+void test_doorbell_concurrent_graph_and_batch_dma(int dev, cudaStream_t st) {
+    int least = 0, greatest = 0;
+    CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest) == cudaSuccess);
+    cudaStream_t miss_st = nullptr, fetch_st = nullptr, other_st = nullptr;
+    CHECK(cudaStreamCreateWithPriority(&miss_st, cudaStreamNonBlocking, greatest) == cudaSuccess);
+    CHECK(cudaStreamCreateWithPriority(&fetch_st, cudaStreamNonBlocking, greatest) == cudaSuccess);
+    CHECK(cudaStreamCreateWithPriority(&other_st, cudaStreamNonBlocking, least) == cudaSuccess);
+    cudaEvent_t fetch_ev = nullptr;
+    CHECK(cudaEventCreateWithFlags(&fetch_ev, cudaEventDisableTiming) == cudaSuccess);
+
+    constexpr int kR = 6;
+    constexpr int kK = 8;
+    constexpr int kEntries = kR * kK;
+    constexpr int kN = 256;
+    constexpr int kExperts = 32;
+    DevBuf d_ids, d_ptab, d_w, d_ex_rows, d_sh, d_out, d_plan, d_gen, d_miss_done, d_other;
+    MappedBuf m_ids, m_status, m_ready, m_abort, m_dma_src;
+    DevBuf d_dma_dst[4];
+    CHECK(d_ids.alloc(kEntries * sizeof(int32_t)));
+    CHECK(d_ptab.alloc(kExperts * sizeof(uint64_t)));
+    CHECK(d_w.alloc(kEntries * sizeof(float)));
+    CHECK(d_ex_rows.alloc((size_t) kEntries * kN * sizeof(float)));
+    CHECK(d_sh.alloc((size_t) kR * kN * sizeof(float)));
+    CHECK(d_out.alloc((size_t) kR * kN * sizeof(float)));
+    CHECK(d_plan.alloc(sizeof(ds::Ds41DevMoePlan)));
+    CHECK(d_gen.alloc(sizeof(uint32_t)));
+    CHECK(d_miss_done.alloc(ds::kDevDoorbellStride * sizeof(uint32_t)));
+    CHECK(d_other.alloc(64));
+    CHECK(m_ids.alloc(kEntries * sizeof(int32_t)));
+    CHECK(m_status.alloc(ds::kDevStatusStride * sizeof(uint64_t)));
+    CHECK(m_ready.alloc(ds::kDevDoorbellStride * sizeof(uint32_t)));
+    CHECK(m_abort.alloc(64));
+    CHECK(m_dma_src.alloc(4 * (size_t) (256 * 1024)));
+    for (int i = 0; i < 4; ++i) CHECK(d_dma_dst[i].alloc(256 * 1024));
+
+    std::vector<int32_t> hids(kEntries, 1);
+    hids[0] = 31;   // force 1 miss
+    std::vector<uint64_t> hptab(kExperts, 0x1000ull);
+    hptab[31] = 0ull;
+    CHECK(cudaMemcpy(d_ids.p, hids.data(), d_ids.bytes, cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(d_ptab.p, hptab.data(), d_ptab.bytes, cudaMemcpyHostToDevice) == cudaSuccess);
+
+    ds::CardBatchGraphs bg(dev, 0, 1);
+    const int key = ds::batch_graph_key(kR, false);
+    ds::CardBatchGraphs::Bucket& bk = bg.touch_bucket(key, st);
+    ds::CardBatchGraphs::StageSlot* ss = bg.find_or_alloc_stage(bk, 0, 1, false, false, false, st);
+    CHECK(ss != nullptr);
+
+    auto body = [&]() {
+        ds::launch_ds41_dev_moe_plan(d_ids.as<int32_t>(), kEntries, kK, d_ptab.as<uint64_t>(), kExperts,
+                                     d_plan.as<ds::Ds41DevMoePlan>(), m_ids.dev<int32_t>(), d_gen.as<uint32_t>(),
+                                     m_status.dev<uint64_t>(), st);
+        ds::launch_ds41_wsum_dev_all_hits(d_ex_rows.as<float>(), d_w.as<float>(), d_ids.as<int32_t>(),
+                                          d_plan.as<ds::Ds41DevMoePlan>(), d_sh.as<float>(), kR, kK, kN,
+                                          d_out.as<float>(), st);
+        ds::launch_ds41_dev_moe_miss_wait(d_plan.as<ds::Ds41DevMoePlan>(), d_gen.as<uint32_t>(), 0u,
+                                          m_ready.dev<uint32_t>(), d_miss_done.as<uint32_t>(), m_abort.dev<uint32_t>(),
+                                          basalt::kernels::wait_abort_device_word(), st, /*bound_ns=*/5000000000ull);
+        return true;
+    };
+
+    const uint32_t gen = 1u;
+    ds::put_words(&gen, d_gen.p, 1, st);
+    std::string err;
+    CHECK(bg.capture_and_launch_stage(*ss, key, st, true, err, body) ==
+          ds::CardBatchGraphs::StageLaunchStatus::Launched);
+    (void) cudaStreamQuery(st);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    bool rdy_ok = false;
+    while (std::chrono::steady_clock::now() - t0 < std::chrono::seconds(4)) {
+        if (*(const volatile uint32_t*) m_ready.host<uint32_t>() == gen) {
+            rdy_ok = true;
+            break;
+        }
+    }
+    CHECK(rdy_ok);
+
+    // Concurrently capture + instantiate + upload + destroy another graph while miss_wait is spinning.
+    std::atomic<bool> th_started{false};
+    std::atomic<bool> th_ok{true};
+    std::thread bg_th([&]() {
+        if (cudaSetDevice(dev) != cudaSuccess) {
+            th_ok.store(false);
+            th_started.store(true);
+            return;
+        }
+        th_started.store(true);
+        const uint32_t v = 7u;
+        if (cudaStreamBeginCapture(other_st, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+            th_ok.store(false);
+            return;
+        }
+        ds::put_words(&v, d_other.p, 1, other_st);
+        cudaGraph_t g2 = nullptr;
+        cudaGraphExec_t e2 = nullptr;
+        if (cudaStreamEndCapture(other_st, &g2) != cudaSuccess ||
+            cudaGraphInstantiateWithFlags(&e2, g2, 0) != cudaSuccess ||
+            cudaGraphUpload(e2, other_st) != cudaSuccess) {
+            th_ok.store(false);
+        }
+        if (e2) (void) cudaGraphExecDestroy(e2);
+        if (g2) (void) cudaGraphDestroy(g2);
+    });
+    while (!th_started.load()) {}
+
+    void* dsts[4] = {d_dma_dst[0].p, d_dma_dst[1].p, d_dma_dst[2].p, d_dma_dst[3].p};
+    const void* srcs[4] = {
+        static_cast<const uint8_t*>(m_dma_src.h) + 0 * (256 * 1024),
+        static_cast<const uint8_t*>(m_dma_src.h) + 1 * (256 * 1024),
+        static_cast<const uint8_t*>(m_dma_src.h) + 2 * (256 * 1024),
+        static_cast<const uint8_t*>(m_dma_src.h) + 3 * (256 * 1024),
+    };
+    const size_t sizes[4] = {256 * 1024, 256 * 1024, 256 * 1024, 256 * 1024};
+    CHECK(basalt::core::copy_blobs_h2d(dsts, srcs, sizes, 4, fetch_st, /*background=*/false) == cudaSuccess);
+    CHECK(cudaEventRecord(fetch_ev, fetch_st) == cudaSuccess);
+    (void) cudaStreamQuery(fetch_st);
+    CHECK(cudaStreamWaitEvent(miss_st, fetch_ev, 0) == cudaSuccess);
+    ds::launch_ds41_dev_moe_signal_done(d_miss_done.as<uint32_t>(), gen, miss_st);
+    (void) cudaStreamQuery(miss_st);
+
+    CHECK(cudaStreamSynchronize(miss_st) == cudaSuccess);
+    CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+    bg_th.join();
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(th_ok.load());
+    CHECK(basalt::kernels::wait_abort_code() == 0);
+    CHECK(ms < 1000.0);
+
+    bg.clear(st);
+    CHECK(cudaEventDestroy(fetch_ev) == cudaSuccess);
+    CHECK(cudaStreamDestroy(other_st) == cudaSuccess);
+    CHECK(cudaStreamDestroy(fetch_st) == cudaSuccess);
+    CHECK(cudaStreamDestroy(miss_st) == cudaSuccess);
+}
+
 }  // namespace
 
 int main() {
@@ -385,6 +524,7 @@ int main() {
 
     test_dspark_hc_mean_dev_parity(dev, st);
     test_whole_stage_doorbell_and_abort(dev, st);
+    test_doorbell_concurrent_graph_and_batch_dma(dev, st);
 
     CHECK(cudaStreamDestroy(st) == cudaSuccess);
     if (g_fail != 0) {

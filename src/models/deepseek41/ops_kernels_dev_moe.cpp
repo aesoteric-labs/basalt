@@ -92,7 +92,8 @@ void KernelOps::harvest_dev_moe_hits() {
 
 void KernelOps::prepare_dev_moe_window(void* stream) {
     if (!tier_ || !sc_ || !sc_->dev_moe_ready || !tier_->dev_ptab_ready()) return;
-    ensure_stage_doorbell();
+    // Stage doorbell is initialized eagerly in ensure_tier() during single-threaded model load so concurrent
+    // SplitPipe stages never invoke cudaHostAlloc / cudaMalloc while another card spins in ds41_dev_moe_miss_wait.
     harvest_dev_moe_hits();
     tier_->reap_and_publish_dev_ptab((cudaStream_t) stream);
     sc_->dev_moe_gen = dev_moe_next_gen(sc_->dev_moe_gen);
@@ -327,6 +328,7 @@ bool KernelOps::serve_dev_moe_stage(int il_lo, int il_hi, int T, const float* w,
             } else {
                 err = "deepseek41: whole-stage status poll aborted at layer " + std::to_string(il);
             }
+            basalt::log::error("basalt deepseek41", "%s", err.c_str());
             return false;
         }
         const int32_t* layer_ids = sc_->h_ids_stage + (size_t) li * (size_t) kLookupK;
@@ -353,6 +355,7 @@ bool KernelOps::serve_dev_moe_stage(int il_lo, int il_hi, int T, const float* w,
 
     if (const unsigned long long ac = kernels::wait_abort_code(); ac != 0) {
         err = "deepseek41: whole-stage device wait timed out (" + kernels::wait_abort_text(ac) + ")";
+        basalt::log::error("basalt deepseek41", "%s", err.c_str());
         return false;
     }
     // Order all queued promotions behind the whole-stage graph on `st` before launching copy_stream_ H2D work.

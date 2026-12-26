@@ -174,6 +174,7 @@ bool KernelOps::routed_shared_window_impl(int il, int T, const float* w, float* 
                       ? ("deepseek41: stage miss handoff aborted at layer " + std::to_string(il) + " (" +
                          kernels::wait_abort_text(ac) + ")")
                       : ("deepseek41: stage miss handoff timed out at layer " + std::to_string(il));
+            basalt::log::error("basalt deepseek41", "%s", err.c_str());
             return false;
         }
         kernels::pdl_state().plain = 1;
