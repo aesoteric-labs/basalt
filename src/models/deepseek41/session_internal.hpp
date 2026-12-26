@@ -379,6 +379,15 @@ private:
     bool prepare_draw(const model::DecodeRequest& r, std::string& err);
     bool fail(const std::string& s);
     const float* wf(int layer, const char* suffix);
+    void run_hc_mixes(const float* x, int il, const char* fn_name, const char* scale_name, const char* base_name,
+                      int T, const HcArgs& hca, float* coef, void* st) {
+        const DevTensor* fn = m_.tensor(il, fn_name);
+        if (fn && fn->hc8)
+            hc_mixes_hc8(x, fn->ptr, wf(il, scale_name), wf(il, base_name), T, hca, hc_ws_, coef, st);
+        else
+            hc_mixes(x, fn ? (const float*) fn->ptr : nullptr, wf(il, scale_name), wf(il, base_name), T, hca, hc_ws_,
+                     coef, st);
+    }
     void dump(const char* name, int layer, int64_t pos, const void* dev, size_t bytes);
     bool engram_at(int il) const;
     bool is_cut(int il) const { return split_ && il > 0 && m_.card_of(il) != m_.card_of(il - 1); }

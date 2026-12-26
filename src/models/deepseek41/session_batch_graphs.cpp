@@ -6,21 +6,26 @@ namespace basalt::models::deepseek41 {
 bool Session::enqueue_batch_pre_attn(int il, int R, bool with_prev_tail, const HcArgs& hca) {
     const size_t n = (size_t) g_.n_embd;
     void* st = stream_;
-    if (with_prev_tail) hc_post(ffn_sum_, x2_, coef_f_[(il - 1) & 1], kHcCoef, R, (int) n, x_, st);
     const float* pre_prev = il > 0 ? coef_f_[(il - 1) & 1] : nullptr;
-    DS_CUDA(cudaEventRecord(mix_ev_[0], stream_));
-    if (pre_prev) {
-        hc_pre_rms_norm(x_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), R, (int) n, g_.rms_eps, cur_, normed_, st);
+    if (with_prev_tail && pre_prev) {
+        hc_post_pre_rms_norm(ffn_sum_, x2_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), R, (int) n, g_.rms_eps,
+                             x_, cur_, normed_, st);
+        DS_CUDA(cudaEventRecord(mix_ev_[0], stream_));
     } else {
-        if (engram_at(0))
-            for (int t = 0; t < R; ++t) copy_rows(x_ + (size_t) t * kHcMult * n, cur_ + (size_t) t * n, (int) n, st);
-        rms_norm(cur_, wf(il, "attn_norm.weight"), R, (int) n, g_.rms_eps, normed_, st);
+        if (with_prev_tail) hc_post(ffn_sum_, x2_, coef_f_[(il - 1) & 1], kHcCoef, R, (int) n, x_, st);
+        DS_CUDA(cudaEventRecord(mix_ev_[0], stream_));
+        if (pre_prev) {
+            hc_pre_rms_norm(x_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), R, (int) n, g_.rms_eps, cur_, normed_, st);
+        } else {
+            if (engram_at(0))
+                for (int t = 0; t < R; ++t) copy_rows(x_ + (size_t) t * kHcMult * n, cur_ + (size_t) t * n, (int) n, st);
+            rms_norm(cur_, wf(il, "attn_norm.weight"), R, (int) n, g_.rms_eps, normed_, st);
+        }
     }
     DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[0], 0));
     if (!pre_prev && !need_x0()) broadcast_streams(cur_, x_, R, (int) n, mix_st_);
     kernels::pdl_state().plain = 1;
-    hc_mixes(x_, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"), wf(il, "hc_attn_base.weight"), R, hca,
-             hc_ws_, coef_a_, mix_st_);
+    run_hc_mixes(x_, il, "hc_attn_fn.weight", "hc_attn_scale.weight", "hc_attn_base.weight", R, hca, coef_a_, mix_st_);
     DS_CUDA(cudaEventRecord(mix_ev_[1], mix_st_));
     return true;
 }
@@ -29,14 +34,13 @@ bool Session::enqueue_batch_post_attn_ffn(int il, int R, bool dev_moe, const HcA
     const size_t n = (size_t) g_.n_embd;
     void* st = stream_;
     float* coef_f = coef_f_[il & 1];
-    hc_post(attn_out_, x_, coef_a_, kHcCoef, R, (int) n, x2_, st);
+    hc_post_pre_rms_norm(attn_out_, x_, coef_a_, kHcCoef, wf(il, "ffn_norm.weight"), R, (int) n, g_.rms_eps,
+                         x2_, cur_, normed_, st);
     DS_CUDA(cudaEventRecord(mix_ev_[2], stream_));
     DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[2], 0));
     kernels::pdl_state().plain = 1;
-    hc_mixes(x2_, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"), wf(il, "hc_ffn_base.weight"), R, hca,
-             hc_ws_, coef_f, mix_st_);
+    run_hc_mixes(x2_, il, "hc_ffn_fn.weight", "hc_ffn_scale.weight", "hc_ffn_base.weight", R, hca, coef_f, mix_st_);
     DS_CUDA(cudaEventRecord(mix_ev_[3], mix_st_));
-    hc_pre_rms_norm(x2_, coef_a_, kHcCoef, wf(il, "ffn_norm.weight"), R, (int) n, g_.rms_eps, cur_, normed_, st);
     DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
     DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
     kernels::pdl_state().plain = 1;
@@ -145,9 +149,9 @@ bool Session::run_batch_final_head_graphed(int R, bool use_vhead, bool allow_ext
     CardBatchGraphs::Bucket* bucket = allow_capture ? &bg.touch_bucket(key, stream_) : bg.find_bucket(key);
     const size_t n = (size_t) g_.n_embd;
     const auto head_body = [&]() {
-        hc_post(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, x_, stream_);
-        hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, R, (int) n, cur_, stream_);
-        rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, stream_);
+        hc_post_pre_rms_norm(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef,
+                             (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps,
+                             nullptr, nullptr, normed_, stream_);
         return run_batch_head_body(R, use_vhead, stream_);
     };
     if (!bucket) {

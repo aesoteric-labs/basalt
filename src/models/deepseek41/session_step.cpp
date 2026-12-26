@@ -103,8 +103,11 @@ void Session::drop_row0() {
 // layer's tail. Everything here is capturable: positions are read from device memory.
 bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool with_prev_tail, int T) {
     const size_t n = (size_t) g_.n_embd;
-    if (with_prev_tail && !enqueue_tail(il - 1, pos, st, T)) return false;
-    if (with_prev_tail && engram_ahead(il)) {
+    const bool has_engram = with_prev_tail && engram_ahead(il);
+    const bool has_tap = drafter_ && drafter_->feature_slot(il) >= 0;
+    const bool fuse_pre = fused_ && with_prev_tail && il > 0 && !has_engram && !has_tap && dump_dir_.empty();
+    if (with_prev_tail && !fuse_pre && !enqueue_tail(il - 1, pos, st, T)) return false;
+    if (has_engram) {
         const std::vector<int>& el = m_.pack().engram.layers;
         for (size_t k = 0; k < el.size(); ++k) {
             if (el[k] != il) continue;
@@ -138,20 +141,25 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
 
     // each sublayer's mixes run beside its collapse: only its expansion reads them (captured after the collapse, so a
     // graph launch starts the collapse's branch first)
-    DS_CUDA(cudaEventRecord(mix_ev_[0], stream_));
-    if (pre_prev) {
-        hc_pre_rms_norm(x_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, cur_, normed_, st);
+    if (fuse_pre) {
+        hc_post_pre_rms_norm(ffn_sum_, x2_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps,
+                             x_, cur_, normed_, st);
+        DS_CUDA(cudaEventRecord(mix_ev_[0], stream_));
     } else {
-        // Layer 0's Engram, if present, updated x_ before the head. Otherwise cur_ already holds the embeddings.
-        if (engram_at(0))
-            for (int t = 0; t < T; ++t) copy_rows(x_ + (size_t) t * kHcMult * n, cur_ + (size_t) t * n, (int) n, st);
-        rms_norm(cur_, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, normed_, st);
+        DS_CUDA(cudaEventRecord(mix_ev_[0], stream_));
+        if (pre_prev) {
+            hc_pre_rms_norm(x_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, cur_, normed_, st);
+        } else {
+            // Layer 0's Engram, if present, updated x_ before the head. Otherwise cur_ already holds the embeddings.
+            if (engram_at(0))
+                for (int t = 0; t < T; ++t) copy_rows(x_ + (size_t) t * kHcMult * n, cur_ + (size_t) t * n, (int) n, st);
+            rms_norm(cur_, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, normed_, st);
+        }
     }
     DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[0], 0));
     if (!pre_prev && !need_x0()) broadcast_streams(cur_, x_, T, (int) n, mix_st_);
     kernels::pdl_state().plain = 1;
-    hc_mixes(x_, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"), wf(il, "hc_attn_base.weight"), T, hca,
-             hc_ws_, coef_a_, mix_st_);
+    run_hc_mixes(x_, il, "hc_attn_fn.weight", "hc_attn_scale.weight", "hc_attn_base.weight", T, hca, coef_a_, mix_st_);
     DS_CUDA(cudaEventRecord(mix_ev_[1], mix_st_));
     dump("hc_attn_pre", il, pos, cur_, n * sizeof(float));
     if (T == 1 ? !ops_->attention(il, pos, token, normed_, attn_out_, st, err_)
@@ -160,19 +168,17 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     dump("attn_out", il, pos, attn_out_, n * sizeof(float));
     DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[1], 0));
     kernels::pdl_state().plain = 1;
-    hc_post(attn_out_, x_, coef_a_, kHcCoef, T, (int) n, x2_, st);
+    // FFN sublayer (the collapse uses the attention sublayer's pre-mix: single-pass mHC); fuse post-attn expansion
+    // with FFN pre-collapse + rms_norm in one PDL launch, then overlap FFN mixes on mix_st_ with router + MoE.
+    hc_post_pre_rms_norm(attn_out_, x_, coef_a_, kHcCoef, wf(il, "ffn_norm.weight"), T, (int) n, g_.rms_eps,
+                         x2_, cur_, normed_, st);
     dump("hc_attn_post", il, pos, x2_, 4 * n * sizeof(float));
-
-    // FFN sublayer (the collapse uses the attention sublayer's pre-mix: single-pass mHC); its mixes are read by the
-    // next layer, so they join at the end of the head
+    dump("hc_ffn_pre", il, pos, cur_, n * sizeof(float));
     DS_CUDA(cudaEventRecord(mix_ev_[2], stream_));
     DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[2], 0));
     kernels::pdl_state().plain = 1;
-    hc_mixes(x2_, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"), wf(il, "hc_ffn_base.weight"), T, hca,
-             hc_ws_, coef_f, mix_st_);
+    run_hc_mixes(x2_, il, "hc_ffn_fn.weight", "hc_ffn_scale.weight", "hc_ffn_base.weight", T, hca, coef_f, mix_st_);
     DS_CUDA(cudaEventRecord(mix_ev_[3], mix_st_));
-    hc_pre_rms_norm(x2_, coef_a_, kHcCoef, wf(il, "ffn_norm.weight"), T, (int) n, g_.rms_eps, cur_, normed_, st);
-    dump("hc_ffn_pre", il, pos, cur_, n * sizeof(float));
     // the routed experts' rows go out beside the router; the ids follow both
     DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
     DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
@@ -516,10 +522,9 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     bool used_vhead_topp = false;
     {
         kernels::PdlScope pdl(!pdl_force_off_, /*first_plain=*/true);
-        hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, T, (int) n, cur_, st);
+        hc_pre_rms_norm(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, (const float*) m_.tensor("output_norm.weight")->ptr,
+                        T, (int) n, g_.rms_eps, cur_, normed_, st);
         dump("hc_out", -1, pos, cur_, n * sizeof(float));
-        if (!dump_dir_.empty()) kernels::pdl_state().plain = 1;
-        rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, T, (int) n, g_.rms_eps, normed_, st);
         dump("result_norm", -1, pos, normed_, n * sizeof(float));
         if (!dump_dir_.empty()) kernels::pdl_state().plain = 1;
         if (dfly_ && dfly_hid_) {

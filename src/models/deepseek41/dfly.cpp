@@ -44,8 +44,9 @@ struct LayerWeights {
     void *sh_gate = nullptr, *sh_up = nullptr, *sh_down = nullptr;
     void *gate_exps = nullptr, *up_exps = nullptr, *down_exps = nullptr;
     float *attn_norm = nullptr, *ffn_norm = nullptr, *q_norm = nullptr, *kv_norm = nullptr, *sinks = nullptr;
-    float *hc_attn_fn = nullptr, *hc_attn_scale = nullptr, *hc_attn_base = nullptr;
-    float *hc_ffn_fn = nullptr, *hc_ffn_scale = nullptr, *hc_ffn_base = nullptr;
+    void *hc_attn_fn = nullptr, *hc_ffn_fn = nullptr;
+    float *hc_attn_scale = nullptr, *hc_attn_base = nullptr;
+    float *hc_ffn_scale = nullptr, *hc_ffn_base = nullptr;
     float *router = nullptr, *router_bias = nullptr;
 };
 
@@ -212,6 +213,26 @@ struct DflyDrafter::Impl {
             reads->add(it);
             return true;
         };
+        std::vector<std::pair<void*, int64_t>> hc8_repack;
+        auto queue_hc8 = [&](const std::string& name, void*& dst) -> bool {
+            const DflyTensorLoc& loc = ck.tensors.at(name);
+            const core::Conv conv = loc.dtype == "BF16" ? core::Conv::Bf16ToQ8_0 : core::Conv::F32ToQ8_0;
+            const uint64_t out_bytes = core::conv_out_bytes(conv, loc.bytes);
+            if (!alloc(&dst, out_bytes)) {
+                err = "dfly: out of device memory for " + name;
+                return false;
+            }
+            core::LoadItem it;
+            it.file = file_ids[(size_t) loc.shard];
+            it.off = loc.offset;
+            it.bytes = loc.bytes;
+            it.dev = dst;
+            it.device = device;
+            it.conv = conv;
+            reads->add(it);
+            hc8_repack.emplace_back(dst, (int64_t) (out_bytes / kHc8BlockBytes));
+            return true;
+        };
         auto queue_f32 = [&](const std::string& name, float*& dst) -> bool {
             const DflyTensorLoc& loc = ck.tensors.at(name);
             const core::Conv conv = loc.dtype == "BF16" ? core::Conv::Bf16ToF32 : core::Conv::Copy;
@@ -268,10 +289,10 @@ struct DflyDrafter::Impl {
             const std::string p = "model.layers." + std::to_string(l) + ".";
             if (!queue_f32(p + "attn_norm.weight", lw.attn_norm) ||
                 !queue_f32(p + "ffn_norm.weight", lw.ffn_norm) ||
-                !queue_f32(p + "hc_attn_fn", lw.hc_attn_fn) ||
+                !queue_hc8(p + "hc_attn_fn", lw.hc_attn_fn) ||
                 !queue_f32(p + "hc_attn_scale", lw.hc_attn_scale) ||
                 !queue_f32(p + "hc_attn_base", lw.hc_attn_base) ||
-                !queue_f32(p + "hc_ffn_fn", lw.hc_ffn_fn) ||
+                !queue_hc8(p + "hc_ffn_fn", lw.hc_ffn_fn) ||
                 !queue_f32(p + "hc_ffn_scale", lw.hc_ffn_scale) ||
                 !queue_f32(p + "hc_ffn_base", lw.hc_ffn_base) ||
                 !queue_q8(p + "attn.wq_a.weight", lw.wq_a) ||
@@ -306,6 +327,13 @@ struct DflyDrafter::Impl {
             }
         }
 
+        if (!hc8_repack.empty()) {
+            const int dev_hc8 = device;
+            reads->after_reads([dev_hc8, list = std::move(hc8_repack)](std::string& aerr) -> bool {
+                core::OnDevice here(dev_hc8);
+                return hc8_repack_q8_0_inplace(list.data(), list.size(), aerr);
+            });
+        }
         // Queue parallel host-side MXFP4 nibble repacking + H2D upload after LoadPlan's dense reads complete.
         const int dev = device;
         reads->after_reads([self_weak, jobs, shards, dev](std::string& aerr) -> bool {
@@ -615,16 +643,16 @@ bool DflyDrafter::draft_begin(int32_t anchor, int64_t pos, int n_out, const floa
             const DflyTargetLayerView& tv = views[l];
 
             // Overlap target context gather & mHC mixes on br_st with norm + Q-path on st
-            Impl::after(p.st, p.br_st, p.ev_br[0]);
-            dfly_gather_context(tv.comp, tv.win, tv.sel, pos, tv.win_cap, tv.fmt, R, p.ctx_kv, p.ctx_valid, p.br_st);
-            hc_mixes(p.x, s.hc_attn_fn, s.hc_attn_scale, s.hc_attn_base, R, hca, p.hc_ws, p.coef_a, p.br_st);
-
             if (l == 0) {
+                Impl::after(p.st, p.br_st, p.ev_br[0]);
                 rms_norm_rows(p.cur, s.attn_norm, R, kN, p.cfg.rms_eps, p.normed, p.st);
             } else {
-                hc_pre_rms_norm(p.x, p.coef_f[(l - 1) & 1], kHcCoef, s.attn_norm, R, kN, p.cfg.rms_eps, p.cur,
-                                p.normed, p.st);
+                hc_post_pre_rms_norm(p.ffn_sum, p.x2, p.coef_f[(l - 1) & 1], kHcCoef, s.attn_norm, R, kN,
+                                     p.cfg.rms_eps, p.x, p.cur, p.normed, p.st);
+                Impl::after(p.st, p.br_st, p.ev_br[0]);
             }
+            dfly_gather_context(tv.comp, tv.win, tv.sel, pos, tv.win_cap, tv.fmt, R, p.ctx_kv, p.ctx_valid, p.br_st);
+            hc_mixes_hc8(p.x, s.hc_attn_fn, s.hc_attn_scale, s.hc_attn_base, R, hca, p.hc_ws, p.coef_a, p.br_st);
             kernels::native_quantize_q8_1(p.normed, p.xq, kN, R, p.st);
             ds41_dense_proj(kQ8_0, s.wkv, p.xq, p.kvraw, kN, kLatent, R, p.st);
             dspark_kv_rope(p.kvraw, s.kv_norm, p.dpos, R, p.cfg.rms_eps, p.freq_comp,
@@ -644,12 +672,12 @@ bool DflyDrafter::draft_begin(int32_t anchor, int64_t pos, int n_out, const floa
                             /*apply_inv_rope=*/true, p.mqa_ws, p.attn, p.st);
             AttnOutWeights ow{s.wo_a, kQ8_0, s.wo_b, kQ8_0};
             attn_out(p.attn, ow, R, p.xq, p.oa, p.attn_o, p.st);
-            hc_post(p.attn_o, p.x, p.coef_a, kHcCoef, R, kN, p.x2, p.st);
+            hc_post_pre_rms_norm(p.attn_o, p.x, p.coef_a, kHcCoef, s.ffn_norm, R, kN, p.cfg.rms_eps, p.x2, p.cur,
+                                 p.normed, p.st);
 
             // FFN sublayer: mHC + router + 128 MXFP4 routed experts (top-3) + shared expert
             Impl::after(p.st, p.br_st, p.ev_br[0]);
-            hc_mixes(p.x2, s.hc_ffn_fn, s.hc_ffn_scale, s.hc_ffn_base, R, hca, p.hc_ws, p.coef_f[l & 1], p.br_st);
-            hc_pre_rms_norm(p.x2, p.coef_a, kHcCoef, s.ffn_norm, R, kN, p.cfg.rms_eps, p.cur, p.normed, p.st);
+            hc_mixes_hc8(p.x2, s.hc_ffn_fn, s.hc_ffn_scale, s.hc_ffn_base, R, hca, p.hc_ws, p.coef_f[l & 1], p.br_st);
             router(p.normed, s.router, s.router_bias, R, ra, p.rlogits, p.ids, p.rw, p.st);
             kernels::native_quantize_q8_1(p.normed, p.sh_q1, kN, R, p.st);
 
@@ -664,12 +692,11 @@ bool DflyDrafter::draft_begin(int32_t anchor, int64_t pos, int n_out, const floa
 
             Impl::after(p.br_st, p.st, p.ev_br[1]);
             dspark_moe_combine(p.moe_d, p.rw, p.sh_out, R, kUsed, kN, p.ffn_sum, p.st);
-            hc_post(p.ffn_sum, p.x2, p.coef_f[l & 1], kHcCoef, R, kN, p.x, p.st);
         }
 
-        // 3. Final collapse + norm -> z[0..5]
-        hc_pre(p.x, p.coef_f[(p.cfg.n_layers - 1) & 1], kHcCoef, R, kN, p.hcout, p.st);
-        rms_norm_rows(p.hcout, p.final_norm, R, kN, p.cfg.rms_eps, p.z, p.st);
+        // 3. Final expansion + collapse + norm -> z[0..5]
+        hc_post_pre_rms_norm(p.ffn_sum, p.x2, p.coef_f[(p.cfg.n_layers - 1) & 1], kHcCoef, p.final_norm, R, kN,
+                             p.cfg.rms_eps, nullptr, nullptr, p.z, p.st);
 
         // 4. Attentive correction slot 0: build block_kv_corr[0] from (z[0], raw anchor_emb)
         dfly_norm_concat(p.z, p.anchor_emb, p.hc.hidden_norm, p.hc.embed_norm, kN, p.cfg.rms_eps, p.cat, p.st);

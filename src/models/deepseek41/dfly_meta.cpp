@@ -183,7 +183,8 @@ uint64_t dfly_weight_bytes(const DflyConfig& c) {
     uint64_t per_layer = 0;
     per_layer += q8(Q, E) + q8(H * D, Q) + q8(D, E) + q8(G * O, H * D / G) + q8(E, G * O);
     per_layer += q8(FF, E) + q8(FF, E) + q8(E, FF);   // shared expert
-    per_layer += f32(2 * E + Q + D + H + 2 * (24 * 4 * E + 3 + 24) + NE * E + NE);
+    per_layer += q8(24, 4 * E) + q8(24, 4 * E);
+    per_layer += f32(2 * E + Q + D + H + 2 * (3 + 24) + NE * E + NE);
     per_layer += mx4(NE, FF, E) + mx4(NE, FF, E) + mx4(NE, E, FF);
     total += (uint64_t) c.n_layers * per_layer;
     // Hidden correction (MLP + attentive correction)

@@ -19,13 +19,15 @@ void DsparkDrafter::Impl::run_body() {
     ra.weight_scale = 1.5f;
     for (int l = 0; l < kStages; ++l) {
         const Stage& s = stage[l];
-        after(st, br_st, ev_br[0]);
-        hc_mixes(x, s.hc_attn_fn, s.hc_attn_scale, s.hc_attn_base, kT, hca, hc_ws, coef_a, br_st);
         if (l == 0) {
+            after(st, br_st, ev_br[0]);
             rms_norm_rows(cur, s.attn_norm, kT, kN, kEps, normed, st);   // cur holds stream 0 of each input row
         } else {
-            hc_pre_rms_norm(x, coef_f[(l - 1) & 1], kHcCoef, s.attn_norm, kT, kN, kEps, cur, normed, st);
+            hc_post_pre_rms_norm(ffn_sum, x2, coef_f[(l - 1) & 1], kHcCoef, s.attn_norm, kT, kN, kEps, x, cur, normed,
+                                 st);
+            after(st, br_st, ev_br[0]);
         }
+        hc_mixes_hc8(x, s.hc_attn_fn, s.hc_attn_scale, s.hc_attn_base, kT, hca, hc_ws, coef_a, br_st);
         kernels::native_quantize_q8_1(normed, xq, kN, kT, st);
         after(st, br_st, ev_br[0]);
         ds41_dense_proj(s.wkv.type, s.wkv.p, xq, kvraw, kN, kLatent, kT, br_st);
@@ -53,11 +55,9 @@ void DsparkDrafter::Impl::run_body() {
         sparse_mqa(a, mws, st);
         AttnOutWeights ow{s.wo_a.p, s.wo_a.type, s.wo_b.p, s.wo_b.type};
         attn_out(attn, ow, kT, xq, oa, attn_o, st);
-        hc_post(attn_o, x, coef_a, kHcCoef, kT, kN, x2, st);
-
+        hc_post_pre_rms_norm(attn_o, x, coef_a, kHcCoef, s.ffn_norm, kT, kN, kEps, x2, cur, normed, st);
         after(st, br_st, ev_br[0]);
-        hc_mixes(x2, s.hc_ffn_fn, s.hc_ffn_scale, s.hc_ffn_base, kT, hca, hc_ws, coef_f[l & 1], br_st);
-        hc_pre_rms_norm(x2, coef_a, kHcCoef, s.ffn_norm, kT, kN, kEps, cur, normed, st);
+        hc_mixes_hc8(x2, s.hc_ffn_fn, s.hc_ffn_scale, s.hc_ffn_base, kT, hca, hc_ws, coef_f[l & 1], br_st);
         ra.n_expert = s.n_exp;
         router(normed, s.router, s.router_bias, kT, ra, rlogits, ids, rw, st);
         kernels::native_quantize_q8_1(normed, sh_q1, kN, kT, st);   // the routed and the shared experts' input
@@ -82,11 +82,10 @@ void DsparkDrafter::Impl::run_body() {
         ds41_dense_proj(s.sh_down.type, s.sh_down.p, sh_q2, sh_out, kFF, kN, kT, br_st);
         after(br_st, st, ev_br[1]);
         dspark_moe_combine(moe_d, rw, sh_out, kT, kUsed, kN, ffn_sum, st);
-        hc_post(ffn_sum, x2, coef_f[l & 1], kHcCoef, kT, kN, x, st);
     }
-    // collapse with the last FFN's pre-mix (no head mix), norm
-    hc_pre(x, coef_f[(kStages - 1) & 1], kHcCoef, kT, kN, hcout, st);
-    rms_norm_rows(hcout, out_norm, kT, kN, kEps, normed, st);
+    // final expansion + collapse with the last FFN's pre-mix (no head mix) + norm
+    hc_post_pre_rms_norm(ffn_sum, x2, coef_f[(kStages - 1) & 1], kHcCoef, out_norm, kT, kN, kEps, nullptr, nullptr,
+                         normed, st);
 }
 
 // The main model's output matrix and the Markov chain over the first `n` rows (row i is biased by the token before
@@ -158,13 +157,15 @@ void DsparkDrafter::Impl::run_stage_pre_attn_batch(int S, int l) {
     hca.rms_eps = kEps;
     hca.hc_eps = 1e-6f;
     hca.sinkhorn_iters = 20;
-    after(st, br_st, ev_br[0]);
-    hc_mixes(x, s.hc_attn_fn, s.hc_attn_scale, s.hc_attn_base, rows, hca, hc_ws, coef_a, br_st);
     if (l == 0) {
+        after(st, br_st, ev_br[0]);
         rms_norm_rows(cur, s.attn_norm, rows, kN, kEps, normed, st);
     } else {
-        hc_pre_rms_norm(x, coef_f[(l - 1) & 1], kHcCoef, s.attn_norm, rows, kN, kEps, cur, normed, st);
+        hc_post_pre_rms_norm(ffn_sum, x2, coef_f[(l - 1) & 1], kHcCoef, s.attn_norm, rows, kN, kEps, x, cur, normed,
+                             st);
+        after(st, br_st, ev_br[0]);
     }
+    hc_mixes_hc8(x, s.hc_attn_fn, s.hc_attn_scale, s.hc_attn_base, rows, hca, hc_ws, coef_a, br_st);
     kernels::native_quantize_q8_1(normed, xq, kN, rows, st);
     after(st, br_st, ev_br[0]);
     ds41_dense_proj(s.wkv.type, s.wkv.p, xq, kvraw, kN, kLatent, rows, br_st);
@@ -190,11 +191,9 @@ void DsparkDrafter::Impl::run_stage_post_ffn_batch(int S, int l) {
     ra.weight_scale = 1.5f;
     AttnOutWeights ow{s.wo_a.p, s.wo_a.type, s.wo_b.p, s.wo_b.type};
     attn_out(attn, ow, rows, xq, oa, attn_o, st);
-    hc_post(attn_o, x, coef_a, kHcCoef, rows, kN, x2, st);
-
+    hc_post_pre_rms_norm(attn_o, x, coef_a, kHcCoef, s.ffn_norm, rows, kN, kEps, x2, cur, normed, st);
     after(st, br_st, ev_br[0]);
-    hc_mixes(x2, s.hc_ffn_fn, s.hc_ffn_scale, s.hc_ffn_base, rows, hca, hc_ws, coef_f[l & 1], br_st);
-    hc_pre_rms_norm(x2, coef_a, kHcCoef, s.ffn_norm, rows, kN, kEps, cur, normed, st);
+    hc_mixes_hc8(x2, s.hc_ffn_fn, s.hc_ffn_scale, s.hc_ffn_base, rows, hca, hc_ws, coef_f[l & 1], br_st);
     router(normed, s.router, s.router_bias, rows, ra, rlogits, ids, rw, st);
     kernels::native_quantize_q8_1(normed, sh_q1, kN, rows, st);
     after(st, br_st, ev_br[0]);
@@ -215,7 +214,6 @@ void DsparkDrafter::Impl::run_stage_post_ffn_batch(int S, int l) {
     ds41_dense_proj(s.sh_down.type, s.sh_down.p, sh_q2, sh_out, kFF, kN, rows, br_st);
     after(br_st, st, ev_br[1]);
     dspark_moe_combine(moe_d, rw, sh_out, rows, kUsed, kN, ffn_sum, st);
-    hc_post(ffn_sum, x2, coef_f[l & 1], kHcCoef, rows, kN, x, st);
 }
 
 // Graph-capturable device-indirect ragged sparse MQA for stage `l` over `S` active windows.
@@ -252,8 +250,8 @@ void DsparkDrafter::Impl::run_body_batch(int S) {
         run_mqa_batch_dev(S, l);
         run_stage_post_ffn_batch(S, l);
     }
-    hc_pre(x, coef_f[(kStages - 1) & 1], kHcCoef, rows, kN, hcout, st);
-    rms_norm_rows(hcout, out_norm, rows, kN, kEps, normed, st);
+    hc_post_pre_rms_norm(ffn_sum, x2, coef_f[(kStages - 1) & 1], kHcCoef, out_norm, rows, kN, kEps, nullptr, nullptr,
+                         normed, st);
 }
 
 // Batched LM head + Markov chain + confidence + argmax/sample over `S` slots and `n` draft steps.

@@ -658,8 +658,8 @@ bool PrefillImpl::chunk(const int32_t* tokens_in, const float* embd, int T, int6
         }
 
         if (layer_tap) layer_tap(il, cd.x + (size_t) r0 * 4 * n, Ta, st);
-        hc_mixes_prompt(cd.x + (size_t) r0 * 4 * n, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"),
-                        wf(il, "hc_attn_base.weight"), Ta, hca, cd.hc_ws, cd.coef_a + (size_t) r0 * kHcCoef, st);
+        run_hc_mixes_prompt(cd.x + (size_t) r0 * 4 * n, il, "hc_attn_fn.weight", "hc_attn_scale.weight",
+                            "hc_attn_base.weight", Ta, hca, cd, cd.coef_a + (size_t) r0 * kHcCoef, st);
         if (pre_prev) {
             hc_pre_rms_norm(cd.x + (size_t) r0 * 4 * n, pre_prev + (size_t) r0 * kHcCoef, kHcCoef, wf(il, "attn_norm.weight"), Ta, (int) n, g_.rms_eps,
                             cd.cur + (size_t) r0 * n, cd.normed + (size_t) r0 * n, st);
@@ -675,13 +675,12 @@ bool PrefillImpl::chunk(const int32_t* tokens_in, const float* embd, int T, int6
         if (!replicate_kv_after(card, il, pos0, T, Tf)) return false;
         if (Tf > 0) {
             dump_rows("attn_out", il, pos0 + r1, Tf, cd.attn + (size_t) r1 * n, n, card);
-            hc_post(cd.attn + (size_t) r1 * n, cd.x + (size_t) r1 * 4 * n, cd.coef_a + (size_t) r1 * kHcCoef, kHcCoef, Tf, (int) n, cd.x2 + (size_t) r1 * 4 * n, st);
-
             float* coef_f = cd.coef_f[il & 1];
-            hc_mixes_prompt(cd.x2 + (size_t) r1 * 4 * n, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"),
-                            wf(il, "hc_ffn_base.weight"), Tf, hca, cd.hc_ws, coef_f + (size_t) r1 * kHcCoef, st);
-            hc_pre_rms_norm(cd.x2 + (size_t) r1 * 4 * n, cd.coef_a + (size_t) r1 * kHcCoef, kHcCoef, wf(il, "ffn_norm.weight"), Tf, (int) n, g_.rms_eps,
-                            cd.cur + (size_t) r1 * n, cd.normed + (size_t) r1 * n, st);
+            hc_post_pre_rms_norm(cd.attn + (size_t) r1 * n, cd.x + (size_t) r1 * 4 * n, cd.coef_a + (size_t) r1 * kHcCoef,
+                                 kHcCoef, wf(il, "ffn_norm.weight"), Tf, (int) n, g_.rms_eps,
+                                 cd.x2 + (size_t) r1 * 4 * n, cd.cur + (size_t) r1 * n, cd.normed + (size_t) r1 * n, st);
+            run_hc_mixes_prompt(cd.x2 + (size_t) r1 * 4 * n, il, "hc_ffn_fn.weight", "hc_ffn_scale.weight",
+                                "hc_ffn_base.weight", Tf, hca, cd, coef_f + (size_t) r1 * kHcCoef, st);
             const float* bias = embd ? wf(il, "exp_probs_b_vl.bias") : nullptr;
             if (!bias) bias = wf(il, "exp_probs_b.bias");
             const float* nx = cd.normed + (size_t) r1 * n;

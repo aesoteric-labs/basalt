@@ -108,6 +108,7 @@ bool alloc_vhead_buffers(int dev, size_t pb, size_t wsb, void*& proxy, void*& ws
 
 uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
     if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") return 0;
+    if (is_hc_fn_f32(name, t.type, t.bytes)) return kernels::hc8_matrix_bytes(t.bytes / 4);
     return t.bytes;
 }
 
@@ -120,7 +121,9 @@ bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string&
     try {
         GgufFile g(pack.dspark.path, pack.dspark.offset, pack.dspark.bytes);
         for (const TensorInfo& t : g.tensors()) {
-            uint64_t b = t.type == kMxfp4 ? t.elements() / (uint64_t) kMxfp4BlockElems * (uint64_t) kMxfp4BlockBytes : tensor_payload_bytes(t);
+            const uint64_t raw = tensor_payload_bytes(t);
+            uint64_t b = t.type == kMxfp4 ? t.elements() / (uint64_t) kMxfp4BlockElems * (uint64_t) kMxfp4BlockBytes
+                                          : is_hc_fn_f32(t.name, (int) t.type, raw) ? kernels::hc8_matrix_bytes(t.elements()) : raw;
             if (keep > 0 && t.name.find("_exps.") != std::string::npos && !t.shape.empty() && t.shape.back() > (uint64_t) keep)
                 b = b / t.shape.back() * (uint64_t) keep;
             bytes += b + (t.type == kMxfp4 ? (uint64_t) kMxfp4Pad : 0);
@@ -191,10 +194,7 @@ bool DsModel::load(core::LoadPlan& plan, const std::string& ple_io, uint64_t ple
     if (has_overrides) {
         if (!open_weight_overrides(weight_override, overrides, err)) return false;
         std::map<std::string, OverrideTarget> targets;
-        for (const auto& [name, t] : pack_.tensors) {
-            const uint64_t bytes = tensor_dev_bytes(name, t);
-            targets.emplace(name, OverrideTarget{t.type, t.shape, bytes ? bytes : t.bytes});
-        }
+        for (const auto& [name, t] : pack_.tensors) targets.emplace(name, OverrideTarget{t.type, t.shape, t.bytes});
         if (!validate_weight_overrides(overrides, targets, err)) return false;
     }
 
@@ -225,48 +225,54 @@ bool DsModel::load(core::LoadPlan& plan, const std::string& ple_io, uint64_t ple
     uint64_t total = 0;
     size_t n_overridden = 0;
     std::array<uint64_t, kMaxSplitCards> card_off{};
+    std::map<int, std::vector<std::pair<void*, int64_t>>> hc8_repack;
     const int dense_file = plan.file_fd(embd_fd_);
     for (const auto& [name, t] : pack_.tensors) {
         const uint64_t bytes = tensor_dev_bytes(name, t);
         if (bytes == 0) continue;
         const int tl = model::pack_json::tensor_layer(name);
         const int card = tl >= 0 ? card_of(tl) : head_card();
-        DevTensor d;
-        d.type = t.type;
-        d.bytes = bytes;
-        d.shape = t.shape;
-        d.device = card_device(card);
-        d.ptr = static_cast<uint8_t*>(dense_slab_[(size_t) card]) + card_off[(size_t) card];
+        const bool use_hc8 = is_hc_fn_f32(name, t.type, t.bytes);
+        DevTensor d{static_cast<uint8_t*>(dense_slab_[(size_t) card]) + card_off[(size_t) card], t.type, bytes,
+                    card_device(card), use_hc8, t.shape};
         card_off[(size_t) card] += align256(bytes);
         const DevTensor& dt = dev_.emplace(name, std::move(d)).first->second;
         total += dt.bytes;
 
         auto ov_it = has_overrides ? overrides.overrides.find(name) : overrides.overrides.end();
         if (has_overrides && ov_it != overrides.overrides.end()) {
-            std::vector<uint8_t> host_buf;
-            if (!materialize_weight_override(overrides, ov_it->second, {dt.type, dt.shape, dt.bytes}, host_buf, err)) {
-                dev_.clear();
-                free_dense_slabs();
-                return false;
+            std::vector<uint8_t> host_buf, hc8_buf;
+            if (!materialize_weight_override(overrides, ov_it->second, {t.type, t.shape, t.bytes}, host_buf, err)) {
+                dev_.clear(); free_dense_slabs(); return false;
+            }
+            if (use_hc8) {
+                hc8_buf.resize((size_t) dt.bytes);
+                core::quantize_f32_hc8(reinterpret_cast<const float*>(host_buf.data()), t.bytes / 4, hc8_buf.data());
             }
             core::OnDevice here(dt.device);
-            if (cudaMemcpy(dt.ptr, host_buf.data(), dt.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
-                dev_.clear();
-                free_dense_slabs();
+            if (cudaMemcpy(dt.ptr, use_hc8 ? hc8_buf.data() : host_buf.data(), dt.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                dev_.clear(); free_dense_slabs();
                 err = "device copy failed for overridden tensor " + name;
                 return false;
             }
             ++n_overridden;
         } else {
             core::LoadItem it;
-            it.file = dense_file;
-            it.off = t.offset;
-            it.bytes = t.bytes;
-            it.dev = dt.ptr;
-            it.device = dt.device;
-            it.conv = core::Conv::Copy;
+            it.file = dense_file; it.off = t.offset; it.bytes = t.bytes;
+            it.dev = dt.ptr; it.device = dt.device;
+            it.conv = use_hc8 ? core::Conv::F32ToQ8_0 : core::Conv::Copy;
             plan.add(it);
+            if (use_hc8) hc8_repack[dt.device].emplace_back(dt.ptr, (int64_t) (t.bytes / 128));
         }
+    }
+    if (!hc8_repack.empty()) {
+        plan.after_reads([jobs = std::move(hc8_repack)](std::string& aerr) -> bool {
+            for (const auto& [dev, list] : jobs) {
+                core::OnDevice here(dev);
+                if (!kernels::hc8_repack_q8_0_inplace(list.data(), list.size(), aerr)) return false;
+            }
+            return true;
+        });
     }
     if (has_overrides && n_overridden != overrides.overrides.size()) {
         dev_.clear();
