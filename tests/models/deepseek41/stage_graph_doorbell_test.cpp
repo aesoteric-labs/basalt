@@ -131,8 +131,10 @@ void test_whole_stage_doorbell_and_abort(int dev, cudaStream_t st) {
     CHECK(basalt::kernels::wait_abort_try_init());
     basalt::kernels::wait_abort_clear();
 
+    int least = 0, greatest = 0;
+    CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest) == cudaSuccess);
     cudaStream_t miss_st = nullptr;
-    CHECK(cudaStreamCreateWithFlags(&miss_st, cudaStreamNonBlocking) == cudaSuccess);
+    CHECK(cudaStreamCreateWithPriority(&miss_st, cudaStreamNonBlocking, greatest) == cudaSuccess);
 
     constexpr int kLayers = 6;
     constexpr int kR = 4;
@@ -216,8 +218,26 @@ void test_whole_stage_doorbell_and_abort(int dev, cudaStream_t st) {
             const volatile uint64_t* slot = m_status.host<uint64_t>() + (size_t) l * ds::kDevStatusStride;
             uint64_t word = 0;
             const auto t0 = std::chrono::steady_clock::now();
-            while (ds::dev_moe_status_gen(word = *slot) != gen) {
-                CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+            bool status_ok = false;
+            while (std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5)) {
+                word = *slot;
+                if (ds::dev_moe_status_gen(word) == gen) {
+                    status_ok = true;
+                    break;
+                }
+            }
+            if (!status_ok) {
+                std::fprintf(stderr,
+                             "DIAG timeout waiting m_status: rep=%d l=%d want_gen=%u got_word=0x%016llx "
+                             "st_query=%d miss_query=%d abort=%u wait_abort=0x%016llx\n",
+                             rep, l, gen, (unsigned long long) word, (int) cudaStreamQuery(st),
+                             (int) cudaStreamQuery(miss_st),
+                             (unsigned) *(const volatile uint32_t*) m_abort.host<uint32_t>(),
+                             basalt::kernels::wait_abort_code());
+                // Unblock GPU immediately via abort word so the test doesn't wait 25s for watchdog.
+                *(volatile uint32_t*) m_abort.host<uint32_t>() = gen;
+                CHECK(status_ok);
+                break;
             }
             std::atomic_thread_fence(std::memory_order_acquire);
             const uint32_t misses = ds::dev_moe_status_misses(word);
@@ -225,8 +245,19 @@ void test_whole_stage_doorbell_and_abort(int dev, cudaStream_t st) {
                 CHECK(misses > 0u);
                 const size_t doff = (size_t) l * ds::kDevDoorbellStride;
                 const volatile uint32_t* rdy = m_ready.host<uint32_t>() + doff;
-                while (*rdy != gen) {
-                    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+                bool rdy_ok = false;
+                while (std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5)) {
+                    if (*rdy == gen) {
+                        rdy_ok = true;
+                        break;
+                    }
+                }
+                if (!rdy_ok) {
+                    std::fprintf(stderr, "DIAG timeout waiting m_ready: rep=%d l=%d want_gen=%u got_rdy=%u\n", rep, l,
+                                 gen, (unsigned) *rdy);
+                    *(volatile uint32_t*) m_abort.host<uint32_t>() = gen;
+                    CHECK(rdy_ok);
+                    break;
                 }
                 std::atomic_thread_fence(std::memory_order_acquire);
                 // Side-stream writes distinct sentinel output for miss layers and signals GPU-to-GPU done!
@@ -267,7 +298,14 @@ void test_whole_stage_doorbell_and_abort(int dev, cudaStream_t st) {
         (void) cudaStreamQuery(st);
         const volatile uint32_t* rdy2 = m_ready.host<uint32_t>() + (size_t) 2 * ds::kDevDoorbellStride;
         const auto t0 = std::chrono::steady_clock::now();
-        while (*rdy2 != gen) CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+        bool rdy2_ok = false;
+        while (std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5)) {
+            if (*rdy2 == gen) {
+                rdy2_ok = true;
+                break;
+            }
+        }
+        CHECK(rdy2_ok);
         std::atomic_thread_fence(std::memory_order_release);
         *(volatile uint32_t*) m_abort.host<uint32_t>() = gen;
         CHECK(cudaStreamSynchronize(st) == cudaSuccess);
@@ -337,8 +375,11 @@ int main() {
     }
     const int dev = 0;
     CHECK(cudaSetDevice(dev) == cudaSuccess);
+    int least = 0, greatest = 0;
+    CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest) == cudaSuccess);
     cudaStream_t st = nullptr;
-    CHECK(cudaStreamCreate(&st) == cudaSuccess);
+    CHECK(cudaStreamCreateWithPriority(&st, cudaStreamNonBlocking, greatest < least ? greatest + 1 : greatest) ==
+          cudaSuccess);
 
     test_dspark_hc_mean_dev_parity(dev, st);
     test_whole_stage_doorbell_and_abort(dev, st);

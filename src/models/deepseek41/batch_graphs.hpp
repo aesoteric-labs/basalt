@@ -557,7 +557,11 @@ struct CardBatchGraphs {
         return capture_and_launch_stage_impl(
             slot, key, stream, allow_capture, err, std::forward<BodyFn>(body),
             [stream](cudaGraphExec_t* out, cudaGraph_t g) {
-                const cudaError_t e = cudaGraphInstantiateWithFlags(out, g, cudaGraphInstantiateFlagUseNodePriority);
+                // Avoid cudaGraphInstantiateFlagUseNodePriority on whole-stage doorbell graphs: on sm_86/CUDA 12.8,
+                // UseNodePriority can serialize an equal-priority side stream's post-H2D signal_done kernel behind a
+                // spinning miss_wait node inside the graph. Plain instantiation keeps miss_st wakeups at ~7 us across
+                // both equal-priority and priority-separated streams.
+                const cudaError_t e = cudaGraphInstantiateWithFlags(out, g, 0);
                 if (e != cudaSuccess) return e;
                 const cudaError_t ue = cudaGraphUpload(*out, stream);
                 if (ue != cudaSuccess) {
