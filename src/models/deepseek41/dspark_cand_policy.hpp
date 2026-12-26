@@ -9,7 +9,7 @@ namespace basalt::models::deepseek41 {
 
 /// Maximum exact-rescored candidates stored per column for candidate-scoped DSpark Markov bias and sampling.
 /// Columns with 0 or > kDsparkCandCap rescored rows fall back on-GPU to full-vocab Markov + sample/argmax.
-inline constexpr int kDsparkCandCap = 1024;
+inline constexpr int kDsparkCandCap = 4096;
 
 /// True when a column's candidate count cannot use the compact candidate buffer (empty or overflowed `cap`).
 inline constexpr bool dspark_cand_overflowed(uint32_t count, int cap) {
