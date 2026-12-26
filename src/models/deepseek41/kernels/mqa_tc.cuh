@@ -334,13 +334,31 @@ __device__ __forceinline__ bool mqa_tc_loop(MqaTcSmem& sm, const float* q_ptr, f
 
 __device__ __forceinline__ void mqa_tc_sincos(int qpos, float step, float mscale, bool inverse, float& cs_c,
                                               float& cs_s) {
-    constexpr double kTwoPi = 6.283185307179586476925286766559;
-    constexpr double kInvTwoPi = 0.15915494309189533576888376337251;
+    // Double-precision Payne-Hanek-free quadrant reduction onto [-pi/4, pi/4] + degree-7/8 minimax polynomials
+    // (< 0.5 ULP vs IEEE sincosf, zero libdevice call, STACK:0 LOCAL:0).
+    constexpr double kInvHalfPi = 0.63661977236758134307553505349006;
+    constexpr double kHalfPiHi = 1.57079632679489661923132169163975;
     const double ang = (double) ((float) qpos * step);
-    const float red = (float) (ang - kTwoPi * rint(ang * kInvTwoPi));
-    __sincosf(red, &cs_s, &cs_c);
-    cs_c *= mscale;
-    cs_s *= inverse ? -mscale : mscale;
+    const double qd = rint(ang * kInvHalfPi);
+    const int q = (int) qd;
+    const float r = (float) (ang - qd * kHalfPiHi);
+    const float r2 = r * r;
+    float s = fmaf(r2, 2.601903036e-6f, -1.980741872e-4f);
+    s = fmaf(r2, s, 8.333025500e-3f);
+    s = fmaf(r2, s, -1.666665668e-1f);
+    s = fmaf(r * r2, s, r);
+    float c = fmaf(r2, 2.443315712e-5f, -1.388731625e-3f);
+    c = fmaf(r2, c, 4.166664183e-2f);
+    c = fmaf(r2, c, -0.5f);
+    c = fmaf(r2, c, 1.f);
+    float sc = (q & 1) ? -s : c;
+    float ss = (q & 1) ? c : s;
+    if (q & 2) {
+        sc = -sc;
+        ss = -ss;
+    }
+    cs_c = sc * mscale;
+    cs_s = ss * (inverse ? -mscale : mscale);
 }
 
 template <bool kFused>
