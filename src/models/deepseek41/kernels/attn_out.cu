@@ -39,17 +39,27 @@ size_t attn_out_scratch_bytes(int n_tokens) {
 
 size_t attn_out_scratch_floats(int n_tokens) { return (size_t) n_tokens * kAttnOutWidth; }
 
-void attn_out(const float* attn, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch,
-              float* out, void* stream) {
-    if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("attn_out: n_tokens");
-    // the T x 64 x 512 result is T * 8 contiguous columns of 4096
-    kernels::native_quantize_q8_1(attn, xq_scratch, kAttnHeads * kAttnHeadDim, n_tokens, stream);
-    // the grouped kernel takes up to kAttnMaxTokens tokens for GGUF types, or any token count for MXFP8 and fast-wide Q8_0
+void attn_out_q8(const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch, float* out,
+                 void* stream) {
+    if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("attn_out_q8: n_tokens");
+    // Fused path: wo_a_grouped_q81 quantizes oa directly into oa_scratch (disjoint from xq_scratch; 9 KiB/tok <= 32 KiB/tok).
+    const size_t in_tile_q8 = kernels::native_q8_1_bytes(kAttnHeads * kAttnHeadDim, 1);
+    const size_t out_tile_q8 = kernels::native_q8_1_bytes(kAttnOutWidth, 1);
+    bool fused = true;
+    const int fstep = (w.wo_a_type == 8 && kernels::native_mmvq_fast_wide()) ? n_tokens : kAttnMaxTokens;
+    for (int t0 = 0; fused && t0 < n_tokens; t0 += fstep)
+        fused = wo_a_grouped_q81(w.wo_a_type, w.wo_a, (const char*) xq_scratch + (size_t) t0 * in_tile_q8,
+                                 (char*) oa_scratch + (size_t) t0 * out_tile_q8, std::min(fstep, n_tokens - t0),
+                                 stream);
+    if (fused) {
+        ds41_dense_proj(w.wo_b_type, w.wo_b, oa_scratch, out, kAttnOutWidth, kAttnEmbd, n_tokens, stream);
+        return;
+    }
+    // Unfused fallback (e.g., MXFP8 type 46 or other GGUF types): compute FP32 oa_scratch, then quantize into xq_scratch.
     bool grouped = true;
     const int step = (w.wo_a_type == 46 || (w.wo_a_type == 8 && kernels::native_mmvq_fast_wide())) ? n_tokens : kAttnMaxTokens;
-    const size_t tile_q8 = kernels::native_q8_1_bytes(kAttnHeads * kAttnHeadDim, 1);
     for (int t0 = 0; grouped && t0 < n_tokens; t0 += step)
-        grouped = wo_a_grouped(w.wo_a_type, w.wo_a, (const char*) xq_scratch + (size_t) t0 * tile_q8,
+        grouped = wo_a_grouped(w.wo_a_type, w.wo_a, (const char*) xq_scratch + (size_t) t0 * in_tile_q8,
                                oa_scratch + (size_t) t0 * kAttnOutWidth, std::min(step, n_tokens - t0), stream);
     if (!grouped) {
         const size_t col_q8 = kernels::native_q8_1_bytes(kAttnGroupIn, 1);
@@ -65,6 +75,14 @@ void attn_out(const float* attn, const AttnOutWeights& w, int n_tokens, void* xq
     }
     kernels::native_quantize_q8_1(oa_scratch, xq_scratch, kAttnOutWidth, n_tokens, stream);
     ds41_dense_proj(w.wo_b_type, w.wo_b, xq_scratch, out, kAttnOutWidth, kAttnEmbd, n_tokens, stream);
+}
+
+void attn_out(const float* attn, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch,
+              float* out, void* stream) {
+    if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("attn_out: n_tokens");
+    // the T x 64 x 512 result is T * 8 contiguous columns of 4096
+    kernels::native_quantize_q8_1(attn, xq_scratch, kAttnHeads * kAttnHeadDim, n_tokens, stream);
+    attn_out_q8(w, n_tokens, xq_scratch, oa_scratch, out, stream);
 }
 
 }  // namespace basalt::models::deepseek41

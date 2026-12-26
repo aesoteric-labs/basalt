@@ -74,10 +74,15 @@ void q_latent(const void* x_q8_1, const QPathWeights& w, int n_tokens, float* qr
     q_norm_q8_1(qr, w.q_norm, w.rms_eps, n_tokens, qr_q8_1, stream);
 }
 
+void q_heads_proj(const QPathWeights& w, int n_tokens, const void* qr_q8_1, float* q, void* stream) {
+    if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("q_heads_proj: n_tokens");
+    ds41_dense_proj(w.wq_b_type, w.wq_b, qr_q8_1, q, kAttnQRank, kAttnHeads * kAttnHeadDim, n_tokens, stream);
+}
+
 void q_heads(const QPathWeights& w, int n_tokens, const int32_t* pos, const RopeTable& rope, const void* qr_q8_1,
              float* q, void* stream) {
     if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("q_heads: n_tokens");
-    ds41_dense_proj(w.wq_b_type, w.wq_b, qr_q8_1, q, kAttnQRank, kAttnHeads * kAttnHeadDim, n_tokens, stream);
+    q_heads_proj(w, n_tokens, qr_q8_1, q, stream);
     rope_rows(q, n_tokens * kAttnHeads, kAttnHeadDim, kAttnHeads, pos, rope, false, stream);
 }
 

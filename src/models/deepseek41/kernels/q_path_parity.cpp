@@ -77,6 +77,50 @@ int main() {
         std::snprintf(name, sizeof name, "q_latent T=%d", T);
         dstest::bench_line(name, us, (double) kAttnQRank * kBlocks * kBsz + (double) T * kAttnQRank * 4 * 2);
     }
+    // q_heads_proj + rope_rows matches q_heads bitwise, width-independent, and CUDA-graph capturable
+    {
+        constexpr int kQbType = 8, kQbBsz = 34, kQbBlocks = kAttnQRank / 32;
+        constexpr int kQOut = kAttnHeads * kAttnHeadDim;
+        std::vector<uint8_t> wb((size_t) kQOut * kQbBlocks * kQbBsz);
+        std::mt19937 gb(777);
+        for (auto& c : wb) c = (uint8_t) gb();
+        for (size_t i = 0; i < (size_t) kQOut * kQbBlocks; ++i) {
+            const __half h = __float2half(0.0002f + 0.0001f * (float) (gb() % 7));
+            std::memcpy(&wb[i * kQbBsz], &h, 2);
+        }
+        Dev<uint8_t> dwb(wb.size());
+        dwb.up(wb);
+        QPathWeights qw2 = qw;
+        qw2.wq_b = dwb.p;
+        qw2.wq_b_type = kQbType;
+        std::vector<int32_t> pos(TM);
+        for (int t = 0; t < TM; ++t) pos[t] = 1000 + t * 37;
+        Dev<int32_t> dpos(pos);
+        const RopeTable rope = rope_table_compressed();
+        Dev<float> q_ref((size_t) TM * kQOut), q_proj((size_t) TM * kQOut), q_graph((size_t) TM * kQOut);
+        q_heads(qw2, TM, dpos.p, rope, q8.p, q_ref.p, st);
+        q_heads_proj(qw2, TM, q8.p, q_proj.p, st);
+        rope_rows(q_proj.p, TM * kAttnHeads, kAttnHeadDim, kAttnHeads, dpos.p, rope, false, st);
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        dstest::check(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "q_heads_proj cap begin");
+        q_heads_proj(qw2, TM, q8.p, q_graph.p, st);
+        rope_rows(q_graph.p, TM * kAttnHeads, kAttnHeadDim, kAttnHeads, dpos.p, rope, false, st);
+        dstest::check(cudaStreamEndCapture(st, &graph), "q_heads_proj cap end");
+        dstest::check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "q_heads_proj cap inst");
+        dstest::check(cudaGraphLaunch(exec, st), "q_heads_proj cap launch");
+        dstest::check(cudaStreamSynchronize(st), "q_heads_proj sync");
+        cudaGraphExecDestroy(exec);
+        cudaGraphDestroy(graph);
+        const auto hr = q_ref.down(), hp = q_proj.down(), hg = q_graph.down();
+        const bool same_proj = std::memcmp(hr.data(), hp.data(), hr.size() * sizeof(float)) == 0;
+        const bool same_graph = std::memcmp(hr.data(), hg.data(), hr.size() * sizeof(float)) == 0;
+        std::printf("q_heads_proj+rope T=%d: vs q_heads %s, graph %s\n", TM, same_proj ? "bitwise" : "DIFFER",
+                    same_graph ? "bitwise" : "DIFFER");
+        v.expect(same_proj, "q_heads_proj + rope_rows equals q_heads bitwise");
+        v.expect(same_graph, "q_heads_proj graph capture equals eager bitwise");
+    }
+    cudaStreamDestroy(st);
     std::printf(v.failures ? "FAILED (%d)\n" : "PASS\n", v.failures);
     return v.failures ? 1 : 0;
 }

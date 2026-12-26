@@ -26,6 +26,7 @@
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/q8_1_fm.cuh"
 #include "basalt/models/deepseek41/attn.hpp"
 #include "attn_out_grouped.hpp"
 
@@ -220,85 +221,83 @@ struct Q8Fmt {
     static __device__ __forceinline__ float dot(const Block* w, const Q81Block* x, int iqs) { return q8_q8_dot(w, x, iqs); }
 };
 
-// grid (rows per group, tokens * groups); block (32, 4): one output row per block.
-template <typename F>
-__global__ void __launch_bounds__(WARPS * WARP, 1)
-wo_a_grouped_kernel(const typename F::Block* __restrict__ w, const Q81Block* x, float* __restrict__ y) {
-    kernels::pdl_wait();
-    kernels::pdl_launch_dependents();
-    constexpr int kGroupIn = kAttnGroupIn;
-    constexpr int blocks_per_row = kGroupIn / F::kElems;
-    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
-    const int row = int(blockIdx.x);
-    const int tg = int(blockIdx.y);          // token * 8 + group
-    const int g = tg % kAttnGroups;
-    const typename F::Block* wg = w + (size_t) g * kAttnOutRank * blocks_per_row;
-    const Q81Block* xc = x + (size_t) tg * (kGroupIn / 32);
-    float tmp = 0.0f;
-    for (int kbx = F::kbx0(tid); kbx < blocks_per_row; kbx += F::kBlocksPerIter)
-        tmp += F::dot(wg + (size_t) row * blocks_per_row + kbx, xc + kbx * (F::kElems / 32), F::kqs(tid));
-    __shared__ float partial[WARPS - 1][WARP];
-    if (threadIdx.y > 0) partial[threadIdx.y - 1][threadIdx.x] = tmp;
-    __syncthreads();
-    if (threadIdx.y > 0) return;
-#pragma unroll
-    for (int l = 0; l < WARPS - 1; ++l) tmp += partial[l][threadIdx.x];
-    tmp = warp_sum(tmp);
-    if (threadIdx.x == 0) y[(size_t) (tg / kAttnGroups) * (kAttnGroups * kAttnOutRank) + (size_t) g * kAttnOutRank + row] = tmp;
-}
-
-// grid (rows per group, groups); block (32, 4): one output row of one group for all NT tokens, each weight block read
-// once. A token's sums run in the one-token kernel's order, so its row is bitwise that kernel's.
+// grid (rows / 32, groups); block 512 (4 warp-groups x 4 warps x 32 lanes): 32 consecutive output rows of one group
+// for all NT tokens, each warp-group computing 8 rows in exact native_mmvq order. Fuses Q8_1 quantization directly
+// over the 32-row block when `y_q8 != nullptr`, matching native_quantize_q8_1 bit for bit.
 template <typename F, int NT>
-__global__ void __launch_bounds__(WARPS * WARP, 1)
-wo_a_grouped_tokens_kernel(const typename F::Block* __restrict__ w, const Q81Block* x, float* __restrict__ y) {
+__global__ void __launch_bounds__(4 * WARPS * WARP, 1)
+wo_a_grouped_tokens_kernel(const typename F::Block* __restrict__ w, const Q81Block* x, float* __restrict__ y,
+                           kernels::Q81Fm* __restrict__ y_q8) {
     kernels::pdl_wait();
     kernels::pdl_launch_dependents();
     constexpr int kGroupIn = kAttnGroupIn;
     constexpr int blocks_per_row = kGroupIn / F::kElems;
-    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
-    const int row = int(blockIdx.x);
+    constexpr int kRowGroups = 4;
+    constexpr int kRowsPerRg = 32 / kRowGroups;   // 8
+    const int tid = int(threadIdx.x);
+    const int rg = tid >> 7;                      // 0..3
+    const int local_tid = tid & 127;              // 0..127 (matches WARP * wy + lx)
+    const int wy = local_tid >> 5;                // 0..3
+    const int lx = local_tid & 31;                // 0..31
+    const int row0 = int(blockIdx.x) * 32;
     const int g = int(blockIdx.y);
     const typename F::Block* wg = w + (size_t) g * kAttnOutRank * blocks_per_row;
-    float tmp[NT];
+    __shared__ float partial[kRowGroups][WARPS - 1][NT][WARP];
+    __shared__ float s_out[NT][32];
+    for (int s = 0; s < kRowsPerRg; ++s) {
+        const int r_in_blk = rg * kRowsPerRg + s;
+        const int row = row0 + r_in_blk;
+        float tmp[NT];
 #pragma unroll
-    for (int t = 0; t < NT; ++t) tmp[t] = 0.0f;
-    for (int kbx = F::kbx0(tid); kbx < blocks_per_row; kbx += F::kBlocksPerIter) {
-        const typename F::Block* wb = wg + (size_t) row * blocks_per_row + kbx;
+        for (int t = 0; t < NT; ++t) tmp[t] = 0.0f;
+        for (int kbx = F::kbx0(local_tid); kbx < blocks_per_row; kbx += F::kBlocksPerIter) {
+            const typename F::Block* wb = wg + (size_t) row * blocks_per_row + kbx;
 #pragma unroll
-        for (int t = 0; t < NT; ++t)
-            tmp[t] += F::dot(wb, x + (size_t) (t * kAttnGroups + g) * (kGroupIn / 32) + kbx * (F::kElems / 32), F::kqs(tid));
+            for (int t = 0; t < NT; ++t)
+                tmp[t] += F::dot(wb, x + (size_t) (t * kAttnGroups + g) * (kGroupIn / 32) + kbx * (F::kElems / 32),
+                                 F::kqs(local_tid));
+        }
+        if (wy > 0) {
+#pragma unroll
+            for (int t = 0; t < NT; ++t) partial[rg][wy - 1][t][lx] = tmp[t];
+        }
+        __syncthreads();
+        if (wy == 0) {
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+#pragma unroll
+                for (int l = 0; l < WARPS - 1; ++l) tmp[t] += partial[rg][l][t][lx];
+                tmp[t] = warp_sum(tmp[t]);
+                if (lx == 0) s_out[t][r_in_blk] = tmp[t];
+            }
+        }
+        __syncthreads();
     }
-    __shared__ float partial[WARPS - 1][NT][WARP];
-    if (threadIdx.y > 0) {
-#pragma unroll
-        for (int t = 0; t < NT; ++t) partial[threadIdx.y - 1][t][threadIdx.x] = tmp[t];
-    }
-    __syncthreads();
-    if (threadIdx.y > 0) return;
-#pragma unroll
-    for (int t = 0; t < NT; ++t) {
-#pragma unroll
-        for (int l = 0; l < WARPS - 1; ++l) tmp[t] += partial[l][t][threadIdx.x];
-        tmp[t] = warp_sum(tmp[t]);
-        if (threadIdx.x == 0) y[(size_t) t * (kAttnGroups * kAttnOutRank) + (size_t) g * kAttnOutRank + row] = tmp[t];
+    const int wp = tid >> 5;
+    const int lane = tid & 31;
+    if (wp < NT) {
+        const float val = s_out[wp][lane];
+        const size_t flat = (size_t) wp * (kAttnGroups * kAttnOutRank) + (size_t) g * kAttnOutRank + (size_t) row0;
+        if (y != nullptr) y[flat + lane] = val;
+        if (y_q8 != nullptr) kernels::q8_1_store_fm(val, y_q8, flat / 32, lane);
     }
 }
 
 template <typename F>
-void launch(const void* wo_a, const void* xq, float* oa, int n_tokens, cudaStream_t s) {
-    const dim3 grid(kAttnOutRank, kAttnGroups), block(WARP, WARPS);
+void launch(const void* wo_a, const void* xq, float* oa, kernels::Q81Fm* oa_q8, int n_tokens, cudaStream_t s) {
+    static_assert(kAttnOutRank % 32 == 0, "wo_a_grouped 32-row block geometry");
+    const dim3 grid(kAttnOutRank / 32, kAttnGroups), block(4 * WARPS * WARP);
     const auto* w = static_cast<const typename F::Block*>(wo_a);
     const auto* x = static_cast<const Q81Block*>(xq);
     switch (n_tokens) {
-        case 1: kernels::launch_pdl(wo_a_grouped_kernel<F>, grid, block, 0, s, w, x, oa); break;
-        case 2: kernels::launch_pdl(wo_a_grouped_tokens_kernel<F, 2>, grid, block, 0, s, w, x, oa); break;
-        case 3: kernels::launch_pdl(wo_a_grouped_tokens_kernel<F, 3>, grid, block, 0, s, w, x, oa); break;
-        case 4: kernels::launch_pdl(wo_a_grouped_tokens_kernel<F, 4>, grid, block, 0, s, w, x, oa); break;
-        case 5: kernels::launch_pdl(wo_a_grouped_tokens_kernel<F, 5>, grid, block, 0, s, w, x, oa); break;
-        case 6: kernels::launch_pdl(wo_a_grouped_tokens_kernel<F, 6>, grid, block, 0, s, w, x, oa); break;
-        case 7: kernels::launch_pdl(wo_a_grouped_tokens_kernel<F, 7>, grid, block, 0, s, w, x, oa); break;
-        default: kernels::launch_pdl(wo_a_grouped_tokens_kernel<F, 8>, grid, block, 0, s, w, x, oa); break;
+        case 1: kernels::launch_pdl(wo_a_grouped_tokens_kernel<F, 1>, grid, block, 0, s, w, x, oa, oa_q8); break;
+        case 2: kernels::launch_pdl(wo_a_grouped_tokens_kernel<F, 2>, grid, block, 0, s, w, x, oa, oa_q8); break;
+        case 3: kernels::launch_pdl(wo_a_grouped_tokens_kernel<F, 3>, grid, block, 0, s, w, x, oa, oa_q8); break;
+        case 4: kernels::launch_pdl(wo_a_grouped_tokens_kernel<F, 4>, grid, block, 0, s, w, x, oa, oa_q8); break;
+        case 5: kernels::launch_pdl(wo_a_grouped_tokens_kernel<F, 5>, grid, block, 0, s, w, x, oa, oa_q8); break;
+        case 6: kernels::launch_pdl(wo_a_grouped_tokens_kernel<F, 6>, grid, block, 0, s, w, x, oa, oa_q8); break;
+        case 7: kernels::launch_pdl(wo_a_grouped_tokens_kernel<F, 7>, grid, block, 0, s, w, x, oa, oa_q8); break;
+        default: kernels::launch_pdl(wo_a_grouped_tokens_kernel<F, 8>, grid, block, 0, s, w, x, oa, oa_q8); break;
     }
 }
 
@@ -316,26 +315,32 @@ constexpr size_t wo_a_q80_mma_smem_bytes() {
     return size_t(8) * size_t(128 * NTILES) * sizeof(float);
 }
 
-// Single-pass grouped Q8_0 Tensor Core MMA for n_tokens > 8 (fast-wide mode).
-// grid = (kAttnOutRank / 16, ceil(n_tokens / (8 * NTILES)), kAttnGroups), block = 256 (8 warps).
+// Single-pass grouped Q8_0 Tensor Core MMA for n_tokens > 8 (fast-wide mode), 32 output rows per block
+// (2 row-groups x 4 K-warps) with optional fused Q8_1 epilogue. Each token sums 4 K-warp partials in a fixed order
+// independent of batch width and token position.
+// grid = (kAttnOutRank / 32, ceil(n_tokens / (8 * NTILES)), kAttnGroups), block = 256 (8 warps).
 template <int NTILES>
 __global__ void __launch_bounds__(256, 2)
-wo_a_grouped_q80_mma_kernel(const Q80Block* __restrict__ w, const Q81Block* x, float* __restrict__ y, int n_tokens) {
+wo_a_grouped_q80_mma_kernel(const Q80Block* __restrict__ w, const Q81Block* x, float* __restrict__ y,
+                            kernels::Q81Fm* __restrict__ y_q8, int n_tokens) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     kernels::pdl_wait();
     kernels::pdl_launch_dependents();
     constexpr int nb = kAttnGroupIn / 32;   // 128
     constexpr int SLOTS = 128 * NTILES;
-    static_assert(kAttnOutRank % 16 == 0 && nb % 8 == 0, "wo_a_grouped_q80_mma geometry");
-    extern __shared__ float s_part[];   // [8 warps][SLOTS] = 4 * NTILES KiB
+    static_assert(kAttnOutRank % 32 == 0 && nb % 4 == 0, "wo_a_grouped_q80_mma geometry");
+    extern __shared__ float s_part[];   // [2 row-groups x 4 K-warps][SLOTS] = 4 * NTILES KiB
     const int wp = int(threadIdx.x >> 5), lane = int(threadIdx.x & 31), g = lane >> 2, t = lane & 3;
-    const int row0 = int(blockIdx.x) * 16;
+    const int rgrp = wp >> 2;           // 0: rows 0..15, 1: rows 16..31
+    const int kwp = wp & 3;             // 0..3: K-block stride 4
+    const int row0 = int(blockIdx.x) * 32;
+    const int row_base = row0 + rgrp * 16;
     const int c0 = int(blockIdx.y) * (8 * NTILES);
     const int nc = min(8 * NTILES, n_tokens - c0);
     const int grp = int(blockIdx.z);
     const Q80Block* wg = w + size_t(grp) * kAttnOutRank * nb;
-    const Q80Block* wa = wg + size_t(row0 + g) * nb;
-    const Q80Block* wb = wg + size_t(row0 + g + 8) * nb;
+    const Q80Block* wa = wg + size_t(row_base + g) * nb;
+    const Q80Block* wb = wg + size_t(row_base + g + 8) * nb;
 
     float acc[NTILES][4];
 #pragma unroll
@@ -346,7 +351,7 @@ wo_a_grouped_q80_mma_kernel(const Q80Block* __restrict__ w, const Q81Block* x, f
         acc[nt][3] = 0.0f;
     }
 
-    for (int kbx = wp; kbx < nb; kbx += 8) {
+    for (int kbx = kwp; kbx < nb; kbx += 4) {
         const uint32_t a0 = uint32_t(load_int_b2(wa[kbx].qs, t));
         const uint32_t a2 = uint32_t(load_int_b2(wa[kbx].qs, 4 + t));
         const uint32_t a1 = uint32_t(load_int_b2(wb[kbx].qs, t));
@@ -382,20 +387,21 @@ wo_a_grouped_q80_mma_kernel(const Q80Block* __restrict__ w, const Q81Block* x, f
         }
     }
     __syncthreads();
-    for (int slot = int(threadIdx.x); slot < SLOTS; slot += 256) {
-        const int sl_lane = slot & 31;
-        const int f = (slot >> 5) & 3;
-        const int tt = slot >> 7;
-        const int row = (sl_lane >> 2) + 8 * (f >> 1);
-        const int lcol = 8 * tt + 2 * (sl_lane & 3) + (f & 1);
-        if (lcol < nc) {
-            const float s0 = s_part[0 * SLOTS + slot] + s_part[1 * SLOTS + slot];
-            const float s1 = s_part[2 * SLOTS + slot] + s_part[3 * SLOTS + slot];
-            const float s2 = s_part[4 * SLOTS + slot] + s_part[5 * SLOTS + slot];
-            const float s3 = s_part[6 * SLOTS + slot] + s_part[7 * SLOTS + slot];
-            y[size_t(c0 + lcol) * (kAttnGroups * kAttnOutRank) + size_t(grp) * kAttnOutRank + row0 + row] =
-                (s0 + s1) + (s2 + s3);
-        }
+    // 1 warp per token (lane = 0..31 = 32 consecutive output rows -> 1 complete Q8_1 block).
+    for (int lcol = wp; lcol < nc; lcol += 8) {
+        const int rg = lane >> 4;
+        const int r16 = lane & 15;
+        const int tt = lcol >> 3;
+        const int f = ((r16 >> 3) << 1) | (lcol & 1);
+        const int sl_lane = ((r16 & 7) << 2) | ((lcol & 7) >> 1);
+        const int slot = (tt * 4 + f) * 32 + sl_lane;
+        const int bw = rg * 4;
+        const float s0 = s_part[(bw + 0) * SLOTS + slot] + s_part[(bw + 1) * SLOTS + slot];
+        const float s1 = s_part[(bw + 2) * SLOTS + slot] + s_part[(bw + 3) * SLOTS + slot];
+        const float val = s0 + s1;
+        const size_t flat = size_t(c0 + lcol) * (kAttnGroups * kAttnOutRank) + size_t(grp) * kAttnOutRank + row0;
+        if (y != nullptr) y[flat + lane] = val;
+        if (y_q8 != nullptr) kernels::q8_1_store_fm(val, y_q8, flat / 32, lane);
     }
 #elif defined(__CUDA_ARCH__)
     __trap();
@@ -437,18 +443,19 @@ bool wo_a_q80_mma_ready() {
     return v > 0;
 }
 
-bool launch_wo_a_q80_mma(const void* wo_a, const void* xq, float* oa, int n_tokens, cudaStream_t s) {
+bool launch_wo_a_q80_mma(const void* wo_a, const void* xq, float* oa, kernels::Q81Fm* oa_q8, int n_tokens,
+                         cudaStream_t s) {
     if (!wo_a_q80_mma_ready()) return false;
     const auto* w = static_cast<const Q80Block*>(wo_a);
     const auto* x = static_cast<const Q81Block*>(xq);
-    const unsigned gx = kAttnOutRank / 16;   // 64
+    const unsigned gx = kAttnOutRank / 32;   // 32
     const unsigned gz = kAttnGroups;         // 8
     auto go = [&](auto tag) -> bool {
         constexpr int NT = decltype(tag)::value;
         const unsigned gy = unsigned((n_tokens + 8 * NT - 1) / (8 * NT));
         if (gy > 65535u) return false;
         kernels::launch_pdl(wo_a_grouped_q80_mma_kernel<NT>, dim3(gx, gy, gz), dim3(256),
-                            wo_a_q80_mma_smem_bytes<NT>(), s, w, x, oa, n_tokens);
+                            wo_a_q80_mma_smem_bytes<NT>(), s, w, x, oa, oa_q8, n_tokens);
         return true;
     };
     bool launched = false;
@@ -462,6 +469,32 @@ bool launch_wo_a_q80_mma(const void* wo_a, const void* xq, float* oa, int n_toke
     return true;
 }
 
+bool wo_a_grouped_impl(int type, const void* wo_a, const void* xq, float* oa, kernels::Q81Fm* oa_q8, int n_tokens,
+                       void* stream) {
+    const auto s = static_cast<cudaStream_t>(stream);
+    if (type != 14 && type != 13 && type != 8) return false;
+    if (type == 8 && n_tokens > 8 && kernels::native_mmvq_fast_wide()) {
+        if (launch_wo_a_q80_mma(wo_a, xq, oa, oa_q8, n_tokens, s)) return true;
+        // Pre-Ampere fallback: chunk in steps of kAttnMaxTokens (8).
+        const size_t tile_q8 = kernels::native_q8_1_bytes(kAttnHeads * kAttnHeadDim, 1);
+        const size_t out_blocks = (size_t) (kAttnGroups * kAttnOutRank) / 32;
+        for (int t0 = 0; t0 < n_tokens; t0 += kAttnMaxTokens) {
+            launch<Q8Fmt>(wo_a, static_cast<const char*>(xq) + size_t(t0) * tile_q8,
+                          oa ? (oa + size_t(t0) * (kAttnGroups * kAttnOutRank)) : nullptr,
+                          oa_q8 ? (oa_q8 + size_t(t0) * out_blocks) : nullptr,
+                          std::min(kAttnMaxTokens, n_tokens - t0), s);
+        }
+        if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("wo_a_grouped: launch failed");
+        return true;
+    }
+    if (n_tokens < 1 || n_tokens > 8) throw std::invalid_argument("wo_a_grouped: tokens");
+    if (type == 14) launch<Q6Fmt>(wo_a, xq, oa, oa_q8, n_tokens, s);
+    else if (type == 13) launch<Q5Fmt>(wo_a, xq, oa, oa_q8, n_tokens, s);
+    else launch<Q8Fmt>(wo_a, xq, oa, oa_q8, n_tokens, s);
+    if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("wo_a_grouped: launch failed");
+    return true;
+}
+
 }  // namespace
 
 bool wo_a_grouped(int type, const void* wo_a, const void* xq, float* oa, int n_tokens, void* stream) {
@@ -470,25 +503,12 @@ bool wo_a_grouped(int type, const void* wo_a, const void* xq, float* oa, int n_t
         kernels::native_mxfp8_mmvq_grouped(wo_a, xq, oa, kAttnGroupIn, kAttnOutRank, kAttnGroups, n_tokens, stream);
         return true;
     }
-    const auto s = static_cast<cudaStream_t>(stream);
-    if (type != 14 && type != 13 && type != 8) return false;
-    if (type == 8 && n_tokens > 8 && kernels::native_mmvq_fast_wide()) {
-        if (launch_wo_a_q80_mma(wo_a, xq, oa, n_tokens, s)) return true;
-        // Pre-Ampere fallback: chunk in steps of kAttnMaxTokens (8).
-        const size_t tile_q8 = kernels::native_q8_1_bytes(kAttnHeads * kAttnHeadDim, 1);
-        for (int t0 = 0; t0 < n_tokens; t0 += kAttnMaxTokens) {
-            launch<Q8Fmt>(wo_a, static_cast<const char*>(xq) + size_t(t0) * tile_q8,
-                          oa + size_t(t0) * (kAttnGroups * kAttnOutRank), std::min(kAttnMaxTokens, n_tokens - t0), s);
-        }
-        if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("wo_a_grouped: launch failed");
-        return true;
-    }
-    if (n_tokens < 1 || n_tokens > 8) throw std::invalid_argument("wo_a_grouped: tokens");
-    if (type == 14) launch<Q6Fmt>(wo_a, xq, oa, n_tokens, s);
-    else if (type == 13) launch<Q5Fmt>(wo_a, xq, oa, n_tokens, s);
-    else launch<Q8Fmt>(wo_a, xq, oa, n_tokens, s);
-    if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("wo_a_grouped: launch failed");
-    return true;
+    return wo_a_grouped_impl(type, wo_a, xq, oa, nullptr, n_tokens, stream);
+}
+
+bool wo_a_grouped_q81(int type, const void* wo_a, const void* xq, void* oa_q8, int n_tokens, void* stream) {
+    if (type == 46) return false;
+    return wo_a_grouped_impl(type, wo_a, xq, nullptr, static_cast<kernels::Q81Fm*>(oa_q8), n_tokens, stream);
 }
 
 }  // namespace basalt::models::deepseek41
