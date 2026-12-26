@@ -150,7 +150,8 @@ __device__ __forceinline__ void vrescore_cert_rescored_one(VrescoreSlabCert& s, 
     if (err > 0.0f) atomicMax(&s.me_bits[cc], __float_as_uint(err));
 }
 
-__device__ __forceinline__ void vscore_finish_col(VScratch* vs, int c, int lane, bool bad = false) {
+__device__ __forceinline__ void vscore_finish_col(VScratch* vs, int c, int lane, bool bad = false,
+                                                  float delta = VDELTA) {
     unsigned run = 0, row_v = 0, max_row_v = 0;
     int row = -1, max_row = -1;
 #pragma unroll
@@ -180,7 +181,7 @@ __device__ __forceinline__ void vscore_finish_col(VScratch* vs, int c, int lane,
         max_bin = max_row * 32 + 31 - __clz((int) mm);
     }
     if (lane == 0) {   // fewer than VKEEP maxima, the lowest bin, or non-finite input: every row
-        const float th = (bin > 0 && !bad) ? (float) (bin - VHIST / 2) / VBIN - VDELTA : __int_as_float(0xff800000);
+        const float th = (bin > 0 && !bad) ? (float) (bin - VHIST / 2) / VBIN - delta : __int_as_float(0xff800000);
         vs->thr[c] = th;
         VheadColCert& cert = vs->cert[c];
         cert.thr = th;

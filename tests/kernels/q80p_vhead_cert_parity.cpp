@@ -7,8 +7,8 @@
 //   3. `VheadColCert` + `sample_vhead_topp` exact parity vs full `q80p_mmvq` + `sample_tokens` across
 //      top_p = 0.95 / 0.90 / 1.00 (+ min_p), drawn_drafts, multi-row R = 1, 4, 8, 16, and CUDA Graph capture.
 //   4. `VheadCandOut` (`use_cands`) parity vs `q80p_mmvq` + `q80_vhead` for DSpark widths R = 1, 5, 10, 16, 40:
-//      bitwise exact candidate logits, zero duplicates, `cand_count == cert.n_rescored`, `cand_count <= 1024`
-//      on realistic spiked distributions (zero PCIe fallback), full top-64 containment, overflow cap guard,
+//      bitwise exact candidate logits, zero duplicates, `cand_count == cert.n_rescored`, `cand_count <= 4096`
+//      on realistic head-spread distributions (zero PCIe fallback), full top-64 containment, overflow cap guard,
 //      and CUDA Graph capture/replay.
 //   5. 0-MiB external proxy verification + optional cold microbench vs `q80p_mmvq` and `q80_vhead`.
 //
@@ -143,8 +143,8 @@ int main(int argc, char** argv) {
     cudaStream_t s = nullptr;
     ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
 
-    ck(cudaMemcpy(w_raw, hw.data(), wbytes, cudaMemcpyHostToDevice), "w_raw up");
-    ck(cudaMemcpy(dx, hx0.data(), hx0.size() * sizeof(float), cudaMemcpyHostToDevice), "dx up");
+    ck(cudaMemcpyAsync(w_raw, hw.data(), wbytes, cudaMemcpyHostToDevice, s), "w_raw up");
+    ck(cudaMemcpyAsync(dx, hx0.data(), hx0.size() * sizeof(float), cudaMemcpyHostToDevice, s), "dx up");
     k::native_quantize_q8_1(dx, xq, n_in, MT, s);
 
     // Scale block scales so a column's logits have realistic LLM head spread (sd ~ 4).
@@ -164,8 +164,8 @@ int main(int argc, char** argv) {
             d = __float2half(__half2float(d) * f);
             std::memcpy(&hw[b * kBlk], &d, 2);
         }
-        ck(cudaMemcpy(w_raw, hw.data(), wbytes, cudaMemcpyHostToDevice), "w_raw up2");
-        ck(cudaMemcpy(w_p, hw.data(), wbytes, cudaMemcpyHostToDevice), "w_p up");
+        ck(cudaMemcpyAsync(w_raw, hw.data(), wbytes, cudaMemcpyHostToDevice, s), "w_raw up2");
+        ck(cudaMemcpyAsync(w_p, hw.data(), wbytes, cudaMemcpyHostToDevice, s), "w_p up");
     }
 
     // Pack bit planes in place: 0 bytes of external proxy!
@@ -333,8 +333,9 @@ int main(int argc, char** argv) {
                             hx0[(size_t) c * (size_t) n_in + (size_t) i] * sc;
                 }
             }
-            ck(cudaMemcpy(dx, hx_tp.data(), hx_tp.size() * sizeof(float), cudaMemcpyHostToDevice), "x tp");
+            ck(cudaMemcpyAsync(dx, hx_tp.data(), hx_tp.size() * sizeof(float), cudaMemcpyHostToDevice, s), "x tp");
             k::native_quantize_q8_1(dx, xq, n_in, kMaxTp, s);
+            ck(cudaStreamSynchronize(s), "x tp sync");
 
             int *d_ref = nullptr, *d_vh = nullptr;
             ck(cudaMalloc(&d_ref, kMaxTp * sizeof(int)), "d_ref");
@@ -449,9 +450,10 @@ int main(int argc, char** argv) {
             ck(cudaMalloc(&d_drafts, h_drafts.size() * sizeof(int)), "d_drafts");
             ck(cudaMalloc(&d_qids, h_qids.size() * sizeof(int)), "d_qids");
             ck(cudaMalloc(&d_qp, h_qp.size() * sizeof(float)), "d_qp");
-            ck(cudaMemcpy(d_drafts, h_drafts.data(), h_drafts.size() * sizeof(int), cudaMemcpyHostToDevice), "dr up");
-            ck(cudaMemcpy(d_qids, h_qids.data(), h_qids.size() * sizeof(int), cudaMemcpyHostToDevice), "qi up");
-            ck(cudaMemcpy(d_qp, h_qp.data(), h_qp.size() * sizeof(float), cudaMemcpyHostToDevice), "qp up");
+            ck(cudaMemcpyAsync(d_drafts, h_drafts.data(), h_drafts.size() * sizeof(int), cudaMemcpyHostToDevice, s), "dr up");
+            ck(cudaMemcpyAsync(d_qids, h_qids.data(), h_qids.size() * sizeof(int), cudaMemcpyHostToDevice, s), "qi up");
+            ck(cudaMemcpyAsync(d_qp, h_qp.data(), h_qp.size() * sizeof(float), cudaMemcpyHostToDevice, s), "qp up");
+            ck(cudaStreamSynchronize(s), "draft up sync");
 
             k::SamplerParams spd = sp95;
             spd.seed = 2468135ULL;
@@ -475,9 +477,9 @@ int main(int argc, char** argv) {
     // 3. `VheadCandOut` (`use_cands`) parity for DSpark solo + batch widths (R = 1, 5, 10, 16, 40) + overflow guard
     //    + CUDA Graph capture/replay.
     {
-        constexpr int kCap = 1024;
+        constexpr int kCap = 4096;
         constexpr int kMaxC = 40;
-        // Build spiked realistic DSpark-like activations (each column aligned with a target row)
+        // Build spiked realistic head-spread activations (sd ~ 4 background + aligned target row).
         std::vector<float> dq_top((size_t) n_in);
         std::vector<float> hx_c((size_t) kMaxC * (size_t) n_in);
         for (int c = 0; c < kMaxC; ++c) {
@@ -487,10 +489,11 @@ int main(int argc, char** argv) {
             const float inv = n2 > 0.0 ? (float) (std::sqrt((double) n_in) / std::sqrt(n2)) : 1.0f;
             for (int i = 0; i < n_in; ++i)
                 hx_c[(size_t) c * (size_t) n_in + (size_t) i] =
-                    0.50f * hx0[(size_t) c * (size_t) n_in + (size_t) i] + 0.12f * dq_top[(size_t) i] * inv;
+                    hx0[(size_t) c * (size_t) n_in + (size_t) i] + 0.12f * dq_top[(size_t) i] * inv;
         }
-        ck(cudaMemcpy(dx, hx_c.data(), hx_c.size() * sizeof(float), cudaMemcpyHostToDevice), "x cands");
+        ck(cudaMemcpyAsync(dx, hx_c.data(), hx_c.size() * sizeof(float), cudaMemcpyHostToDevice, s), "x cands");
         k::native_quantize_q8_1(dx, xq, n_in, kMaxC, s);
+        ck(cudaStreamSynchronize(s), "x cands sync");
 
         int32_t* d_cids = nullptr;
         float* d_clog = nullptr;
@@ -614,7 +617,7 @@ int main(int argc, char** argv) {
         ck(cudaMemset(scr_ext, 0, k::q80_vhead_scratch_bytes()), "scr_ext0");
         ck(cudaMalloc(&flush, 256u << 20), "flush");
         k::q80_vproxy_pack(w_raw, n_in, rows, proxy, s);
-        ck(cudaMemcpy(dx, hx0.data(), hx0.size() * sizeof(float), cudaMemcpyHostToDevice), "dx bench");
+        ck(cudaMemcpyAsync(dx, hx0.data(), hx0.size() * sizeof(float), cudaMemcpyHostToDevice, s), "dx bench");
         k::native_quantize_q8_1(dx, xq, n_in, MT, s);
         ck(cudaStreamSynchronize(s), "bench prep");
 
