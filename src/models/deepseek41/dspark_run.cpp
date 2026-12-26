@@ -28,7 +28,7 @@ void DsparkDrafter::Impl::run_body() {
         }
         kernels::native_quantize_q8_1(normed, xq, kN, kT, st);
         after(st, br_st, ev_br[0]);
-        kernels::native_mmvq(s.wkv.type, s.wkv.p, xq, kvraw, kN, kLatent, kT, br_st);
+        ds41_dense_proj(s.wkv.type, s.wkv.p, xq, kvraw, kN, kLatent, kT, br_st);
         dspark_kv_rope(kvraw, s.kv_norm, dpos, kT, kEps, freq, blockkv, nullptr, 0, br_st);
         QPathWeights qw{s.wq_a.p, s.wq_a.type, s.q_norm, s.wq_b.p, s.wq_b.type, kEps};
         q_path(xq, qw, kT, dpos, rope, xq2, qr, q, st);
@@ -76,15 +76,10 @@ void DsparkDrafter::Impl::run_body() {
             dspark_moe_gate_up(s.gate_exps.p, s.up_exps.p, kN, kFF, sh_q1, ids, kT, kUsed, 10.f, live, moe_hq, st);
             dspark_moe_down(s.down_exps.p, kFF, kN, moe_hq, ids, kT, kUsed, live, moe_d, st);
         }
-        if (s.sh_gate.type == 46 && s.sh_up.type == 46) {
-            kernels::native_mxfp8_mmvq_pair(s.sh_gate.p, s.sh_up.p, sh_q1, sh_g, sh_u, kN, kFF, kT, br_st);
-        } else {
-            kernels::native_mmvq(s.sh_gate.type, s.sh_gate.p, sh_q1, sh_g, kN, kFF, kT, br_st);
-            kernels::native_mmvq(s.sh_up.type, s.sh_up.p, sh_q1, sh_u, kN, kFF, kT, br_st);
-        }
-        kernels::swiglu_clamped(sh_g, sh_u, 10.f, sh_h, 1, kT * kFF, kT * kFF, br_st);
-        kernels::native_quantize_q8_1(sh_h, sh_q2, kFF, kT, br_st);
-        kernels::native_mmvq(s.sh_down.type, s.sh_down.p, sh_q2, sh_out, kFF, kN, kT, br_st);
+        ds41_dense_proj_pair(s.sh_gate.type, s.sh_gate.p, sh_g, kFF, s.sh_up.type, s.sh_up.p, sh_u, kFF, sh_q1, kN, kT,
+                             br_st);
+        kernels::native_swiglu_clamped_quantize_q8_1(sh_g, sh_u, 10.f, sh_q2, kFF, kT, br_st);
+        ds41_dense_proj(s.sh_down.type, s.sh_down.p, sh_q2, sh_out, kFF, kN, kT, br_st);
         after(br_st, st, ev_br[1]);
         dspark_moe_combine(moe_d, rw, sh_out, kT, kUsed, kN, ffn_sum, st);
         hc_post(ffn_sum, x2, coef_f[l & 1], kHcCoef, kT, kN, x, st);
@@ -101,13 +96,13 @@ void DsparkDrafter::Impl::run_head(int n, bool draw_stochastic) {
     kernels::native_quantize_q8_1(normed, xq, kN, n, st);
     const void* vp = head_on_main ? main.vhead_proxy() : owned_vproxy;
     const bool use_q6k_vhead = vp && vhead_ws && head.type == 14 && kernels::q6k_vhead_supported(kN, (int) V, n);
-    const bool use_q80_vhead = !use_q6k_vhead && vp && vhead_ws && head.type == 8 && kernels::q80_vhead_supported(kN, (int) V, n);
-    const bool use_cands = (use_q6k_vhead || use_q80_vhead) && cand_ids && cand_logits && cand_count && cand_col;
+    const bool use_q80p = head.type == 8 && (head_on_main ? main.head_q80p() : head_q80p);
+    const bool use_cands = use_q6k_vhead && cand_ids && cand_logits && cand_count && cand_col;
     const kernels::VheadCandOut vc{cand_ids, cand_logits, cand_count, kDsparkCandCap};
     if (use_q6k_vhead) {
         kernels::q6k_vhead(vp, head.p, xq, logits, kN, (int) V, n, vhead_ws, st, nullptr, use_cands ? &vc : nullptr);
-    } else if (use_q80_vhead) {
-        kernels::q80_vhead(vp, head.p, xq, logits, kN, (int) V, n, vhead_ws, st, nullptr, use_cands ? &vc : nullptr);
+    } else if (use_q80p) {
+        kernels::q80p_mmvq(head.p, xq, logits, kN, (int) V, n, st);
     } else {
         kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, n, st);
     }
@@ -172,7 +167,7 @@ void DsparkDrafter::Impl::run_stage_pre_attn_batch(int S, int l) {
     }
     kernels::native_quantize_q8_1(normed, xq, kN, rows, st);
     after(st, br_st, ev_br[0]);
-    kernels::native_mmvq(s.wkv.type, s.wkv.p, xq, kvraw, kN, kLatent, rows, br_st);
+    ds41_dense_proj(s.wkv.type, s.wkv.p, xq, kvraw, kN, kLatent, rows, br_st);
     dspark_kv_rope(kvraw, s.kv_norm, dpos_b, rows, kEps, freq, blockkv, nullptr, 0, br_st);
     QPathWeights qw{s.wq_a.p, s.wq_a.type, s.q_norm, s.wq_b.p, s.wq_b.type, kEps};
     q_path(xq, qw, rows, dpos_b, rope, xq2, qr, q, st);
@@ -214,15 +209,10 @@ void DsparkDrafter::Impl::run_stage_post_ffn_batch(int S, int l) {
                        live_stride, moe_group_ws, s.n_exp, s.d_gate_ptrs, s.d_up_ptrs);
     dspark_moe_down(s.down_exps.p, kFF, kN, moe_hq, ids, rows, kUsed, live_ptr, moe_d, st, live_stride,
                     moe_group_ws, s.n_exp, s.d_down_ptrs);
-    if (s.sh_gate.type == 46 && s.sh_up.type == 46) {
-        kernels::native_mxfp8_mmvq_pair(s.sh_gate.p, s.sh_up.p, sh_q1, sh_g, sh_u, kN, kFF, rows, br_st);
-    } else {
-        kernels::native_mmvq(s.sh_gate.type, s.sh_gate.p, sh_q1, sh_g, kN, kFF, rows, br_st);
-        kernels::native_mmvq(s.sh_up.type, s.sh_up.p, sh_q1, sh_u, kN, kFF, rows, br_st);
-    }
-    kernels::swiglu_clamped(sh_g, sh_u, 10.f, sh_h, 1, rows * kFF, rows * kFF, br_st);
-    kernels::native_quantize_q8_1(sh_h, sh_q2, kFF, rows, br_st);
-    kernels::native_mmvq(s.sh_down.type, s.sh_down.p, sh_q2, sh_out, kFF, kN, rows, br_st);
+    ds41_dense_proj_pair(s.sh_gate.type, s.sh_gate.p, sh_g, kFF, s.sh_up.type, s.sh_up.p, sh_u, kFF, sh_q1, kN, rows,
+                         br_st);
+    kernels::native_swiglu_clamped_quantize_q8_1(sh_g, sh_u, 10.f, sh_q2, kFF, rows, br_st);
+    ds41_dense_proj(s.sh_down.type, s.sh_down.p, sh_q2, sh_out, kFF, kN, rows, br_st);
     after(br_st, st, ev_br[1]);
     dspark_moe_combine(moe_d, rw, sh_out, rows, kUsed, kN, ffn_sum, st);
     hc_post(ffn_sum, x2, coef_f[l & 1], kHcCoef, rows, kN, x, st);
@@ -278,13 +268,13 @@ void DsparkDrafter::Impl::run_head_batch(int S, int n, bool draw_stochastic) {
     kernels::native_quantize_q8_1(head_in, xq, kN, total_n, st);
     const void* vp = head_on_main ? main.vhead_proxy() : owned_vproxy;
     const bool use_q6k_vhead = vp && vhead_ws && head.type == 14 && kernels::q6k_vhead_supported(kN, (int) V, total_n);
-    const bool use_q80_vhead = !use_q6k_vhead && vp && vhead_ws && head.type == 8 && kernels::q80_vhead_supported(kN, (int) V, total_n);
-    const bool use_cands = (use_q6k_vhead || use_q80_vhead) && cand_ids && cand_logits && cand_count && cand_col;
+    const bool use_q80p = head.type == 8 && (head_on_main ? main.head_q80p() : head_q80p);
+    const bool use_cands = use_q6k_vhead && cand_ids && cand_logits && cand_count && cand_col;
     const kernels::VheadCandOut vc{cand_ids, cand_logits, cand_count, kDsparkCandCap};
     if (use_q6k_vhead) {
         kernels::q6k_vhead(vp, head.p, xq, logits, kN, (int) V, total_n, vhead_ws, st, nullptr, use_cands ? &vc : nullptr);
-    } else if (use_q80_vhead) {
-        kernels::q80_vhead(vp, head.p, xq, logits, kN, (int) V, total_n, vhead_ws, st, nullptr, use_cands ? &vc : nullptr);
+    } else if (use_q80p) {
+        kernels::q80p_mmvq(head.p, xq, logits, kN, (int) V, total_n, st);
     } else {
         kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, total_n, st);
     }

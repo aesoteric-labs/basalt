@@ -164,6 +164,10 @@ enum class IndexMode {
 
 /// Bytes of device workspace indexer_select() needs for up to max_comp compressed rows.
 size_t indexer_workspace_bytes(int max_comp);
+/// Right-sized decode indexer workspace for `max_comp` compressed rows on a card serving up to `max_rows` batch rows.
+/// For CacheFormat::Fp8, tiles rows inside a bounded workspace (and shrinks further on Level2-only cards); for Fp16,
+/// returns indexer_workspace_bytes(max_comp).
+size_t indexer_decode_workspace_bytes(int max_comp, CacheFormat fmt, bool level2_only, int max_rows);
 
 struct IndexerArgs {
     IndexMode mode = IndexMode::Full;

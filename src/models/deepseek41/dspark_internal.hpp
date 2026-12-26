@@ -17,11 +17,12 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/q6k_vhead.hpp"
-#include "basalt/kernels/q80_vhead.hpp"
+#include "basalt/kernels/q80p_vhead.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/models/deepseek41/attn.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
+#include "basalt/models/deepseek41/dense_dispatch.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "models/deepseek41/dspark_cand_policy.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
@@ -116,7 +117,8 @@ struct DsparkDrafter::Impl {
     Stage stage[kStages];
     W fc, head;
     bool head_on_main = false;     // true when head shares main's output.weight & vhead_proxy() on head_dev
-    void* owned_vproxy = nullptr;  // 2-bit Q6_K/Q8_0 proxy on drafter's own card when !head_on_main (freed in ~Impl)
+    bool head_q80p = false;        // true when !head_on_main and head.p was packed in place via q80p_pack
+    void* owned_vproxy = nullptr;  // 2-bit Q6_K proxy on drafter's own card when !head_on_main (freed in ~Impl)
     float *enc_norm = nullptr, *out_norm = nullptr, *conf_w = nullptr;
     uint16_t *w1 = nullptr, *w2 = nullptr;
     float* freq = nullptr;

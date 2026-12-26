@@ -14,6 +14,7 @@
 #include "basalt/model/split_hooks.hpp"
 #include "basalt/ngram/ple_reader.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
+#include "basalt/models/deepseek41/dense_dispatch.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
 #include "basalt/vision/mmproj.hpp"
 #include "models/deepseek41/context_policy.hpp"
@@ -52,7 +53,7 @@ struct DevTensor {
 inline void dense_f32(const DevTensor& w, const float* x, void* scratch_q8_1, float* y, int n_in, int n_out, int ncols,
                       void* stream) {
     kernels::native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
-    kernels::native_mmvq(w.type, w.ptr, scratch_q8_1, y, n_in, n_out, ncols, stream);
+    ds41_dense_proj(w.type, w.ptr, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
 class DsparkDrafter;
@@ -107,9 +108,12 @@ public:
     /// Device tensor `blk.<layer>.<suffix>` or a global name; null when absent.
     const DevTensor* tensor(const std::string& name) const;
     const DevTensor* tensor(int layer, const char* suffix) const { return tensor("blk." + std::to_string(layer) + "." + suffix); }
-    /// 2-bit proxy and shared scratch for kernels::q6k_vhead / q80_vhead (live on card_device(head_card())); null when absent.
+    /// Verify-head state on card_device(head_card()): either in-place bit-planed Q8_0 (`head_q80p()` true, 0 proxy
+    /// bytes, `vhead_keep_dev()` holds the device keep count) or external Q6_K 2-bit proxy (`vhead_proxy()` non-null).
     void* vhead_proxy() const { return vhead_proxy_; }
     void* vhead_ws() const { return vhead_ws_; }
+    bool head_q80p() const { return head_q80p_; }
+    int* vhead_keep_dev() const { return vhead_keep_d_; }
     /// One token-embedding row, dequantised into `out` (n_embd floats).
     bool embedding_row(int32_t token, float* out, std::string& err) const;
     /// Asks the OS file cache for the whole token embedding: a window reads a row per token, the drafter's anchor
@@ -302,8 +306,10 @@ private:
     std::array<void*, kMaxSplitCards> dense_slab_{};
     std::array<int, kMaxSplitCards> dense_slab_dev_{-1, -1, -1, -1};
     std::map<std::string, DevTensor> dev_;
-    void* vhead_proxy_ = nullptr;             ///< 2-bit proxy of Q6_K/Q8_0 output.weight on card_device(head_card())
-    void* vhead_ws_ = nullptr;                ///< shared 256 KiB scratch for kernels::q6k_vhead / q80_vhead on head_card()
+    void* vhead_proxy_ = nullptr;             ///< 2-bit proxy of Q6_K output.weight on card_device(head_card())
+    void* vhead_ws_ = nullptr;                ///< shared scratch for q6k_vhead or q80p_vhead (+ tail keep word)
+    int* vhead_keep_d_ = nullptr;             ///< device keep word inside vhead_ws_ when head_q80p_ is active
+    bool head_q80p_ = false;                  ///< true once Q8_0 output.weight is bit-planed in place via q80p_pack
     std::string diag_dump_, path_;
     int diag_tier_ram_ = -1, diag_tier_vram_ = -1;
     model::GpuCards gpus_;                    ///< the cards the load received

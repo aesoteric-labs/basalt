@@ -512,10 +512,16 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         return true;
     }
 
-    // head: collapse with the last FFN's pre-mix, norm, Q6_K output matrix
+    // head: collapse with the last FFN's pre-mix, norm, output head (in-place q80p or Q6_K proxy / exact)
     bool used_vhead_topp = false;
+    const bool use_vh = can_use_vhead(T, logits_out != nullptr);
     {
         kernels::PdlScope pdl(!pdl_force_off_, /*first_plain=*/true);
+        if (use_vh && m_.head_q80p()) {
+            const int keep = head_vhead_keep();
+            put_words(&keep, m_.vhead_keep_dev(), 1, st);
+            kernels::pdl_state().plain = 1;
+        }
         hc_pre(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, T, (int) n, cur_, st);
         dump("hc_out", -1, pos, cur_, n * sizeof(float));
         if (!dump_dir_.empty()) kernels::pdl_state().plain = 1;
@@ -530,11 +536,20 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         }
         const DevTensor* head = m_.tensor("output.weight");
         if (!head || !head->ptr) return fail("deepseek41: missing output.weight");
-        if (can_use_vhead(T, logits_out != nullptr)) {
+        if (use_vh) {
             kernels::native_quantize_q8_1(normed_, head_q8_, (int) n, T, st);
-            vhead_run(head->type, m_.vhead_proxy(), head->ptr, head_q8_, logits_, (int) n, g_.n_vocab, T, m_.vhead_ws(),
-                      st);
+            if (m_.head_q80p()) {
+                kernels::q80p_vhead(head->ptr, head_q8_, logits_, (int) n, g_.n_vocab, T, m_.vhead_keep_dev(),
+                                    m_.vhead_ws(), st);
+            } else {
+                kernels::q6k_vhead(m_.vhead_proxy(), head->ptr, head_q8_, logits_, (int) n, g_.n_vocab, T,
+                                   m_.vhead_ws(), st);
+            }
             head_vstate_.record(true, T);
+        } else if (m_.head_q80p()) {
+            kernels::native_quantize_q8_1(normed_, q8_, (int) n, T, st);
+            kernels::q80p_mmvq(head->ptr, q8_, logits_, (int) n, g_.n_vocab, T, st);
+            head_vstate_.record(false, T);
         } else {
             dense_f32(*head, normed_, q8_, logits_, (int) n, g_.n_vocab, T, st);
             head_vstate_.record(false, T);

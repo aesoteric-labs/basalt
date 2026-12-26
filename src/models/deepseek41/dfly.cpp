@@ -7,9 +7,11 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/q80p_vhead.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/deepseek41/attn.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
+#include "basalt/models/deepseek41/dense_dispatch.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "basalt/platform/file.hpp"
 #include "models/deepseek41/dfly_kernels.hpp"
@@ -528,9 +530,10 @@ struct DflyDrafter::Impl {
         // corrected = z[slot] + mlp_delta + attn_delta
         dfly_add_three(z_slot, hc_mlp_delta, hc_attn_delta, kN, corrected, st);
 
-        // Shared target LM head (exact native_mmvq, matching upstream c6fb553ee)
+        // Shared target LM head (in-place q80p when active, else native_mmvq)
         kernels::native_quantize_q8_1(corrected, sh_q1, kN, 1, st);
-        kernels::native_mmvq(head_type, head_ptr, sh_q1, logits, kN, V, 1, st);
+        if (main.head_q80p()) kernels::q80p_mmvq(head_ptr, sh_q1, logits, kN, V, 1, st);
+        else kernels::native_mmvq(head_type, head_ptr, sh_q1, logits, kN, V, 1, st);
 
         const int j = slot - 1;
         if (block_drawn) {
@@ -625,7 +628,7 @@ bool DflyDrafter::draft_begin(int32_t anchor, int64_t pos, int n_out, const floa
                                 p.normed, p.st);
             }
             kernels::native_quantize_q8_1(p.normed, p.xq, kN, R, p.st);
-            kernels::native_mmvq(kQ8_0, s.wkv, p.xq, p.kvraw, kN, kLatent, R, p.st);
+            ds41_dense_proj(kQ8_0, s.wkv, p.xq, p.kvraw, kN, kLatent, R, p.st);
             dspark_kv_rope(p.kvraw, s.kv_norm, p.dpos, R, p.cfg.rms_eps, p.freq_comp,
                            p.ctx_kv + (size_t) kCtxKeys * kLatent, nullptr, 0, p.st);
             QPathWeights qw{s.wq_a, kQ8_0, s.q_norm, s.wq_b, kQ8_0, p.cfg.rms_eps};
@@ -657,11 +660,9 @@ bool DflyDrafter::draft_begin(int32_t anchor, int64_t pos, int n_out, const floa
                                p.moe_hq, p.st);
             dspark_moe_down(s.down_exps, kFF, kN, p.moe_hq, p.ids, R, kUsed, nullptr, p.moe_d, p.st);
 
-            kernels::native_mmvq(kQ8_0, s.sh_gate, p.sh_q1, p.sh_g, kN, kFF, R, p.br_st);
-            kernels::native_mmvq(kQ8_0, s.sh_up, p.sh_q1, p.sh_u, kN, kFF, R, p.br_st);
-            kernels::swiglu_clamped(p.sh_g, p.sh_u, p.cfg.swiglu_limit, p.sh_h, 1, R * kFF, R * kFF, p.br_st);
-            kernels::native_quantize_q8_1(p.sh_h, p.sh_q2, kFF, R, p.br_st);
-            kernels::native_mmvq(kQ8_0, s.sh_down, p.sh_q2, p.sh_out, kFF, kN, R, p.br_st);
+            ds41_dense_proj_pair(kQ8_0, s.sh_gate, p.sh_g, kFF, kQ8_0, s.sh_up, p.sh_u, kFF, p.sh_q1, kN, R, p.br_st);
+            kernels::native_swiglu_clamped_quantize_q8_1(p.sh_g, p.sh_u, p.cfg.swiglu_limit, p.sh_q2, kFF, R, p.br_st);
+            ds41_dense_proj(kQ8_0, s.sh_down, p.sh_q2, p.sh_out, kFF, kN, R, p.br_st);
 
             Impl::after(p.br_st, p.st, p.ev_br[1]);
             dspark_moe_combine(p.moe_d, p.rw, p.sh_out, R, kUsed, kN, p.ffn_sum, p.st);

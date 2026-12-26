@@ -72,19 +72,27 @@ bool KernelOps::init(uint64_t extra_fixed, std::string& err) {
             }
         }
     }
-    float tab[kRopePairs];
-    rope_freq_table(RopeParams{}, tab);
-    if (!alloc((void**) &freq_[0], sizeof(tab))) return oom(err);
-    basalt::core::device_copy(freq_[0], tab, sizeof(tab), cudaMemcpyHostToDevice);
-    rope_freq_table(RopeParams{g_.comp_rope_base, 1.f / g_.yarn_factor, 1.f, g_.yarn_beta_fast, g_.yarn_beta_slow,
-                               g_.yarn_orig_ctx}, tab);
-    if (!alloc((void**) &freq_[1], sizeof(tab))) return oom(err);
-    basalt::core::device_copy(freq_[1], tab, sizeof(tab), cudaMemcpyHostToDevice);
     rope_[0] = rope_table_window();
     rope_[1] = rope_table_compressed(g_.comp_rope_base, g_.yarn_factor, g_.yarn_beta_fast, g_.yarn_beta_slow, g_.yarn_orig_ctx);
 
-    const size_t max_rows = (size_t) ctx_ + 1;
-    if (!shared_scratch() || !shared_iws(indexer_workspace_bytes((int) max_rows))) return oom(err);
+    if (!shared_scratch()) return oom(err);
+    freq_[0] = sc_->freq[0];
+    freq_[1] = sc_->freq[1];
+    const int il_lo = m_.split_at(card_);
+    const int il_hi = m_.split_end(card_);
+    int card_max_comp = 1;
+    bool has_idx = false;
+    bool level2_only = true;
+    for (int il = il_lo; il < il_hi; ++il) {
+        const int r = g_.compress_ratio[(size_t) il];
+        if (!r || index_source(il) != il) continue;
+        has_idx = true;
+        card_max_comp = std::max(card_max_comp, ctx_ / r + 1);
+        if (index_mode(il) != IndexMode::Level2) level2_only = false;
+    }
+    const size_t iws_b =
+        has_idx ? indexer_decode_workspace_bytes(card_max_comp, fmt_, level2_only, m_.batch_rows()) : 256u;
+    if (!shared_iws(iws_b)) return oom(err);
     if (cudaHostAlloc((void**) &h_pos_, (size_t) nl * kPosStride * 4, cudaHostAllocPortable) != cudaSuccess) return oom(err);
     return true;
 }
@@ -96,38 +104,10 @@ bool KernelOps::shared_scratch() {
         auto c = std::make_shared<CardScratch>();
         c->dev = dev_;
         const int R = m_.batch_rows();
-        const size_t xq = std::max<size_t>({kernels::native_q8_1_bytes(kAttnEmbd, R), attn_out_scratch_bytes(R), 1 << 16});
+        const size_t xq_b = std::max<size_t>({kernels::native_q8_1_bytes(kAttnEmbd, R), attn_out_scratch_bytes(R), 1 << 16});
+        const size_t xq2_b = std::max<size_t>(q_path_scratch_bytes(R), 1 << 16);
+        const size_t cws_b = std::max(compress_workspace_bytes(), compress_batch_dev_workspace_bytes(R));
         const int nf = g_.n_ff_exp * std::max(g_.n_shared, 1);
-        // Expand sparse_mqa_batch tile height up to 32 rows when batch_rows > kMaxT (~40.2 MiB vs ~10.0 MiB for
-        // kMaxT=8), reducing serial (partial + merge) launches 3-4x at R=32..48 on both sm_86 and sm_120.
-        // Solo mode (R <= kMaxT) keeps kMaxT with zero extra VRAM; falls back cleanly to kMaxT if allocation is tight.
-        constexpr int kMaxMwsRows = 32;
-        int mws_cap = std::clamp(R, kMaxT, kMaxMwsRows);
-        if (!c->alloc(&c->xq, xq) || !c->alloc(&c->xq2, std::max<size_t>(q_path_scratch_bytes(R), 1 << 16)) ||
-            !c->alloc((void**) &c->kvraw, (size_t) R * kLatent * 4) || !c->alloc((void**) &c->qr, (size_t) R * kAttnQRank * 4) ||
-            !c->alloc((void**) &c->q, (size_t) R * kAttnHeads * kAttnHeadDim * 4) ||
-            !c->alloc((void**) &c->attn, (size_t) R * kAttnHeads * kAttnHeadDim * 4) ||
-            !c->alloc((void**) &c->oa, attn_out_scratch_floats(R) * 4) ||
-            !c->alloc((void**) &c->idx_iq, (size_t) R * kIdxHeads * kIdxDim * 4) ||
-            !c->alloc((void**) &c->idx_iw, (size_t) R * kIdxHeads * 4) ||
-            !c->alloc(&c->cws, std::max(compress_workspace_bytes(), compress_batch_dev_workspace_bytes(R))) || !c->alloc((void**) &c->ids, (size_t) R * kTopK * 4) ||
-            !c->alloc((void**) &c->idn, (size_t) R * 4) || !c->alloc((void**) &c->cand, (size_t) R * kMaxCandBlocks * 4) ||
-            !c->alloc((void**) &c->cand_n, (size_t) R * 4) || !c->alloc((void**) &c->wpos, (size_t) R * 4) ||
-            !c->alloc((void**) &c->sh_g, (size_t) nf * R * 4) || !c->alloc((void**) &c->sh_u, (size_t) nf * R * 4) ||
-            !c->alloc((void**) &c->sh_h, (size_t) nf * R * 4) || !c->alloc(&c->sh_q1, kernels::native_q8_1_bytes(kAttnEmbd, R)) ||
-            !c->alloc(&c->sh_q2, kernels::native_q8_1_bytes(nf, R)))
-            return false;
-        if (!c->alloc((void**) &c->mws, (sparse_mqa_workspace_floats(mws_cap, kTopK) + 64) * 4)) {
-            if (mws_cap > kMaxT) {
-                (void) cudaGetLastError();
-                mws_cap = kMaxT;
-                if (!c->alloc((void**) &c->mws, (sparse_mqa_workspace_floats(mws_cap, kTopK) + 64) * 4)) return false;
-            } else {
-                return false;
-            }
-        }
-        c->mws_cap = mws_cap;
-        // Card-shared RoPE frequency tables and device-indirect batch attention metadata table for batch CUDA graphs.
         const int il_lo = m_.split_at(card_);
         const int il_hi = m_.split_end(card_);
         const int nl_card = std::max(0, il_hi - il_lo);
@@ -156,11 +136,52 @@ bool KernelOps::shared_scratch() {
             }
         }
         c->attn_meta_bytes = sizeof(BatchAttnMetaHeader) + (size_t) nl_card * kMaxRows * sizeof(void*);
-        if (!c->alloc((void**) &c->freq[0], sizeof(float) * kRopePairs) ||
-            !c->alloc((void**) &c->freq[1], sizeof(float) * kRopePairs) ||
-            !c->alloc((void**) &c->d_attn_meta, c->attn_meta_bytes) ||
-            !c->host((void**) &c->h_attn_meta, c->attn_meta_bytes, cudaHostAllocPortable))
-            return false;
+        // Pack all card-shared device buffers (including right-sized FP16-partial mws_) into one 256B-aligned slab.
+        const auto al256 = [](size_t b) { return (b + 255u) & ~size_t(255u); };
+        const int mws_min = ctxp::mws_cap_rows(kMaxT);
+        int mws_cap = ctxp::mws_cap_rows(R);
+        auto try_slab = [&](int cap) -> bool {
+            size_t off = 0;
+            const auto res = [&](size_t b) { const size_t o = off; off += al256(b); return o; };
+            const size_t o_xq = res(xq_b), o_xq2 = res(xq2_b);
+            const size_t o_kvraw = res((size_t) R * kLatent * 4), o_qr = res((size_t) R * kAttnQRank * 4);
+            const size_t o_q = res((size_t) R * kAttnHeads * kAttnHeadDim * 4);
+            const size_t o_attn = res((size_t) R * kAttnHeads * kAttnHeadDim * 4);
+            const size_t o_oa = res(attn_out_scratch_floats(R) * 4);
+            const size_t o_iq = res((size_t) R * kIdxHeads * kIdxDim * 4), o_iw = res((size_t) R * kIdxHeads * 4);
+            const size_t o_cws = res(cws_b), o_ids = res((size_t) R * kTopK * 4), o_idn = res((size_t) R * 4);
+            const size_t o_cand = res((size_t) R * kMaxCandBlocks * 4), o_cand_n = res((size_t) R * 4);
+            const size_t o_wpos = res((size_t) R * 4);
+            const size_t o_sh_g = res((size_t) nf * R * 4), o_sh_u = res((size_t) nf * R * 4);
+            const size_t o_sh_q1 = res(kernels::native_q8_1_bytes(kAttnEmbd, R));
+            const size_t o_sh_q2 = res(kernels::native_q8_1_bytes(nf, R));
+            const size_t o_f0 = res(sizeof(float) * kRopePairs), o_f1 = res(sizeof(float) * kRopePairs);
+            const size_t o_meta = res(c->attn_meta_bytes);
+            const size_t o_mws = res((sparse_mqa_workspace_floats(cap, kTopK) + 64) * 4);
+            void* slab = nullptr;
+            if (!c->alloc(&slab, off + 256u)) return false;
+            auto at = [&](size_t o) -> uint8_t* { return static_cast<uint8_t*>(slab) + o; };
+            c->xq = at(o_xq); c->xq2 = at(o_xq2); c->kvraw = (float*) at(o_kvraw); c->qr = (float*) at(o_qr);
+            c->q = (float*) at(o_q); c->attn = (float*) at(o_attn); c->oa = (float*) at(o_oa);
+            c->idx_iq = (float*) at(o_iq); c->idx_iw = (float*) at(o_iw); c->cws = at(o_cws);
+            c->ids = (int32_t*) at(o_ids); c->idn = (int32_t*) at(o_idn);
+            c->cand = (int32_t*) at(o_cand); c->cand_n = (int32_t*) at(o_cand_n); c->wpos = (int32_t*) at(o_wpos);
+            c->sh_g = (float*) at(o_sh_g); c->sh_u = (float*) at(o_sh_u);
+            c->sh_q1 = at(o_sh_q1); c->sh_q2 = at(o_sh_q2);
+            c->freq[0] = (float*) at(o_f0); c->freq[1] = (float*) at(o_f1);
+            c->d_attn_meta = at(o_meta); c->mws = (float*) at(o_mws);
+            c->mws_cap = cap;
+            return true;
+        };
+        if (!try_slab(mws_cap)) {
+            if (mws_cap > mws_min) {
+                (void) cudaGetLastError();
+                if (!try_slab(mws_min)) return false;
+            } else {
+                return false;
+            }
+        }
+        if (!c->host((void**) &c->h_attn_meta, c->attn_meta_bytes, cudaHostAllocPortable)) return false;
         std::memset(c->h_attn_meta, 0, c->attn_meta_bytes);
         float tab0[kRopePairs], tab1[kRopePairs];
         rope_freq_table(RopeParams{}, tab0);
@@ -192,7 +213,6 @@ bool KernelOps::shared_scratch() {
     cand_n_ = sc_->cand_n;
     sh_g_ = sc_->sh_g;
     sh_u_ = sc_->sh_u;
-    sh_h_ = sc_->sh_h;
     sh_q1_ = sc_->sh_q1;
     sh_q2_ = sc_->sh_q2;
     return true;
@@ -628,7 +648,7 @@ std::unique_ptr<LayerOps> make_kernel_ops(const DsModel& model, std::string& err
 
 uint64_t DsModel::session_bytes() const { return staged_bytes(expert_staging(*this)); }
 
-uint64_t DsModel::slot_buffer_bytes(int) const { return 2 * core::cuda_malloc_bytes(sizeof(float) * kRopePairs); }   // KernelOps::init's freq_
+uint64_t DsModel::slot_buffer_bytes(int) const { return 0; }   // KernelOps reuses card-shared CardScratch::freq_
 
 core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
     const prefillp::Dims d = prompt_dims();

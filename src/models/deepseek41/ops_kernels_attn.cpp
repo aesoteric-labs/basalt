@@ -199,12 +199,17 @@ bool KernelOps::attention_rows_full_graph(int il, int R, const float* x, float* 
     const int kv_slot = sc_->layer_kv_slot[(size_t) li];
     const int idx_slot = sc_->layer_idx_slot[(size_t) li];
 
+    ds41_l2_prefetch_q8(qa->type, qa->ptr, (size_t) qa->bytes, stream);
     kernels::native_quantize_q8_1(x, xq_, kAttnEmbd, R, stream);
-    if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
-    kernels::pdl_state().plain = 1;
-    kernels::native_mmvq(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
-    kv_window_batch_dev(kvraw_, (const float*) kvn->ptr, d_hdr->wpos, R, g_.rms_eps, sc_->freq[kind], d_rings,
-                        d_hdr->row_seg, fmt_, br_[0]);
+    const bool fuse_qkv =
+        ds41_dense_proj_pair_fuses(qa->type, wkv->type, kAttnEmbd, kAttnQRank, kLatent, R, qa->ptr, wkv->ptr, xq_);
+    if (!fuse_qkv) {
+        if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
+        kernels::pdl_state().plain = 1;
+        ds41_dense_proj(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
+        kv_window_batch_dev(kvraw_, (const float*) kvn->ptr, d_hdr->wpos, R, g_.rms_eps, sc_->freq[kind], d_rings,
+                            d_hdr->row_seg, fmt_, br_[0]);
+    }
 
     if (compressing || indexing) {
         if (!after(ms, br_[1], br_ev_[1])) return failed("attention branch");
@@ -237,7 +242,17 @@ bool KernelOps::attention_rows_full_graph(int il, int R, const float* x, float* 
     }
 
     QPathWeights qw{qa->ptr, qa->type, (const float*) qan->ptr, qb->ptr, qb->type, g_.rms_eps};
-    q_latent(xq_, qw, R, qr_, xq2_, stream);
+    if (fuse_qkv) {
+        ds41_dense_proj_pair(qa->type, qa->ptr, qr_, kAttnQRank, wkv->type, wkv->ptr, kvraw_, kLatent, xq_, kAttnEmbd,
+                             R, stream);
+        if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
+        kernels::pdl_state().plain = 1;
+        kv_window_batch_dev(kvraw_, (const float*) kvn->ptr, d_hdr->wpos, R, g_.rms_eps, sc_->freq[kind], d_rings,
+                            d_hdr->row_seg, fmt_, br_[0]);
+        q_norm_q8_1(qr_, (const float*) qan->ptr, g_.rms_eps, R, xq2_, stream);
+    } else {
+        q_latent(xq_, qw, R, qr_, xq2_, stream);
+    }
     if (indexing) {
         if (!after(ms, br_[1], br_ev_[2])) return failed("attention branch");
         kernels::pdl_state().plain = 1;
@@ -320,19 +335,34 @@ bool KernelOps::attention_rows_pre_graph(int il, int R, const float* x, void* st
     const auto* d_hdr = reinterpret_cast<const BatchAttnMetaHeader*>(sc_->d_attn_meta);
     void* const* d_rings =
         reinterpret_cast<void* const*>(sc_->d_attn_meta + sizeof(BatchAttnMetaHeader)) + (size_t) li * kMaxRows;
+    ds41_l2_prefetch_q8(qa->type, qa->ptr, (size_t) qa->bytes, stream);
     kernels::native_quantize_q8_1(x, xq_, kAttnEmbd, R, stream);
-    if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
-    kernels::pdl_state().plain = 1;
-    kernels::native_mmvq(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
-    kv_window_batch_dev(kvraw_, (const float*) kvn->ptr, d_hdr->wpos, R, g_.rms_eps, sc_->freq[kind], d_rings,
-                        d_hdr->row_seg, fmt_, br_[0]);
+    const bool fuse_qkv =
+        ds41_dense_proj_pair_fuses(qa->type, wkv->type, kAttnEmbd, kAttnQRank, kLatent, R, qa->ptr, wkv->ptr, xq_);
+    if (!fuse_qkv) {
+        if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
+        kernels::pdl_state().plain = 1;
+        ds41_dense_proj(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
+        kv_window_batch_dev(kvraw_, (const float*) kvn->ptr, d_hdr->wpos, R, g_.rms_eps, sc_->freq[kind], d_rings,
+                            d_hdr->row_seg, fmt_, br_[0]);
+    }
     if (indexing) {
         if (!after(ms, br_[1], br_ev_[1])) return failed("attention branch");
         kernels::pdl_state().plain = 1;
         gemv_bf16((const uint16_t*) ipj->ptr, x, R, kAttnEmbd, kIdxHeads, idx_iw_, br_[1]);
     }
     QPathWeights qw{qa->ptr, qa->type, (const float*) qan->ptr, qb->ptr, qb->type, g_.rms_eps};
-    q_latent(xq_, qw, R, qr_, xq2_, stream);
+    if (fuse_qkv) {
+        ds41_dense_proj_pair(qa->type, qa->ptr, qr_, kAttnQRank, wkv->type, wkv->ptr, kvraw_, kLatent, xq_, kAttnEmbd,
+                             R, stream);
+        if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
+        kernels::pdl_state().plain = 1;
+        kv_window_batch_dev(kvraw_, (const float*) kvn->ptr, d_hdr->wpos, R, g_.rms_eps, sc_->freq[kind], d_rings,
+                            d_hdr->row_seg, fmt_, br_[0]);
+        q_norm_q8_1(qr_, (const float*) qan->ptr, g_.rms_eps, R, xq2_, stream);
+    } else {
+        q_latent(xq_, qw, R, qr_, xq2_, stream);
+    }
     if (!after(br_[0], ms, br_ev_[4]) || (indexing && !after(br_[1], ms, br_ev_[5])))
         return failed("attention branch");
     kernels::pdl_state().plain = 1;
@@ -499,20 +529,28 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     const auto dpos = [&](int i) { return seg[i]->dpos_ + il * kPosStride; };   // pos, window start, rows, visible rows
 
     // window latents, beside the query path: one product over every row, each segment's rows into its ring
-    kernels::native_quantize_q8_1(x, xq_, kAttnEmbd, R, stream);
-    if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
-    kernels::pdl_state().plain = 1;
-    kernels::native_mmvq(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
-    if (n_segs == 1) {
-        kv_window(kvraw_, (const float*) kvn->ptr, dpos(0), nr[0], g_.rms_eps, freq_[kind], nullptr,
-                  seg[0]->ring_[il], fmt_, br_[0]);
-    } else {
-        KvWindowBatch kb;
-        for (int i = 0; i < n_segs; ++i) {
-            kb.ring[i] = seg[i]->ring_[il];
-            for (int t = 0; t < nr[i]; ++t) kb.row_seg[row0[i] + t] = (uint8_t) i;
+    const auto run_kv_win = [&]() {
+        if (n_segs == 1) {
+            kv_window(kvraw_, (const float*) kvn->ptr, dpos(0), nr[0], g_.rms_eps, freq_[kind], nullptr,
+                      seg[0]->ring_[il], fmt_, br_[0]);
+        } else {
+            KvWindowBatch kb;
+            for (int i = 0; i < n_segs; ++i) {
+                kb.ring[i] = seg[i]->ring_[il];
+                for (int t = 0; t < nr[i]; ++t) kb.row_seg[row0[i] + t] = (uint8_t) i;
+            }
+            kv_window_batch(kvraw_, (const float*) kvn->ptr, qpos, R, g_.rms_eps, freq_[kind], kb, fmt_, br_[0]);
         }
-        kv_window_batch(kvraw_, (const float*) kvn->ptr, qpos, R, g_.rms_eps, freq_[kind], kb, fmt_, br_[0]);
+    };
+    ds41_l2_prefetch_q8(qa->type, qa->ptr, (size_t) qa->bytes, stream);
+    kernels::native_quantize_q8_1(x, xq_, kAttnEmbd, R, stream);
+    const bool fuse_qkv =
+        ds41_dense_proj_pair_fuses(qa->type, wkv->type, kAttnEmbd, kAttnQRank, kLatent, R, qa->ptr, wkv->ptr, xq_);
+    if (!fuse_qkv) {
+        if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
+        kernels::pdl_state().plain = 1;
+        ds41_dense_proj(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
+        run_kv_win();
     }
 
     // the compressor and the indexer's head weights read only x: beside the query path as well
@@ -575,7 +613,16 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
 
     // query path; its latent is also the indexer's input
     QPathWeights qw{qa->ptr, qa->type, (const float*) qan->ptr, qb->ptr, qb->type, g_.rms_eps};
-    q_latent(xq_, qw, R, qr_, xq2_, stream);
+    if (fuse_qkv) {
+        ds41_dense_proj_pair(qa->type, qa->ptr, qr_, kAttnQRank, wkv->type, wkv->ptr, kvraw_, kLatent, xq_, kAttnEmbd,
+                             R, stream);
+        if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
+        kernels::pdl_state().plain = 1;
+        run_kv_win();
+        q_norm_q8_1(qr_, (const float*) qan->ptr, g_.rms_eps, R, xq2_, stream);
+    } else {
+        q_latent(xq_, qw, R, qr_, xq2_, stream);
+    }
     if (indexing) {
         // the selection waits for the latent, the batched head weights and the layer's index keys
         if (!after(ms, br_[1], br_ev_[2])) return failed("attention branch");
@@ -669,22 +716,7 @@ bool KernelOps::ensure_tier(std::string& err) {
         c.has_gguf = st.gguf;
         c.has_v8 = st.v8;
         c.share_g.assign((size_t) g_.n_layers * (kMaxK + 1), nullptr);
-        if ((c.has_gguf && !c.alloc(&c.ex_xq, st.xq)) || (c.has_exl3 && !c.alloc(&c.ex_xf32, st.xf32)) || !c.alloc(&c.ex_scr, st.scr) ||
-            !c.alloc((void**) &c.ex_rows, st.rows) || !c.alloc(&c.ex_plan, st.plan) || !c.alloc(&c.ex_plan2, st.plan))
-            return oom(err);
-        // the hits plan of a token and the CPU's rows are mapped host memory read by kernels (a captured launch reads
-        // the plan at replay): no copy-engine job queues behind the promotion copies, and the host sync at the top of
-        // each layer orders their reuse; the other plans travel in a kernel's parameters
-        if (!c.host((void**) &c.h_plan, sizeof(ExpertPlan), kMapped) || !c.host((void**) &c.h_ids, kLookupK * 4, kMapped) ||
-            !c.host((void**) &c.h_join, 64, kMapped) || cudaHostGetDevicePointer((void**) &c.d_join, c.h_join, 0) != cudaSuccess ||
-            cudaHostGetDevicePointer(&c.d_plan_host, c.h_plan, 0) != cudaSuccess ||
-            cudaHostGetDevicePointer((void**) &c.d_ids_host, c.h_ids, 0) != cudaSuccess) {
-            err = "deepseek41: cannot allocate the pinned expert staging";
-            return false;
-        }
-        for (int k = 0; k < kLookupK; ++k) c.h_ids[k] = kIdPending;
-        *c.h_join = 0;
-        // Build device-side STQ PAIR1 descriptors and plan/status staging once per card.
+        // Build device-side STQ PAIR1 eligibility table first so dev_blob packs into the single expert staging slab.
         c.layer_dev_stq.assign((size_t) c.nl_card, 0);
         bool any_dev_stq = false;
         bool all_dev_stq = c.nl_card > 0;
@@ -714,20 +746,48 @@ bool KernelOps::ensure_tier(std::string& err) {
             all_dev_stq = false;
         }
         c.all_layers_dev_stq = all_dev_stq;
+        // Pack all expert staging buffers (plus optional device-MoE descriptors/plan) into one 256B-aligned slab.
+        const auto al256 = [](size_t b) { return (b + 255u) & ~size_t(255u); };
+        size_t soff = 0;
+        const auto sres = [&](size_t b) { const size_t o = soff; soff += al256(b); return o; };
+        const size_t o_xq = c.has_gguf ? sres(st.xq) : 0;
+        const size_t o_xf32 = c.has_exl3 ? sres(st.xf32) : 0;
+        const size_t o_scr = sres(st.scr), o_rows = sres(st.rows);
+        const size_t o_plan = sres(st.plan), o_plan2 = sres(st.plan);
+        const size_t desc_bytes =
+            any_dev_stq ? (size_t) c.nl_card * (size_t) g_.n_expert * sizeof(kernels::Exl3ExpertDesc) : 0;
+        const size_t o_desc = any_dev_stq ? sres(desc_bytes) : 0;
+        const size_t o_dplan = any_dev_stq ? sres(sizeof(Ds41DevMoePlan)) : 0;
+        const size_t o_dgen = any_dev_stq ? sres(256u) : 0;
+        void* ex_slab = nullptr;
+        if (!c.alloc(&ex_slab, soff + 256u)) return oom(err);
+        auto ex_at = [&](size_t o) -> uint8_t* { return static_cast<uint8_t*>(ex_slab) + o; };
+        if (c.has_gguf) c.ex_xq = ex_at(o_xq);
+        if (c.has_exl3) c.ex_xf32 = ex_at(o_xf32);
+        c.ex_scr = ex_at(o_scr);
+        c.ex_rows = (float*) ex_at(o_rows);
+        c.ex_plan = ex_at(o_plan);
+        c.ex_plan2 = ex_at(o_plan2);
+        // the hits plan of a token and the CPU's rows are mapped host memory read by kernels (a captured launch reads
+        // the plan at replay): no copy-engine job queues behind the promotion copies, and the host sync at the top of
+        // each layer orders their reuse; the other plans travel in a kernel's parameters
+        if (!c.host((void**) &c.h_plan, sizeof(ExpertPlan), kMapped) || !c.host((void**) &c.h_ids, kLookupK * 4, kMapped) ||
+            !c.host((void**) &c.h_join, 64, kMapped) || cudaHostGetDevicePointer((void**) &c.d_join, c.h_join, 0) != cudaSuccess ||
+            cudaHostGetDevicePointer(&c.d_plan_host, c.h_plan, 0) != cudaSuccess ||
+            cudaHostGetDevicePointer((void**) &c.d_ids_host, c.h_ids, 0) != cudaSuccess) {
+            err = "deepseek41: cannot allocate the pinned expert staging";
+            return false;
+        }
+        for (int k = 0; k < kLookupK; ++k) c.h_ids[k] = kIdPending;
+        *c.h_join = 0;
         if (any_dev_stq) {
-            const auto al256 = [](size_t b) { return (b + 255u) & ~size_t(255u); };
-            const size_t desc_bytes = (size_t) c.nl_card * (size_t) g_.n_expert * sizeof(kernels::Exl3ExpertDesc);
-            const size_t off_plan = al256(desc_bytes);
-            const size_t off_gen = off_plan + al256(sizeof(Ds41DevMoePlan));
-            const size_t dev_blob_bytes = off_gen + 256u;
             const size_t status_bytes = (size_t) c.nl_card * (size_t) kDevStatusStride * sizeof(uint64_t);
-            void* dev_blob = nullptr;
-            if (c.alloc(&dev_blob, dev_blob_bytes) && c.host((void**) &c.h_dev_status, status_bytes, kMapped) &&
+            if (c.host((void**) &c.h_dev_status, status_bytes, kMapped) &&
                 cudaHostGetDevicePointer((void**) &c.d_dev_status, c.h_dev_status, 0) == cudaSuccess) {
                 std::memset(c.h_dev_status, 0, status_bytes);
-                c.dev_v8_descs = (kernels::Exl3ExpertDesc*) dev_blob;
-                c.d_dev_plan = (Ds41DevMoePlan*) ((uint8_t*) dev_blob + off_plan);
-                c.d_dev_gen = (uint32_t*) ((uint8_t*) dev_blob + off_gen);
+                c.dev_v8_descs = (kernels::Exl3ExpertDesc*) ex_at(o_desc);
+                c.d_dev_plan = (Ds41DevMoePlan*) ex_at(o_dplan);
+                c.d_dev_gen = (uint32_t*) ex_at(o_dgen);
                 std::vector<kernels::Exl3ExpertDesc> hd((size_t) c.nl_card * (size_t) g_.n_expert);
                 for (int li = 0; li < c.nl_card; ++li) {
                     if (!c.layer_dev_stq[(size_t) li]) continue;
