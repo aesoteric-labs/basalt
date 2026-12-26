@@ -126,6 +126,7 @@ bool PrefillImpl::init(std::string& err) {
             cd.moe = cd.attn;
             cd.sh = cd.cur;
             cd.sum = cd.normed;
+            ok = cudaMemset(cd.hc_ws, 0, kernels::kHc8CounterBytes) == cudaSuccess;
         }
         if (!ok || cudaStreamCreateWithFlags(&cd.stage_st, cudaStreamNonBlocking) != cudaSuccess ||
             cudaEventCreate(&cd.stage_host[0]) != cudaSuccess || cudaEventCreate(&cd.stage_host[1]) != cudaSuccess ||

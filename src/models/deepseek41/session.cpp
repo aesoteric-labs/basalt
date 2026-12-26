@@ -322,6 +322,10 @@ bool Session::init_card(int card, std::string& err) {
         w->coef_a = (float*) (slab + o_ca); w->coef_f[0] = (float*) (slab + o_cf0); w->coef_f[1] = (float*) (slab + o_cf1);
         w->hc_ws = (float*) (slab + o_hcws); w->rlogits = (float*) (slab + o_rl);
         w->rw = (float*) (slab + o_rw); w->ids = (int32_t*) (slab + o_ids);
+        if (cudaMemset(w->hc_ws, 0, kernels::kHc8CounterBytes) != cudaSuccess) {
+            err = "out of device memory for the window rows";
+            return false;
+        }
         if (card == head_) {
             w->blogits = (float*) (slab + o_blogits);
             w->lp_buf = (float*) (slab + o_lp);

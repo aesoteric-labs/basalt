@@ -447,7 +447,9 @@ struct DflyDrafter::Impl {
                   buf(x, 4 * Rn) && buf(x2, 4 * Rn) && buf(cur, Rn) && buf(normed, Rn) && buf(attn_o, Rn) &&
                   buf(ffn_sum, Rn) && buf(sh_out, Rn) && buf(coef_a, (size_t) R * kHcCoef) &&
                   buf(coef_f[0], (size_t) R * kHcCoef) && buf(coef_f[1], (size_t) R * kHcCoef) &&
-                  buf(hc_ws, hc_mixes_workspace_floats(R)) && buf(rlogits, (size_t) R * cfg.n_routed_experts) &&
+                  buf(hc_ws, hc_mixes_workspace_floats(R)) &&
+                  cudaMemset(hc_ws, 0, kernels::kHc8CounterBytes) == cudaSuccess &&
+                  buf(rlogits, (size_t) R * cfg.n_routed_experts) &&
                   buf(rw, (size_t) R * kUsed) && buf(kvraw, (size_t) R * kLatent) &&
                   buf(qr, (size_t) R * kAttnQRank) && buf(qr2, kAttnQRank) &&
                   buf(q, (size_t) R * kAttnHeads * kAttnHeadDim) &&

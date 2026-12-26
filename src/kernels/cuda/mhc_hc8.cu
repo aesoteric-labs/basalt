@@ -13,11 +13,9 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
-#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
-#include <vector>
 
 namespace basalt::kernels {
 namespace {
@@ -31,16 +29,12 @@ constexpr int kXsStride4 = 34;           // padded float4 stride per quarter (0 
 constexpr int kMaxTileTok = 8;
 constexpr int kMaxSplitTok = 64;
 constexpr int kMaxTiles = kMaxSplitTok / kMaxTileTok;
-constexpr int kMaxSlots = 256;
 constexpr int kMaxSlices = 64;           // flat <= 32768 (n_embd <= 8192)
 constexpr int kNormMaxVec = 8;           // float4 per thread: n <= 4 * kNormMaxVec * kThreads = 8192
 
 static_assert(kHcCoef == kMixGroups * kWarps, "kHcCoef must equal kMixGroups * kWarps");
 static_assert(kSlice == 32 * 16 && kSlice % kHc8Group == 0, "hc8 slice geometry");
-
-// Per-(device, stream) arrival counters for fused single-launch hc8_mixes_split_kernel; CUDA zero-initializes them
-// at module load and each winning CTA resets its tile counter to 0 before exiting.
-__device__ unsigned g_hc8_cnt[kMaxSlots][kMaxTiles];
+static_assert((size_t) kMaxTiles * sizeof(unsigned) <= kHc8CounterBytes, "counter header fits kMaxTiles");
 
 // 4 signed int8 codes -> 4 exact floats without I2F: bias by +128 into [0, 255] under 2^23, then subtract 2^23 + 128.
 __device__ __forceinline__ void i8x4(uint32_t w, float* f) {
@@ -392,34 +386,6 @@ hc_post_pre_rms_norm_kernel(const float* __restrict__ w, int n, float eps, const
     }
 }
 
-unsigned* hc8_counters(cudaStream_t st) {
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
-        (void) cudaGetLastError();
-        throw std::runtime_error("hc_mixes_hc8: invalid CUDA device");
-    }
-    static std::mutex mu;
-    static void* base[64] = {};
-    static std::vector<cudaStream_t> streams[64];
-    std::lock_guard<std::mutex> lk(mu);
-    if (base[dev] == nullptr) {
-        if (cudaGetSymbolAddress(&base[dev], g_hc8_cnt) != cudaSuccess || base[dev] == nullptr) {
-            (void) cudaGetLastError();
-            base[dev] = nullptr;
-            throw std::runtime_error("hc_mixes_hc8: cannot resolve counter symbol");
-        }
-        streams[dev].push_back(nullptr);  // slot 0 reserved for the default stream
-    }
-    auto& v = streams[dev];
-    size_t idx = 0;
-    while (idx < v.size() && v[idx] != st) ++idx;
-    if (idx == v.size()) {
-        if (v.size() >= (size_t) kMaxSlots) throw std::runtime_error("hc_mixes_hc8: too many concurrent streams");
-        v.push_back(st);
-    }
-    return reinterpret_cast<unsigned*>(base[dev]) + idx * kMaxTiles;
-}
-
 void launch_hc8_split_chunk(const float* x, const int8_t* codes, const uint16_t* scales, const float* hc_scale,
                             const float* hc_base, int n_tokens, int flat, int n_slices, const HcArgs& a, float* ws,
                             unsigned* cnt, float* coef, cudaStream_t st) {
@@ -462,13 +428,6 @@ bool hc8_repack_q8_0_inplace(const std::pair<void*, int64_t>* items, size_t coun
             return false;
         }
         if (items[i].second > max_blocks) max_blocks = items[i].second;
-    }
-    // Warm counter symbol address on this device before any graph capture runs.
-    try {
-        (void) hc8_counters(nullptr);
-    } catch (const std::exception& e) {
-        err = e.what();
-        return false;
     }
     void* tmp = nullptr;
     const size_t tmp_bytes = (size_t) max_blocks * kHc8BlockBytes;
@@ -514,17 +473,21 @@ void hc_mixes_hc8(const float* x, const void* hc_fn_hc8, const float* hc_scale, 
                    codes, scales, hc_scale, hc_base, x, flat, n_tokens, n_slices, a.rms_eps, a.hc_eps, a.sinkhorn_iters,
                    coef);
     } else if (n_tokens <= kMaxSplitTok) {
-        unsigned* cnt = hc8_counters(st);
-        launch_hc8_split_chunk(x, codes, scales, hc_scale, hc_base, n_tokens, flat, n_slices, a, workspace, cnt, coef,
+        if (!workspace) throw std::invalid_argument("hc_mixes_hc8: null workspace");
+        unsigned* cnt = reinterpret_cast<unsigned*>(workspace);
+        float* partials = workspace + kHc8CounterPadFloats;
+        launch_hc8_split_chunk(x, codes, scales, hc_scale, hc_base, n_tokens, flat, n_slices, a, partials, cnt, coef,
                                st);
     } else {
         // 65..127 tokens: two split-slice chunks of <= 64 tokens (fits existing hc_mixes_workspace_floats and
         // saturates all SMs while staying bitwise identical to every other width).
-        unsigned* cnt = hc8_counters(st);
-        launch_hc8_split_chunk(x, codes, scales, hc_scale, hc_base, kMaxSplitTok, flat, n_slices, a, workspace, cnt,
+        if (!workspace) throw std::invalid_argument("hc_mixes_hc8: null workspace");
+        unsigned* cnt = reinterpret_cast<unsigned*>(workspace);
+        float* partials = workspace + kHc8CounterPadFloats;
+        launch_hc8_split_chunk(x, codes, scales, hc_scale, hc_base, kMaxSplitTok, flat, n_slices, a, partials, cnt,
                                coef, st);
         launch_hc8_split_chunk(x + (size_t) kMaxSplitTok * flat, codes, scales, hc_scale, hc_base,
-                               n_tokens - kMaxSplitTok, flat, n_slices, a, workspace, cnt,
+                               n_tokens - kMaxSplitTok, flat, n_slices, a, partials, cnt,
                                coef + (size_t) kMaxSplitTok * kHcCoef, st);
     }
     if (!stream) cudaStreamSynchronize(nullptr);

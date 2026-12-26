@@ -92,6 +92,7 @@ std::vector<float> dequant_hc8(const std::vector<uint8_t>& hc8) {
 std::vector<float> run_hc8(const Dev<uint8_t>& dfn, const Dev<float>& dsc, const Dev<float>& dbs,
                            const std::vector<float>& x, int T, const HcArgs& a) {
     Dev<float> dx(x), ws(hc_mixes_workspace_floats(T)), coef((size_t) T * kHcCoef);
+    check(cudaMemset(ws.p, 0, basalt::kernels::kHc8CounterBytes), "hc8 ws zero");
     hc_mixes_hc8(dx.p, dfn.p, dsc.p, dbs.p, T, a, ws.p, coef.p, nullptr);
     return coef.down();
 }
@@ -209,6 +210,7 @@ int main() {
         std::vector<float> xg(x_h.begin(), x_h.begin() + (size_t) Tg * FLAT);
         std::vector<float> fg(f_h.begin(), f_h.begin() + (size_t) Tg * D);
         Dev<float> dx(xg), df(fg), ws(hc_mixes_workspace_floats(Tg)), dc((size_t) Tg * kHcCoef);
+        check(cudaMemset(ws.p, 0, basalt::kernels::kHc8CounterBytes), "hc8 graph ws zero");
         Dev<float> xo((size_t) Tg * FLAT), cur((size_t) Tg * D), nrm((size_t) Tg * D);
         Dev<float> xo_ref((size_t) Tg * FLAT), cur_ref((size_t) Tg * D), nrm_ref((size_t) Tg * D);
         hc_post_pre_rms_norm(df.p, dx.p, Dev<float>(std::vector<float>(coef_big.begin(), coef_big.begin() + (size_t) Tg * 24)).p,
@@ -246,12 +248,13 @@ int main() {
     for (int T : {1, 4, 6, 16, 32, 48, 64, 256, 512}) {
         std::vector<float> xs(x_h.begin(), x_h.begin() + (size_t) T * FLAT);
         std::vector<float> fs(f_h.begin(), f_h.begin() + (size_t) T * D);
-        Dev<float> dx(xs), df(fs), ws(hc_mixes_workspace_floats(T)), dc((size_t) T * 24);
+        Dev<float> dx(xs), df(fs), ws(hc_mixes_workspace_floats(T)), ws_hc8(hc_mixes_workspace_floats(T)), dc((size_t) T * 24);
+        check(cudaMemset(ws_hc8.p, 0, basalt::kernels::kHc8CounterBytes), "hc8 bench ws zero");
         Dev<float> xo((size_t) T * FLAT), cur((size_t) T * D), nrm((size_t) T * D);
         const double f32_us = bench_stream_us(
             [&](void* st) { hc_mixes(dx.p, d_fn_f32.p, d_sc.p, d_bs.p, T, a, ws.p, dc.p, st); });
         const double hc8_us = bench_stream_us(
-            [&](void* st) { hc_mixes_hc8(dx.p, d_hc8.p, d_sc.p, d_bs.p, T, a, ws.p, dc.p, st); });
+            [&](void* st) { hc_mixes_hc8(dx.p, d_hc8.p, d_sc.p, d_bs.p, T, a, ws_hc8.p, dc.p, st); });
         const double hc8_bytes = (double) hc8_matrix_bytes(kElems) + (double) T * FLAT * 4.0;
         const double sep_us = bench_stream_us([&](void* st) {
             hc_post(df.p, dx.p, dc.p, kHcCoef, T, D, xo.p, st);

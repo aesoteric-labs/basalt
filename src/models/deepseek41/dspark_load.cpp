@@ -78,6 +78,7 @@ ScratchOffsets plan_scratch_slab(int batch_cap, int mws_rows, size_t n_windows, 
     o.mainx = sb.reserve(kInjectRows * (size_t) kN * sizeof(float));
     o.mainxn = sb.reserve(kInjectRows * (size_t) kN * sizeof(float));
     o.kvraw = sb.reserve(Rows * kLatent * sizeof(float));
+    o.hc_ws = sb.reserve(hc_mixes_workspace_floats(cap_rows) * sizeof(float));
     const size_t xq_bytes = std::max<size_t>({kernels::native_q8_1_bytes((int) ff, kInjectRows),
                                                kernels::native_q8_1_bytes(kN, std::max(cap_rows, 8)),
                                                attn_out_scratch_bytes(cap_rows), 1 << 16});
@@ -121,7 +122,6 @@ ScratchOffsets plan_scratch_slab(int batch_cap, int mws_rows, size_t n_windows, 
     o.coef_a = sb.reserve((size_t) cap_rows * kHcCoef * sizeof(float));
     o.coef_f[0] = sb.reserve((size_t) cap_rows * kHcCoef * sizeof(float));
     o.coef_f[1] = sb.reserve((size_t) cap_rows * kHcCoef * sizeof(float));
-    o.hc_ws = sb.reserve(hc_mixes_workspace_floats(cap_rows) * sizeof(float));
     o.rlogits = sb.reserve((size_t) cap_rows * kExperts * sizeof(float));
     o.rw = sb.reserve((size_t) cap_rows * kUsed * sizeof(float));
     o.ids = sb.reserve((size_t) cap_rows * kUsed * sizeof(int32_t));
