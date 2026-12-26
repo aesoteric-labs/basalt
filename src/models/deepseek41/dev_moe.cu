@@ -198,6 +198,84 @@ ds41_dev_moe_plan_kernel(const int32_t* ids, int n_entries, int k, const uint64_
                             wide_cond_gu, wide_cond_dn);
 }
 
+__device__ __forceinline__ void ds41_pred_filter_stage(int tid, const int32_t* pred_ids, int n_entries,
+                                                       const uint64_t* ptab, int n_expert, int32_t* d_pred_ids_host,
+                                                       int max_out, const uint32_t* d_gen, uint64_t* d_pred_status) {
+    __shared__ int32_t s_cnt[kDevMoeMaxExperts];
+    __shared__ int32_t s_first[kDevMoeMaxExperts];
+    __shared__ int32_t s_list_id[kDevMoeMaxExperts];
+    __shared__ int32_t s_list_cnt[kDevMoeMaxExperts];
+    __shared__ int32_t s_list_first[kDevMoeMaxExperts];
+    __shared__ int32_t s_n_miss;
+
+    s_cnt[tid] = 0;
+    s_first[tid] = 0x7fffffff;
+    if (tid == 0) s_n_miss = 0;
+    __syncthreads();
+
+    if (tid < n_entries) {
+        const int32_t eid = pred_ids[tid];
+        if (eid >= 0 && eid < n_expert && ptab[eid] == 0ull) {
+            atomicAdd(&s_cnt[eid], 1);
+            atomicMin(&s_first[eid], tid);
+        }
+    }
+    __syncthreads();
+
+    if (tid < n_expert && s_cnt[tid] > 0) {
+        const int pos = atomicAdd(&s_n_miss, 1);
+        s_list_id[pos] = tid;
+        s_list_cnt[pos] = s_cnt[tid];
+        s_list_first[pos] = s_first[tid];
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        const int total = s_n_miss;
+        const int out_n = total < max_out ? total : max_out;
+        for (int o = 0; o < out_n; ++o) {
+            int best = o;
+            int best_cnt = s_list_cnt[o];
+            int best_first = s_list_first[o];
+            for (int j = o + 1; j < total; ++j) {
+                const int c = s_list_cnt[j];
+                const int f = s_list_first[j];
+                if (c > best_cnt || (c == best_cnt && f < best_first)) {
+                    best = j;
+                    best_cnt = c;
+                    best_first = f;
+                }
+            }
+            if (best != o) {
+                const int32_t id = s_list_id[best];
+                const int32_t cnt = s_list_cnt[best];
+                const int32_t fst = s_list_first[best];
+                s_list_id[best] = s_list_id[o];
+                s_list_cnt[best] = s_list_cnt[o];
+                s_list_first[best] = s_list_first[o];
+                s_list_id[o] = id;
+                s_list_cnt[o] = cnt;
+                s_list_first[o] = fst;
+            }
+            if (d_pred_ids_host != nullptr) d_pred_ids_host[o] = s_list_id[o];
+        }
+        if (d_pred_status != nullptr && d_gen != nullptr) {
+            __threadfence_system();
+            const uint32_t gen = *d_gen;
+            *d_pred_status = (static_cast<uint64_t>(gen) << 32) |
+                             (static_cast<uint64_t>(static_cast<uint32_t>(out_n) & 0xffffu) << 16) |
+                             static_cast<uint64_t>(static_cast<uint32_t>(total) & 0xffffu);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(kDevPlanThreads)
+ds41_pred_filter_kernel(const int32_t* pred_ids, int n_entries, const uint64_t* ptab, int n_expert,
+                        int32_t* d_pred_ids_host, int max_out, const uint32_t* d_gen, uint64_t* d_pred_status) {
+    ds41_pred_filter_stage((int) threadIdx.x, pred_ids, n_entries, ptab, n_expert, d_pred_ids_host, max_out, d_gen,
+                           d_pred_status);
+}
+
 __device__ __forceinline__ void ds41_wsum_dev_all_hits_stage(int i, int t, const float* ex_rows, const float* w,
                                                              const int32_t* ids, const Ds41DevMoePlan* plan,
                                                              const float* add, int n_rows, int n, float* out) {
@@ -237,6 +315,20 @@ void launch_ds41_dev_moe_plan(const int32_t* ids, int n_entries, int k, const ui
     }
     ds41_dev_moe_plan_kernel<<<1, kDevPlanThreads, 0, (cudaStream_t) stream>>>(
         ids, n_entries, k, ptab, n_expert, plan, d_ids_host, d_gen, d_status, wide_cond_gu, wide_cond_dn);
+}
+
+void launch_ds41_pred_filter(const int32_t* pred_ids, int n_entries, const uint64_t* ptab, int n_expert,
+                             int32_t* d_pred_ids_host, int max_out, const uint32_t* d_gen,
+                             uint64_t* d_pred_status, void* stream) {
+    if (n_entries <= 0 || n_entries > kDevMoeMaxEntries || n_expert <= 0 || n_expert > kDevMoeMaxExperts ||
+        max_out < 0 || max_out > kDevMoeMaxExperts) {
+        basalt::log::error("basalt deepseek41",
+                           "ds41_pred_filter: invalid dims entries=%d n_expert=%d max_out=%d",
+                           n_entries, n_expert, max_out);
+        std::exit(1);
+    }
+    ds41_pred_filter_kernel<<<1, kDevPlanThreads, 0, (cudaStream_t) stream>>>(
+        pred_ids, n_entries, ptab, n_expert, d_pred_ids_host, max_out, d_gen, d_pred_status);
 }
 
 void launch_ds41_wsum_dev_all_hits(const float* ex_rows, const float* w, const int32_t* ids,

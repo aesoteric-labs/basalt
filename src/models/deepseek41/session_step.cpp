@@ -136,6 +136,7 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
         ra.prior = lossy_->route_prior();
     }
 
+    const bool do_pred = can_capture_pred(il, T);
     // each sublayer's mixes run beside its collapse: only its expansion reads them (captured after the collapse, so a
     // graph launch starts the collapse's branch first)
     DS_CUDA(cudaEventRecord(mix_ev_[0], stream_));
@@ -147,6 +148,7 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
             for (int t = 0; t < T; ++t) copy_rows(x_ + (size_t) t * kHcMult * n, cur_ + (size_t) t * n, (int) n, st);
         rms_norm(cur_, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, normed_, st);
     }
+    if (do_pred && !enqueue_pred_router(il, T, st)) return false;
     DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[0], 0));
     if (!pre_prev && !need_x0()) broadcast_streams(cur_, x_, T, (int) n, mix_st_);
     kernels::pdl_state().plain = 1;
@@ -159,6 +161,7 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
         return false;
     dump("attn_out", il, pos, attn_out_, n * sizeof(float));
     DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[1], 0));
+    if (do_pred) DS_CUDA(cudaStreamWaitEvent(stream_, pred_ev_[1], 0));
     kernels::pdl_state().plain = 1;
     hc_post(attn_out_, x_, coef_a_, kHcCoef, T, (int) n, x2_, st);
     dump("hc_attn_post", il, pos, x2_, 4 * n * sizeof(float));
@@ -421,9 +424,12 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
             if (il == 0 || is_cut(il)) {
                 ops_->begin_token(pos, T);
                 ops_->prepare_dev_moe_window(st);
+                prepare_pred_window(card_run, st);
             }
             const bool dev_moe = ops_->dev_moe_eligible(il, T);
+            const bool do_pred = can_capture_pred(il, T);
             if (!run_head(il, pos, token, tail_pending, T)) return false;
+            if (do_pred) poll_and_prefetch_layer(il);
             if (drafter_ && il == feat_last_on_[(size_t) card_run]) {
                 DS_CUDA(cudaEventRecord(feat_ev_, stream_));
                 feat_ev_ready_[(size_t) card_run] = true;

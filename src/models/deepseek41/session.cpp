@@ -96,6 +96,8 @@ void Session::free_card(int c) {
     if (c == head_ && dfly_ev_) { cudaEventDestroy(dfly_ev_); dfly_ev_ = nullptr; }
     for (cudaEvent_t e : row_ev_)
         if (e) cudaEventDestroy(e);
+    for (cudaEvent_t e : pred_ev_)
+        if (e) cudaEventDestroy(e);
     if (row_st_) cudaStreamDestroy(row_st_);
     if (stream_) cudaStreamDestroy(stream_);
 }
@@ -310,8 +312,25 @@ bool Session::init_card(int card, std::string& err) {
         }
         const size_t o_q8 =
             res(std::max<size_t>(kernels::native_q8_1_bytes((int) std::max<size_t>(cols, n), B), 1 << 16));
+        const int il_lo = m_.split_at(card);
+        const int nl_card = std::max(0, m_.split_end(card) - il_lo);
+        w->pred_il_lo = il_lo;
+        w->pred_nl_card = nl_card;
+        const bool want_pred = nl_card > 0 && g_.n_expert > 0;
+        size_t o_prl = 0, o_prw = 0, o_pids = 0, o_pgen = 0;
+        if (want_pred) {
+            o_prl = res((size_t) g_.n_expert * B * sizeof(float));
+            o_prw = res((size_t) 8 * B * sizeof(float));
+            o_pids = res((size_t) 8 * B * sizeof(int32_t));
+            o_pgen = res(sizeof(uint32_t));
+        }
         uint8_t* slab = nullptr;
-        if (!w->buf(slab, off + 256u)) {
+        bool ok = w->buf(slab, off + 256u);
+        if (ok && want_pred) {
+            ok = w->host_mapped(w->h_pred_ids, w->d_pred_ids_host, (size_t) nl_card * (size_t) kDevPredMaxMisses) &&
+                 w->host_mapped(w->h_pred_status, w->d_pred_status, (size_t) nl_card * (size_t) kDevStatusStride);
+        }
+        if (!ok) {
             err = "out of device memory for the window rows";
             return false;
         }
@@ -322,6 +341,12 @@ bool Session::init_card(int card, std::string& err) {
         w->coef_a = (float*) (slab + o_ca); w->coef_f[0] = (float*) (slab + o_cf0); w->coef_f[1] = (float*) (slab + o_cf1);
         w->hc_ws = (float*) (slab + o_hcws); w->rlogits = (float*) (slab + o_rl);
         w->rw = (float*) (slab + o_rw); w->ids = (int32_t*) (slab + o_ids);
+        if (want_pred) {
+            w->pred_rlogits = (float*) (slab + o_prl);
+            w->pred_rw = (float*) (slab + o_prw);
+            w->pred_ids = (int32_t*) (slab + o_pids);
+            w->d_pred_gen = (uint32_t*) (slab + o_pgen);
+        }
         if (card == head_) {
             w->blogits = (float*) (slab + o_blogits);
             w->lp_buf = (float*) (slab + o_lp);
@@ -385,6 +410,8 @@ bool Session::init_card(int card, std::string& err) {
          cudaStreamCreateWithFlags(&row_st_, cudaStreamNonBlocking) == cudaSuccess &&
          cudaEventCreateWithFlags(&row_ev_[0], cudaEventDisableTiming) == cudaSuccess &&
          cudaEventCreateWithFlags(&row_ev_[1], cudaEventDisableTiming) == cudaSuccess &&
+         cudaEventCreateWithFlags(&pred_ev_[0], cudaEventDisableTiming) == cudaSuccess &&
+         cudaEventCreateWithFlags(&pred_ev_[1], cudaEventDisableTiming) == cudaSuccess &&
          cudaEventCreateWithFlags(&stage_ev_, cudaEventDisableTiming) == cudaSuccess;
     if (!ok) {
         err = "out of device memory for the session";
@@ -477,10 +504,11 @@ void Session::set_card(int to) {
     CARRY(eng_go); CARRY(feat_ev); CARRY(feat_xfer_ev); CARRY(stage_ev);
     for (int q = 0; q < 4; ++q) { std::swap(mix_ev_[q], k.mix_ev[q]); std::swap(mix_ev_[q], g.mix_ev[q]); }
     for (int q = 0; q < 2; ++q) { std::swap(row_ev_[q], k.row_ev[q]); std::swap(row_ev_[q], g.row_ev[q]); }
+    for (int q = 0; q < 2; ++q) { std::swap(pred_ev_[q], k.pred_ev[q]); std::swap(pred_ev_[q], g.pred_ev[q]); }
     for (int q = 0; q < 2; ++q) { std::swap(coef_f_[q], k.coef_f[q]); std::swap(coef_f_[q], g.coef_f[q]); }
     CARRY(x); CARRY(x2); CARRY(cur); CARRY(normed); CARRY(attn_out); CARRY(moe_out); CARRY(sh_out);
     CARRY(ffn_sum); CARRY(coef_a); CARRY(hc_ws); CARRY(rlogits); CARRY(rw); CARRY(ids); CARRY(q8);
-    CARRY(dfeat); CARRY(lossy); CARRY(ops);
+    CARRY(dfeat); CARRY(lossy); CARRY(pred_tier); CARRY(ops);
     CARRY(eng_ev); CARRY(allocs); CARRY(erow_d); CARRY(ekv); CARRY(eq8); CARRY(head_g); CARRY(tail_g);
 #undef CARRY
     card_ = to;

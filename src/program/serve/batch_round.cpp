@@ -638,7 +638,10 @@ bool Runtime::batch_round() {
     if (bandits && n_act > 1 && !any_reading) gpolicy.observe_round(round_win_rows, round_win_ms);
     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
     if (bandits) spolicy.observe(round_tokens, round_ms);
-    if (dcost_on && n_act > 1 && round_draft_ms > 0.0) dcost.observe_draft(round_draft_ms);
+    if (dcost_on && n_act > 1 && !any_reading) {
+        const double fixed_ms = round_ms > round_win_ms ? std::max(round_draft_ms, round_ms - round_win_ms) : round_draft_ms;
+        if (fixed_ms > 0.0) dcost.observe_draft(fixed_ms);
+    }
     return true;
 }
 

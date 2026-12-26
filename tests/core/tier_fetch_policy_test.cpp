@@ -399,6 +399,19 @@ int main() {
         CHECK(count_use(seeded_uses[0], 2));    // 2nd decode miss admits it
     }
 
+    // Speculative decode prefetch byte budget: uses 75% of a fetch_scratch bank (256B-aligned), reserving 25%
+    // for unpredicted true misses, and keeps at least one full blob when the bank can hold one.
+    {
+        constexpr uint64_t MiB = 1ull << 20;
+        CHECK(prefetch_byte_budget(0, 10 * MiB) == 0);
+        CHECK(prefetch_byte_budget(8 * MiB, 10 * MiB) == 0);
+        CHECK(prefetch_byte_budget(10 * MiB, 10 * MiB) == 10 * MiB);   // tight 1-blob bank still allows 1 blob
+        CHECK(prefetch_byte_budget(80 * MiB, 10 * MiB) == 60 * MiB);   // 75% of 80 MiB = 60 MiB
+        CHECK(prefetch_byte_budget(320 * MiB, 10 * MiB) == 240 * MiB); // 75% of 320 MiB = 240 MiB (leaves 80 MiB)
+        const uint64_t unaligned = prefetch_byte_budget(300 * MiB + 128, 3 * MiB + 17);
+        CHECK((unaligned & 255ull) == 0 && unaligned >= 225 * MiB && unaligned <= 300 * MiB);
+    }
+
     if (g_fail) return 1;
     std::printf("tier_fetch_policy_test: ok\n");
     return 0;
