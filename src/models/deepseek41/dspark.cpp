@@ -118,11 +118,11 @@ void DsparkDrafter::Impl::bind(int w) {
 void DsparkDrafter::Impl::project(const float* f, const int32_t* pos, int n, uint16_t* const* rows, int slots, cudaStream_t s) {
     const size_t ff = (size_t) kN * target_layers.size();
     kernels::native_quantize_q8_1(f, xq, (int) ff, n, s);
-    kernels::native_mmvq(fc.type, fc.p, xq, mainx, (int) ff, kN, n, s);
+    ds41_dense_proj(fc.type, fc.p, xq, mainx, (int) ff, kN, n, s);
     rms_norm_rows(mainx, enc_norm, n, kN, kEps, mainxn, s);
     kernels::native_quantize_q8_1(mainxn, xq, kN, n, s);
     for (int l = 0; l < kStages; ++l) {
-        kernels::native_mmvq(stage[l].wkv.type, stage[l].wkv.p, xq, kvraw, kN, kLatent, n, s);
+        ds41_dense_proj(stage[l].wkv.type, stage[l].wkv.p, xq, kvraw, kN, kLatent, n, s);
         dspark_kv_rope(kvraw, stage[l].kv_norm, pos, n, kEps, freq, nullptr, rows[l], slots, s);
     }
 }

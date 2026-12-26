@@ -16,6 +16,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/models/deepseek41/attn.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
+#include "basalt/models/deepseek41/dense_dispatch.hpp"
 #include "models/deepseek41/attn_batch.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "models/deepseek41/dev_moe.hpp"
@@ -151,7 +152,7 @@ struct CardScratch {
     float *idx_iq = nullptr, *idx_iw = nullptr;
     int mws_cap = kMaxT;
     int32_t *ids = nullptr, *idn = nullptr, *cand = nullptr, *cand_n = nullptr, *wpos = nullptr;
-    float *sh_g = nullptr, *sh_u = nullptr, *sh_h = nullptr;
+    float *sh_g = nullptr, *sh_u = nullptr;
     void *sh_q1 = nullptr, *sh_q2 = nullptr;
     // Card-shared RoPE frequency tables and device-indirect batch attention metadata table (zero per-session pointers).
     float* freq[2] = {nullptr, nullptr};
@@ -214,7 +215,7 @@ struct CardScratch {
 // The card's expert staging (made with its tier, once for every session): its buffers' bytes, by the pack's layer kinds.
 struct Staging {
     bool exl3 = false, gguf = false, v8 = false;
-    size_t xq = 0, xf32 = 0, scr = 0, rows = 0, plan = 0;
+    size_t xq = 0, xf32 = 0, scr = 0, rows = 0, plan = 0, dev_blob = 0;
 };
 inline Staging expert_staging(const DsModel& m) {
     const Geometry& g = m.geo();
@@ -233,13 +234,21 @@ inline Staging expert_staging(const DsModel& m) {
     st.xq = st.gguf ? kernels::native_q8_1_bytes(g.n_embd, rows) : 0;
     st.xf32 = st.exl3 ? (size_t) rows * (size_t) g.n_embd * sizeof(float) : 0;
     st.rows = (size_t) routed * g.n_embd * 4;
+    if (st.exl3 && g.n_expert > 0 && g.n_expert <= kDevMoeMaxExperts) {
+        const auto al256 = [](size_t b) { return (b + 255u) & ~size_t(255u); };
+        st.dev_blob = al256((size_t) g.n_layers * (size_t) g.n_expert * sizeof(kernels::Exl3ExpertDesc)) +
+                      al256(sizeof(Ds41DevMoePlan)) + 256u;
+    }
     return st;
 }
-// The staging's device bytes, each buffer at the driver's 2 MiB rounding.
+// The staging's device bytes: all buffers packed into one 256B-aligned slab (rounded once to 2 MiB), plus 2 MiB for
+// ExpertTier::dev_ptab_ when EXL3 is active.
 inline uint64_t staged_bytes(const Staging& st) {
+    const auto al256 = [](size_t b) { return (b + 255u) & ~size_t(255u); };
     const auto up = [](size_t b) { return (uint64_t) (b + (2u << 20) - 1) / (2u << 20) * (2u << 20); };
-    // +4 MiB when EXL3 is active: 2 MiB driver granule for CardScratch's dev_blob + 2 MiB for ExpertTier::dev_ptab_.
-    return up(st.xq) + up(st.xf32) + up(st.scr) + up(st.rows) + 2 * up(st.plan) + (st.exl3 ? (4ull << 20) : 0ull);
+    const size_t slab = al256(st.xq) + al256(st.xf32) + al256(st.scr) + al256(st.rows) + 2 * al256(st.plan) +
+                        al256(st.dev_blob) + 256u;
+    return up(slab) + (st.exl3 ? (2ull << 20) : 0ull);
 }
 
 }  // namespace ops_kernels_detail
@@ -445,7 +454,7 @@ private:
     int64_t staged_pos_ = -1;
     std::shared_ptr<core::ExpertTier> tier_;
     static constexpr int kMaxK = 8;                 // routed experts of a token
-    float *sh_g_ = nullptr, *sh_u_ = nullptr, *sh_h_ = nullptr;
+    float *sh_g_ = nullptr, *sh_u_ = nullptr;
     void *sh_q1_ = nullptr, *sh_q2_ = nullptr;
     static constexpr int kPosStride = 4 * kMaxT;   // per layer: pos, window start, window rows, visible compressed rows
     std::vector<void*> cws_l_;                      // [layer] compressor workspace of a window, kept until its commit

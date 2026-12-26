@@ -425,12 +425,42 @@ inline uint64_t cache_bytes(int64_t positions, const std::vector<int>& ratios, C
     return b;
 }
 
-/// Device bytes of the decode indexer's score workspace (scores, block scores, block flags) at `positions`.
+/// FP16-partial sparse MQA workspace capacity (`mws_cap` rows passed to `sparse_mqa_workspace_floats`).
+/// FP16 TC partials take 258 floats/chunk vs 514 for FP32, so half-sized `mws_cap` covers up to 2x rows per launch
+/// (min 5 covers all kMaxT = 8 solo rows in one pass; max 16 halves 32-row batch workspace from 40.2 MiB to 20.1 MiB).
+inline int mws_cap_rows(int batch_rows) { return std::clamp((batch_rows + 1) / 2, kDecodeTokens / 2 + 1, 16); }
+
+/// Per-bank PCIe fetch-scratch slot count for DeepSeek-V4.1. Because routed_shared_window() streams overflow misses
+/// across both banks with multi_chunk=true, single-GPU high-bandwidth PCIe hosts saturate the bus at 160 MiB/bank
+/// ([8, 16] slots, strictly above the 80 MiB baseline so double-buffered ext_reserve stays active) while reclaiming
+/// ~320 MiB for resident VRAM expert slots. Multi-GPU and standard PCIe hosts keep the 80 MiB ([6, 12]) baseline.
+inline int fetch_scratch_slots(uint64_t max_blob_bytes, bool single_gpu, double link_bytes) {
+    if (max_blob_bytes == 0) return 0;
+    const int base = (int) std::clamp<uint64_t>((80ull << 20) / max_blob_bytes, 6ull, 12ull);
+    if (!single_gpu || link_bytes < 40.0e9) return base;
+    const int fast = (int) std::clamp<uint64_t>((160ull << 20) / max_blob_bytes, 8ull, 16ull);
+    return std::max(fast, base + 1);
+}
+
+/// Device bytes of the decode indexer's score workspace at `positions` (full Fp16 layout).
 inline uint64_t workspace_bytes(int64_t positions) { return (uint64_t) kDecodeTokens * ((uint64_t) positions + 1) * 9; }
+
+/// Device bytes of the decode indexer's score workspace at `positions` for `f`: Fp8 tiles rows inside a <= 16 MiB
+/// workspace (at least one full row at any context); Fp16 retains the full un-tiled layout.
+inline uint64_t workspace_bytes(int64_t positions, CacheFormat f) {
+    const uint64_t full = workspace_bytes(positions);
+    if (f == CacheFormat::Fp16) return full;
+    const uint64_t n_comp = (uint64_t) std::max<int64_t>(positions, 0) + 1;
+    const uint64_t n_blk = (n_comp + 7) / 8;
+    const uint64_t one_row = ((n_comp * 4 + 255) & ~255ull) + ((n_blk * 4 + 255) & ~255ull) + 98560ull;
+    constexpr uint64_t kFp8Budget = 16ull << 20;
+    const uint64_t rows = std::clamp<uint64_t>((kFp8Budget - 256) / std::max<uint64_t>(one_row, 1), 1, (uint64_t) kDecodeTokens);
+    return std::min(full, rows * one_row + 256);
+}
 
 /// Everything that grows with the context.
 inline uint64_t context_bytes(int64_t positions, const std::vector<int>& ratios, CacheFormat f) {
-    return cache_bytes(positions, ratios, f) + workspace_bytes(positions);
+    return cache_bytes(positions, ratios, f) + workspace_bytes(positions, f);
 }
 
 struct Plan {

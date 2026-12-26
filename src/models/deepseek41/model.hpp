@@ -14,6 +14,7 @@
 #include "basalt/model/split_hooks.hpp"
 #include "basalt/ngram/ple_reader.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
+#include "basalt/models/deepseek41/dense_dispatch.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
 #include "basalt/vision/mmproj.hpp"
 #include "models/deepseek41/context_policy.hpp"
@@ -52,7 +53,7 @@ struct DevTensor {
 inline void dense_f32(const DevTensor& w, const float* x, void* scratch_q8_1, float* y, int n_in, int n_out, int ncols,
                       void* stream) {
     kernels::native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
-    kernels::native_mmvq(w.type, w.ptr, scratch_q8_1, y, n_in, n_out, ncols, stream);
+    ds41_dense_proj(w.type, w.ptr, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
 class DsparkDrafter;

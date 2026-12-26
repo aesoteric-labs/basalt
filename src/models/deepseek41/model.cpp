@@ -465,7 +465,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card, bool for_plan) const {
                 }
             }
         }
-        s.fetch_scratch = core::policy::fetch_scratch_slots(max_layer_blob, single_gpu, link_bytes);
+        s.fetch_scratch = ctxp::fetch_scratch_slots(max_layer_blob, single_gpu, link_bytes);
     }
     s.ring_pieces = prefillp::kRingPieces;
     s.share_max_tokens = prefillp::kMaxChunk;
