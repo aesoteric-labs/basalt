@@ -64,4 +64,8 @@ size_t argmax_workspace_bytes();
 /// out[i] = sum_k w[k] * rows[k][i] for k < n_rows.
 void weighted_sum_rows(const float* rows, const float* w, int n_rows, int n, float* out, void* stream);
 
+/// Eagerly load `put_words` and `weighted_sum_window` kernels onto the current device before launching a whole-stage
+/// doorbell CUDA graph (prevents CUDA lazy-loading stalls on the miss side stream).
+void preload_ds41_ops_miss_kernels();
+
 }  // namespace basalt::models::deepseek41

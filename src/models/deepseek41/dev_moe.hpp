@@ -65,4 +65,8 @@ void launch_ds41_dev_moe_miss_wait(const Ds41DevMoePlan* plan, const uint32_t* d
 /// `gen` into `*d_miss_done` with system release semantics to wake `launch_ds41_dev_moe_miss_wait` GPU-to-GPU.
 void launch_ds41_dev_moe_signal_done(uint32_t* d_miss_done, uint32_t gen, void* stream);
 
+/// Eagerly load all device-MoE doorbell kernels onto the current device so CUDA lazy module loading cannot stall
+/// waiting for the GPU to idle while `launch_ds41_dev_moe_miss_wait` is spinning inside a whole-stage CUDA graph.
+void preload_ds41_dev_moe_kernels();
+
 }  // namespace basalt::models::deepseek41

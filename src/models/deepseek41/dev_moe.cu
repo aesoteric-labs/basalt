@@ -411,4 +411,14 @@ void launch_ds41_dev_moe_signal_done(uint32_t* d_miss_done, uint32_t gen, void* 
     ds41_dev_moe_signal_done_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(d_miss_done, gen);
 }
 
+void preload_ds41_dev_moe_kernels() {
+    cudaFuncAttributes attr{};
+    (void) cudaFuncGetAttributes(&attr, ds41_dev_moe_plan_kernel);
+    (void) cudaFuncGetAttributes(&attr, ds41_pred_filter_kernel);
+    (void) cudaFuncGetAttributes(&attr, ds41_wsum_dev_all_hits_kernel);
+    (void) cudaFuncGetAttributes(&attr, ds41_dev_moe_miss_wait_kernel);
+    (void) cudaFuncGetAttributes(&attr, ds41_dev_moe_signal_done_kernel);
+    (void) cudaGetLastError();
+}
+
 }  // namespace basalt::models::deepseek41

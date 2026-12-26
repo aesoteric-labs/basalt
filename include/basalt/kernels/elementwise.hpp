@@ -147,4 +147,7 @@ struct MappedSegs {
 };
 void copy_i32_segs_from_mapped(const MappedSegs& s, void* stream);
 
+/// Eagerly load `wait_word` onto the current device so lazy module loading cannot stall a concurrent side stream.
+void wait_word_preload();
+
 }  // namespace basalt::kernels

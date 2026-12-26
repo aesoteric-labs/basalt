@@ -130,6 +130,8 @@ void test_dspark_hc_mean_dev_parity(int dev, cudaStream_t st) {
 void test_whole_stage_doorbell_and_abort(int dev, cudaStream_t st) {
     CHECK(basalt::kernels::wait_abort_try_init());
     basalt::kernels::wait_abort_clear();
+    ds::preload_ds41_dev_moe_kernels();
+    ds::preload_ds41_ops_miss_kernels();
 
     int least = 0, greatest = 0;
     CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest) == cudaSuccess);

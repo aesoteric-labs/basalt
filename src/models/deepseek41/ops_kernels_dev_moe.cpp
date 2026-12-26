@@ -52,6 +52,13 @@ void KernelOps::ensure_stage_doorbell() {
     std::memset(c.h_ids_stage, 0, ids_bytes);
     std::memset(c.h_miss_ready, 0, db_bytes);
     std::memset(c.h_miss_abort, 0, 64);
+    // Eagerly load every kernel reachable from miss_st while the GPU is idle: under CUDA_MODULE_LOADING=LAZY,
+    // first-time kernel loading on miss_st waits for the device to idle, which would deadlock against a spinning
+    // ds41_dev_moe_miss_wait node on stream_.
+    preload_ds41_dev_moe_kernels();
+    preload_ds41_ops_miss_kernels();
+    kernels::wait_word_preload();
+    kernels::exl3_preload_v8_kernels(g_.n_embd, g_.n_ff_exp);
     c.stage_db_ready = true;
 }
 
