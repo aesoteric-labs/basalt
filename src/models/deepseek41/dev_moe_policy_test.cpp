@@ -268,6 +268,71 @@ void test_pred_prefetch_policy_and_filter() {
     }
 }
 
+void test_stage_span_planner() {
+    ds::DevMoeStageSpan spans[ds::kDevStageMaxSpans]{};
+    const auto all_true = [](int) { return true; };
+    const auto no_eng = [](int) { return false; };
+
+    // 1. Not ready or empty range -> 0 spans.
+    CHECK(ds::plan_dev_moe_stage_spans(0, 40, false, all_true, all_true, no_eng, spans, ds::kDevStageMaxSpans) == 0);
+    CHECK(ds::plan_dev_moe_stage_spans(10, 10, true, all_true, all_true, no_eng, spans, ds::kDevStageMaxSpans) == 0);
+    CHECK(ds::plan_dev_moe_stage_spans(0, 40, true, all_true, all_true, no_eng, nullptr, ds::kDevStageMaxSpans) == 0);
+
+    // 2. Single-GPU 40 layers, no Engram -> 1 whole-stage span [0, 40).
+    {
+        const int n = ds::plan_dev_moe_stage_spans(0, 40, true, all_true, all_true, no_eng, spans, ds::kDevStageMaxSpans);
+        CHECK(n == 1 && spans[0].lo == 0 && spans[0].hi == 40);
+    }
+
+    // 3. Single-GPU 40 layers, Engram at {1, 15} -> 3 spans [0, 1), [1, 15), [15, 40).
+    {
+        const auto eng_1_15 = [](int il) { return il == 1 || il == 15; };
+        const int n = ds::plan_dev_moe_stage_spans(0, 40, true, all_true, all_true, eng_1_15, spans, ds::kDevStageMaxSpans);
+        CHECK(n == 3);
+        CHECK(spans[0].lo == 0 && spans[0].hi == 1);
+        CHECK(spans[1].lo == 1 && spans[1].hi == 15);
+        CHECK(spans[2].lo == 15 && spans[2].hi == 40);
+    }
+
+    // 4. Engram at layer 0 (start of span) does NOT force an empty prefix span -> [0, 15), [15, 40).
+    {
+        const auto eng_0_15 = [](int il) { return il == 0 || il == 15; };
+        const int n = ds::plan_dev_moe_stage_spans(0, 40, true, all_true, all_true, eng_0_15, spans, ds::kDevStageMaxSpans);
+        CHECK(n == 2);
+        CHECK(spans[0].lo == 0 && spans[0].hi == 15);
+        CHECK(spans[1].lo == 15 && spans[1].hi == 40);
+    }
+
+    // 5. 3-stage split (0..14, 14..27, 27..40) with Engram at {1, 15}.
+    {
+        const auto eng_1_15 = [](int il) { return il == 1 || il == 15; };
+        const int n0 = ds::plan_dev_moe_stage_spans(0, 14, true, all_true, all_true, eng_1_15, spans, ds::kDevStageMaxSpans);
+        CHECK(n0 == 2 && spans[0].lo == 0 && spans[0].hi == 1 && spans[1].lo == 1 && spans[1].hi == 14);
+        const int n1 = ds::plan_dev_moe_stage_spans(14, 27, true, all_true, all_true, eng_1_15, spans, ds::kDevStageMaxSpans);
+        CHECK(n1 == 2 && spans[0].lo == 14 && spans[0].hi == 15 && spans[1].lo == 15 && spans[1].hi == 27);
+        const int n2 = ds::plan_dev_moe_stage_spans(27, 40, true, all_true, all_true, eng_1_15, spans, ds::kDevStageMaxSpans);
+        CHECK(n2 == 1 && spans[0].lo == 27 && spans[0].hi == 40);
+    }
+
+    // 6. Mixed eligibility: non-capturable layer 12, non-dev_moe layer 25 -> cleanly skipped, neighbors stay merged.
+    {
+        const auto cap = [](int il) { return il != 12; };
+        const auto dm = [](int il) { return il != 25; };
+        const int n = ds::plan_dev_moe_stage_spans(0, 40, true, cap, dm, no_eng, spans, ds::kDevStageMaxSpans);
+        CHECK(n == 3);
+        CHECK(spans[0].lo == 0 && spans[0].hi == 12);
+        CHECK(spans[1].lo == 13 && spans[1].hi == 25);
+        CHECK(spans[2].lo == 26 && spans[2].hi == 40);
+    }
+
+    // 7. Bounded max_spans truncation.
+    {
+        const auto eng_even = [](int il) { return (il & 1) == 0; };
+        const int n = ds::plan_dev_moe_stage_spans(0, 20, true, all_true, all_true, eng_even, spans, 2);
+        CHECK(n == 2 && spans[0].lo == 0 && spans[0].hi == 2 && spans[1].lo == 2 && spans[1].hi == 4);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -275,6 +340,7 @@ int main() {
     test_eligibility_and_grid();
     test_ref_plan_cases();
     test_pred_prefetch_policy_and_filter();
+    test_stage_span_planner();
     if (g_fail != 0) {
         std::fprintf(stderr, "ds41_dev_moe_policy_test: %d failure(s)\n", g_fail);
         return 1;

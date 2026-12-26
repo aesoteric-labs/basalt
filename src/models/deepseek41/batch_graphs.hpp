@@ -10,6 +10,7 @@
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
+#include "models/deepseek41/dev_moe_policy.hpp"
 #include "models/deepseek41/graph_cache_policy.hpp"
 
 #include <cuda_runtime.h>
@@ -23,15 +24,32 @@
 namespace basalt::models::deepseek41 {
 
 struct CardBatchGraphs {
+    enum class StageLaunchStatus {
+        Launched,
+        FallbackPerLayer,
+        Error,
+    };
+
     struct LayerSlot {
         cudaGraphExec_t part[2] = {nullptr, nullptr};
         bool oom_skip[2] = {false, false};
         bool with_prev_tail = false;
     };
 
+    struct StageSlot {
+        int lo = -1;
+        int hi = -1;
+        cudaGraphExec_t exec = nullptr;
+        bool oom_skip = false;
+        bool with_prev_tail = false;
+        bool with_pred = false;
+        bool with_drafter = false;
+    };
+
     struct Bucket {
         int key = -1;
         std::vector<LayerSlot> layers;
+        std::array<StageSlot, (size_t) kDevStageMaxSpans> stages{};
         cudaGraphExec_t head[2] = {nullptr, nullptr};
         bool head_oom_skip[2] = {false, false};
     };
@@ -73,6 +91,13 @@ struct CardBatchGraphs {
                 any = true;
                 break;
             }
+        if (!any) {
+            for (const StageSlot& ss : b.stages)
+                if (ss.exec) {
+                    any = true;
+                    break;
+                }
+        }
         if (!any && (b.head[0] || b.head[1])) any = true;
         if (any) {
             core::OnDevice here(dev);
@@ -88,6 +113,14 @@ struct CardBatchGraphs {
                 ls.oom_skip[0] = ls.oom_skip[1] = false;
                 ls.with_prev_tail = false;
             }
+            for (StageSlot& ss : b.stages) {
+                if (ss.exec) {
+                    (void) cudaGraphExecDestroy(ss.exec);
+                    ss.exec = nullptr;
+                    --live_count;
+                }
+                ss = StageSlot{};
+            }
             for (cudaGraphExec_t& e : b.head) {
                 if (e) {
                     (void) cudaGraphExecDestroy(e);
@@ -101,6 +134,7 @@ struct CardBatchGraphs {
                 ls.oom_skip[0] = ls.oom_skip[1] = false;
                 ls.with_prev_tail = false;
             }
+            for (StageSlot& ss : b.stages) ss = StageSlot{};
             b.head_oom_skip[0] = b.head_oom_skip[1] = false;
         }
         b.key = -1;
@@ -148,6 +182,40 @@ struct CardBatchGraphs {
         return freed;
     }
 
+    StageSlot* find_or_alloc_stage(Bucket& b, int lo, int hi, bool with_prev_tail, bool with_pred, bool with_drafter,
+                                   cudaStream_t sync_stream) {
+        for (StageSlot& ss : b.stages) {
+            if (ss.lo == lo && ss.hi == hi) {
+                if (ss.exec && (ss.with_prev_tail != with_prev_tail || ss.with_pred != with_pred ||
+                                ss.with_drafter != with_drafter)) {
+                    core::OnDevice here(dev);
+                    if (sync_stream) (void) cudaStreamSynchronize(sync_stream);
+                    (void) cudaGraphExecDestroy(ss.exec);
+                    ss.exec = nullptr;
+                    --live_count;
+                    ss.oom_skip = false;
+                }
+                ss.with_prev_tail = with_prev_tail;
+                ss.with_pred = with_pred;
+                ss.with_drafter = with_drafter;
+                return &ss;
+            }
+        }
+        for (StageSlot& ss : b.stages) {
+            if (ss.lo == -1) {
+                ss.lo = lo;
+                ss.hi = hi;
+                ss.exec = nullptr;
+                ss.oom_skip = false;
+                ss.with_prev_tail = with_prev_tail;
+                ss.with_pred = with_pred;
+                ss.with_drafter = with_drafter;
+                return &ss;
+            }
+        }
+        return nullptr;
+    }
+
     void reset_layer_part(Bucket& b, int local_il, int part, cudaStream_t sync_stream) {
         LayerSlot& ls = b.layers[(size_t) local_il];
         ls.oom_skip[(size_t) part] = false;
@@ -175,6 +243,13 @@ struct CardBatchGraphs {
                     ls.oom_skip[0] = ls.oom_skip[1] = false;
                     ls.with_prev_tail = false;
                 }
+                for (StageSlot& ss : b.stages) {
+                    if (ss.exec) {
+                        (void) cudaGraphExecDestroy(ss.exec);
+                        ss.exec = nullptr;
+                    }
+                    ss = StageSlot{};
+                }
                 for (cudaGraphExec_t& e : b.head) {
                     if (e) {
                         (void) cudaGraphExecDestroy(e);
@@ -191,6 +266,7 @@ struct CardBatchGraphs {
                     ls.oom_skip[0] = ls.oom_skip[1] = false;
                     ls.with_prev_tail = false;
                 }
+                for (StageSlot& ss : b.stages) ss = StageSlot{};
                 b.head_oom_skip[0] = b.head_oom_skip[1] = false;
                 b.key = -1;
             }
@@ -359,6 +435,147 @@ struct CardBatchGraphs {
                   std::string& err, BodyFn&& body) {
         return run_slot(exec, oom_skip, key, stream, allow_capture, err, std::forward<BodyFn>(body),
                         []() { return false; });
+    }
+
+    // Whole-stage graph capture/launch: never executes `body` eagerly on `!allow_capture` or OOM (which would risk
+    // saturating the pushbuffer ahead of an active GPU miss doorbell). Instead returns `FallbackPerLayer` with zero
+    // work launched so the caller runs the per-layer path cleanly.
+    template <class BodyFn, class InstantiatorFn, class EvictExternalFn>
+    StageLaunchStatus capture_and_launch_stage_impl(StageSlot& slot, int key, cudaStream_t stream, bool allow_capture,
+                                                    std::string& err, BodyFn&& body, InstantiatorFn&& instantiate,
+                                                    EvictExternalFn&& evict_external) {
+        if (slot.exec) {
+            const cudaError_t le = core::window_sync::timed_graph_launch(slot.exec, stream);
+            if (le != cudaSuccess) {
+                err = std::string("batch stage graph launch: ") + cudaGetErrorString(le);
+                return StageLaunchStatus::Error;
+            }
+            return StageLaunchStatus::Launched;
+        }
+        if (!allow_capture || slot.oom_skip) return StageLaunchStatus::FallbackPerLayer;
+        const auto cap_t0 = std::chrono::steady_clock::now();
+        struct CapTimer {
+            double& total;
+            std::chrono::steady_clock::time_point t0;
+            ~CapTimer() {
+                total += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            }
+        } cap_timer{capture_ms_total, cap_t0};
+        for (;;) {
+            ++capture_attempts;
+            const bool pdl_try = !pdl_force_off && kernels::pdl_requested();
+            if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = "cannot begin a batch stage graph capture";
+                return StageLaunchStatus::Error;
+            }
+            bool ok = false;
+            {
+                kernels::PdlScope pdl(pdl_try, /*first_plain=*/true);
+                try {
+                    ok = body();
+                } catch (const std::exception& e) {
+                    err = e.what();
+                    ok = false;
+                }
+            }
+            cudaGraph_t g = nullptr;
+            const cudaError_t ce = cudaStreamEndCapture(stream, &g);
+            if (!ok || ce != cudaSuccess) {
+                if (g) cudaGraphDestroy(g);
+                if (pdl_try) {
+                    const char* why = ok ? cudaGetErrorString(ce) : err.c_str();
+                    basalt::log::warn("basalt deepseek41",
+                                      "batch stage graph capture failed with programmatic dependent launch (%s): recapturing without",
+                                      why);
+                    (void) cudaGetLastError();
+                    err.clear();
+                    pdl_force_off = true;
+                    continue;
+                }
+                (void) cudaGetLastError();
+                if (ok) err = std::string("batch stage graph capture: ") + cudaGetErrorString(ce);
+                return StageLaunchStatus::Error;
+            }
+            cudaError_t ci = cudaSuccess;
+            const GraphInstantiateResult ir = instantiate_with_oom_fallback(
+                oom_warned, ci,
+                [&]() {
+                    const cudaError_t e = instantiate(&slot.exec, g);
+                    if (e != cudaSuccess) {
+                        if (slot.exec) {
+                            (void) cudaGraphExecDestroy(slot.exec);
+                            slot.exec = nullptr;
+                        }
+                        (void) cudaGetLastError();
+                    }
+                    return e;
+                },
+                [](cudaError_t e) { return e == cudaSuccess; },
+                [](cudaError_t e) { return e == cudaErrorMemoryAllocation; },
+                [&]() {
+                    bool freed = evict_other_buckets(key, stream);
+                    if (evict_external()) freed = true;
+                    return freed;
+                });
+            cudaGraphDestroy(g);
+            if (ir.outcome == GraphInstantiateOutcome::Ready) {
+                ++live_count;
+                ++capture_count;
+                break;
+            }
+            if (ir.outcome == GraphInstantiateOutcome::FallbackEager) {
+                slot.oom_skip = true;
+                if (ir.warn_eager) {
+                    basalt::log::warn("basalt deepseek41",
+                                      "batch stage graph instantiate out of memory: falling back to per-layer launch");
+                }
+                return StageLaunchStatus::FallbackPerLayer;
+            }
+            if (pdl_try) {
+                basalt::log::warn("basalt deepseek41",
+                                  "batch stage graph instantiate failed with programmatic dependent launch (%s): recapturing without",
+                                  cudaGetErrorString(ci));
+                (void) cudaGetLastError();
+                pdl_force_off = true;
+                continue;
+            }
+            err = std::string("batch stage graph instantiate: ") + cudaGetErrorString(ci);
+            return StageLaunchStatus::Error;
+        }
+        const cudaError_t le = core::window_sync::timed_graph_launch(slot.exec, stream);
+        if (le != cudaSuccess) {
+            err = std::string("batch stage graph launch: ") + cudaGetErrorString(le);
+            return StageLaunchStatus::Error;
+        }
+        return StageLaunchStatus::Launched;
+    }
+
+    template <class BodyFn, class EvictExternalFn>
+    StageLaunchStatus capture_and_launch_stage(StageSlot& slot, int key, cudaStream_t stream, bool allow_capture,
+                                               std::string& err, BodyFn&& body, EvictExternalFn&& evict_external) {
+        return capture_and_launch_stage_impl(
+            slot, key, stream, allow_capture, err, std::forward<BodyFn>(body),
+            [stream](cudaGraphExec_t* out, cudaGraph_t g) {
+                const cudaError_t e = cudaGraphInstantiateWithFlags(out, g, cudaGraphInstantiateFlagUseNodePriority);
+                if (e != cudaSuccess) return e;
+                const cudaError_t ue = cudaGraphUpload(*out, stream);
+                if (ue != cudaSuccess) {
+                    (void) cudaGraphExecDestroy(*out);
+                    *out = nullptr;
+                    (void) cudaGetLastError();
+                    return ue;
+                }
+                return cudaSuccess;
+            },
+            std::forward<EvictExternalFn>(evict_external));
+    }
+
+    template <class BodyFn>
+    StageLaunchStatus capture_and_launch_stage(StageSlot& slot, int key, cudaStream_t stream, bool allow_capture,
+                                               std::string& err, BodyFn&& body) {
+        return capture_and_launch_stage(slot, key, stream, allow_capture, err, std::forward<BodyFn>(body),
+                                        []() { return false; });
     }
 };
 

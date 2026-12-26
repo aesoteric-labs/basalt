@@ -93,6 +93,10 @@ void dspark_commit_rows(const uint16_t* staged, int stage_slots, uint16_t* ring0
 /// out[r * out_stride + i] = mean over the four hyper-connection streams of x[r][s][i], for `n_rows` rows.
 void dspark_hc_mean(const float* x, int n_rows, int n, float* out, int out_stride, void* stream);
 
+/// Device-indirect `dspark_hc_mean` for whole-stage CUDA graphs: writes row `r`'s 4-stream mean into
+/// `row_dst[r][slot_off + i]` when `row_dst[r] != nullptr`.
+void dspark_hc_mean_dev(const float* x, float* const* row_dst, int slot_off, int n_rows, int n, void* stream);
+
 /// out[r] = bf16 row `tok[0]` of w1 [rows][256], as fp32.
 void dspark_markov_gather(const uint16_t* w1, const int32_t* tok, float* out, void* stream);
 

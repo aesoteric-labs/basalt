@@ -123,6 +123,8 @@ struct WindowRows {
     uint64_t *h_pred_status = nullptr, *d_pred_status = nullptr;
     uint32_t pred_gen = 0;
     int pred_il_lo = 0, pred_nl_card = 0;
+    // Device-indirect per-row DSpark feature tap destination pointers ([kMaxRows]), uploaded via put_words per card.
+    float** d_tap_dst = nullptr;
     ~WindowRows() {
         core::OnDevice here(dev);
         for (void* p : dev_allocs) cudaFree(p);
@@ -584,12 +586,17 @@ private:
     bool can_capture_pred(int il, int R) const;
     bool enqueue_pred_router(int il, int R, void* st);
     void poll_and_prefetch_layer(int il);
-    bool enqueue_batch_pre_attn(int il, int R, bool with_prev_tail, bool do_pred, const HcArgs& hca);
-    bool enqueue_batch_post_attn_ffn(int il, int R, bool dev_moe, const HcArgs& hca, const RouterArgs& ra);
-    bool enqueue_batch_layer_full(int il, int R, bool with_prev_tail, bool dev_moe, bool do_pred, const HcArgs& hca,
-                                  const RouterArgs& ra);
+    bool enqueue_batch_pre_attn(int il, int R, bool with_prev_tail, bool do_pred, int tap_slot, const HcArgs& hca);
+    bool enqueue_batch_post_attn_ffn(int il, int R, bool dev_moe, bool stage_mode, const HcArgs& hca,
+                                     const RouterArgs& ra);
+    bool enqueue_batch_layer_full(int il, int R, bool with_prev_tail, bool dev_moe, bool stage_mode, bool do_pred,
+                                  int tap_slot, const HcArgs& hca, const RouterArgs& ra);
     bool enqueue_batch_layer_pre(int il, int R, bool with_prev_tail, bool do_pred, const HcArgs& hca);
     bool enqueue_batch_layer_post(int il, int R, bool dev_moe, const HcArgs& hca, const RouterArgs& ra);
+    CardBatchGraphs::StageLaunchStatus run_batch_stage_span(int s_lo, int s_hi, int R, bool first_with_prev_tail,
+                                                            const HcArgs& hca, const RouterArgs& ra,
+                                                            CardBatchGraphs& bg, CardBatchGraphs::Bucket* bucket,
+                                                            int key, bool allow_capture, bool allow_external_evict);
     bool run_batch_layer_graphed(int il, int R, const model::BatchView& v, LayerOps* const* segs, const int* r0,
                                  const int* nr, bool with_prev_tail, bool dev_moe, const HcArgs& hca, const RouterArgs& ra,
                                  CardBatchGraphs& bg, CardBatchGraphs::Bucket* bucket, int key, bool allow_capture,

@@ -219,6 +219,8 @@ public:
         (void) layer; (void) n_tokens;
         return false;
     }
+    /// True when this card's whole-stage CUDA graph doorbell state is initialized and ready for multi-layer capture.
+    virtual bool dev_moe_stage_ready() const { return false; }
     /// Prepares this card's device residency table and per-window generation word before the card's first layer runs.
     virtual void prepare_dev_moe_window(void* stream) { (void) stream; }
     /// Enqueues the graph-capturable device-side STQ MoE chain (plan + shared expert + exl3_v8_dev + conditional all-hit sum).
@@ -226,6 +228,35 @@ public:
                                        float* sh_out, float* ffn_sum, void* stream, std::string& err) {
         (void) layer; (void) n_tokens; (void) x; (void) ids; (void) weights; (void) sh_out; (void) ffn_sum; (void) stream;
         err = "deepseek41: device-side routed MoE not implemented";
+        return false;
+    }
+    /// Whole-stage variant of `enqueue_dev_moe_graph` that writes routed IDs into this layer's dedicated mapped host slice.
+    virtual bool enqueue_dev_moe_stage_layer(int layer, int n_tokens, const float* x, const int32_t* ids,
+                                             const float* weights, float* sh_out, float* ffn_sum, void* stream,
+                                             std::string& err) {
+        return enqueue_dev_moe_graph(layer, n_tokens, x, ids, weights, sh_out, ffn_sum, stream, err);
+    }
+    /// Enqueues the conditional GPU miss doorbell wait inside a whole-stage CUDA graph (no-op on all-hit layers).
+    virtual void enqueue_dev_moe_stage_wait(int layer, void* stream) {
+        (void) layer; (void) stream;
+    }
+    /// Pre-attention lookahead prefetch table polled by `serve_dev_moe_stage` while a whole-stage graph runs.
+    struct DevMoeStagePred {
+        core::ExpertTier* tier = nullptr;
+        const uint64_t* h_status = nullptr;
+        const int32_t* h_ids = nullptr;
+        uint32_t gen = 0;
+        int il_lo = 0;
+        int nl_card = 0;
+    };
+    /// Host doorbell loop for a launched whole-stage CUDA graph span `[il_lo, il_hi)`: polls per-layer speculative
+    /// prefetch and router hit/miss status words, handles miss layers on the side stream, and releases GPU waits cleanly
+    /// on any error or watchdog timeout.
+    virtual bool serve_dev_moe_stage(int il_lo, int il_hi, int n_tokens, const float* weights, float* out,
+                                     float* shared_out, void* stream, const DevMoeStagePred* pred, std::string& err) {
+        (void) il_lo; (void) il_hi; (void) n_tokens; (void) weights; (void) out; (void) shared_out; (void) stream;
+        (void) pred;
+        err = "deepseek41: whole-stage device MoE doorbell not implemented";
         return false;
     }
     /// Completes a device-planned MoE layer on the host: zero-sync on all-on-main layers, lightweight accounting on

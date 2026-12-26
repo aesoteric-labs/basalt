@@ -393,11 +393,14 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
     }
     LayerOps* card_segs[kMaxRows];
     int staged_card = -1;
+    int taps_waited_card = -1;
     CardBatchGraphs* cur_bg = nullptr;
     CardBatchGraphs::Bucket* cur_bucket = nullptr;
     int cur_key = -1;
     int card_cap_att0 = 0;
     double card_cap_ms0 = 0.0;
+    DevMoeStageSpan stage_spans[kDevStageMaxSpans]{};
+    int n_stage_spans = 0;
     const auto flush_card_capture = [&]() {
         if (!cur_bg) return;
         if (cur_bg->capture_attempts > card_cap_att0) {
@@ -412,6 +415,46 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
         card_cap_ms0 = cur_bg->capture_ms_total;
     };
     const CaptureFlushGuard cap_guard{flush_card_capture};
+    const auto run_engram_layer = [&](int il, int c) -> bool {
+        for (size_t k = 0; k < en.layers.size(); ++k) {
+            if (en.layers[k] != il) continue;
+            const DevTensor* gw = m_.tensor(il, "engram_gate.weight");
+            if (!gw) return fail("layer " + std::to_string(il) + " has no Engram tensors");
+            EngramArgs ea;
+            ea.n_embd = (int) n;
+            for (int i = 0; i < v.n; ++i) {
+                Session* s = seg(i);
+                if (!s->engram_rows_of(k, rows(i), err)) return fail(err);
+                if (!s->engram_project_of(il, rows(i), st, s->erow_d_on(k, c), s->eq8_on(k, c), s->ekv_on(k, c)))
+                    return fail("layer " + std::to_string(il) + " has no Engram tensors");
+                engram_apply(s->ekv_on(k, c), (const float*) gw->ptr, nullptr, rows(i), ea, x_ + row0(i) * kHcMult * n,
+                             st);
+            }
+        }
+        return true;
+    };
+    const auto run_drafter_stage_tail = [&](int c) -> bool {
+        Session* s = seg(v.n - 1);
+        const bool crossed = allow_cross_stage && split_ && c != drafter_card_;
+        if (crossed) {
+            drafter_->after_staging(stream_on(drafter_card_));
+            for (int sc = 0; sc < nc_; ++sc)
+                if (sc != drafter_card_ && !carry_feature_slots(*s, rows(v.n - 1), sc, drafter_card_)) return false;
+            kernels::pdl_state().plain = 1;
+        }
+        const bool local_stage =
+            c == drafter_card_ && (allow_cross_stage || all_taps_on_drafter() || s->feat_p2p_gathered_);
+        if (local_stage || crossed) {
+            ToCard dc(*this, drafter_card_);
+            kernels::PdlScope pdl_stage(false);
+            std::string se;
+            DS_CUDA(cudaEventRecord(s->feat_ev_on(drafter_card_), stream_));
+            s->staged_ = drafter_->stage(s->dwin_, v.reqs[v.n - 1].pos, rows(v.n - 1), s->dfeat_on(drafter_card_),
+                                         s->feat_ev_on(drafter_card_), se);
+            if (!se.empty()) return fail(se);
+        }
+        return true;
+    };
     const auto enter_card = [&](int c) -> bool {
         if (staged_card == c) return true;
         flush_card_capture();
@@ -422,6 +465,8 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
         for (int i = 0; i < v.n; ++i) card_segs[i] = seg(i)->op_[(size_t) c].get();
         op_[(size_t) c]->begin_token(v.reqs[0].pos, R);
         pred_tier_ = nullptr;
+        n_stage_spans = 0;
+        taps_waited_card = -1;
         if (graphed) {
             if (!op_[(size_t) c]->stage_batch_attn(v.n, card_segs, r0, nr, host_pos, R, st, err_)) return false;
             op_[(size_t) c]->prepare_dev_moe_window(st);
@@ -431,6 +476,33 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
             card_cap_ms0 = cur_bg->capture_ms_total;
             cur_key = batch_graph_key(R, lossy_ != nullptr);
             cur_bucket = allow_capture ? &cur_bg->touch_bucket(cur_key, stream_) : cur_bg->find_bucket(cur_key);
+            const int c_lo = std::max(il_lo, m_.split_at(c));
+            const int c_hi = std::min(il_hi, m_.split_end(c));
+            n_stage_spans = plan_dev_moe_stage_spans(
+                c_lo, c_hi, op_[(size_t) c]->dev_moe_stage_ready() && cur_bucket != nullptr,
+                [&](int il) { return op_[(size_t) c]->attn_layer_capturable(il); },
+                [&](int il) { return op_[(size_t) c]->dev_moe_eligible(il, R); },
+                [&](int il) { return engram_at(il); }, stage_spans, kDevStageMaxSpans);
+            if (n_stage_spans > 0 && drafter_ && feat_first_on_[(size_t) c] >= 0 && rows_[(size_t) c] &&
+                rows_[(size_t) c]->d_tap_dst) {
+                if (c == drafter_card_) {
+                    drafter_->after_staging(stream_);
+                } else if (split_) {
+                    if (allow_cross_stage) drafter_->after_staging(stream_);
+                    for (int i = 0; i < v.n; ++i)
+                        DS_CUDA(cudaStreamWaitEvent(stream_, seg(i)->feat_xfer_ev_on(drafter_card_), 0));
+                }
+                taps_waited_card = c;
+                float* tap_ptrs[kMaxRows] = {};
+                const size_t ff = (size_t) drafter_->feature_floats();
+                for (int i = 0; i < v.n; ++i) {
+                    float* base = seg(i)->dfeat_on(c);
+                    for (int t = 0; t < nr[i]; ++t) tap_ptrs[r0[i] + t] = base ? base + (size_t) t * ff : nullptr;
+                }
+                kernels::pdl_state().plain = 1;
+                static_assert(kMaxRows * sizeof(float*) / 4 <= (size_t) kPutWords, "tap pointers fit one put_words");
+                put_words(tap_ptrs, rows_[(size_t) c]->d_tap_dst, (int) ((size_t) R * sizeof(float*) / 4), st);
+            }
             kernels::pdl_state().plain = 1;
         }
         staged_card = c;
@@ -457,28 +529,54 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
         const size_t card = m_.card_of(il);   // the follower sessions' rows on the card that runs this layer
         if (!enter_card((int) card)) return false;
         const bool has_engram = engram_at(il);
+        bool pre_engram_done = false;
+        if (graphed && n_stage_spans > 0) {
+            const DevMoeStageSpan* span = nullptr;
+            for (int si = 0; si < n_stage_spans; ++si) {
+                if (stage_spans[si].lo == il) {
+                    span = &stage_spans[si];
+                    break;
+                }
+            }
+            if (span != nullptr) {
+                if (has_engram) {
+                    if (expand) hc_post(ffn_sum_, x2_, coef_f_[(il - 1) & 1], kHcCoef, R, (int) n, x_, st);
+                    if (!run_engram_layer(il, (int) card)) return false;
+                    pre_engram_done = true;
+                }
+                const bool first_with_prev_tail = expand && !has_engram;
+                const CardBatchGraphs::StageLaunchStatus sst = run_batch_stage_span(
+                    span->lo, span->hi, R, first_with_prev_tail, hca, ra, *cur_bg, cur_bucket, cur_key, allow_capture,
+                    /*allow_external_evict=*/allow_cross_stage);
+                if (sst == CardBatchGraphs::StageLaunchStatus::Error) return false;
+                if (sst == CardBatchGraphs::StageLaunchStatus::Launched) {
+                    if (drafter_) {
+                        if (feat_last_on_[(size_t) card] >= span->lo && feat_last_on_[(size_t) card] < span->hi) {
+                            for (int i = 0; i < v.n; ++i) {
+                                Session* s = seg(i);
+                                DS_CUDA(cudaEventRecord(s->feat_ev_on((int) card), stream_));
+                                s->feat_ev_ready_[(size_t) card] = true;
+                            }
+                        }
+                        if (feat_last_ >= span->lo && feat_last_ < span->hi) {
+                            if (!run_drafter_stage_tail((int) card)) return false;
+                        }
+                    }
+                    il = span->hi - 1;
+                    continue;
+                }
+            }
+        }
         const bool has_tap = drafter_ && (il == feat_first_on_[(size_t) card] || drafter_->feature_slot(il) >= 0);
         const bool fuse_prev_tail = graphed && expand && !has_engram && !has_tap;
-        if (expand && !fuse_prev_tail) hc_post(ffn_sum_, x2_, coef_f_[(il - 1) & 1], kHcCoef, R, (int) n, x_, st);
-        for (size_t k = 0; k < en.layers.size(); ++k) {
-            if (en.layers[k] != il) continue;
-            const DevTensor* gw = m_.tensor(il, "engram_gate.weight");
-            if (!gw) return fail("layer " + std::to_string(il) + " has no Engram tensors");
-            EngramArgs ea;
-            ea.n_embd = (int) n;
-            for (int i = 0; i < v.n; ++i) {
-                Session* s = seg(i);
-                if (!s->engram_rows_of(k, rows(i), err)) return fail(err);
-                if (!s->engram_project_of(il, rows(i), st, s->erow_d_on(k, (int) card), s->eq8_on(k, (int) card),
-                                         s->ekv_on(k, (int) card)))
-                    return fail("layer " + std::to_string(il) + " has no Engram tensors");
-                engram_apply(s->ekv_on(k, (int) card), (const float*) gw->ptr, nullptr, rows(i), ea, x_ + row0(i) * kHcMult * n, st);
-            }
+        if (!pre_engram_done) {
+            if (expand && !fuse_prev_tail) hc_post(ffn_sum_, x2_, coef_f_[(il - 1) & 1], kHcCoef, R, (int) n, x_, st);
+            if (has_engram && !run_engram_layer(il, (int) card)) return false;
         }
         if (drafter_) {
             // the batch's first taps on this card's rows wait for the last staging to have read them, and for the
             // last window's taps to have crossed the cut
-            if (il == feat_first_on_[(size_t) card]) {
+            if (il == feat_first_on_[(size_t) card] && taps_waited_card != (int) card) {
                 if (card == (size_t) drafter_card_) {
                     drafter_->after_staging(stream_);
                     kernels::pdl_state().plain = 1;
@@ -554,29 +652,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
             if (!ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_)) return false;
         }
         if (drafter_ && il == feat_last_) {
-            // every target row is in the sessions' feature rows: the drafter stages one session's beside the window (it
-            // holds one staging); the others' go in when they next draft (inject), as a window that could not stage
-            Session* s = seg(v.n - 1);
-            // if the drafter lives on an earlier card than feat_last_, carry taps across here in serial mode.
-            // In split-pipeline mode (allow_cross_stage == false), only stage inline when all feature taps live
-            // on drafter_card_ (same check as flush_features()); otherwise flush_features() host-stages them cleanly.
-            const bool crossed = allow_cross_stage && split_ && (int) card != drafter_card_;
-            if (crossed) {
-                drafter_->after_staging(stream_on(drafter_card_));
-                for (int sc = 0; sc < nc_; ++sc)
-                    if (sc != drafter_card_ && !carry_feature_slots(*s, rows(v.n - 1), sc, drafter_card_)) return false;
-                kernels::pdl_state().plain = 1;
-            }
-            const bool local_stage =
-                card == (size_t) drafter_card_ && (allow_cross_stage || all_taps_on_drafter() || s->feat_p2p_gathered_);
-            if (local_stage || crossed) {
-                ToCard dc(*this, drafter_card_);   // stage() runs with the drafter's card current
-                kernels::PdlScope pdl_stage(false);
-                std::string se;
-                DS_CUDA(cudaEventRecord(s->feat_ev_on(drafter_card_), stream_));
-                s->staged_ = drafter_->stage(s->dwin_, v.reqs[v.n - 1].pos, rows(v.n - 1), s->dfeat_on(drafter_card_), s->feat_ev_on(drafter_card_), se);
-                if (!se.empty()) return fail(se);
-            }
+            if (!run_drafter_stage_tail((int) card)) return false;
         }
         if (dev_moe) {
             if (!ops_->finish_dev_moe_layer(il, R, rw_, ffn_sum_, sh_out_, st, err_)) return false;

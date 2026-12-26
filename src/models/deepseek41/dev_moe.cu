@@ -1,7 +1,9 @@
 // src/models/deepseek41/dev_moe.cu - device-side routed STQ MoE planner and conditional all-hit weighted sum.
 #include "models/deepseek41/dev_moe.hpp"
 
+#include "basalt/kernels/doorbell.cuh"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/wait_abort.hpp"
 #include "basalt/log.hpp"
 
 #include <cuda_runtime.h>
@@ -303,6 +305,63 @@ __global__ void ds41_wsum_dev_all_hits_kernel(const float* ex_rows, const float*
                                  plan, add, n_rows, n, out);
 }
 
+__device__ __forceinline__ unsigned long long ds41_globaltimer_ns() {
+    unsigned long long t = 0;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+}
+
+__device__ __forceinline__ void ds41_dev_moe_miss_wait_stage(const Ds41DevMoePlan* plan, const uint32_t* d_gen,
+                                                             uint32_t layer_local, uint32_t* d_miss_ready,
+                                                             const uint32_t* d_miss_done,
+                                                             const uint32_t* d_miss_abort,
+                                                             unsigned long long* d_wait_abort,
+                                                             unsigned long long bound_ns) {
+    if (plan->n_misses == 0) return;
+    const uint32_t gen = *d_gen;
+    __threadfence_system();
+    kernels::doorbell_store_release(d_miss_ready, gen);
+    const unsigned long long t0 = ds41_globaltimer_ns();
+    int check_cd = 64;
+    for (;;) {
+        if (kernels::doorbell_load_relaxed(d_miss_done) == gen) {
+            cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
+            return;
+        }
+        if (--check_cd == 0) {
+            check_cd = 64;
+            if (d_miss_abort != nullptr && kernels::doorbell_load_relaxed(d_miss_abort) == gen) {
+                cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
+                return;
+            }
+            const unsigned long long elapsed = ds41_globaltimer_ns() - t0;
+            if (elapsed >= kernels::kWaitPollNs &&
+                kernels::wait_give_up(d_wait_abort, elapsed, bound_ns,
+                                      kernels::wait_abort_code_of(kernels::kWaitHostRelease, 0u, layer_local, 0u))) {
+                return;
+            }
+        }
+        spin_pause();
+    }
+}
+
+__global__ void ds41_dev_moe_miss_wait_kernel(const Ds41DevMoePlan* plan, const uint32_t* d_gen, uint32_t layer_local,
+                                              uint32_t* d_miss_ready, const uint32_t* d_miss_done,
+                                              const uint32_t* d_miss_abort, unsigned long long* d_wait_abort,
+                                              unsigned long long bound_ns) {
+    ds41_dev_moe_miss_wait_stage(plan, d_gen, layer_local, d_miss_ready, d_miss_done, d_miss_abort, d_wait_abort,
+                                 bound_ns);
+}
+
+__device__ __forceinline__ void ds41_dev_moe_signal_done_stage(uint32_t* d_miss_done, uint32_t gen) {
+    __threadfence_system();
+    kernels::doorbell_store_release(d_miss_done, gen);
+}
+
+__global__ void ds41_dev_moe_signal_done_kernel(uint32_t* d_miss_done, uint32_t gen) {
+    ds41_dev_moe_signal_done_stage(d_miss_done, gen);
+}
+
 }  // namespace
 
 void launch_ds41_dev_moe_plan(const int32_t* ids, int n_entries, int k, const uint64_t* ptab, int n_expert,
@@ -337,6 +396,19 @@ void launch_ds41_wsum_dev_all_hits(const float* ex_rows, const float* w, const i
     if (n_tokens <= 0 || n <= 0) return;
     kernels::launch_pdl(ds41_wsum_dev_all_hits_kernel, dim3((unsigned) ((n + 255) / 256), (unsigned) n_tokens),
                         dim3(256), 0, (cudaStream_t) stream, ex_rows, w, ids, plan, add, n_rows, n, out);
+}
+
+void launch_ds41_dev_moe_miss_wait(const Ds41DevMoePlan* plan, const uint32_t* d_gen, uint32_t layer_local,
+                                   uint32_t* d_miss_ready, const uint32_t* d_miss_done,
+                                   const uint32_t* d_miss_abort, unsigned long long* d_wait_abort, void* stream,
+                                   unsigned long long bound_ns) {
+    ds41_dev_moe_miss_wait_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(plan, d_gen, layer_local, d_miss_ready,
+                                                                      d_miss_done, d_miss_abort, d_wait_abort,
+                                                                      bound_ns);
+}
+
+void launch_ds41_dev_moe_signal_done(uint32_t* d_miss_done, uint32_t gen, void* stream) {
+    ds41_dev_moe_signal_done_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(d_miss_done, gen);
 }
 
 }  // namespace basalt::models::deepseek41

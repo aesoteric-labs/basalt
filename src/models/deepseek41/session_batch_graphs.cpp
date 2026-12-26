@@ -1,6 +1,8 @@
-// src/models/deepseek41/session_batch_graphs.cpp - Per-layer and final-head CUDA graph capture/replay for batch decode,
-// plus lossless pre-attention speculative decode expert prefetch.
+// src/models/deepseek41/session_batch_graphs.cpp - Whole-stage and per-layer/final-head CUDA graph capture/replay for
+// batch decode, plus lossless pre-attention speculative decode expert prefetch.
 #include "models/deepseek41/session_internal.hpp"
+
+#include "basalt/kernels/wait_abort.hpp"
 
 #include <atomic>
 
@@ -102,7 +104,8 @@ void Session::poll_and_prefetch_layer(int il) {
         (void) pred_tier_->prefetch_predicted(tl, wr.h_pred_ids + (size_t) li * (size_t) kDevPredMaxMisses, n_pred);
 }
 
-bool Session::enqueue_batch_pre_attn(int il, int R, bool with_prev_tail, bool do_pred, const HcArgs& hca) {
+bool Session::enqueue_batch_pre_attn(int il, int R, bool with_prev_tail, bool do_pred, int tap_slot,
+                                     const HcArgs& hca) {
     const size_t n = (size_t) g_.n_embd;
     void* st = stream_;
     const float* pre_prev = il > 0 ? coef_f_[(il - 1) & 1] : nullptr;
@@ -126,11 +129,15 @@ bool Session::enqueue_batch_pre_attn(int il, int R, bool with_prev_tail, bool do
     if (!pre_prev && !need_x0()) broadcast_streams(cur_, x_, R, (int) n, mix_st_);
     kernels::pdl_state().plain = 1;
     run_hc_mixes(x_, il, "hc_attn_fn.weight", "hc_attn_scale.weight", "hc_attn_base.weight", R, hca, coef_a_, mix_st_);
+    if (tap_slot >= 0 && rows_[(size_t) card_] && rows_[(size_t) card_]->d_tap_dst) {
+        dspark_hc_mean_dev(x_, rows_[(size_t) card_]->d_tap_dst, tap_slot * (int) n, R, (int) n, mix_st_);
+    }
     DS_CUDA(cudaEventRecord(mix_ev_[1], mix_st_));
     return true;
 }
 
-bool Session::enqueue_batch_post_attn_ffn(int il, int R, bool dev_moe, const HcArgs& hca, const RouterArgs& ra_in) {
+bool Session::enqueue_batch_post_attn_ffn(int il, int R, bool dev_moe, bool stage_mode, const HcArgs& hca,
+                                          const RouterArgs& ra_in) {
     const size_t n = (size_t) g_.n_embd;
     void* st = stream_;
     float* coef_f = coef_f_[il & 1];
@@ -158,29 +165,33 @@ bool Session::enqueue_batch_post_attn_ffn(int il, int R, bool dev_moe, const HcA
     DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
     kernels::pdl_state().plain = 1;
     if (dev_moe) {
-        if (!ops_->enqueue_dev_moe_graph(il, R, normed_, ids_, rw_, sh_out_, ffn_sum_, st, err_)) return false;
+        const bool ok = stage_mode
+                            ? ops_->enqueue_dev_moe_stage_layer(il, R, normed_, ids_, rw_, sh_out_, ffn_sum_, st, err_)
+                            : ops_->enqueue_dev_moe_graph(il, R, normed_, ids_, rw_, sh_out_, ffn_sum_, st, err_);
+        if (!ok) return false;
     } else {
         ops_->stage_ids(R, ids_, st);
         if (!ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_)) return false;
     }
     // Join mix_st_ after FFN kernels so hc_mixes(ffn) overlaps router, shared expert, and device-side routed MoE
-    // while keeping every forked child stream cleanly rejoined before cudaStreamEndCapture.
+    // while keeping every forked child stream cleanly rejoined before miss handoff / cudaStreamEndCapture.
     DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
+    if (dev_moe && stage_mode) ops_->enqueue_dev_moe_stage_wait(il, st);
     return true;
 }
 
-bool Session::enqueue_batch_layer_full(int il, int R, bool with_prev_tail, bool dev_moe, bool do_pred,
-                                       const HcArgs& hca, const RouterArgs& ra) {
-    if (!enqueue_batch_pre_attn(il, R, with_prev_tail, do_pred, hca)) return false;
+bool Session::enqueue_batch_layer_full(int il, int R, bool with_prev_tail, bool dev_moe, bool stage_mode, bool do_pred,
+                                       int tap_slot, const HcArgs& hca, const RouterArgs& ra) {
+    if (!enqueue_batch_pre_attn(il, R, with_prev_tail, do_pred, tap_slot, hca)) return false;
     if (!ops_->attention_rows_full_graph(il, R, normed_, attn_out_, stream_, err_)) return false;
     DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[1], 0));
     if (do_pred) DS_CUDA(cudaStreamWaitEvent(stream_, pred_ev_[1], 0));
     kernels::pdl_state().plain = 1;
-    return enqueue_batch_post_attn_ffn(il, R, dev_moe, hca, ra);
+    return enqueue_batch_post_attn_ffn(il, R, dev_moe, stage_mode, hca, ra);
 }
 
 bool Session::enqueue_batch_layer_pre(int il, int R, bool with_prev_tail, bool do_pred, const HcArgs& hca) {
-    if (!enqueue_batch_pre_attn(il, R, with_prev_tail, do_pred, hca)) return false;
+    if (!enqueue_batch_pre_attn(il, R, with_prev_tail, do_pred, /*tap_slot=*/-1, hca)) return false;
     if (!ops_->attention_rows_pre_graph(il, R, normed_, stream_, err_)) return false;
     DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[1], 0));
     if (do_pred) DS_CUDA(cudaStreamWaitEvent(stream_, pred_ev_[1], 0));
@@ -189,7 +200,65 @@ bool Session::enqueue_batch_layer_pre(int il, int R, bool with_prev_tail, bool d
 
 bool Session::enqueue_batch_layer_post(int il, int R, bool dev_moe, const HcArgs& hca, const RouterArgs& ra) {
     if (!ops_->attention_rows_post_graph(il, R, attn_out_, stream_, err_)) return false;
-    return enqueue_batch_post_attn_ffn(il, R, dev_moe, hca, ra);
+    return enqueue_batch_post_attn_ffn(il, R, dev_moe, /*stage_mode=*/false, hca, ra);
+}
+
+CardBatchGraphs::StageLaunchStatus Session::run_batch_stage_span(int s_lo, int s_hi, int R, bool first_with_prev_tail,
+                                                                 const HcArgs& hca, const RouterArgs& ra,
+                                                                 CardBatchGraphs& bg, CardBatchGraphs::Bucket* bucket,
+                                                                 int key, bool allow_capture,
+                                                                 bool allow_external_evict) {
+    if (const unsigned long long ac = kernels::wait_abort_code(); ac != 0) {
+        err_ = "deepseek41: a device wait timed out in an earlier window (" + kernels::wait_abort_text(ac) + ")";
+        return CardBatchGraphs::StageLaunchStatus::Error;
+    }
+    if (!bucket || !ops_->dev_moe_stage_ready()) return CardBatchGraphs::StageLaunchStatus::FallbackPerLayer;
+    bool any_pred = false;
+    for (int il = s_lo; il < s_hi; ++il) {
+        if (can_capture_pred(il, R)) {
+            any_pred = true;
+            break;
+        }
+    }
+    const bool with_drafter = drafter_ != nullptr;
+    CardBatchGraphs::StageSlot* ss =
+        bg.find_or_alloc_stage(*bucket, s_lo, s_hi, first_with_prev_tail, any_pred, with_drafter, stream_);
+    if (!ss) return CardBatchGraphs::StageLaunchStatus::FallbackPerLayer;
+    const auto evict_external = [&]() -> bool {
+        if (!allow_external_evict) return false;
+        return m_.solo_graph_owner().clear([](Session* prev) { prev->release_solo_graphs(); });
+    };
+    const CardBatchGraphs::StageLaunchStatus st = bg.capture_and_launch_stage(
+        *ss, key, stream_, allow_capture, err_,
+        [&]() {
+            for (int il = s_lo; il < s_hi; ++il) {
+                const bool wpt = (il == s_lo) ? first_with_prev_tail : true;
+                const bool lp = any_pred && can_capture_pred(il, R);
+                const int tap_slot = with_drafter ? drafter_->feature_slot(il) : -1;
+                if (!enqueue_batch_layer_full(il, R, wpt, /*dev_moe=*/true, /*stage_mode=*/true, lp, tap_slot, hca, ra))
+                    return false;
+            }
+            return true;
+        },
+        evict_external);
+    kernels::pdl_state().plain = 1;
+    if (st != CardBatchGraphs::StageLaunchStatus::Launched) return st;
+    LayerOps::DevMoeStagePred pred{};
+    const LayerOps::DevMoeStagePred* pred_ptr = nullptr;
+    if (any_pred && pred_tier_ && rows_[(size_t) card_]) {
+        const WindowRows& wr = *rows_[(size_t) card_];
+        pred.tier = pred_tier_;
+        pred.h_status = wr.h_pred_status;
+        pred.h_ids = wr.h_pred_ids;
+        pred.gen = wr.pred_gen;
+        pred.il_lo = wr.pred_il_lo;
+        pred.nl_card = wr.pred_nl_card;
+        pred_ptr = &pred;
+    }
+    if (!ops_->serve_dev_moe_stage(s_lo, s_hi, R, rw_, ffn_sum_, sh_out_, stream_, pred_ptr, err_))
+        return CardBatchGraphs::StageLaunchStatus::Error;
+    kernels::pdl_state().plain = 1;
+    return CardBatchGraphs::StageLaunchStatus::Launched;
 }
 
 bool Session::run_batch_layer_graphed(int il, int R, const model::BatchView& v, LayerOps* const* segs, const int* r0,
@@ -206,7 +275,9 @@ bool Session::run_batch_layer_graphed(int il, int R, const model::BatchView& v, 
         // !allow_capture cache miss: run eagerly without touching or evicting warm LRU buckets.
         kernels::PdlScope pdl(!bg.pdl_force_off && kernels::pdl_requested(), /*first_plain=*/true);
         if (capturable) {
-            if (!enqueue_batch_layer_full(il, R, with_prev_tail, dev_moe, do_pred, hca, ra)) return false;
+            if (!enqueue_batch_layer_full(il, R, with_prev_tail, dev_moe, /*stage_mode=*/false, do_pred, /*tap_slot=*/-1,
+                                          hca, ra))
+                return false;
             kernels::pdl_state().plain = 1;
             if (do_pred) poll_and_prefetch_layer(il);
             return true;
@@ -230,7 +301,10 @@ bool Session::run_batch_layer_graphed(int il, int R, const model::BatchView& v, 
     if (capturable) {
         const bool ok = bg.run_slot(
             ls.part[0], ls.oom_skip[0], key, stream_, allow_capture, err_,
-            [&]() { return enqueue_batch_layer_full(il, R, with_prev_tail, dev_moe, do_pred, hca, ra); },
+            [&]() {
+                return enqueue_batch_layer_full(il, R, with_prev_tail, dev_moe, /*stage_mode=*/false, do_pred,
+                                                /*tap_slot=*/-1, hca, ra);
+            },
             evict_external);
         kernels::pdl_state().plain = 1;
         if (ok && do_pred) poll_and_prefetch_layer(il);
