@@ -130,7 +130,7 @@ model::SplitSpec DsModel::build_split_spec(const model::GpuCards& c, const model
         bytes += layer_cache_bytes(g, l, want_ctx, cache_format_);
         s.layer.push_back(bytes);
     }
-    const uint64_t ws_bytes = ctxp::workspace_bytes(want_ctx);
+    const uint64_t ws_bytes = ctxp::workspace_bytes(want_ctx, cache_format_);
     s.fixed.assign(nc, kSplitPromptFloor + ws_bytes);
     uint64_t global_bytes = 0;
     for (const auto& [name, t] : pack_.tensors)

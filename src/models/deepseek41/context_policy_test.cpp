@@ -320,6 +320,30 @@ int main() {
             rs.further.push_back(s2);
             CHECK(rs.bytes() == 40 * 4096);
         }
+
+        // Right-sized FP16-partial MQA workspace (mws_cap_rows), Fp8 decode indexer workspace, and multi-chunk fetch_scratch
+        {
+            CHECK(mws_cap_rows(1) == 5 && mws_cap_rows(8) == 5);
+            CHECK(mws_cap_rows(16) == 8 && mws_cap_rows(32) == 16 && mws_cap_rows(48) == 16 && mws_cap_rows(64) == 16);
+            // Safety invariant: mws_cap=5 holds all 8 solo rows at max n_splits=10 with FP16 partials (258 vs 514 floats)
+            CHECK(mws_cap_rows(8) * 10 * 514 >= 8 * 10 * 258);
+
+            // Fp8 decode indexer workspace stays <= 16 MiB at 1M context (vs 72 MiB Fp16 -> >55 MiB reclaimed)
+            const uint64_t ws1m_f8 = workspace_bytes(kNative, F8);
+            const uint64_t ws1m_f16 = workspace_bytes(kNative, F16);
+            CHECK(ws1m_f8 <= 16 * M && ws1m_f8 >= 4 * M);
+            CHECK(ws1m_f16 > ws1m_f8 + 55 * M);
+            CHECK(workspace_bytes(4096, F8) <= workspace_bytes(4096, F16));
+
+            // Multi-chunk fetch_scratch_slots: 160 MiB/bank ([8, 16], strictly above 80 MiB baseline) on single-GPU fast PCIe
+            CHECK(fetch_scratch_slots(0, true, 63.0e9) == 0);
+            CHECK(fetch_scratch_slots(20 * M, true, 63.0e9) == 8);      // 160 MiB/bank vs 320 MiB/bank (+320 MiB saved)
+            CHECK(fetch_scratch_slots(20 * M, true, 31.5e9) == 6);      // Gen4 stays at 80 MiB baseline
+            CHECK(fetch_scratch_slots(20 * M, false, 63.0e9) == 6);     // multi-GPU stays at 80 MiB baseline
+            CHECK(fetch_scratch_slots(13500000ull, true, 63.0e9) == 12);
+            CHECK(fetch_scratch_slots(8 * M, true, 63.0e9) == 16);
+            CHECK(fetch_scratch_slots(5 * M, true, 63.0e9) == 16);
+        }
     }
 
     if (g_fail == 0) std::printf("context_policy_test: ok\n");

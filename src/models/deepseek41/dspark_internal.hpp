@@ -22,6 +22,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/models/deepseek41/attn.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
+#include "basalt/models/deepseek41/dense_dispatch.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "models/deepseek41/dspark_cand_policy.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"

@@ -923,16 +923,12 @@ bool KernelOps::shared_impl(int il, int T, const float* x, float* out, void* str
         return false;
     }
     const int nf = g_.n_ff_exp * std::max(g_.n_shared, 1);
+    ds41_l2_prefetch_q8(gt->type, gt->ptr, (size_t) gt->bytes, stream);
     kernels::native_quantize_q8_1(x, sh_q1_, kAttnEmbd, T, stream);
-    if (gt->type == 46 && up->type == 46) {
-        kernels::native_mxfp8_mmvq_pair(gt->ptr, up->ptr, sh_q1_, sh_g_, sh_u_, kAttnEmbd, nf, T, stream);
-    } else {
-        kernels::native_mmvq(gt->type, gt->ptr, sh_q1_, sh_g_, kAttnEmbd, nf, T, stream);
-        kernels::native_mmvq(up->type, up->ptr, sh_q1_, sh_u_, kAttnEmbd, nf, T, stream);
-    }
-    kernels::swiglu_clamped(sh_g_, sh_u_, g_.clamp_shexp[(size_t) il], sh_h_, 1, nf * T, nf * T, stream);
-    kernels::native_quantize_q8_1(sh_h_, sh_q2_, nf, T, stream);
-    kernels::native_mmvq(dn->type, dn->ptr, sh_q2_, out, nf, kAttnEmbd, T, stream);
+    ds41_dense_proj_pair(gt->type, gt->ptr, sh_g_, nf, up->type, up->ptr, sh_u_, nf, sh_q1_, kAttnEmbd, T, stream);
+    ds41_l2_prefetch_q8(dn->type, dn->ptr, (size_t) dn->bytes, stream);
+    kernels::native_swiglu_clamped_quantize_q8_1(sh_g_, sh_u_, g_.clamp_shexp[(size_t) il], sh_q2_, nf, T, stream);
+    ds41_dense_proj(dn->type, dn->ptr, sh_q2_, out, nf, kAttnEmbd, T, stream);
     m_.apply_proj_edit(il, ProjEditSite::FfnSharedDown, out, T, stream);
     return true;
 }

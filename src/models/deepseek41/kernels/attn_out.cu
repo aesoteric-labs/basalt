@@ -22,6 +22,7 @@
 // SOFTWARE.
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/deepseek41/attn.hpp"
+#include "basalt/models/deepseek41/dense_dispatch.hpp"
 #include "attn_out_grouped.hpp"
 
 #include <algorithm>
@@ -63,7 +64,7 @@ void attn_out(const float* attn, const AttnOutWeights& w, int n_tokens, void* xq
         }
     }
     kernels::native_quantize_q8_1(oa_scratch, xq_scratch, kAttnOutWidth, n_tokens, stream);
-    kernels::native_mmvq(w.wo_b_type, w.wo_b, xq_scratch, out, kAttnOutWidth, kAttnEmbd, n_tokens, stream);
+    ds41_dense_proj(w.wo_b_type, w.wo_b, xq_scratch, out, kAttnOutWidth, kAttnEmbd, n_tokens, stream);
 }
 
 }  // namespace basalt::models::deepseek41

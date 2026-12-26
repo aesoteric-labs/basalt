@@ -182,22 +182,40 @@ bool Session::init(std::string& err) {
         const size_t n = (size_t) g_.n_embd;
         const uint64_t lat_b = ctxp::latent_row_bytes(m_.cache_format());
         const uint64_t idx_b = ctxp::index_row_bytes(m_.cache_format());
+        const auto al256 = [](size_t b) { return (b + 255u) & ~size_t(255u); };
         for (int c = 0; c + 1 < nc_; ++c) {
             WindowRows& wrc = *rows_[(size_t) c];
             const bool has_rep = m_.replicated_kv_layer(c + 1) >= 0;
             const bool need_host = !peer_[c] && cs_[(size_t) c].dev != cs_[(size_t) c + 1].dev;
             core::OnDevice here(cs_[(size_t) c].dev);
-            for (int slot = 0; slot < WindowRows::kHandoffSlots; ++slot) {
-                if (!wrc.handoff_x[slot]) {
-                    if (!wrc.buf(wrc.handoff_x[slot], B * kHcMult * n) || !wrc.buf(wrc.handoff_coef[slot], B * kHcCoef)) {
-                        err = "out of device memory for the split hand-off staging";
-                        return false;
-                    }
-                    if (has_rep && (!wrc.buf(wrc.handoff_cand[slot], B * kMaxCandBlocks) || !wrc.buf(wrc.handoff_cand_n[slot], B))) {
-                        err = "out of device memory for the split candidate hand-off staging";
-                        return false;
+            if (!wrc.handoff_x[0]) {
+                size_t hoff = 0;
+                const auto hres = [&](size_t b) { const size_t o = hoff; hoff += al256(b); return o; };
+                size_t ox[WindowRows::kHandoffSlots] = {}, ocf[WindowRows::kHandoffSlots] = {};
+                size_t ocd[WindowRows::kHandoffSlots] = {}, ocdn[WindowRows::kHandoffSlots] = {};
+                for (int slot = 0; slot < WindowRows::kHandoffSlots; ++slot) {
+                    ox[slot] = hres(B * kHcMult * n * sizeof(float));
+                    ocf[slot] = hres(B * kHcCoef * sizeof(float));
+                    if (has_rep) {
+                        ocd[slot] = hres(B * kMaxCandBlocks * sizeof(int32_t));
+                        ocdn[slot] = hres(B * sizeof(int32_t));
                     }
                 }
+                uint8_t* hslab = nullptr;
+                if (!wrc.buf(hslab, hoff + 256u)) {
+                    err = "out of device memory for the split hand-off staging";
+                    return false;
+                }
+                for (int slot = 0; slot < WindowRows::kHandoffSlots; ++slot) {
+                    wrc.handoff_x[slot] = (float*) (hslab + ox[slot]);
+                    wrc.handoff_coef[slot] = (float*) (hslab + ocf[slot]);
+                    if (has_rep) {
+                        wrc.handoff_cand[slot] = (int32_t*) (hslab + ocd[slot]);
+                        wrc.handoff_cand_n[slot] = (int32_t*) (hslab + ocdn[slot]);
+                    }
+                }
+            }
+            for (int slot = 0; slot < WindowRows::kHandoffSlots; ++slot) {
                 if (need_host && !wrc.h_handoff[slot]) {
                     if (!wrc.host(wrc.h_handoff[slot], B * kHcMult * n) || !wrc.host(wrc.h_coef[slot], B * kHcCoef)) {
                         err = "out of pinned memory for the split hand-off";
@@ -256,39 +274,69 @@ bool Session::init_card(int card, std::string& err) {
     }
     const EngramInfo& en = m_.pack().engram;
     const size_t cols = (size_t) en.hash.n_cols() * 256;
-    // the card's window rows, made by the first session on it
+    // the card's window rows, made by the first session on it (packed into one 256B-aligned slab)
     std::shared_ptr<void>& shared = m_.window_rows(card);
     if (!shared) {
         auto w = std::make_shared<WindowRows>();
         w->dev = cs_[(size_t) card].dev;
         const int B = m_.batch_rows();
-        bool ok = w->buf(w->x, 4 * n * B) && w->buf(w->x2, 4 * n * B) && w->buf(w->cur, n * B) && w->buf(w->normed, n * B) &&
-                  w->buf(w->attn_out, n * B) && w->buf(w->moe_out, n * B) && w->buf(w->sh_out, n * B) &&
-                  w->buf(w->ffn_sum, n * B) && w->buf(w->coef_a, kHcCoef * B) && w->buf(w->coef_f[0], kHcCoef * B) &&
-                  w->buf(w->coef_f[1], kHcCoef * B) && w->buf(w->hc_ws, hc_mixes_workspace_floats(B)) &&
-                  w->buf(w->rlogits, (size_t) g_.n_expert * B) && w->buf(w->rw, (size_t) 8 * B) && w->buf(w->ids, (size_t) 8 * B);
+        const auto al256 = [](size_t b) { return (b + 255u) & ~size_t(255u); };
+        size_t off = 0;
+        const auto res = [&](size_t b) { const size_t o = off; off += al256(b); return o; };
+        const size_t o_x = res(4 * n * B * sizeof(float)), o_x2 = res(4 * n * B * sizeof(float));
+        const size_t o_cur = res(n * B * sizeof(float)), o_norm = res(n * B * sizeof(float));
+        const size_t o_ao = res(n * B * sizeof(float)), o_mo = res(n * B * sizeof(float));
+        const size_t o_so = res(n * B * sizeof(float)), o_fs = res(n * B * sizeof(float));
+        const size_t o_ca = res((size_t) kHcCoef * B * sizeof(float));
+        const size_t o_cf0 = res((size_t) kHcCoef * B * sizeof(float));
+        const size_t o_cf1 = res((size_t) kHcCoef * B * sizeof(float));
+        const size_t o_hcws = res(hc_mixes_workspace_floats(B) * sizeof(float));
+        const size_t o_rl = res((size_t) g_.n_expert * B * sizeof(float));
+        const size_t o_rw = res((size_t) 8 * B * sizeof(float)), o_ids = res((size_t) 8 * B * sizeof(int32_t));
+        size_t o_blogits = 0, o_lp = 0, o_am = 0, o_amws = 0;
+        const size_t am_ws_b = argmax_workspace_bytes();
         if (card == head_) {   // the head and its draws stand on the card that runs the last layer
-            ok = ok && w->buf(w->blogits, (size_t) g_.n_vocab * B) &&
-                 w->buf(w->lp_buf, kernels::row_logprobs_scratch_floats(W, (int) g_.n_vocab) + (size_t) W * (kernels::kLogprobStride + 1)) &&
-                 w->buf(w->am_dev, (size_t) W);
-            uint8_t* ws = nullptr;
-            ok = ok && w->buf(ws, argmax_workspace_bytes()) && cudaMemset(ws, 0, argmax_workspace_bytes()) == cudaSuccess;
-            w->am_ws = ws;
+            o_blogits = res((size_t) g_.n_vocab * B * sizeof(float));
+            o_lp = res((kernels::row_logprobs_scratch_floats(W, (int) g_.n_vocab) +
+                        (size_t) W * (kernels::kLogprobStride + 1)) * sizeof(float));
+            o_am = res((size_t) W * sizeof(int32_t));
+            o_amws = res(am_ws_b);
         }
-        for (size_t k = 0; ok && k < en.layers.size(); ++k) {   // a segment's Engram rows at a time (at most W)
-            float* kv = nullptr;
-            uint8_t* q = nullptr;
-            ok = w->buf(kv, 5 * n * W) && w->buf(q, kernels::native_q8_1_bytes((int) cols, W));
-            w->ekv.push_back(kv);
-            w->eq8.push_back(q);
+        std::vector<size_t> o_ekv(en.layers.size()), o_eq8(en.layers.size());
+        const size_t eq8_b = kernels::native_q8_1_bytes((int) cols, W);
+        for (size_t k = 0; k < en.layers.size(); ++k) {   // a segment's Engram rows at a time (at most W)
+            o_ekv[k] = res(5 * n * W * sizeof(float));
+            o_eq8[k] = res(eq8_b);
         }
-        uint8_t* q8 = nullptr;
-        ok = ok && w->buf(q8, std::max<size_t>(kernels::native_q8_1_bytes((int) std::max<size_t>(cols, n), B), 1 << 16));
-        w->q8 = q8;
-        if (!ok) {
+        const size_t o_q8 =
+            res(std::max<size_t>(kernels::native_q8_1_bytes((int) std::max<size_t>(cols, n), B), 1 << 16));
+        uint8_t* slab = nullptr;
+        if (!w->buf(slab, off + 256u)) {
             err = "out of device memory for the window rows";
             return false;
         }
+        w->x = (float*) (slab + o_x); w->x2 = (float*) (slab + o_x2);
+        w->cur = (float*) (slab + o_cur); w->normed = (float*) (slab + o_norm);
+        w->attn_out = (float*) (slab + o_ao); w->moe_out = (float*) (slab + o_mo);
+        w->sh_out = (float*) (slab + o_so); w->ffn_sum = (float*) (slab + o_fs);
+        w->coef_a = (float*) (slab + o_ca); w->coef_f[0] = (float*) (slab + o_cf0); w->coef_f[1] = (float*) (slab + o_cf1);
+        w->hc_ws = (float*) (slab + o_hcws); w->rlogits = (float*) (slab + o_rl);
+        w->rw = (float*) (slab + o_rw); w->ids = (int32_t*) (slab + o_ids);
+        if (card == head_) {
+            w->blogits = (float*) (slab + o_blogits);
+            w->lp_buf = (float*) (slab + o_lp);
+            w->am_dev = (int32_t*) (slab + o_am);
+            w->am_ws = slab + o_amws;
+            if (cudaMemset(w->am_ws, 0, am_ws_b) != cudaSuccess) {
+                err = "out of device memory for the window rows";
+                return false;
+            }
+        }
+        for (size_t k = 0; k < en.layers.size(); ++k) {
+            w->ekv.push_back((float*) (slab + o_ekv[k]));
+            w->eq8.push_back(slab + o_eq8[k]);
+        }
+        w->q8 = slab + o_q8;
         shared = w;
     }
     rows_[(size_t) card] = std::static_pointer_cast<WindowRows>(shared);

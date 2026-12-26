@@ -2,6 +2,7 @@
 // sizing, VRAM gating, and lazy exact fallback.
 #include "models/deepseek41/vhead_policy.hpp"
 #include "basalt/kernels/vhead_cert.hpp"
+#include "basalt/models/deepseek41/dense_dispatch.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -181,6 +182,37 @@ int main() {
             e.bias_on = false;
             e.has_penalties = true;
             CHECK(!vhead_eligible(e));
+        }
+
+        // Q8_0 dense Tensor Core dispatch policy across all DeepSeek-V4.1 projection shapes and widths
+        {
+            // n_in % 512 == 0 (attn_kv 5120->512, attn_q_a 5120->1280, wo_b 8192->5120, shexp gate/up 5120->2304)
+            CHECK(ds41_dense_plan(8, 5120, 1280, 1, true, true) == Ds41DenseOp::DenseTc);
+            CHECK(ds41_dense_plan(8, 5120, 1280, 48, true, true) == Ds41DenseOp::DenseTc);
+            CHECK(ds41_dense_plan(8, 8192, 5120, 8, true, true) == Ds41DenseOp::DenseTc);
+            // n_in % 256 == 0, n_in % 512 != 0 (attn_q_b 1280->32768, shexp down 2304->5120) -> dense_sk_q8(split1)
+            CHECK(ds41_dense_plan(8, 1280, 32768, 1, true, false) == Ds41DenseOp::DenseSkQ8Split1);
+            CHECK(ds41_dense_plan(8, 2304, 5120, 48, true, false) == Ds41DenseOp::DenseSkQ8Split1);
+            // No int8 tensor cores (has_sk_q8 == false) or non-Q8_0 (Q6_K=14, MXFP8=46) -> native_mmvq
+            CHECK(ds41_dense_plan(8, 5120, 1280, 8, false, true) == Ds41DenseOp::NativeMmvq);
+            CHECK(ds41_dense_plan(14, 5120, 1280, 8, true, true) == Ds41DenseOp::NativeMmvq);
+            CHECK(ds41_dense_plan(46, 5120, 1280, 8, true, true) == Ds41DenseOp::NativeMmvq);
+            // Paired projections (ffn_gate_shexp + ffn_up_shexp, attn_q_a + attn_kv)
+            CHECK(ds41_dense_pair_plan(46, 46, 5120, 2304, 2304, 8, false, false, false) == Ds41DensePairOp::Mxfp8Pair);
+            CHECK(ds41_dense_pair_plan(46, 46, 5120, 1280, 512, 8, false, false, false) == Ds41DensePairOp::Separate);
+            // Narrow Q8_0 (T <= 8): uses DenseTcPair only when smem fits (has_tc_pair), else Separate (dense_tc x2)
+            CHECK(ds41_dense_pair_plan(8, 8, 5120, 2304, 2304, 8, /*has_tc_pair=*/false, true, true) ==
+                  Ds41DensePairOp::Separate);
+            CHECK(ds41_dense_pair_plan(8, 8, 2048, 1024, 1024, 8, /*has_tc_pair=*/true, true, true) ==
+                  Ds41DensePairOp::DenseTcPair);
+            // Wide Q8_0 (T > 8): fuses into DenseSkQ8Pair whenever both share the same dense_tc layout tree
+            CHECK(ds41_dense_pair_plan(8, 8, 5120, 2304, 2304, 16, false, true, true) ==
+                  Ds41DensePairOp::DenseSkQ8Pair);
+            CHECK(ds41_dense_pair_plan(8, 8, 5120, 1280, 512, 32, false, true, true) ==
+                  Ds41DensePairOp::DenseSkQ8Pair);
+            CHECK(ds41_dense_pair_plan(8, 8, 5120, 1280, 512, 32, false, true, false) == Ds41DensePairOp::Separate);
+            CHECK(ds41_dense_pair_plan(8, 8, 2304, 1024, 1024, 16, false, true, false) ==
+                  Ds41DensePairOp::DenseSkQ8Pair);
         }
     }
 
