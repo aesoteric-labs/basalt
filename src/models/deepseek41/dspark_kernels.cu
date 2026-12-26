@@ -62,6 +62,19 @@ __global__ void k_hc_mean(const float* x, int n, float* __restrict__ out, int ou
     out[r * out_stride + i] = (row[i] + row[n + i] + row[2 * n + i] + row[3 * n + i]) * 0.25f;
 }
 
+__device__ __forceinline__ void hc_mean_dev_stage(int i, size_t r, const float* x, float* const* row_dst,
+                                                  int slot_off, int n) {
+    if (i >= n) return;
+    float* dst = row_dst[r];
+    if (!dst) return;
+    const float* row = x + r * 4 * n;
+    dst[(size_t) slot_off + i] = (row[i] + row[n + i] + row[2 * n + i] + row[3 * n + i]) * 0.25f;
+}
+
+__global__ void k_hc_mean_dev(const float* x, float* const* row_dst, int slot_off, int n) {
+    hc_mean_dev_stage((int) (blockIdx.x * blockDim.x + threadIdx.x), (size_t) blockIdx.y, x, row_dst, slot_off, n);
+}
+
 __device__ __forceinline__ float bf16f(uint16_t b) { return __uint_as_float((uint32_t) b << 16); }
 
 __global__ void k_markov_gather(const uint16_t* __restrict__ w1, const int32_t* __restrict__ tok,
@@ -300,6 +313,13 @@ void dspark_hc_mean(const float* x, int n_rows, int n, float* out, int out_strid
     kernels::launch_pdl(k_hc_mean, dim3((n + 255) / 256, n_rows), dim3(256), 0, (cudaStream_t) stream, x, n, out,
                         out_stride);
     check("dspark_hc_mean");
+}
+
+void dspark_hc_mean_dev(const float* x, float* const* row_dst, int slot_off, int n_rows, int n, void* stream) {
+    if (n_rows <= 0 || n <= 0) return;
+    k_hc_mean_dev<<<dim3((unsigned) ((n + 255) / 256), (unsigned) n_rows), 256, 0, (cudaStream_t) stream>>>(
+        x, row_dst, slot_off, n);
+    check("dspark_hc_mean_dev");
 }
 
 void dspark_markov_gather(const uint16_t* w1, const int32_t* tok, float* out, void* stream) {

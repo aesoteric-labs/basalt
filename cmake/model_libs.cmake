@@ -427,7 +427,7 @@ if(BASALT_MODEL_DEEPSEEK41)
 add_library(model_deepseek41 STATIC src/models/deepseek41/adapter.cpp src/models/deepseek41/tokenizer/pretok_joyai.cpp src/models/deepseek41/pack.cpp
   src/models/deepseek41/model.cpp src/models/deepseek41/model_split.cpp src/models/deepseek41/model_edits.cpp src/models/deepseek41/memory_plan.cpp src/models/deepseek41/session.cpp src/models/deepseek41/session_batch.cpp src/models/deepseek41/session_batch_graphs.cpp src/models/deepseek41/session_decode.cpp src/models/deepseek41/session_prompt.cpp src/models/deepseek41/session_prefill_batch.cpp
   src/models/deepseek41/session_state.cpp src/models/deepseek41/session_step.cpp src/models/deepseek41/layer_ops.cpp
-  src/models/deepseek41/ops_kernels.cpp src/models/deepseek41/ops_kernels_attn.cpp src/models/deepseek41/ops_kernels_routed.cpp src/models/deepseek41/prompt_host.cpp src/models/deepseek41/ops.cu src/models/deepseek41/dev_moe.cu
+  src/models/deepseek41/ops_kernels.cpp src/models/deepseek41/ops_kernels_attn.cpp src/models/deepseek41/ops_kernels_routed.cpp src/models/deepseek41/ops_kernels_dev_moe.cpp src/models/deepseek41/prompt_host.cpp src/models/deepseek41/ops.cu src/models/deepseek41/dev_moe.cu
   src/models/deepseek41/prefill.cpp src/models/deepseek41/prefill_batch.cpp src/models/deepseek41/prefill_ffn.cpp src/models/deepseek41/prefill_ffn_ahead.cpp src/models/deepseek41/prefill_ffn_stq.cpp src/models/deepseek41/stq_peer_prefill.cpp src/models/deepseek41/prefill_ffn.cu src/models/deepseek41/attn_batch.cpp src/models/deepseek41/attn_dense.cu
   src/models/deepseek41/dspark.cpp src/models/deepseek41/dspark_load.cpp src/models/deepseek41/dspark_run.cpp src/models/deepseek41/dspark_kernels.cu src/models/deepseek41/dspark_cand_kernels.cu src/models/deepseek41/dspark_moe_kernels.cu
   src/models/deepseek41/dfly_meta.cpp src/models/deepseek41/dfly.cpp src/models/deepseek41/dfly_kernels.cu
@@ -655,6 +655,13 @@ if(BUILD_TESTING)
   target_link_libraries(ds41_dev_moe_parity PRIVATE model_deepseek41 warnings ${_gpu_runtime_target})
   basalt_gpu_test(NAME ds41_dev_moe_parity COMMAND ds41_dev_moe_parity)
   set_tests_properties(ds41_dev_moe_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+  add_executable(ds41_stage_graph_doorbell_test tests/models/deepseek41/stage_graph_doorbell_test.cpp)
+  target_include_directories(ds41_stage_graph_doorbell_test PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(ds41_stage_graph_doorbell_test PRIVATE model_deepseek41 warnings ${_gpu_runtime_target})
+  basalt_embed_manifest(ds41_stage_graph_doorbell_test)
+  basalt_gpu_test(NAME ds41_stage_graph_doorbell_test COMMAND ds41_stage_graph_doorbell_test)
+  set_tests_properties(ds41_stage_graph_doorbell_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
   # the DFly2 drafter's metadata, MXFP4 repacking, geometry validation, and tap indexing (no GPU)
   add_executable(ds41_dfly_test src/models/deepseek41/dfly_test.cpp src/models/deepseek41/dfly_meta.cpp)
   target_include_directories(ds41_dfly_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)

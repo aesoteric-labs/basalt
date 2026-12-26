@@ -216,6 +216,12 @@ void wait_word(const uint32_t* word, uint32_t value, void* stream) {
     check_launch("wait_word");
 }
 
+void wait_word_preload() {
+    cudaFuncAttributes attr{};
+    (void) cudaFuncGetAttributes(&attr, wait_word_kernel);
+    (void) cudaGetLastError();
+}
+
 __global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t value) {
     while (*flag < value) spin_pause();
     __threadfence_system();

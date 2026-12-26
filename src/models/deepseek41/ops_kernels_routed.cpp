@@ -1,7 +1,7 @@
 // src/models/deepseek41/ops_kernels_routed.cpp - KernelOps routed and shared experts: window lookup, id waits and the shared-expert graphs.
 #include "models/deepseek41/ops_kernels_internal.hpp"
 
-#include <bit>
+#include <chrono>
 
 namespace basalt::models::deepseek41 {
 
@@ -9,205 +9,11 @@ namespace basalt::models::deepseek41 {
 // over every row that routed to it, the CPU does the same for the rest.
 bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, float* shared_out, void* stream,
                                      std::string& err) {
-    return routed_shared_window_impl(il, T, w, out, shared_out, stream, /*dev_hits_done=*/false, err);
-}
-
-bool KernelOps::dev_moe_eligible(int il, int T) const {
-    if (!tier_ || !sc_ || il < sc_->il_lo || il >= sc_->il_lo + sc_->nl_card) return false;
-    const int li = il - sc_->il_lo;
-    if ((size_t) li >= sc_->layer_dev_stq.size()) return false;
-    return dev_moe_layer_eligible(sc_->layer_dev_stq[(size_t) li] != 0, g_.n_embd, g_.n_ff_exp, g_.n_expert, g_.n_used,
-                                  T, m_.batch_rows(), sc_->dev_moe_ready, tier_->dev_ptab_ready());
-}
-
-void KernelOps::harvest_dev_moe_hits() {
-    if (!tier_ || !sc_ || !sc_->dev_moe_ready || sc_->dev_all_main_mask == 0ull) return;
-    const uint32_t gen = sc_->dev_all_main_gen;
-    uint64_t rem = sc_->dev_all_main_mask;
-    while (rem != 0ull) {
-        const int li = std::countr_zero(rem);
-        const uint64_t bit = 1ull << li;
-        rem &= ~bit;
-        if (li < 0 || li >= sc_->nl_card) {
-            sc_->dev_all_main_mask &= ~bit;
-            continue;
-        }
-        const volatile uint64_t* slot = sc_->h_dev_status + (size_t) li * (size_t) kDevStatusStride;
-        const uint64_t word = *slot;
-        if (dev_moe_status_gen(word) != gen) continue;
-        std::atomic_thread_fence(std::memory_order_acquire);
-        const uint32_t misses = dev_moe_status_misses(word);
-        const uint32_t groups = dev_moe_status_groups(word);
-        if (misses != 0u) {
-            basalt::log::error("basalt deepseek41",
-                               "device MoE all-on-main layer %d reported %u unexpected miss(es)", sc_->il_lo + li,
-                               misses);
-        }
-        tier_->note_dev_hit_count((int64_t) groups);
-        sc_->dev_all_main_mask &= ~bit;
-    }
-}
-
-void KernelOps::prepare_dev_moe_window(void* stream) {
-    if (!tier_ || !sc_ || !sc_->dev_moe_ready || !tier_->dev_ptab_ready()) return;
-    harvest_dev_moe_hits();
-    tier_->reap_and_publish_dev_ptab((cudaStream_t) stream);
-    sc_->dev_moe_gen = dev_moe_next_gen(sc_->dev_moe_gen);
-    sc_->dev_all_main_gen = sc_->dev_moe_gen;
-    sc_->dev_all_main_mask = 0ull;
-    kernels::pdl_state().plain = 1;
-    put_words(&sc_->dev_moe_gen, sc_->d_dev_gen, 1, stream);
-    kernels::pdl_state().plain = 1;
-}
-
-bool KernelOps::enqueue_dev_moe_graph(int il, int T, const float* x, const int32_t* ids, const float* w, float* sh_out,
-                                      float* ffn_sum, void* stream, std::string& err) {
-    if (!dev_moe_eligible(il, T)) {
-        err = "deepseek41: layer " + std::to_string(il) + " is not eligible for device-side STQ MoE";
-        return false;
-    }
-    const int tl = il - tier_lo_;
-    const int li = il - sc_->il_lo;
-    const int K = g_.n_used;
-    const int n_entries = T * K;
-    const uint64_t* d_ptab_layer = tier_->dev_ptab(tl);
-    const kernels::Exl3ExpertDesc* layer_descs = sc_->dev_v8_descs + (size_t) li * (size_t) g_.n_expert;
-    const int cap_groups = std::min(n_entries, g_.n_expert);
-    const int grid_groups = dev_moe_grid_groups(n_entries, g_.n_expert);
-    uint64_t wide_cond_gu = 0, wide_cond_dn = 0;
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
-    const unsigned wide_mask = kernels::exl3_expert_grouped_v8_dev_wide_mask(
-        g_.n_embd, g_.n_ff_exp, cap_groups, n_entries, grid_groups, T);
-    if (wide_mask != 0u) {
-        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-        cudaGraph_t cap_graph = nullptr;
-#if CUDART_VERSION >= 13000
-        const cudaError_t ci =
-            cudaStreamGetCaptureInfo((cudaStream_t) stream, &cap_st, nullptr, &cap_graph, nullptr, nullptr, nullptr);
-#else
-        const cudaError_t ci = cudaStreamGetCaptureInfo_v3((cudaStream_t) stream, &cap_st, nullptr, &cap_graph,
-                                                           nullptr, nullptr, nullptr);
-#endif
-        if (ci == cudaSuccess && cap_st == cudaStreamCaptureStatusActive && cap_graph != nullptr) {
-            static_assert(sizeof(cudaGraphConditionalHandle) == sizeof(uint64_t), "conditional handle width");
-            auto make_cond = [&](uint64_t& out_h) {
-                cudaGraphConditionalHandle h = 0;
-                if (cudaGraphConditionalHandleCreate(&h, cap_graph, 0u, cudaGraphCondAssignDefault) == cudaSuccess) {
-                    out_h = static_cast<uint64_t>(h);
-                    return true;
-                }
-                (void) cudaGetLastError();
-                return false;
-            };
-            bool ok = true;
-            if ((wide_mask & 1u) != 0u) ok = make_cond(wide_cond_gu);
-            if (ok && (wide_mask & 2u) != 0u) (void) make_cond(wide_cond_dn);
-        } else if (ci != cudaSuccess) {
-            (void) cudaGetLastError();
-        }
-    }
-#endif
-    // 1. Plain launch after router + row_ev_[1]: builds hit plan in d_dev_plan, copies ids -> d_ids_host_, sets
-    //    conditional wide handles, and publishes (gen << 32) | (n_misses << 16) | n_groups to mapped host status.
-    launch_ds41_dev_moe_plan(ids, n_entries, K, d_ptab_layer, g_.n_expert, sc_->d_dev_plan, d_ids_host_,
-                             sc_->d_dev_gen, sc_->d_dev_status + (size_t) li * (size_t) kDevStatusStride, stream,
-                             wide_cond_gu, wide_cond_dn);
-    // 2. Shared expert runs immediately inside the graph while the host wakes up from the status word.
-    if (!shared_impl(il, T, x, sh_out, stream, err)) return false;
-    // 3. All VRAM-resident STQ PAIR1 hits run inside the graph via exl3_expert_grouped_v8_dev.
-    kernels::exl3_expert_grouped_v8_dev(g_.n_embd, g_.n_ff_exp, layer_descs, ids, sc_->d_dev_plan->grp_ptr,
-                                        sc_->d_dev_plan->grp_start, &sc_->d_dev_plan->n_groups,
-                                        sc_->d_dev_plan->ent_dst, sc_->d_dev_plan->ent_tok, cap_groups, n_entries,
-                                        (const float*) ex_xf32_, ex_scr_, ex_rows_, stream, grid_groups,
-                                        g_.clamp_exp[(size_t) il], /*max_group_rows=*/T, wide_cond_gu, wide_cond_dn);
-    // 4. Conditional all-hit weighted sum + shared add into ffn_sum_ (no-op when n_misses != 0).
-    launch_ds41_wsum_dev_all_hits(ex_rows_, w, ids, sc_->d_dev_plan, sh_out, T, K, g_.n_embd, ffn_sum, stream);
-    return true;
-}
-
-bool KernelOps::finish_dev_moe_layer(int il, int T, const float* w, float* out, float* shared_out, void* stream,
-                                     std::string& err) {
-    const int tl = il - tier_lo_;
-    const int li = il - sc_->il_lo;
-    const int K = g_.n_used;
-    const int n_entries = T * K;
-    cudaStream_t st = (cudaStream_t) stream;
-    // Zero-sync fast path when 100% of this layer's experts are resident on this card.
-    if (tier_->layer_all_on_main(tl) && li >= 0 && li < 64) {
-        sc_->dev_all_main_mask |= (1ull << li);
-        // ds41_dev_moe_plan writes h_ids_ asynchronously without resetting it back to kIdPending; mark ids_read
-        // so any subsequent non-dev_moe layer (mixed packs or eager fallback) does a safe host_sync in await_ids().
-        sc_->ids_read = true;
-        if (overlap_fn_) {
-            auto fn = overlap_fn_;
-            void* ctx = overlap_ctx_;
-            overlap_fn_ = nullptr;
-            overlap_ctx_ = nullptr;
-            if (!fn(ctx)) return false;
-        }
-        return true;
-    }
-    // Partial-tier path: wait for ds41_dev_moe_plan's status word (published right after router, BEFORE shared expert
-    // and exl3_expert_grouped_v8_dev execute, so GPU stays busy while host inspects hit/miss status).
-    (void) cudaStreamQuery(st);
-    const uint32_t gen = sc_->dev_moe_gen;
-    const volatile uint64_t* slot = sc_->h_dev_status + (size_t) li * (size_t) kDevStatusStride;
-    uint64_t word = 0;
-    {
-        constexpr int kSpins = 1 << 22;
-        core::window_sync::HostSpin spin;
-        bool ready = false;
-        for (int s = 0; s < kSpins; ++s) {
-            word = *slot;
-            if (dev_moe_status_gen(word) == gen) {
-                std::atomic_thread_fence(std::memory_order_acquire);
-                ready = true;
-                break;
-            }
-            platform::cpu_relax();
-        }
-        if (!ready) {
-            if (core::window_sync::host_sync(st) != cudaSuccess) {
-                err = "deepseek41: device MoE status sync failed";
-                return false;
-            }
-            word = *slot;
-            if (dev_moe_status_gen(word) != gen) {
-                err = "deepseek41: device MoE plan did not publish status";
-                return false;
-            }
-        }
-    }
-    if (dev_moe_status_misses(word) == 0u) {
-        // Every routed expert was a VRAM hit (or dropped by route_tail_skip): GPU graph already ran
-        // exl3_expert_grouped_v8_dev and ds41_wsum_dev_all_hits. Update exact LRU/hits accounting and move on!
-        tier_->note_dev_all_hits(tl, h_ids_, n_entries);
-        if (!sc_->all_layers_dev_stq) {
-            for (int r = 0; r < n_entries; ++r) h_ids_[r] = kIdPending;
-        } else {
-            // h_ids_ stays populated for dev_moe-only packs; flag ids_read so any later non-dev_moe path
-            // (e.g. non-graphed fallback or dump mode) safely syncs in await_ids().
-            sc_->ids_read = true;
-        }
-        bool overlap_ok = true;
-        if (overlap_fn_) {
-            auto fn = overlap_fn_;
-            void* ctx = overlap_ctx_;
-            overlap_fn_ = nullptr;
-            overlap_ctx_ = nullptr;
-            overlap_ok = fn(ctx);
-        }
-        tier_->mark_gap(st);
-        tier_->pump(-1, 2 + T);
-        return overlap_ok;
-    }
-    // Miss fallback: GPU graph already computed all hits with published_dev_ptr(tl, e) != 0 into ex_rows_.
-    // Host handles ONLY misses (PCIe fetch / peer / CPU / newly-landed VRAM) + weighted_sum_window.
-    return routed_shared_window_impl(il, T, w, out, shared_out, stream, /*dev_hits_done=*/true, err);
+    return routed_shared_window_impl(il, T, w, out, shared_out, stream, /*dev_hits_done=*/false, nullptr, err);
 }
 
 bool KernelOps::routed_shared_window_impl(int il, int T, const float* w, float* out, float* shared_out, void* stream,
-                                          bool dev_hits_done, std::string& err) {
+                                          bool dev_hits_done, const StageMissHandoff* handoff, std::string& err) {
     const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
     const int K = g_.n_used;
@@ -224,12 +30,14 @@ bool KernelOps::routed_shared_window_impl(int il, int T, const float* w, float* 
         err = "deepseek41: layer " + std::to_string(il) + " expert blob size does not match the layout";
         return false;
     }
-    cudaStream_t st = (cudaStream_t) stream;
+    cudaStream_t main_st = handoff ? handoff->main_stream : (cudaStream_t) stream;
+    cudaStream_t st = handoff ? handoff->miss_stream : (cudaStream_t) stream;
+    void* gpu_stream = st;
     // Submit pending copies before arming the next share.
     core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
     PeerArm armed;
     if (peer && !peer->prepare_for_copy_pump(err)) return false;
-    (void) cudaStreamQuery(st);   // submit router/stage_ids/shared_expert immediately while host pumps tier
+    (void) cudaStreamQuery(main_st);   // submit router/stage_ids/shared_expert immediately while host pumps tier
     tier_->pump(tl, 0);   // retire finished promotions before lookup; new copies start behind the layer's sum
     if (peer) {
         kernels::NativeExpertLayout limited = L;
@@ -237,8 +45,9 @@ bool KernelOps::routed_shared_window_impl(int il, int T, const float* w, float* 
         if (!peer->arm(limited, h_x_, T, K, core::policy::peer_groups(T), err)) return false;
         armed.peer = peer;
     }
-    if (!dev_hits_done) await_ids(st, T * K);
-    else sc_->ids_read = true;   // h_ids_ already holds this layer's IDs; preserve safe sync on early error return
+    const int32_t* layer_ids = handoff ? handoff->ids_src : h_ids_;
+    if (!dev_hits_done) await_ids(main_st, T * K);
+    else sc_->ids_read = true;   // layer_ids already holds this layer's IDs; preserve safe sync on early error return
     // the window's distinct experts, each with its entries in row order (start: the entries' ranges, CSR)
     int32_t uniq[core::ExpertTier::kMaxK];
     int nu = 0;
@@ -250,7 +59,7 @@ bool KernelOps::routed_shared_window_impl(int il, int T, const float* w, float* 
     int drop_u = -1;
     const int n_entries = T * K;
     for (int r = 0; r < n_entries; ++r) {
-        const int32_t e = h_ids_[r];
+        const int32_t e = layer_ids[r];
         int u;
         if ((uint32_t) e < (uint32_t) n_exp_map) {
             u = eid_to_u[e];
@@ -279,7 +88,7 @@ bool KernelOps::routed_shared_window_impl(int il, int T, const float* w, float* 
         int fill[core::ExpertTier::kMaxK];
         std::copy(start, start + nu, fill);
         for (int r = 0; r < T * K; ++r) {
-            if (h_ids_[r] == -1) continue;
+            if (layer_ids[r] == -1) continue;
             const int j = fill[uidx[r]]++;
             tok[j] = r / K;
             row[j] = r;
@@ -302,7 +111,7 @@ bool KernelOps::routed_shared_window_impl(int il, int T, const float* w, float* 
     if (peer) {
         int32_t kind[kLookupK] = {};
         for (int r = 0; r < T * K; ++r) kind[r] = !lk.peer[uidx[r]] ? 0 : lk.fetched[uidx[r]] ? 3 : 2;
-        if (!peer->raise(tl, h_ids_, kind, err)) return false;
+        if (!peer->raise(tl, layer_ids, kind, err)) return false;
         peer_join.peer = peer;
     }
     // then the CPU's share: it takes longest, and the pool's workers run it while the main card's share launches;
@@ -320,13 +129,63 @@ bool KernelOps::routed_shared_window_impl(int il, int T, const float* w, float* 
         join.tier = tier_.get();
     }
 
+    // Phase B of whole-stage miss handoff: wait for stream_ to finish shared_impl + exl3_expert_grouped_v8_dev and
+    // pause in ds41_dev_moe_miss_wait before launching miss kernels onto miss_st (which share ex_scr_, ex_rows_,
+    // sh_out_, and ffn_sum_).
+    if (handoff) {
+        bool ready = false;
+        {
+            core::window_sync::HostSpin spin;
+            const auto t0 = std::chrono::steady_clock::now();
+            auto last_q = t0;
+            uint32_t spins = 0;
+            for (;;) {
+                if (*handoff->h_ready == handoff->gen) {
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    ready = true;
+                    break;
+                }
+                if ((++spins & 1023u) == 0u) {
+                    if (kernels::wait_abort_code() != 0) break;
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now - last_q > std::chrono::milliseconds(2)) {
+                        last_q = now;
+                        const cudaError_t q = cudaStreamQuery(handoff->main_stream);
+                        if (q != cudaErrorNotReady) {
+                            if (*handoff->h_ready == handoff->gen) {
+                                std::atomic_thread_fence(std::memory_order_acquire);
+                                ready = true;
+                            }
+                            break;
+                        }
+                    }
+                    if (now - t0 > std::chrono::seconds(20)) break;
+                }
+                platform::cpu_relax();
+            }
+        }
+        if (!ready) {
+            if (n_fetched) {
+                tier_->await_fetch(st);
+                tier_->release_fetch(st);
+            }
+            const unsigned long long ac = kernels::wait_abort_code();
+            err = ac != 0
+                      ? ("deepseek41: stage miss handoff aborted at layer " + std::to_string(il) + " (" +
+                         kernels::wait_abort_text(ac) + ")")
+                      : ("deepseek41: stage miss handoff timed out at layer " + std::to_string(il));
+            return false;
+        }
+        kernels::pdl_state().plain = 1;
+    }
+
     // the GPU's share: the experts the VRAM tier holds; the fetched ones in a second plan, once their copies landed
     const auto gpu_share_L = [&](const kernels::NativeExpertLayout& lay, const WindowPlan& pl, void* dev_plan, int ng,
                                  int ne) {
-        put_words(&pl, dev_plan, (int) (sizeof(WindowPlan) / 4), stream);
+        put_words(&pl, dev_plan, (int) (sizeof(WindowPlan) / 4), gpu_stream);
         WindowPlan* dp = (WindowPlan*) dev_plan;
         kernels::native_expert_grouped_clamped(lay, g_.clamp_exp[(size_t) il], dp->ptr, dp->start, dp->ng, dp->dst,
-                                               dp->tok, ng, ne, act_buf, ex_scr_, ex_rows_, stream);
+                                               dp->tok, ng, ne, act_buf, ex_scr_, ex_rows_, gpu_stream);
     };
     // Bundled v8 EXL3/PAIR1 dispatch: one compact put_words upload + one exl3_in/mid/out pass across all rates.
     const auto dispatch_v8_exl3 = [&](bool fetched, void* dev_plan_base, uint8_t wave_filter = 0) -> bool {
@@ -412,14 +271,14 @@ bool KernelOps::routed_shared_window_impl(int il, int T, const float* w, float* 
         std::memcpy(words + off_dn, dn_off, (size_t) ng * 4);
         std::memcpy(words + off_gui, gu_idx, (size_t) ng * 4);
         std::memcpy(words + off_di, d_idx, (size_t) ng * 4);
-        put_words(words, dev_plan_base, total_words, stream);
+        put_words(words, dev_plan_base, total_words, gpu_stream);
         auto* dp = (uint32_t*) dev_plan_base;
         kernels::exl3_expert_grouped_v8(n, g_.n_ff_exp, (const unsigned long long*) dp,
                                         (const int32_t*) (dp + off_start), (const int32_t*) (dp + off_ng),
                                         (const int32_t*) (dp + off_dst), (const int32_t*) (dp + off_tok),
                                         dp + off_vec, dp + off_dn, (const int32_t*) (dp + off_gui), gu_b, n_gu,
                                         (const int32_t*) (dp + off_di), d_b, n_d, ne, (const float*) act_buf,
-                                        ex_scr_, ex_rows_, stream, g_.clamp_exp[(size_t) il], max_rows);
+                                        ex_scr_, ex_rows_, gpu_stream, g_.clamp_exp[(size_t) il], max_rows);
         return true;
     };
     const auto dispatch_v8 = [&](bool fetched, void* dev_plan_base, uint8_t wave_filter = 0) -> bool {
@@ -552,10 +411,15 @@ bool KernelOps::routed_shared_window_impl(int il, int T, const float* w, float* 
         jw.word = h_join_;
         jw.value = ++sc_->join_seq;
         jw.armed = true;
-        kernels::wait_word(d_join_, jw.value, stream);
+        kernels::wait_word(d_join_, jw.value, gpu_stream);
         kernels::pdl_state().plain = 1;
     }
-    weighted_sum_window(rp, w, T, K, n, out, stream, shared_out);
+    weighted_sum_window(rp, w, T, K, n, out, gpu_stream, shared_out);
+    if (handoff) {
+        kernels::pdl_state().plain = 1;
+        launch_ds41_dev_moe_signal_done(handoff->d_done, handoff->gen, gpu_stream);
+        (void) cudaStreamQuery(st);
+    }
     // Run any deferred host overlap work while GPU, peer, and CPU experts are all executing concurrently.
     bool overlap_ok = true;
     if (overlap_fn_) {
@@ -576,10 +440,12 @@ bool KernelOps::routed_shared_window_impl(int il, int T, const float* w, float* 
     if (cpu || reading || scratch) tier_->promote(tl, lk);
     if (!peer_join.now(err)) return false;
     jw.raise();
-    tier_->mark_gap(st);   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
-    tier_->pump(-1, 2 + T);
-    for (int r = 0; r < T * K; ++r) h_ids_[r] = kIdPending;
-    sc_->ids_read = false;
+    if (!handoff) {
+        tier_->mark_gap(st);   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
+        tier_->pump(-1, 2 + T);
+        for (int r = 0; r < T * K; ++r) h_ids_[r] = kIdPending;
+        sc_->ids_read = false;
+    }
     return overlap_ok;
 }
 

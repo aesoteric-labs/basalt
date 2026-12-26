@@ -12,6 +12,7 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/wait_abort.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/models/deepseek41/attn.hpp"
@@ -188,8 +189,17 @@ struct CardScratch {
     uint32_t dev_moe_gen = 0;                        // monotonic window generation (never 0 after first window)
     uint32_t dev_all_main_gen = 0;                   // generation of deferred all-on-main hit counts in dev_all_main_mask
     uint64_t dev_all_main_mask = 0;                  // bit li = layer li skipped host sync and awaits hit harvest
+    // Whole-stage CUDA graph doorbell state (allocated lazily once per card in prepare_dev_moe_window).
+    bool stage_db_attempted = false;
+    bool stage_db_ready = false;
+    cudaStream_t miss_st = nullptr;                  // side stream for miss-layer expert kernels + wsum + signal_done
+    int32_t *h_ids_stage = nullptr, *d_ids_stage = nullptr;       // [nl_card * kLookupK] per-layer mapped host IDs
+    uint32_t *h_miss_ready = nullptr, *d_miss_ready = nullptr;    // [nl_card * kDevDoorbellStride] GPU->host ready
+    uint32_t *h_miss_abort = nullptr, *d_miss_abort = nullptr;    // [1] host->GPU per-card abort generation
+    uint32_t* d_miss_done = nullptr;                              // [nl_card * kDevDoorbellStride] miss_st->stream_
     ~CardScratch() {
         core::OnDevice here(dev);
+        if (miss_st) cudaStreamDestroy(miss_st);
         for (cudaGraphExec_t e : share_g)
             if (e) cudaGraphExecDestroy(e);
         for (void* p : dev_allocs) cudaFree(p);
@@ -379,15 +389,35 @@ public:
                                std::string& err) override;
     bool routed_and_shared_staged(int il, const float*, const int32_t*, const float* w, float* out, float* shared_out,
                                   void* stream, std::string& err) override;
+    // Miss handoff context passed into routed_shared_window_impl while a whole-stage CUDA graph is paused on stream_.
+    struct StageMissHandoff {
+        const int32_t* ids_src = nullptr;
+        cudaStream_t main_stream = nullptr;
+        cudaStream_t miss_stream = nullptr;
+        const volatile uint32_t* h_ready = nullptr;
+        uint32_t* d_done = nullptr;
+        uint32_t gen = 0;
+    };
     // ops_kernels_routed.cpp
     bool routed_shared_window(int il, int T, const float* w, float* out, float* shared_out, void* stream,
                               std::string& err) override;
     bool routed_shared_window_impl(int il, int T, const float* w, float* out, float* shared_out, void* stream,
-                                   bool dev_hits_done, std::string& err);
+                                   bool dev_hits_done, const StageMissHandoff* handoff, std::string& err);
+    // ops_kernels_dev_moe.cpp
     bool dev_moe_eligible(int il, int T) const override;
+    bool dev_moe_stage_ready() const override;
+    void ensure_stage_doorbell();
     void prepare_dev_moe_window(void* stream) override;
+    bool enqueue_dev_moe_graph_impl(int il, int T, const float* x, const int32_t* ids, const float* w, float* sh_out,
+                                    float* ffn_sum, void* stream, bool stage_mode, std::string& err);
     bool enqueue_dev_moe_graph(int il, int T, const float* x, const int32_t* ids, const float* w, float* sh_out,
                                float* ffn_sum, void* stream, std::string& err) override;
+    bool enqueue_dev_moe_stage_layer(int il, int T, const float* x, const int32_t* ids, const float* w, float* sh_out,
+                                     float* ffn_sum, void* stream, std::string& err) override;
+    void enqueue_dev_moe_stage_wait(int il, void* stream) override;
+    void abort_dev_moe_stage(uint32_t gen, cudaStream_t main_st);
+    bool serve_dev_moe_stage(int il_lo, int il_hi, int T, const float* w, float* out, float* shared_out, void* stream,
+                             const DevMoeStagePred* pred, std::string& err) override;
     bool finish_dev_moe_layer(int il, int T, const float* w, float* out, float* shared_out, void* stream,
                               std::string& err) override;
     void harvest_dev_moe_hits() override;

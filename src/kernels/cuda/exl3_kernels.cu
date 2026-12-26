@@ -362,4 +362,39 @@ void exl3_dequant_down_f16_multi(const NativeExpertLayout& L, const void* const*
     dequant_matrices(L.d_type, a, n, (cudaStream_t) stream);
 }
 
+namespace {
+
+template <int NWARP>
+void preload_v8_nwarp() {
+    cudaFuncAttributes attr{};
+    (void) cudaFuncGetAttributes(&attr, exl3_pair_gu_mid_v8_narrow_kernel<NWARP>);
+    (void) cudaFuncGetAttributes(&attr, exl3_pair_gu_mid_v8_wide_kernel<NWARP>);
+    (void) cudaFuncGetAttributes(&attr, exl3_pair_bands_v8_narrow_kernel<NWARP>);
+    (void) cudaFuncGetAttributes(&attr, exl3_pair_bands_v8_wide_kernel<NWARP>);
+    (void) cudaFuncGetAttributes(&attr, exl3_pair_rows_v8_kernel<NWARP>);
+#define X(N) (void) cudaFuncGetAttributes(&attr, exl3_rows_kernel<0, N, NWARP>);
+    STQ_PAIR_RATES(X)
+#undef X
+}
+
+void preload_v8_for_blocks(int64_t nb) {
+    if (nb <= 0) return;
+    if (nb % 4 == 0) preload_v8_nwarp<4>();
+    if (nb % 5 == 0) preload_v8_nwarp<5>();
+    if (nb % 6 == 0) preload_v8_nwarp<6>();
+    preload_v8_nwarp<8>();
+}
+
+}  // namespace
+
+void exl3_preload_v8_kernels(int64_t n_embd, int64_t n_ff) {
+    cudaFuncAttributes attr{};
+    (void) cudaFuncGetAttributes(&attr, exl3_in_kernel);
+    (void) cudaFuncGetAttributes(&attr, exl3_mid_kernel);
+    (void) cudaFuncGetAttributes(&attr, exl3_out_kernel);
+    if (n_embd > 0 && n_embd % kHad == 0) preload_v8_for_blocks(n_embd / kHad);
+    if (n_ff > 0 && n_ff % kHad == 0) preload_v8_for_blocks(n_ff / kHad);
+    (void) cudaGetLastError();
+}
+
 }  // namespace basalt::kernels

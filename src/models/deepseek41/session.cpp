@@ -324,6 +324,7 @@ bool Session::init_card(int card, std::string& err) {
             o_pids = res((size_t) 8 * B * sizeof(int32_t));
             o_pgen = res(sizeof(uint32_t));
         }
+        const size_t o_tap_dst = res((size_t) kMaxRows * sizeof(float*));
         uint8_t* slab = nullptr;
         bool ok = w->buf(slab, off + 256u);
         if (ok && want_pred) {
@@ -351,6 +352,7 @@ bool Session::init_card(int card, std::string& err) {
             w->pred_ids = (int32_t*) (slab + o_pids);
             w->d_pred_gen = (uint32_t*) (slab + o_pgen);
         }
+        w->d_tap_dst = (float**) (slab + o_tap_dst);
         if (card == head_) {
             w->blogits = (float*) (slab + o_blogits);
             w->lp_buf = (float*) (slab + o_lp);

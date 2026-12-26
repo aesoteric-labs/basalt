@@ -11,7 +11,38 @@ inline constexpr int kDevMoeMaxEntries = 512;   ///< max R * K routed entries pe
 inline constexpr int kDevMoeMaxExperts = 512;   ///< max experts per layer (DeepSeek-V4.1 = 384)
 inline constexpr int kDevMoeMaxGridGroups = 128;
 inline constexpr int kDevStatusStride = 8;      ///< uint64_t stride per card-local layer (64 B cache line)
+inline constexpr int kDevDoorbellStride = 16;   ///< uint32_t stride per card-local layer (64 B cache line)
 inline constexpr int kDevPredMaxMisses = 64;    ///< max unique predicted off-card expert IDs published per layer
+inline constexpr int kDevStageMaxSpans = 8;     ///< max whole-stage CUDA graph spans cached per card bucket
+
+/// Contiguous layer range `[lo, hi)` captured into a single whole-stage CUDA graph with per-layer miss doorbells.
+struct DevMoeStageSpan {
+    int lo = 0;
+    int hi = 0;
+};
+
+/// Partitions card layer range `[il_lo, il_hi)` into maximal contiguous whole-stage CUDA graph spans.
+/// Every layer inside a span is attention-capturable and device-MoE-eligible; Engram layers may only start a span
+/// (so host PLE reads and per-segment Engram apply run on `stream_` immediately before launching the span graph).
+/// Returns the number of spans written to `out[0..max_spans)` (0 when `!stage_ready` or no eligible layers exist).
+template <class CapFn, class DevMoeFn, class EngramFn>
+inline int plan_dev_moe_stage_spans(int il_lo, int il_hi, bool stage_ready, CapFn&& capturable, DevMoeFn&& dev_moe,
+                                    EngramFn&& has_engram, DevMoeStageSpan* out, int max_spans) noexcept {
+    if (!stage_ready || !out || max_spans <= 0 || il_lo >= il_hi) return 0;
+    int n = 0;
+    int il = il_lo;
+    while (il < il_hi && n < max_spans) {
+        if (!capturable(il) || !dev_moe(il)) {
+            ++il;
+            continue;
+        }
+        const int lo = il;
+        ++il;
+        while (il < il_hi && !has_engram(il) && capturable(il) && dev_moe(il)) ++il;
+        out[n++] = {lo, il};
+    }
+    return n;
+}
 
 inline constexpr uint32_t dev_moe_next_gen(uint32_t cur) noexcept {
     const uint32_t next = cur + 1u;

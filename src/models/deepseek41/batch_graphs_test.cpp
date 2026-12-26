@@ -523,13 +523,60 @@ void test_lru_multistream_and_bench(int dev, cudaStream_t st) {
         bg.clear(st);
         CHECK(bg.live_graphs() == 0 && bg.cached_buckets() == 0);
 
+        // (d) Whole-stage 1-graph-per-bucket VRAM & launch comparison vs 40 per-layer graphs across all 16 buckets
+        size_t free_stage_before = 0;
+        CHECK(cudaMemGetInfo(&free_stage_before, &total_b) == cudaSuccess);
+        CardBatchGraphs bg_stage(dev, 0, kLayers);
+        for (int idx = 0; idx < kSweep; ++idx) {
+            const int r_i = 1 + idx;
+            const int k_i = batch_graph_key(r_i, false);
+            CardBatchGraphs::Bucket& b_i = bg_stage.touch_bucket(k_i, st);
+            CardBatchGraphs::StageSlot* ss = bg_stage.find_or_alloc_stage(b_i, 0, kLayers, false, false, false, st);
+            CHECK(ss != nullptr);
+            CHECK(bg_stage.capture_and_launch_stage(*ss, k_i, st, true, err, [&]() {
+                      for (int il = 0; il < kLayers; ++il)
+                          if (!layer_body(r_i)) return false;
+                      return true;
+                  }) == CardBatchGraphs::StageLaunchStatus::Launched);
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+            CHECK(bg_stage.live_graphs() <= kBatchMaxCachedBuckets);
+        }
+        CHECK(bg_stage.cached_buckets() == kBatchMaxCachedBuckets);
+        CHECK(bg_stage.live_graphs() == kBatchMaxCachedBuckets);
+        size_t free_stage_peak = 0;
+        CHECK(cudaMemGetInfo(&free_stage_peak, &total_b) == cudaSuccess);
+        const double vram_stage_mib = free_stage_before > free_stage_peak
+                                          ? (double) (free_stage_before - free_stage_peak) / (1024.0 * 1024.0)
+                                          : 0.0;
+        CardBatchGraphs::Bucket& bk_s = bg_stage.touch_bucket(key, st);
+        CardBatchGraphs::StageSlot* ss_bench = bg_stage.find_or_alloc_stage(bk_s, 0, kLayers, false, false, false, st);
+        CHECK(ss_bench != nullptr && ss_bench->exec != nullptr);
+        for (int i = 0; i < kWarm; ++i) {
+            CHECK(bg_stage.capture_and_launch_stage(*ss_bench, key, st, true, err, []() { return false; }) ==
+                  CardBatchGraphs::StageLaunchStatus::Launched);
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+        }
+        double stage_host_us = 0.0, stage_wall_us = 0.0;
+        for (int i = 0; i < kIters; ++i) {
+            const auto t0 = std::chrono::steady_clock::now();
+            CHECK(bg_stage.capture_and_launch_stage(*ss_bench, key, st, true, err, []() { return false; }) ==
+                  CardBatchGraphs::StageLaunchStatus::Launched);
+            const auto t1 = std::chrono::steady_clock::now();
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+            const auto t2 = std::chrono::steady_clock::now();
+            stage_host_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
+            stage_wall_us += std::chrono::duration<double, std::micro>(t2 - t0).count();
+        }
+        bg_stage.clear(st);
+        CHECK(bg_stage.live_graphs() == 0 && bg_stage.cached_buckets() == 0);
+
         std::printf(
-            "ds41_batch_graphs_test: 40L x 17-op/L R=%d | host enqueue: eager %.0f us vs graph %.0f us (%.2fx) | "
-            "step wall: eager %.2f ms vs graph %.2f ms (%.2fx) | %d-bucket VRAM delta: %.1f MiB\n",
-            R, eager_host_us / kIters, graph_host_us / kIters,
-            (eager_host_us / kIters) / std::max(1.0, graph_host_us / kIters), (eager_wall_us / kIters) / 1000.0,
-            (graph_wall_us / kIters) / 1000.0, (eager_wall_us / kIters) / std::max(1.0, graph_wall_us / kIters),
-            kBatchMaxCachedBuckets, vram_peak_mib);
+            "ds41_batch_graphs_test: 40L x 17-op/L R=%d | host enqueue: eager %.0f us vs per-layer %.0f us vs "
+            "whole-stage %.0f us | step wall: eager %.2f ms vs per-layer %.2f ms vs whole-stage %.2f ms | "
+            "%d-bucket VRAM: per-layer %.1f MiB vs whole-stage %.1f MiB (saved %.1f MiB)\n",
+            R, eager_host_us / kIters, graph_host_us / kIters, stage_host_us / kIters,
+            (eager_wall_us / kIters) / 1000.0, (graph_wall_us / kIters) / 1000.0, (stage_wall_us / kIters) / 1000.0,
+            kBatchMaxCachedBuckets, vram_peak_mib, vram_stage_mib, vram_peak_mib - vram_stage_mib);
     }
 
     for (cudaEvent_t e : ev) cudaEventDestroy(e);

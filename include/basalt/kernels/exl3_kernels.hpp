@@ -98,4 +98,8 @@ void exl3_dequant_gu_f16_multi(const NativeExpertLayout& L, const void* const* b
 void exl3_dequant_down_f16_multi(const NativeExpertLayout& L, const void* const* blobs, uint16_t* const* dst, int n,
                                  void* stream);
 
+/// Eagerly load all v8 PAIR1 EXL3 kernels reachable for `(n_embd, n_ff)` onto the current device so CUDA lazy module
+/// loading cannot stall a concurrent side stream while a whole-stage doorbell graph holds the main stream.
+void exl3_preload_v8_kernels(int64_t n_embd, int64_t n_ff);
+
 }  // namespace basalt::kernels

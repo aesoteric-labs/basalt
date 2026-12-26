@@ -48,4 +48,25 @@ void launch_ds41_wsum_dev_all_hits(const float* ex_rows, const float* w, const i
                                    const Ds41DevMoePlan* plan, const float* add, int n_tokens, int n_rows, int n,
                                    float* out, void* stream);
 
+/// Default device wait watchdog bound for `launch_ds41_dev_moe_miss_wait` (25 seconds).
+inline constexpr unsigned long long kDevMoeMissWaitBoundNs = 25000000000ull;
+
+/// Plain launch inside a whole-stage CUDA graph after `exl3_expert_grouped_v8_dev` + `launch_ds41_wsum_dev_all_hits`:
+/// - All-hit fast path (`plan->n_misses == 0`): returns immediately with zero atomics and zero host round-trip.
+/// - Miss path (`plan->n_misses > 0`): flushes device writes, signals `*d_miss_ready = *d_gen` (mapped host word so
+///   the host may safely launch miss kernels on its side stream without racing `ex_scr_`/`ex_rows_`/`sh_out_`), and
+///   spins until `*d_miss_done == *d_gen`, `*d_miss_abort == *d_gen`, or `wait_abort` fires (`bound_ns` timeout).
+void launch_ds41_dev_moe_miss_wait(const Ds41DevMoePlan* plan, const uint32_t* d_gen, uint32_t layer_local,
+                                   uint32_t* d_miss_ready, const uint32_t* d_miss_done,
+                                   const uint32_t* d_miss_abort, unsigned long long* d_wait_abort, void* stream,
+                                   unsigned long long bound_ns = kDevMoeMissWaitBoundNs);
+
+/// Plain launch on the miss side stream right after `weighted_sum_window`: flushes writes to `ffn_sum_` and stores
+/// `gen` into `*d_miss_done` with system release semantics to wake `launch_ds41_dev_moe_miss_wait` GPU-to-GPU.
+void launch_ds41_dev_moe_signal_done(uint32_t* d_miss_done, uint32_t gen, void* stream);
+
+/// Eagerly load all device-MoE doorbell kernels onto the current device so CUDA lazy module loading cannot stall
+/// waiting for the GPU to idle while `launch_ds41_dev_moe_miss_wait` is spinning inside a whole-stage CUDA graph.
+void preload_ds41_dev_moe_kernels();
+
 }  // namespace basalt::models::deepseek41

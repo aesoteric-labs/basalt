@@ -234,4 +234,12 @@ void add(const float* a, const float* b, float* out, int n, void* stream) {
     kernels::launch_pdl(k_add, dim3((n + 255) / 256), dim3(256), 0, (cudaStream_t) stream, a, b, out, n);
 }
 
+void preload_ds41_ops_miss_kernels() {
+    cudaFuncAttributes attr{};
+    (void) cudaFuncGetAttributes(&attr, k_put_words<kPutWords>);
+    (void) cudaFuncGetAttributes(&attr, k_put_words<kPutWordsWide>);
+    (void) cudaFuncGetAttributes(&attr, k_wsum_window);
+    (void) cudaGetLastError();
+}
+
 }  // namespace basalt::models::deepseek41
