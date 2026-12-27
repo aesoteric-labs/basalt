@@ -85,6 +85,15 @@ struct SamplerParams {
     int n_drawn = 0;
 };
 
+// Host checks for batching per-row sampled draws: no greedy, no penalty window, no thinking phase, no bias, mask,
+// kept-list output, drawn drafts, XTC or per-row draw-offset array.
+inline bool sampler_rows_batchable(const SamplerParams& p) {
+    return !p.greedy && p.temperature > 0.0f && p.penalty_last_n <= 0 && p.think_temperature < 0.0f &&
+           p.logit_bias == nullptr && p.allow_mask == nullptr && p.top_ids == nullptr && p.n_top == 0 &&
+           p.drafts == nullptr && p.q_ids == nullptr && p.q_p == nullptr && p.n_drawn == 0 && !p.draw_drafts &&
+           p.xtc_prob <= 0.0f && p.row_offsets == nullptr;
+}
+
 // logits (n_tokens, n_vocab) -> one sampled token id per row in `out`.
 //
 // **`logits` AND `out` ARE DEVICE POINTERS.**  This is a CUDA kernel launch, not a host function, and nothing
@@ -118,9 +127,11 @@ void sample_tokens_split(int split, const float* logits, int n_tokens, int n_voc
 // ..) and so bit for bit the one-row sample_tokens call of that row: `host_params` (copied to the stream; it must stay readable until the call returns) is one entry per row, row t
 // reads logits[t], history[t] (a row whose params carry penalty_last_n 0 ignores it) and writes out[t].  A greedy row (or
 // temperature <= 0) is left to the caller.  sample_rows_supported says (from the host copy of the params) whether the
-// launch can take these rows: no more than the split's rows, a list of 32 or fewer, no drawn drafts, the stream not
+// launch can take these rows: no more than the split's rows, a list of 64 or fewer, no drawn drafts, the stream not
 // capturing; when false the caller samples row by row.
 bool sample_rows_supported(const SamplerParams* host, int n_rows, int n_vocab, void* stream);
+// Reserves the per-stream device parameter staging and split scratch needed by `sample_rows_sorted` (outside capture).
+bool sample_rows_reserve(int n_vocab, int max_rows, void* stream);
 void sample_rows_sorted(const float* logits, int n_rows, int n_vocab, const int* history, int history_len,
                         const SamplerParams* host_params, int* out, void* stream);
 

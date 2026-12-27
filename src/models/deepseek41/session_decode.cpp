@@ -407,6 +407,8 @@ bool Session::prepare_draw(const model::DecodeRequest& r, std::string& err) {
             return false;
         }
         (void) kernels::sample_vhead_topp_reserve(g_.n_vocab, kMaxWindow, stream_);
+    } else if (!sampling_.greedy && narrow && m_.batch_rows() > 1) {
+        (void) kernels::sample_rows_reserve(g_.n_vocab, m_.batch_rows(), stream_);
     }
     int drawn_n = 0;
     const bool have_drawn = last_drawn_.drawn && r.tokens != nullptr && last_drawn_.pos == r.pos &&

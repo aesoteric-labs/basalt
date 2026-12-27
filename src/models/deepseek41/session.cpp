@@ -301,7 +301,7 @@ bool Session::init_card(int card, std::string& err) {
             o_blogits = res((size_t) g_.n_vocab * B * sizeof(float));
             o_lp = res((kernels::row_logprobs_scratch_floats(W, (int) g_.n_vocab) +
                         (size_t) W * (kernels::kLogprobStride + 1)) * sizeof(float));
-            o_am = res((size_t) W * sizeof(int32_t));
+            o_am = res((size_t) std::max(W, B) * sizeof(int32_t));
             o_amws = res(am_ws_b);
         }
         std::vector<size_t> o_ekv(en.layers.size()), o_eq8(en.layers.size());
@@ -327,6 +327,7 @@ bool Session::init_card(int card, std::string& err) {
         const size_t o_tap_dst = res((size_t) kMaxRows * sizeof(float*));
         uint8_t* slab = nullptr;
         bool ok = w->buf(slab, off + 256u);
+        if (ok && card == head_) ok = w->host(w->h_batch_pick, (size_t) std::max(W, B));
         if (ok && want_pred) {
             ok = w->host_mapped(w->h_pred_ids, w->d_pred_ids_host, (size_t) nl_card * (size_t) kDevPredMaxMisses) &&
                  w->host_mapped(w->h_pred_status, w->d_pred_status, (size_t) nl_card * (size_t) kDevStatusStride);

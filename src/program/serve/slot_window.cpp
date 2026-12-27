@@ -41,7 +41,10 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         w.d.next_token = &w.out[(size_t) w.T - 1];
         return;
     }
+    basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
     const int own_limit = s.window_limit(sl.p);
+    const int64_t slot_room = std::min<int64_t>({slot_context(b) - sl.p, (int64_t) std::size(sl.sbuf),
+                                                 own_limit > 0 ? (int64_t) own_limit : INT64_MAX});
     const int base_most = (int) std::min<int64_t>({(int64_t) s.max_window(), slot_context(b) - sl.p,
                                                    (int64_t) std::size(sl.dr) + 1,
                                                    own_limit > 0 ? (int64_t) own_limit : INT64_MAX});
@@ -53,17 +56,34 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.from_grammar = false;
     w.n_neural = 0;
     w.match = 0;
-    const int sfx_most = lone_round ? base_most : most;
+    const bool greedy = sp.greedy || sp.temperature <= 0.0f;
+    const bool constrained = sl.guard && sl.guard->on();
+    const int sfx_base = lone_round ? base_most : most;
+    const int64_t sfx_room = std::min<int64_t>(lone_round ? slot_room : std::min<int64_t>(slot_room, limit),
+                                               sl.max_new - sl.produced);
+    const int sfx_most = basalt::spec::SuffixDrafter::lookup_rows(
+        sfx_base, std::min(s.max_lookup_window(), (int) std::size(sl.sbuf)), sfx_room, greedy, constrained);
     if (sl.sfx && sfx_most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
-        const int k = sl.sfx->propose(sfx_most - 1, sl.sbuf);
-        w.match = sl.sfx->last_match();
-        const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
-        if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0] || allow_override)) {
-            const basalt::spec::DraftPolicy::Pick pk = own > 0 || is_tree ? bpolicy->choose(w.T, k, w.match)
-                                                           : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match);
-            if (pk.lookup) {
-                w.T = std::min(pk.t, sfx_most);
-                w.from_sfx = true;
+        int series = 0;
+        const int series_cap = (int) std::min<int64_t>(sfx_most, std::max<int64_t>(0, sl.max_new - sl.produced));
+        if (greedy && !constrained && series_cap >= 8) {
+            const bool fields = lone_round && !w.confident && sl.imgs.empty() && sl.lp_top < 0 && !sl.script_guard.on && sl.bias.empty();
+            series = series_window(*sl.sfx, (size_t) sl.produced, series_cap, sl.sbuf, sl.dr, sl.n_dr, fields);
+        }
+        if (series > 0 && (series_cap > sfx_base || series + 1 > w.T)) {
+            w.T = series + 1;
+            w.from_sfx = true;
+        } else {
+            const int k = sl.sfx->propose(sfx_most - 1, sl.sbuf);
+            w.match = sl.sfx->last_match();
+            const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
+            if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0] || allow_override)) {
+                const basalt::spec::DraftPolicy::Pick pk = own > 0 || is_tree ? bpolicy->choose(w.T, k, w.match)
+                                                               : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match);
+                if (pk.lookup) {
+                    w.T = std::min(pk.t, sfx_most);
+                    w.from_sfx = true;
+                }
             }
         }
     }
@@ -73,7 +93,6 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.win.assign((size_t) std::max(T, gmost), 0);
     w.win[0] = sl.x;
     std::copy(w.from_sfx ? sl.sbuf : sl.dr, (w.from_sfx ? sl.sbuf : sl.dr) + (T - 1), w.win.begin() + 1);
-    basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
     bool grammar_added = false;
     w.n_neural = w.from_sfx ? 0 : (T - 1);
     if (sl.guard != nullptr && sl.guard->on() && gmost >= 2 && !(is_tree && !w.from_sfx)) {

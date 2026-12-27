@@ -268,6 +268,45 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
     return h_next_;
 }
 
+// Batched sampled draw for multi-slot windows: when every slot samples with top_k <= 64 and no per-slot penalties,
+// bias, allow_mask, or drawn drafts, launch one sample_rows_sorted over blogits_ (matching per-slot sample_tokens
+// bit-for-bit) and copy all picks back in one D2H transfer.
+bool Session::batch_draw_together(const model::BatchView& v) {
+    if (v.n < 2 || v.w.rows <= 0 || v.w.rows > kMaxRows || v.w.rows > m_.batch_rows()) return false;
+    WindowRows* wr = rows_[(size_t) head_].get();
+    if (!wr || !wr->h_batch_pick || !wr->blogits || !wr->am_dev) return false;
+    for (int i = 0; i < v.n; ++i) {
+        const auto* s = static_cast<const Session*>(v.ss[i]);
+        const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
+        if (v.head[i] != sg.rows || sg.row0 < 0 || sg.row0 + sg.rows > v.w.rows || !s->draw_kernel_ ||
+            s->history_len_ > 0 || s->draws_.bias_on())
+            return false;
+        kernels::SamplerParams rp = s->sampling_;
+        if (rp.n_drawn > 0) return false;
+        rp.draw_drafts = false;
+        if (!kernels::sampler_rows_batchable(rp)) return false;
+        for (int j = 0; j < sg.rows; ++j) {
+            rp.counter = s->sampling_.counter + (uint64_t) j;
+            wr->batch_row_p[sg.row0 + j] = rp;
+        }
+    }
+    return kernels::sample_rows_supported(wr->batch_row_p, v.w.rows, g_.n_vocab, v.stream);
+}
+
+bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) {
+    ToCard hc(*this, head_);
+    WindowRows& wr = *rows_[(size_t) head_];
+    for (int i = 0; i < v.n; ++i) static_cast<Session*>(v.ss[i])->batch_draw_logits_ = nullptr;
+    kernels::sample_rows_sorted(wr.blogits, v.w.rows, g_.n_vocab, nullptr, 0, wr.batch_row_p, wr.am_dev, v.stream);
+    if (cudaMemcpyAsync(wr.h_batch_pick, wr.am_dev, (size_t) v.w.rows * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                        (cudaStream_t) v.stream) != cudaSuccess) {
+        err = "the batch picks' copy failed";
+        return false;
+    }
+    for (int i = 0; i < v.n; ++i) picks[i] = wr.h_batch_pick + v.w.segs[(size_t) i].row0;
+    return true;
+}
+
 model::Result Session::decode_kept(ModelSession* const* sessions, const int* kept, int n) {
     // When the drafter lives on head_ in a multi-card split, flush each slot's kept target features immediately after
     // accept so slots that skip drafting (want == 0) never re-enter stage 0 with stale unflushed feat_n_.

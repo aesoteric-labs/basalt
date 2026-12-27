@@ -136,6 +136,9 @@ struct WindowRows {
     int pred_il_lo = 0, pred_nl_card = 0;
     // Device-indirect per-row DSpark feature tap destination pointers ([kMaxRows]), uploaded via put_words per card.
     float** d_tap_dst = nullptr;
+    // Batched multi-slot sampled decode draws on head_ (up to kMaxRows rows in one sample_rows_sorted launch).
+    int32_t* h_batch_pick = nullptr;
+    kernels::SamplerParams batch_row_p[kMaxRows]{};
     ~WindowRows() {
         core::OnDevice here(dev);
         for (void* p : dev_allocs) cudaFree(p);
@@ -357,6 +360,8 @@ protected:
     bool batch_forward_stage(int stage, const model::BatchView& v, std::string& err) override;
     void batch_take(const model::BatchView& v, int i) override;
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override;
+    bool batch_draw_together(const model::BatchView& v) override;
+    bool batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) override;
     bool batch_end(std::optional<cudaError_t> synced) override;
 public:
 private:
