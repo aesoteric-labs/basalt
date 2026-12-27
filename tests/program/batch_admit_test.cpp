@@ -186,26 +186,33 @@ void test_concurrency_aware_wave_planning() {
         CHECK(ws[0] == (std::vector<int>{0, 1}));
         CHECK(ws[1] == (std::vector<int>{2, 3}));
     }
-    // Warm slower throughput (~1024 tok/s) with 4 active decoders -> 256 cap (300ms budget): keeps prompts
-    // isolated into short slices for low-latency decode interleaving.
+    // Warm slower throughput (~886 tok/s) with 4 active decoders -> 512 floor (600ms budget): keeps 450-token
+    // prompts isolated while still coalescing 200+200 = 400 in one wave.
     {
         PrefillSlicePacer slow;
-        slow.observe(1024, 1000.0);   // 1024 tok/s
+        slow.observe(512, 578.0);   // ~886 tok/s
         const int cap4 = slow.slice_cap(4096, 4);
-        CHECK(cap4 == 256);
+        CHECK(cap4 == 512);
         const auto ws = plan_prefill_waves(small, cap4);
-        CHECK(ws.size() == 4);
+        CHECK(ws.size() == 3);
+        CHECK(ws[0] == (std::vector<int>{0}));
+        CHECK(ws[1] == (std::vector<int>{1}));
+        CHECK(ws[2] == (std::vector<int>{2, 3}));
+        CHECK(should_coalesce_wave(ws[2].size(), 400, cap4));
     }
-    // Warm faster throughput (~2600 tok/s) with 4 active decoders -> 768 cap: coalesces 450+200 = 650 in one wave.
+    // Warm faster throughput (~2600 tok/s) with 4 active decoders -> 1536 cap: coalesces 450+450+200+200 = 1300
+    // in one wave while splitting 1800+1800 into two waves.
     {
         PrefillSlicePacer fast;
         fast.observe(2048, 788.0);   // ~2599 tok/s
         const int cap4 = fast.slice_cap(4096, 4);
-        CHECK(cap4 == 768);
+        CHECK(cap4 == 1536);
+        const auto wm = plan_prefill_waves(medium, cap4);
+        CHECK(wm.size() == 2);
         const auto ws = plan_prefill_waves(small, cap4);
-        CHECK(ws.size() == 2);
-        CHECK(ws[0] == (std::vector<int>{0, 2}));
-        CHECK(should_coalesce_wave(ws[0].size(), 650, cap4));
+        CHECK(ws.size() == 1);
+        CHECK(ws[0] == (std::vector<int>{0, 1, 2, 3}));
+        CHECK(should_coalesce_wave(ws[0].size(), 1300, cap4));
     }
 }
 

@@ -7,13 +7,13 @@
 
 namespace basalt::model {
 
-constexpr int kMinConcurrentSlice = 256;       ///< floor so slow hardware does not fragment sweeps below a useful batch
+constexpr int kMinConcurrentSlice = 512;       ///< floor so slow hardware does not fragment MoE sweeps below a useful batch
 constexpr int kSliceGranularity = 256;         ///< slice step alignment for smooth adaptation without tiny slivers
-constexpr int kMinEmaSampleTokens = 256;       ///< ignore short tails so low-amortization turns do not depress the EMA
+constexpr int kMinEmaSampleTokens = 512;       ///< ignore short tails so low-amortization turns do not depress the EMA
 constexpr int kColdSliceLowConc = 1024;        ///< pre-EMA concurrent cap for 1-2 active decoders
 constexpr int kColdSliceHighConc = 512;        ///< pre-EMA concurrent cap for 3+ active decoders
-constexpr double kSliceTargetMsLow = 600.0;    ///< target blocking slice latency (ms) for 1-2 active decoders
-constexpr double kSliceTargetMsHigh = 300.0;   ///< target blocking slice latency (ms) for 3+ active decoders
+constexpr double kSliceTargetMsLow = 900.0;    ///< target blocking slice latency (ms) for 1-2 active decoders
+constexpr double kSliceTargetMsHigh = 600.0;   ///< target blocking slice latency (ms) for 3+ active decoders
 constexpr double kPrefillEmaAlpha = 0.30;      ///< EMA weight on each new observed chunk throughput
 
 /// Scales a blocking prefill slice cap (`base_cap`) down when `active_decoders > 0` so concurrent decode windows are

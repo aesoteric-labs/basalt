@@ -551,25 +551,46 @@ int main() {
         CHECK(concurrent_chunk(mmq, /*can_bounded_lend=*/false) == kShortChunk);
 
         // Concurrency-aware scaling: cold defaults before EMA warms (1-2 decoders -> 1024, 3+ -> 512),
-        // hardware-adaptive EMA time-budget clamping in [256, base_cap] once warmed (600ms low / 300ms high).
+        // adaptive EMA time-budget clamping in [512, base_cap] once warmed (900ms low / 600ms high).
         CHECK(concurrent_chunk(stq, true, 1) == 1024);
         CHECK(concurrent_chunk(stq, true, 2) == 1024);
         CHECK(concurrent_chunk(stq, true, 3) == 512);
         CHECK(concurrent_chunk(stq, true, 6) == 512);
         CHECK(concurrent_chunk(mmq, true, 1) == kShortChunk);
         CHECK(concurrent_chunk(mmq, true, 6) == 512);
-        // Slower prefill rate (~900 tok/s): targets <= 600ms (1-2 dec -> 512) / <= 300ms (3+ dec -> 256), quantized to 256.
-        CHECK(concurrent_chunk(stq, true, 1, 900.0) == 512);
-        CHECK(concurrent_chunk(stq, true, 2, 900.0) == 512);
-        CHECK(concurrent_chunk(stq, true, 3, 900.0) == 256);
-        CHECK(concurrent_chunk(stq, true, 6, 900.0) == 256);
-        // Very slow rate clamps at kMinConcurrentSlice (256) rather than fragmenting smaller.
+        // Slower prefill rate (~900 tok/s): targets <= 900ms (1-2 dec -> 768) / <= 600ms (3+ dec -> 512), quantized to 256.
+        CHECK(concurrent_chunk(stq, true, 1, 900.0) == 768);
+        CHECK(concurrent_chunk(stq, true, 2, 900.0) == 768);
+        CHECK(concurrent_chunk(stq, true, 3, 900.0) == 512);
+        CHECK(concurrent_chunk(stq, true, 6, 900.0) == 512);
+        // MoE weight-sweep floor guard: repeated 512-token slices at ~578ms (~886 tok/s) stay at 512 (never collapsing
+        // to 256), short <512 tails do not depress the EMA, and faster throughput scales smoothly to 1024+.
+        {
+            basalt::model::PrefillSlicePacer pacer;
+            for (int i = 0; i < 8; ++i) {
+                pacer.observe(512, 578.0);
+                CHECK(concurrent_chunk(stq, true, 3, pacer.ema_tok_per_s) == kStqShortChunk);
+                CHECK(concurrent_chunk(stq, true, 6, pacer.ema_tok_per_s) == kStqShortChunk);
+                CHECK(concurrent_chunk(stq, true, 1, pacer.ema_tok_per_s) == 768);
+            }
+            const double steady_ema = pacer.ema_tok_per_s;
+            pacer.observe(256, 587.0);   // low-amortization short tail (< kMinEmaSampleTokens) must be ignored
+            CHECK(pacer.ema_tok_per_s == steady_ema);
+            // Mid-range throughput (~1200 tok/s) does not trap 1-2 decoders at 512; scales to 1024.
+            CHECK(concurrent_chunk(stq, true, 1, 1200.0) == 1024);
+            // Faster throughput scales smoothly to 1024+ for both low and high concurrency.
+            for (int i = 0; i < 16; ++i) pacer.observe(1024, 512.0);   // 2000 tok/s
+            CHECK(concurrent_chunk(stq, true, 1, pacer.ema_tok_per_s) >= 1536);
+            CHECK(concurrent_chunk(stq, true, 3, pacer.ema_tok_per_s) >= 1024);
+        }
+        // Very slow rate clamps at kMinConcurrentSlice (512 == kStqShortChunk) rather than fragmenting smaller.
+        CHECK(basalt::model::kMinConcurrentSlice == kStqShortChunk);
         CHECK(concurrent_chunk(stq, true, 1, 200.0) == basalt::model::kMinConcurrentSlice);
         CHECK(concurrent_chunk(stq, true, 6, 200.0) == basalt::model::kMinConcurrentSlice);
-        // Faster prefill rate (~2500 tok/s) takes larger slices within the tightened latency budget.
-        CHECK(concurrent_chunk(stq, true, 1, 2500.0) == 1280);
-        CHECK(concurrent_chunk(stq, true, 3, 2500.0) == 512);
-        CHECK(concurrent_chunk(stq, true, 3, 2600.0) == 768);
+        // Faster prefill rate (~2500-2600 tok/s) takes larger slices within the latency budget.
+        CHECK(concurrent_chunk(stq, true, 1, 2500.0) == 2048);
+        CHECK(concurrent_chunk(stq, true, 3, 2500.0) == 1280);
+        CHECK(concurrent_chunk(stq, true, 3, 2600.0) == 1536);
         // Very fast rate clamps cleanly at base_cap (kGridChunk = 4096).
         CHECK(concurrent_chunk(stq, true, 1, 8000.0) == kGridChunk);
         CHECK(concurrent_chunk(stq, true, 6, 15000.0) == kGridChunk);
