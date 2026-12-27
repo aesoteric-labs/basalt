@@ -126,14 +126,17 @@ bool Session::enqueue_batch_pre_attn(int il, int R, bool with_prev_tail, bool do
         }
     }
     if (do_pred && !enqueue_pred_router(il, R, st)) return false;
-    DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[0], 0));
-    if (!pre_prev && !need_x0()) broadcast_streams(cur_, x_, R, (int) n, mix_st_);
-    kernels::pdl_state().plain = 1;
-    run_hc_mixes(x_, il, "hc_attn_fn.weight", "hc_attn_scale.weight", "hc_attn_base.weight", R, hca, coef_a_, mix_st_);
-    if (tap_slot >= 0 && rows_[(size_t) card_] && rows_[(size_t) card_]->d_tap_dst) {
-        dspark_hc_mean_dev(x_, rows_[(size_t) card_]->d_tap_dst, tap_slot * (int) n, R, (int) n, mix_st_);
+    {
+        const kernels::PdlScope pdl_off(false);
+        DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[0], 0));
+        if (!pre_prev && !need_x0()) broadcast_streams(cur_, x_, R, (int) n, mix_st_);
+        run_hc_mixes(x_, il, "hc_attn_fn.weight", "hc_attn_scale.weight", "hc_attn_base.weight", R, hca, coef_a_,
+                     mix_st_);
+        if (tap_slot >= 0 && rows_[(size_t) card_] && rows_[(size_t) card_]->d_tap_dst) {
+            dspark_hc_mean_dev(x_, rows_[(size_t) card_]->d_tap_dst, tap_slot * (int) n, R, (int) n, mix_st_);
+        }
+        DS_CUDA(cudaEventRecord(mix_ev_[1], mix_st_));
     }
-    DS_CUDA(cudaEventRecord(mix_ev_[1], mix_st_));
     return true;
 }
 
@@ -144,17 +147,21 @@ bool Session::enqueue_batch_post_attn_ffn(int il, int R, bool dev_moe, bool stag
     float* coef_f = coef_f_[il & 1];
     hc_post_pre_rms_norm(attn_out_, x_, coef_a_, kHcCoef, wf(il, "ffn_norm.weight"), R, (int) n, g_.rms_eps,
                          x2_, cur_, normed_, st);
-    DS_CUDA(cudaEventRecord(mix_ev_[2], stream_));
-    DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[2], 0));
-    kernels::pdl_state().plain = 1;
-    run_hc_mixes(x2_, il, "hc_ffn_fn.weight", "hc_ffn_scale.weight", "hc_ffn_base.weight", R, hca, coef_f, mix_st_);
-    DS_CUDA(cudaEventRecord(mix_ev_[3], mix_st_));
-    DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
-    DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
-    kernels::pdl_state().plain = 1;
-    if (stage_mode) ops_->stage_rows_mapped(R, normed_, row_st_);
-    else ops_->stage_rows(R, normed_, row_st_);
-    DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
+    {
+        const kernels::PdlScope pdl_off(false);
+        DS_CUDA(cudaEventRecord(mix_ev_[2], stream_));
+        DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[2], 0));
+        run_hc_mixes(x2_, il, "hc_ffn_fn.weight", "hc_ffn_scale.weight", "hc_ffn_base.weight", R, hca, coef_f, mix_st_);
+        DS_CUDA(cudaEventRecord(mix_ev_[3], mix_st_));
+    }
+    {
+        const kernels::PdlScope pdl_off(false);
+        DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
+        DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
+        if (stage_mode) ops_->stage_rows_mapped(R, normed_, row_st_);
+        else ops_->stage_rows(R, normed_, row_st_);
+        DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
+    }
     RouterArgs ra = ra_in;
     if (lossy_) {
         ra.held = lossy_->held_tabs(il);

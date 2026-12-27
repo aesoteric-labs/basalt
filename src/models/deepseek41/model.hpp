@@ -29,6 +29,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace basalt::core {
@@ -82,8 +83,9 @@ constexpr int kMaxSplitCards = ctxp::kMaxSplitCards;
 /// The drafter's weights ride with the card that runs it (context_policy.hpp's choose_drafter_card): its scratch takes
 /// this much beside them whatever the session count.
 constexpr uint64_t kDrafterScratch = 1ull << 30;
-/// The device bytes `name` takes as it loads (0 for host/file-only tables like token_embd and per_layer_token_embd).
-uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t);
+/// The device bytes `name` takes as it loads (0 for host/file-only tables like token_embd and per_layer_token_embd;
+/// BF16 routers stay BF16 and verified exact-BF16 F32 routers pack to BF16).
+uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t, bool exact_bf16_router = false);
 /// The device bytes the drafter's weights take on its card (its scratch is kDrafterScratch beside them): the dspark
 /// section's tensors at their payload sizes, each expert matrix scaled to the kept experts when a ranking profile trims
 /// it and padded as dspark_load.cpp allocates it.
@@ -122,6 +124,10 @@ public:
     /// Device tensor `blk.<layer>.<suffix>` or a global name; null when absent.
     const DevTensor* tensor(const std::string& name) const;
     const DevTensor* tensor(int layer, const char* suffix) const { return tensor("blk." + std::to_string(layer) + "." + suffix); }
+    /// True when router tensor `name` is stored natively as BF16 on the device (either BF16 in pack or verified exact F32).
+    bool router_stored_bf16(const std::string& name, const TensorRef& t) const {
+        return is_router_weight(name) && (t.type == 30 || router_bf16_.count(name) != 0);
+    }
     /// 2-bit proxy (external for Q6_K/fallback Q8_0, null for in-place bit-planed Q8_0) and shared scratch for
     /// kernels::q6k_vhead / q80_vhead / q80p_vhead_cert (live on card_device(head_card())); null when absent.
     void* vhead_proxy() const { return vhead_proxy_; }
@@ -309,6 +315,8 @@ private:
     bool split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override;
     std::string split_part(size_t card) const override;
 
+    /// Scans F32 router weights in `fd` and records exact-BF16 tensors in `router_bf16_`.
+    bool scan_exact_bf16_routers(int fd, std::string& err);
     /// Opens the pack and allocates every dense tensor, their reads queued in `reads` (or overridden in place).
     bool load(core::LoadPlan& reads, const std::string& ple_io, uint64_t ple_row_cache, const std::string& weight_override,
               std::string& err);
@@ -323,6 +331,7 @@ private:
     std::array<void*, kMaxSplitCards> dense_slab_{};
     std::array<int, kMaxSplitCards> dense_slab_dev_{-1, -1, -1, -1};
     std::map<std::string, DevTensor> dev_;
+    std::unordered_set<std::string> router_bf16_;   ///< F32 router tensors verified exact BF16 at plan time
     void* vhead_proxy_ = nullptr;             ///< external 2-bit proxy of Q6_K/fallback Q8_0 output.weight on head_card()
     void* vhead_ws_ = nullptr;                ///< shared ~266 KiB scratch for q6k_vhead / q80_vhead / q80p_vhead_cert
     bool head_is_q80p_ = false;               ///< true when output.weight is packed in-place as q80p bit planes (0 MiB proxy)

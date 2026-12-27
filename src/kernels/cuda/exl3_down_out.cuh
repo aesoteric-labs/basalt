@@ -106,31 +106,21 @@ __device__ __forceinline__ void down_out_narrow_group(
                 const int nc = min(4, sg.e1 - e);
                 const size_t xrow = ((size_t) e + min(eb, nc - 1)) * (size_t) n_in;
                 const uint2* __restrict__ xh = (const uint2*) ((gid >= 4 ? x.lo : x.hi) + xrow) + tig;
-                const float* __restrict__ inv0 = x.inv + ((size_t) e + min(ec0, nc - 1)) * (size_t) nb;
-                const float* __restrict__ inv1 = x.inv + ((size_t) e + min(ec1, nc - 1)) * (size_t) nb;
+                const uint32_t inv_off0 = (uint32_t) (e + min(ec0, nc - 1)) * (uint32_t) nb;
+                const uint32_t inv_off1 = (uint32_t) (e + min(ec1, nc - 1)) * (uint32_t) nb;
                 const uint32_t* tiles = (const uint32_t*) (sg.blob + (size_t) sg.down_off) +
                                         (size_t) (4 * ob + sub) * (size_t) kt_n * (size_t) n;
                 const bool pre = (sg.pre_group != 0) && (e == sg.e0) && (sub == 0);
                 float rh0[4] = {0.f, 0.f, 0.f, 0.f};
                 float rh1[4] = {0.f, 0.f, 0.f, 0.f};
-                switch (n) {
-                    case 24: band_pair_cpasync_narrow_static<24>(tiles, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1); break;
-                    case 26: band_pair_cpasync_narrow_static<26>(tiles, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1); break;
-                    case 32: band_pair_cpasync_narrow_static<32>(tiles, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1); break;
-                    case 40: band_pair_cpasync_narrow_static<40>(tiles, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1); break;
-                    case 42: band_pair_cpasync_narrow_static<42>(tiles, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1); break;
-                    case 44: band_pair_cpasync_narrow_static<44>(tiles, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1); break;
-                    case 46: band_pair_cpasync_narrow_static<46>(tiles, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1); break;
-                    case 48: band_pair_cpasync_narrow_static<48>(tiles, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1); break;
-                    case 52: band_pair_cpasync_narrow_static<52>(tiles, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1); break;
-                    case 54: band_pair_cpasync_narrow_static<54>(tiles, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1); break;
-                    case 56: band_pair_cpasync_narrow_static<56>(tiles, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1); break;
-                    case 64: band_pair_cpasync_narrow_static<64>(tiles, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1); break;
-                    default:
-                        if (n <= 42) band_pair_cpasync_narrow_dyn<1>(tiles, n, sg.mult, sg.mask0, sg.mask1, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1);
-                        else band_pair_cpasync_narrow_dyn<2>(tiles, n, sg.mult, sg.mask0, sg.mask1, lw, b0, b1, xh, inv0, inv1, ws[warp].wsmem, lane, pre, rh0, rh1);
-                        break;
-                }
+                band_pair_cpasync_narrow_dispatch(
+                    tiles, n,
+                    [&](uint32_t& mult, uint32_t& mask0, uint32_t& mask1) {
+                        mult = sg.mult;
+                        mask0 = sg.mask0;
+                        mask1 = sg.mask1;
+                    },
+                    lw, b0, b1, xh, x.inv, inv_off0, inv_off1, ws[warp].wsmem, lane, pre, rh0, rh1);
                 float run0[4], run1[4];
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
@@ -196,7 +186,7 @@ __device__ __forceinline__ void down_out_wide_group(
                         mask0 = sg.mask0;
                         mask1 = sg.mask1;
                     },
-                    lw, b0, b1, x, (size_t) e, nc, n_in, part[0][warp], part[1][warp], wsmem[warp], lane, pre);
+                    lw, b0, b1, x, e, nc, n_in, part[0][warp], part[1][warp], wsmem[warp], lane, pre);
                 __syncthreads();
                 for (int idx = (int) threadIdx.x; idx < 32 * nc; idx += 32 * NWARP) {
                     const int c = idx >> 5, o = idx & 31, s2 = o >> 4, o16 = o & 15;
@@ -242,11 +232,7 @@ __device__ __forceinline__ void exl3_pair_down_out_v8_narrow_stage(
                     const int n0 = bk0.n, kt_n = a.n_in / 16;
                     const uint32_t* t0 = (const uint32_t*) (a.grp_ptr[g0] + (size_t) a.grp_down_off[g0]) +
                                          (size_t) (4 * ob) * (size_t) kt_n * (size_t) n0 + (size_t) (8 * b0) * (size_t) n0;
-                    const uint4* src4 = (const uint4*) t0;
-                    uint4* dst4 = (uint4*) ws[warp].wsmem[0];
-                    if (lane < n0) cp_async_cg_16(dst4 + lane, src4 + lane);
-                    if (lane + 32 < n0) cp_async_cg_16(dst4 + lane + 32, src4 + lane + 32);
-                    cp_async_commit();
+                    pair_issue_half_ef<true>(ws[warp].wsmem[0], t0, n0, 0, lane, pair_l2_evict_first_policy());
                 }
             }
         }
@@ -311,11 +297,7 @@ __device__ __forceinline__ void exl3_pair_down_out_v8_wide_stage(
                     const int n0 = bk0.n, kt_n = a.n_in / 16;
                     const uint32_t* t0 = (const uint32_t*) (a.grp_ptr[g0] + (size_t) a.grp_down_off[g0]) +
                                          (size_t) (4 * ob) * (size_t) kt_n * (size_t) n0 + (size_t) (8 * b0) * (size_t) n0;
-                    const uint4* src4 = (const uint4*) t0;
-                    uint4* dst4 = (uint4*) wsmem[warp][0];
-                    if (lane < n0) cp_async_cg_16(dst4 + lane, src4 + lane);
-                    if (lane + 32 < n0) cp_async_cg_16(dst4 + lane + 32, src4 + lane + 32);
-                    cp_async_commit();
+                    pair_issue_half_ef<true>(wsmem[warp][0], t0, n0, 0, lane, pair_l2_evict_first_policy());
                 }
             }
         }
@@ -382,11 +364,7 @@ __device__ __forceinline__ void exl3_pair_down_out_v8_dev_narrow_stage(
                         const int n0 = (int) d0.d_n, kt_n = a.n_in / 16;
                         const uint32_t* t0 = (const uint32_t*) (a.grp_ptr[by] + (size_t) d0.down_off) +
                                              (size_t) (4 * ob) * (size_t) kt_n * (size_t) n0 + (size_t) (8 * b0) * (size_t) n0;
-                        const uint4* src4 = (const uint4*) t0;
-                        uint4* dst4 = (uint4*) ws[warp].wsmem[0];
-                        if (lane < n0) cp_async_cg_16(dst4 + lane, src4 + lane);
-                        if (lane + 32 < n0) cp_async_cg_16(dst4 + lane + 32, src4 + lane + 32);
-                        cp_async_commit();
+                        pair_issue_half_ef<true>(ws[warp].wsmem[0], t0, n0, 0, lane, pair_l2_evict_first_policy());
                     }
                 }
             }
@@ -461,11 +439,7 @@ __device__ __forceinline__ void exl3_pair_down_out_v8_dev_wide_stage(
                         const int n0 = (int) d0.d_n, kt_n = a.n_in / 16;
                         const uint32_t* t0 = (const uint32_t*) (a.grp_ptr[by] + (size_t) d0.down_off) +
                                              (size_t) (4 * ob) * (size_t) kt_n * (size_t) n0 + (size_t) (8 * b0) * (size_t) n0;
-                        const uint4* src4 = (const uint4*) t0;
-                        uint4* dst4 = (uint4*) wsmem[warp][0];
-                        if (lane < n0) cp_async_cg_16(dst4 + lane, src4 + lane);
-                        if (lane + 32 < n0) cp_async_cg_16(dst4 + lane + 32, src4 + lane + 32);
-                        cp_async_commit();
+                        pair_issue_half_ef<true>(wsmem[warp][0], t0, n0, 0, lane, pair_l2_evict_first_policy());
                     }
                 }
             }

@@ -73,6 +73,9 @@ HeldMeet meet_held(const int32_t* prompt, int64_t n, const int32_t* held, int64_
     return {h, j, false};
 }
 
+/// Prompt length after respelling `m` onto a prompt of `n` tokens.
+inline int64_t respell_grown(const HeldMeet& m, int64_t n) { return m.held + n - m.resume; }
+
 /// Answer tokens after respelling, or zero to keep the admitted prompt. Only a pass asking for all remaining
 /// room with clipping enabled can give any of it up. A thinking budget or a fixed answer must still fit in full.
 inline int64_t respell_cap(int64_t grown, int64_t n, int64_t want, int64_t ctx, bool clip) {
@@ -87,7 +90,7 @@ inline int64_t respell_cap(int64_t grown, int64_t n, int64_t want, int64_t ctx, 
 inline bool respell_offer(const HeldMeet& candidate, int64_t n, int64_t want, int64_t ctx, bool clip,
                          int64_t first_image, HeldMeet& best, int64_t& best_cap) {
     if (candidate.held <= best.held || (first_image >= 0 && candidate.resume > first_image)) return false;
-    const int64_t cap = respell_cap(candidate.held + n - candidate.resume, n, want, ctx, clip);
+    const int64_t cap = respell_cap(respell_grown(candidate, n), n, want, ctx, clip);
     if (!cap) return false;
     best = candidate;
     best_cap = cap;

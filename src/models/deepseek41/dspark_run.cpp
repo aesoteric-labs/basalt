@@ -1,11 +1,13 @@
 // src/models/deepseek41/dspark_run.cpp - the drafter's body, head and batched stage passes.
 #include "models/deepseek41/dspark_internal.hpp"
+#include "basalt/kernels/pdl.hpp"
 
 namespace basalt::models::deepseek41 {
 
 // The block's stages: its inputs (the metadata and the anchor's row, read from the mapped staging by a kernel: copy
 // nodes start a graph late; the mask rows), then every stage over all rows.
 void DsparkDrafter::Impl::run_body() {
+    const kernels::PdlScope pdl_body(true, true);
     dspark_block_inputs(h_meta_dev, kMetaUpload, h_emb_dev, x_mask, kN, kT, dmeta, x, cur, st);
     HcArgs hca;
     hca.n_embd = kN;
@@ -27,14 +29,21 @@ void DsparkDrafter::Impl::run_body() {
                                  st);
             after(st, br_st, ev_br[0]);
         }
-        hc_mixes_hc8(x, s.hc_attn_fn, s.hc_attn_scale, s.hc_attn_base, kT, hca, hc_ws, coef_a, br_st);
+        {
+            const kernels::PdlScope pdl_off(false);
+            hc_mixes_hc8(x, s.hc_attn_fn, s.hc_attn_scale, s.hc_attn_base, kT, hca, hc_ws, coef_a, br_st);
+        }
         kernels::native_quantize_q8_1(normed, xq, kN, kT, st);
         after(st, br_st, ev_br[0]);
-        ds41_dense_proj(s.wkv.type, s.wkv.p, xq, kvraw, kN, kLatent, kT, br_st);
-        dspark_kv_rope(kvraw, s.kv_norm, dpos, kT, kEps, freq, nullptr, blockkv, 0, br_st);
+        {
+            const kernels::PdlScope pdl_br(true, true);
+            ds41_dense_proj(s.wkv.type, s.wkv.p, xq, kvraw, kN, kLatent, kT, br_st);
+            dspark_kv_rope(kvraw, s.kv_norm, dpos, kT, kEps, freq, nullptr, blockkv, 0, br_st);
+        }
         QPathWeights qw{s.wq_a.p, s.wq_a.type, s.q_norm, s.wq_b.p, s.wq_b.type, kEps};
         q_path(xq, qw, kT, dpos, rope, xq2, qr, q, st);
         after(br_st, st, ev_br[1]);
+        kernels::pdl_state().plain = 1;
         MqaArgs a;
         a.n_tokens = kT;
         a.q = q;
@@ -58,7 +67,10 @@ void DsparkDrafter::Impl::run_body() {
         attn_out_q8(ow, kT, xq, oa, attn_o, st);
         hc_post_pre_rms_norm(attn_o, x, coef_a, kHcCoef, s.ffn_norm, kT, kN, kEps, x2, cur, normed, st);
         after(st, br_st, ev_br[0]);
-        hc_mixes_hc8(x2, s.hc_ffn_fn, s.hc_ffn_scale, s.hc_ffn_base, kT, hca, hc_ws, coef_f[l & 1], br_st);
+        {
+            const kernels::PdlScope pdl_off(false);
+            hc_mixes_hc8(x2, s.hc_ffn_fn, s.hc_ffn_scale, s.hc_ffn_base, kT, hca, hc_ws, coef_f[l & 1], br_st);
+        }
         ra.n_expert = s.n_exp;
         router(normed, s.router, s.router_bias, kT, ra, rlogits, ids, rw, st);
         kernels::native_quantize_q8_1(normed, sh_q1, kN, kT, st);   // the routed and the shared experts' input
@@ -68,20 +80,21 @@ void DsparkDrafter::Impl::run_body() {
         if (use_expert_lru) {
             dspark_record_routed_ids(ids, kT, kUsed, live, 0,
                                      h_routed_ids_dev + (size_t) l * (size_t) (batch_cap * kT * kUsed), st);
-            dspark_moe_group(ids, kT, kUsed, s.n_exp, live, 0, moe_group_ws, st);
-            dspark_moe_gate_up(s.gate_exps.p, s.up_exps.p, kN, kFF, sh_q1, ids, kT, kUsed, 10.f, live, moe_hq, st, 0,
-                               moe_group_ws, s.n_exp, s.d_gate_ptrs, s.d_up_ptrs);
-            dspark_moe_down(s.down_exps.p, kFF, kN, moe_hq, ids, kT, kUsed, live, moe_d, st, 0, moe_group_ws, s.n_exp,
-                            s.d_down_ptrs);
-        } else {
-            dspark_moe_gate_up(s.gate_exps.p, s.up_exps.p, kN, kFF, sh_q1, ids, kT, kUsed, 10.f, live, moe_hq, st);
-            dspark_moe_down(s.down_exps.p, kFF, kN, moe_hq, ids, kT, kUsed, live, moe_d, st);
         }
-        ds41_dense_proj_pair(s.sh_gate.type, s.sh_gate.p, sh_g, kFF, s.sh_up.type, s.sh_up.p, sh_u, kFF, sh_q1, kN, kT,
-                             br_st);
-        kernels::native_swiglu_clamped_quantize_q8_1(sh_g, sh_u, 10.f, sh_q2, kFF, kT, br_st);
-        ds41_dense_proj(s.sh_down.type, s.sh_down.p, sh_q2, sh_out, kFF, kN, kT, br_st);
+        dspark_moe_group(ids, kT, kUsed, s.n_exp, live, 0, moe_group_ws, st);
+        dspark_moe_gate_up(s.gate_exps.p, s.up_exps.p, kN, kFF, sh_q1, ids, kT, kUsed, 10.f, live, moe_hq, st, 0,
+                           moe_group_ws, s.n_exp, s.d_gate_ptrs, s.d_up_ptrs);
+        dspark_moe_down(s.down_exps.p, kFF, kN, moe_hq, ids, kT, kUsed, live, moe_d, st, 0, moe_group_ws, s.n_exp,
+                        s.d_down_ptrs);
+        {
+            const kernels::PdlScope pdl_sh(true, true);
+            ds41_dense_proj_pair(s.sh_gate.type, s.sh_gate.p, sh_g, kFF, s.sh_up.type, s.sh_up.p, sh_u, kFF, sh_q1, kN,
+                                 kT, br_st);
+            kernels::native_swiglu_clamped_quantize_q8_1(sh_g, sh_u, 10.f, sh_q2, kFF, kT, br_st);
+            ds41_dense_proj(s.sh_down.type, s.sh_down.p, sh_q2, sh_out, kFF, kN, kT, br_st);
+        }
         after(br_st, st, ev_br[1]);
+        kernels::pdl_state().plain = 1;
         dspark_moe_combine(moe_d, rw, sh_out, kT, kUsed, kN, ffn_sum, st);
     }
     // final expansion + collapse with the last FFN's pre-mix (no head mix) + norm
@@ -93,7 +106,6 @@ void DsparkDrafter::Impl::run_body() {
 // it), their tokens and confidences (and proposal distributions when drawing stochastically) to the host.
 void DsparkDrafter::Impl::run_head(int n, bool draw_stochastic) {
     const size_t V = (size_t) main.geo().n_vocab;
-    kernels::native_quantize_q8_1(normed, xq, kN, n, st);
     const bool use_q80p_vhead = head_is_q80p && vhead_ws && kernels::q80p_vhead_cert_supported(kN, (int) V, n);
     const void* vp = head_on_main ? main.vhead_proxy() : owned_vproxy;
     const bool use_q6k_vhead =
@@ -103,16 +115,23 @@ void DsparkDrafter::Impl::run_head(int n, bool draw_stochastic) {
     const bool use_cands =
         (use_q80p_vhead || use_q6k_vhead || use_q80_vhead) && cand_ids && cand_logits && cand_count && cand_col;
     const kernels::VheadCandOut vc{cand_ids, cand_logits, cand_count, kDsparkCandCap};
-    if (use_q80p_vhead) {
-        kernels::q80p_vhead_cert(head.p, xq, logits, kN, (int) V, n, vhead_ws, st, nullptr, use_cands ? &vc : nullptr);
-    } else if (use_q6k_vhead) {
-        kernels::q6k_vhead(vp, head.p, xq, logits, kN, (int) V, n, vhead_ws, st, nullptr, use_cands ? &vc : nullptr);
-    } else if (use_q80_vhead) {
-        kernels::q80_vhead(vp, head.p, xq, logits, kN, (int) V, n, vhead_ws, st, nullptr, use_cands ? &vc : nullptr);
-    } else if (head_is_q80p) {
-        kernels::q80p_mmvq(head.p, xq, logits, kN, (int) V, n, st);
-    } else {
-        kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, n, st);
+    {
+        const kernels::PdlScope pdl_h(true, true);
+        kernels::native_quantize_q8_1(normed, xq, kN, n, st);
+        if (use_q80p_vhead) {
+            kernels::q80p_vhead_cert(head.p, xq, logits, kN, (int) V, n, vhead_ws, st, nullptr,
+                                     use_cands ? &vc : nullptr);
+        } else if (use_q6k_vhead) {
+            kernels::q6k_vhead(vp, head.p, xq, logits, kN, (int) V, n, vhead_ws, st, nullptr,
+                               use_cands ? &vc : nullptr);
+        } else if (use_q80_vhead) {
+            kernels::q80_vhead(vp, head.p, xq, logits, kN, (int) V, n, vhead_ws, st, nullptr,
+                               use_cands ? &vc : nullptr);
+        } else if (head_is_q80p) {
+            kernels::q80p_mmvq(head.p, xq, logits, kN, (int) V, n, st);
+        } else {
+            kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, n, st);
+        }
     }
     const int32_t* tok0 = dtok;   // [0] = anchor, [i + 1] = the token of row i
     for (int i = 0; i < n; ++i) {
@@ -174,14 +193,21 @@ void DsparkDrafter::Impl::run_stage_pre_attn_batch(int S, int l) {
                              st);
         after(st, br_st, ev_br[0]);
     }
-    hc_mixes_hc8(x, s.hc_attn_fn, s.hc_attn_scale, s.hc_attn_base, rows, hca, hc_ws, coef_a, br_st);
+    {
+        const kernels::PdlScope pdl_off(false);
+        hc_mixes_hc8(x, s.hc_attn_fn, s.hc_attn_scale, s.hc_attn_base, rows, hca, hc_ws, coef_a, br_st);
+    }
     kernels::native_quantize_q8_1(normed, xq, kN, rows, st);
     after(st, br_st, ev_br[0]);
-    ds41_dense_proj(s.wkv.type, s.wkv.p, xq, kvraw, kN, kLatent, rows, br_st);
-    dspark_kv_rope(kvraw, s.kv_norm, dpos_b, rows, kEps, freq, nullptr, blockkv, 0, br_st);
+    {
+        const kernels::PdlScope pdl_br(true, true);
+        ds41_dense_proj(s.wkv.type, s.wkv.p, xq, kvraw, kN, kLatent, rows, br_st);
+        dspark_kv_rope(kvraw, s.kv_norm, dpos_b, rows, kEps, freq, nullptr, blockkv, 0, br_st);
+    }
     QPathWeights qw{s.wq_a.p, s.wq_a.type, s.q_norm, s.wq_b.p, s.wq_b.type, kEps};
     q_path(xq, qw, rows, dpos_b, rope, xq2, qr, q, st);
     after(br_st, st, ev_br[1]);
+    kernels::pdl_state().plain = 1;
 }
 
 // Batched stage post-attention + FFN over `S * kT` rows (graph-capturable).
@@ -202,7 +228,10 @@ void DsparkDrafter::Impl::run_stage_post_ffn_batch(int S, int l) {
     attn_out_q8(ow, rows, xq, oa, attn_o, st);
     hc_post_pre_rms_norm(attn_o, x, coef_a, kHcCoef, s.ffn_norm, rows, kN, kEps, x2, cur, normed, st);
     after(st, br_st, ev_br[0]);
-    hc_mixes_hc8(x2, s.hc_ffn_fn, s.hc_ffn_scale, s.hc_ffn_base, rows, hca, hc_ws, coef_f[l & 1], br_st);
+    {
+        const kernels::PdlScope pdl_off(false);
+        hc_mixes_hc8(x2, s.hc_ffn_fn, s.hc_ffn_scale, s.hc_ffn_base, rows, hca, hc_ws, coef_f[l & 1], br_st);
+    }
     router(normed, s.router, s.router_bias, rows, ra, rlogits, ids, rw, st);
     kernels::native_quantize_q8_1(normed, sh_q1, kN, rows, st);
     after(st, br_st, ev_br[0]);
@@ -217,11 +246,15 @@ void DsparkDrafter::Impl::run_stage_post_ffn_batch(int S, int l) {
                        live_stride, moe_group_ws, s.n_exp, s.d_gate_ptrs, s.d_up_ptrs);
     dspark_moe_down(s.down_exps.p, kFF, kN, moe_hq, ids, rows, kUsed, live_ptr, moe_d, st, live_stride,
                     moe_group_ws, s.n_exp, s.d_down_ptrs);
-    ds41_dense_proj_pair(s.sh_gate.type, s.sh_gate.p, sh_g, kFF, s.sh_up.type, s.sh_up.p, sh_u, kFF, sh_q1, kN, rows,
-                         br_st);
-    kernels::native_swiglu_clamped_quantize_q8_1(sh_g, sh_u, 10.f, sh_q2, kFF, rows, br_st);
-    ds41_dense_proj(s.sh_down.type, s.sh_down.p, sh_q2, sh_out, kFF, kN, rows, br_st);
+    {
+        const kernels::PdlScope pdl_sh(true, true);
+        ds41_dense_proj_pair(s.sh_gate.type, s.sh_gate.p, sh_g, kFF, s.sh_up.type, s.sh_up.p, sh_u, kFF, sh_q1, kN,
+                             rows, br_st);
+        kernels::native_swiglu_clamped_quantize_q8_1(sh_g, sh_u, 10.f, sh_q2, kFF, rows, br_st);
+        ds41_dense_proj(s.sh_down.type, s.sh_down.p, sh_q2, sh_out, kFF, kN, rows, br_st);
+    }
     after(br_st, st, ev_br[1]);
+    kernels::pdl_state().plain = 1;
     dspark_moe_combine(moe_d, rw, sh_out, rows, kUsed, kN, ffn_sum, st);
 }
 
@@ -252,6 +285,7 @@ void DsparkDrafter::Impl::run_mqa_batch_dev(int S, int l) {
 
 // Single graph-captured body covering all `kStages` stages (including device-indirect sparse MQA) and final norm.
 void DsparkDrafter::Impl::run_body_batch(int S) {
+    const kernels::PdlScope pdl_body(true, true);
     const int rows = S * kT;
     dspark_block_inputs_batch(h_meta_b_dev, kMetaUpload, S, h_emb_b_dev, x_mask, kN, kT, dmeta_b, dpos_b,
                               dsel_b, dlive_b, dtok_b, x, cur, st);
@@ -268,12 +302,6 @@ void DsparkDrafter::Impl::run_body_batch(int S) {
 void DsparkDrafter::Impl::run_head_batch(int S, int n, bool draw_stochastic) {
     const size_t V = (size_t) main.geo().n_vocab;
     const int total_n = S * n;
-    const float* head_in = normed;
-    if (n < kT) {
-        dspark_compact_rows(normed, S, kT, n, kN, cur, st);
-        head_in = cur;
-    }
-    kernels::native_quantize_q8_1(head_in, xq, kN, total_n, st);
     const bool use_q80p_vhead = head_is_q80p && vhead_ws && kernels::q80p_vhead_cert_supported(kN, (int) V, total_n);
     const void* vp = head_on_main ? main.vhead_proxy() : owned_vproxy;
     const bool use_q6k_vhead =
@@ -283,19 +311,28 @@ void DsparkDrafter::Impl::run_head_batch(int S, int n, bool draw_stochastic) {
     const bool use_cands =
         (use_q80p_vhead || use_q6k_vhead || use_q80_vhead) && cand_ids && cand_logits && cand_count && cand_col;
     const kernels::VheadCandOut vc{cand_ids, cand_logits, cand_count, kDsparkCandCap};
-    if (use_q80p_vhead) {
-        kernels::q80p_vhead_cert(head.p, xq, logits, kN, (int) V, total_n, vhead_ws, st, nullptr,
-                                 use_cands ? &vc : nullptr);
-    } else if (use_q6k_vhead) {
-        kernels::q6k_vhead(vp, head.p, xq, logits, kN, (int) V, total_n, vhead_ws, st, nullptr,
-                           use_cands ? &vc : nullptr);
-    } else if (use_q80_vhead) {
-        kernels::q80_vhead(vp, head.p, xq, logits, kN, (int) V, total_n, vhead_ws, st, nullptr,
-                           use_cands ? &vc : nullptr);
-    } else if (head_is_q80p) {
-        kernels::q80p_mmvq(head.p, xq, logits, kN, (int) V, total_n, st);
-    } else {
-        kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, total_n, st);
+    {
+        const kernels::PdlScope pdl_h(true, true);
+        const float* head_in = normed;
+        if (n < kT) {
+            dspark_compact_rows(normed, S, kT, n, kN, cur, st);
+            head_in = cur;
+        }
+        kernels::native_quantize_q8_1(head_in, xq, kN, total_n, st);
+        if (use_q80p_vhead) {
+            kernels::q80p_vhead_cert(head.p, xq, logits, kN, (int) V, total_n, vhead_ws, st, nullptr,
+                                     use_cands ? &vc : nullptr);
+        } else if (use_q6k_vhead) {
+            kernels::q6k_vhead(vp, head.p, xq, logits, kN, (int) V, total_n, vhead_ws, st, nullptr,
+                               use_cands ? &vc : nullptr);
+        } else if (use_q80_vhead) {
+            kernels::q80_vhead(vp, head.p, xq, logits, kN, (int) V, total_n, vhead_ws, st, nullptr,
+                               use_cands ? &vc : nullptr);
+        } else if (head_is_q80p) {
+            kernels::q80p_mmvq(head.p, xq, logits, kN, (int) V, total_n, st);
+        } else {
+            kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, total_n, st);
+        }
     }
     for (int i = 0; i < n; ++i) {
         float* wi = w1p + (size_t) i * S * kMarkovR;

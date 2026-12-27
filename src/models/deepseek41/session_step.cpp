@@ -142,6 +142,7 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     const bool do_pred = can_capture_pred(il, T);
     // each sublayer's mixes run beside its collapse: only its expansion reads them (captured after the collapse, so a
     // graph launch starts the collapse's branch first)
+    const kernels::PdlScope pdl_eager(kernels::pdl_state().on || !pdl_force_off_, !kernels::pdl_state().on);
     if (fuse_pre) {
         hc_post_pre_rms_norm(ffn_sum_, x2_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps,
                              x_, cur_, normed_, st);
@@ -149,7 +150,8 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     } else {
         DS_CUDA(cudaEventRecord(mix_ev_[0], stream_));
         if (pre_prev) {
-            hc_pre_rms_norm(x_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, cur_, normed_, st);
+            hc_pre_rms_norm(x_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps,
+                            dump_dir_.empty() ? nullptr : cur_, normed_, st);
         } else {
             // Layer 0's Engram, if present, updated x_ before the head. Otherwise cur_ already holds the embeddings.
             if (engram_at(0))
@@ -158,11 +160,14 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
         }
     }
     if (do_pred && !enqueue_pred_router(il, T, st)) return false;
-    DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[0], 0));
-    if (!pre_prev && !need_x0()) broadcast_streams(cur_, x_, T, (int) n, mix_st_);
-    kernels::pdl_state().plain = 1;
-    run_hc_mixes(x_, il, "hc_attn_fn.weight", "hc_attn_scale.weight", "hc_attn_base.weight", T, hca, coef_a_, mix_st_);
-    DS_CUDA(cudaEventRecord(mix_ev_[1], mix_st_));
+    {
+        const kernels::PdlScope pdl_off(false);
+        DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[0], 0));
+        if (!pre_prev && !need_x0()) broadcast_streams(cur_, x_, T, (int) n, mix_st_);
+        run_hc_mixes(x_, il, "hc_attn_fn.weight", "hc_attn_scale.weight", "hc_attn_base.weight", T, hca, coef_a_,
+                     mix_st_);
+        DS_CUDA(cudaEventRecord(mix_ev_[1], mix_st_));
+    }
     dump("hc_attn_pre", il, pos, cur_, n * sizeof(float));
     if (T == 1 ? !ops_->attention(il, pos, token, normed_, attn_out_, st, err_)
                : !ops_->attention_window(il, T, normed_, attn_out_, st, err_))
@@ -177,16 +182,21 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
                          x2_, cur_, normed_, st);
     dump("hc_attn_post", il, pos, x2_, 4 * n * sizeof(float));
     dump("hc_ffn_pre", il, pos, cur_, n * sizeof(float));
-    DS_CUDA(cudaEventRecord(mix_ev_[2], stream_));
-    DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[2], 0));
-    kernels::pdl_state().plain = 1;
-    run_hc_mixes(x2_, il, "hc_ffn_fn.weight", "hc_ffn_scale.weight", "hc_ffn_base.weight", T, hca, coef_f, mix_st_);
-    DS_CUDA(cudaEventRecord(mix_ev_[3], mix_st_));
+    {
+        const kernels::PdlScope pdl_off(false);
+        DS_CUDA(cudaEventRecord(mix_ev_[2], stream_));
+        DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[2], 0));
+        run_hc_mixes(x2_, il, "hc_ffn_fn.weight", "hc_ffn_scale.weight", "hc_ffn_base.weight", T, hca, coef_f, mix_st_);
+        DS_CUDA(cudaEventRecord(mix_ev_[3], mix_st_));
+    }
     // the routed experts' rows go out beside the router; the ids follow both
-    DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
-    DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
-    ops_->stage_rows(T, normed_, row_st_);
-    DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
+    {
+        const kernels::PdlScope pdl_off(false);
+        DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
+        DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
+        ops_->stage_rows(T, normed_, row_st_);
+        DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
+    }
     run_router(il, normed_, wf(il, "exp_probs_b.bias"), T, ra, st);
     if (lossy_ && lossy_->route_tail_skip() > 0)
         kernels::route_tail_skip(ids_, rw_, ra.held, T * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
@@ -529,7 +539,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     {
         kernels::PdlScope pdl(!pdl_force_off_, /*first_plain=*/true);
         hc_pre_rms_norm(x_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef, (const float*) m_.tensor("output_norm.weight")->ptr,
-                        T, (int) n, g_.rms_eps, cur_, normed_, st);
+                        T, (int) n, g_.rms_eps, dump_dir_.empty() ? nullptr : cur_, normed_, st);
         dump("hc_out", -1, pos, cur_, n * sizeof(float));
         dump("result_norm", -1, pos, normed_, n * sizeof(float));
         if (!dump_dir_.empty()) kernels::pdl_state().plain = 1;

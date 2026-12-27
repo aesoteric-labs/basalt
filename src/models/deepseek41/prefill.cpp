@@ -564,8 +564,11 @@ bool PrefillImpl::chunk(const int32_t* tokens_in, const float* embd, int T, int6
     const int yl = skip_layer();
     const int cut = yl > 0 && cut_ > pos0 ? (int) std::min<int64_t>(cut_ - pos0, T) : 0;
     const int n_run = cut == T ? yl + 1 : g_.n_layers;
+    // Nothing reads what leaves the last layer here (the prompt's last token runs as a decode step): once its
+    // attention has written the cache, the chunk is done. A dump still gets all of it.
+    const int n_ffn = cut == T ? yl : g_.n_layers - (dump_dir_.empty() ? 1 : 0);
     {
-        std::vector<int> layer_tokens((size_t) (cut == T ? yl : g_.n_layers));
+        std::vector<int> layer_tokens((size_t) n_ffn);
         for (size_t il = 0; il < layer_tokens.size(); ++il) layer_tokens[il] = T - (yl > 0 && (int) il >= yl ? cut : 0);
         for (int c = 0; c < nc_; ++c) {
             const size_t lo = (size_t) m_.tier_lo(c);
@@ -674,7 +677,7 @@ bool PrefillImpl::chunk(const int32_t* tokens_in, const float* embd, int T, int6
             return fail(err);
         cudaEventRecord(ev_[(size_t) il * 3 + 1], st);
         if (!replicate_kv_after(card, il, pos0, T, Tf)) return false;
-        if (Tf > 0) {
+        if (Tf > 0 && il < n_ffn) {
             dump_rows("attn_out", il, pos0 + r1, Tf, cd.attn + (size_t) r1 * n, n, card);
             float* coef_f = cd.coef_f[il & 1];
             hc_post_pre_rms_norm(cd.attn + (size_t) r1 * n, cd.x + (size_t) r1 * 4 * n, cd.coef_a + (size_t) r1 * kHcCoef,

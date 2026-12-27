@@ -14,6 +14,8 @@ then have no UI to draw).
 - `/v1/messages/count_tokens` counts visual tokens using the same encoder and image access rules as
   `/v1/messages`. A count with images can load the model and reads the images. A text-only count needs
   no model load. Neither generates a reply.
+- On `/v1/messages`, set `"is_error": true` on a failed `tool_result`. The model sees `[tool error]`
+  before the result, including any pictures. Omitting the flag or setting it to `false` leaves the result unchanged.
 - Streaming is described per route: `stream: true` answers `text/event-stream`, each API in its own event shape.
 - Authentication follows the server's `--api-key`: `Authorization: Bearer KEY` or `x-api-key`. The document and
   the two pages need no key; they carry none of the server's state.

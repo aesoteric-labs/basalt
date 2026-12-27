@@ -8,6 +8,7 @@
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/tier_policy.hpp"
 #include "basalt/model/pack_json.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/models/vram_reserve.hpp"
@@ -42,6 +43,14 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     DsModel m;
     m.pack_ = read.pack;
+    {
+        const int rfd = m.pack_.gguf_path.empty() ? -1 : platform::open_fd_utf8(m.pack_.gguf_path);
+        if (rfd >= 0) {
+            std::string ignored;
+            (void) m.scan_exact_bf16_routers(rfd, ignored);
+            platform::close_fd(rfd);
+        }
+    }
     std::string err;
     const Geometry& g = m.pack_.geo;
     CacheFormat fmt = CacheFormat::Fp8;
@@ -156,7 +165,7 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             cm[(size_t) c].reserve = (uint64_t) reserve.mib << 20;
         }
         for (const auto& [name, t] : m.pack_.tensors) {
-            const uint64_t b = core::cuda_malloc_bytes(tensor_dev_bytes(name, t));
+            const uint64_t b = core::cuda_malloc_bytes(tensor_dev_bytes(name, t, m.router_stored_bf16(name, t)));
             if (b == 0) continue;
             const int tl = model::pack_json::tensor_layer(name);
             cm[(size_t) (tl >= 0 ? m.card_of(tl) : m.head_card())].weights += b;
@@ -361,7 +370,8 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.total = ask.cards[0].total;
     c.reserve = (uint64_t) reserve.mib << 20;
     // load(): every dense tensor to the card, one allocation each; the token embedding and the Engram table stay in the file
-    for (const auto& [name, t] : m.pack_.tensors) c.weights += core::cuda_malloc_bytes(tensor_dev_bytes(name, t));
+    for (const auto& [name, t] : m.pack_.tensors)
+        c.weights += core::cuda_malloc_bytes(tensor_dev_bytes(name, t, m.router_stored_bf16(name, t)));
     const uint64_t free_w = c.free > c.weights ? c.free - c.weights : 0;
     // resolve_context(): the caches of a full context against what the weights leave
     std::vector<int> ratios;

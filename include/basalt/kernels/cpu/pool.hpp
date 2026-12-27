@@ -14,10 +14,9 @@
 // does not wait for the workers to park again, and the next batch does not wait for them either, because every claim
 // carries its batch: `head` is one 64-bit word `epoch | njobs | index`, a claim is a CAS that only succeeds for the
 // epoch the worker woke for, and a late worker's claim simply fails.  A worker still in the drain loop of a finished
-// batch, or one that wakes late from a sleep, touches nothing of the batch until a claim succeeds, and a claim that
-// succeeds belongs to the current batch, whose description the host cannot change until that job's `done` has
-// landed.  So a batch ends with its last job, not with its slowest worker's return to the park: a worker the OS
-// has descheduled between two claims holds up nobody.
+// batch, or one that wakes late from a sleep, reads the atomic mode to choose a queue. It reads job data only after a
+// successful claim. The host keeps the batch description intact until each claimed job signals `done`. A batch ends
+// with its last job, so a worker descheduled between claims holds up nobody.
 #pragma once
 
 #include "basalt/kernels/cpu/expert.hpp"
@@ -130,6 +129,11 @@ public:
     /// True worker execution duration (ms) of the last finished `start_split_multi_native` batch, measured from publish
     /// until the last worker completed the final task (excludes host GPU-launch / overlap callback time).
     double last_batch_ms() const { return last_batch_ms_; }
+
+    /// Runs `fn(ctx, i)` for `i` in `[0, n_tasks)` across the pool's active workers and the calling thread.
+    /// Non-reentrant (holds the pool batch gate); `fn` must not throw or call back into the pool.
+    using ParallelFn = void (*)(void* ctx, int idx);
+    void parallel_for(int n_tasks, ParallelFn fn, void* ctx);
 
     /// Pins worker i to the logical processors of `groups[i % groups.size()]` (one L3 cache each, platform::cpu_l3_groups)
     /// and from then on cuts each native batch's rows into one contiguous range per group (group_rows): a worker takes the
@@ -302,7 +306,10 @@ private:
     bool idle_live_ = false;
     alignas(64) std::atomic<bool> idle_halt_{false};
     int njobs_ = 0;
-    int mode_ = 0;   // 7 idle work, 8 the native batch
+    std::atomic<int> mode_{0};   // 7 idle work, 8 native, 9 grouped native, 10 parallel_for
+    int par_base_ = 0;
+    ParallelFn par_fn_ = nullptr;
+    void* par_ctx_ = nullptr;
     ExpertJobMulti* mjobs_ = nullptr;
     struct SplitBufMulti {
         alignas(64) float ff[MAXT][kNativeMaxFF];

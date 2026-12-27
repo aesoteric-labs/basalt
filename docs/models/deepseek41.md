@@ -144,9 +144,15 @@ modes it runs.
   bandwidth: largest on multi-channel workstations (quad- or octa-channel DDR5 with dual x16 PCIe links and ample VRAM headroom),
   and smaller on dual-channel desktop systems or x8+x8 split topologies where host RAM or shared PCIe root bandwidth caps
   concurrent expert streaming.
+- On one discrete card, prompt chunks of at least 128 tokens below the read-ahead threshold can split pinned RAM
+  experts between the GPU and CPU. The planner measures CPU costs once per format during model attach (and again only
+  if the active worker count changes), so the first eligible prompt incurs no calibration latency. It considers experts
+  with fewer rows first, copies only distinct input tokens and charges for each returned output row. Peer or split
+  configurations, packs containing any STQ/EXL3 layer, single-worker pools and `--reproducible` keep the fixed
+  small-row rule. Read-ahead and decode use their own schedules.
 - Short prompts and chunk tails under 48 tokens run through batched decode windows beside the hot VRAM expert tier without
   lending it (`lends=0`), avoiding tier eviction and refill overhead on short multi-turn or agentic follow-ups.
-- `--no-prompt-skip` runs every row through every layer. Without it, rows further than 2,668 positions from the read's end stop
+- `--no-prompt-skip` runs every row through every layer, the last one up to its attention (nothing reads its experts' output in a prompt). Without it, rows further than 2,668 positions from the read's end stop
   at layer 20 (the math is the same; rounding differs; [precision](../precision/deepseek41.md#prompt-skip)).
 - A next turn that starts with the held tokens (or the checkpoint) reads only the new tail. `pp=N/Mc` in the `done` line shows how many
   tokens were kept.

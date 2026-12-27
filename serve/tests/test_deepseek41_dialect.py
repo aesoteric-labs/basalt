@@ -155,13 +155,15 @@ class Render(unittest.TestCase):
 
 
 class Parse(unittest.TestCase):
-    def all_splits(self, text, thinking, want):
+    TOOLS = [{"name": "run", "parameters": {}}]
+
+    def all_splits(self, text, thinking, want, tools=None):
         """The same result for one piece, every single cut, one character at a time and random cuts."""
         n = len(text)
         plans = [[], list(range(1, n))] + [sorted(random.Random(s).sample(range(1, n), min(6, n - 1)))
                                            for s in range(40)] + [[i] for i in range(1, n)]
         for cuts in plans:
-            got = parse(text, thinking, cuts)
+            got = parse(text, thinking, cuts, tools=tools)
             self.assertEqual((got[0], got[1], [(c.name, c.arguments) for c in got[2]]), want, cuts[:10])
             for args, c in zip(got[3], got[2]):
                 self.assertEqual(json.loads(args), c.arguments, cuts[:10])
@@ -174,6 +176,51 @@ class Parse(unittest.TestCase):
 
     def test_empty_reasoning(self):
         self.all_splits("</think>answer", True, ("", "answer", []))
+
+    def test_empty_close_before_reasoning(self):
+        self.all_splits("</think>draft</think>answer", True, ("draft", "answer", []))
+        self.all_splits("</think></think>answer", True, ("", "answer", []))
+        self.all_splits("</think>answer</thi", True, ("", "answer</thi", []))
+        for lead in ("\n", " ", "\n\n", " \t\n"):
+            self.all_splits(lead + "</think>draft</think>answer", True, (lead + "draft", "answer", []))
+            self.all_splits(lead + "</think>answer", True, (lead, "answer", []))
+        for answer in ('Use `</think>` here', 'Print "</think>"', 'Example: <think>x</think>',
+                       'The tag </think> closes thinking.', 'Use </think>.'):
+            self.all_splits("</think>" + answer, True, ("", answer, []))
+
+    def test_parameter_without_invoke_and_damaged_headers(self):
+        broken = CALLS + '<｜DSML｜ parameter name="code">private</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n'
+        for text, expected in ((broken, ""), (broken + CALLS_END + "After.", "After.")):
+            for cuts in ([], list(range(1, len(text)))):
+                self.assertEqual(parse(text, False, cuts, tools=self.TOOLS), ("", expected, [], []))
+        self.assertEqual(parse(broken, False, tools=None)[1], broken)
+        for head in ('<｜DSML｜<parameter name="', '<｜DSML｜ name="run">\n<｜DSML｜ parameter name="'):
+            dmg = head + 'path" string="true">private</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n'
+            for suffix, expected in (("", ""), (CALLS_END + "After.", "After.")):
+                text = "Thinking</think>\n\n" + dmg + suffix
+                for cuts in ([], list(range(1, len(text)))):
+                    self.assertEqual(parse(text, True, cuts, tools=self.TOOLS), ("Thinking", expected, [], []))
+            self.assertEqual(parse(dmg, False, tools=None)[1], dmg)
+            for text in ("Example: " + dmg, "```\n" + dmg + "```", head[:-1], head + "not a tag",
+                         head + "x" * 600 + 'path" string="true">example'):
+                for cuts in ([], list(range(1, len(text)))):
+                    self.assertEqual(parse(text, False, cuts, tools=self.TOOLS)[1], text)
+
+    def test_damaged_answer_after_empty_thinking(self):
+        broken = '<｜DSML｜<parameter name="path" string="true">private</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n'
+        for suffix, answer in (("", ""), (CALLS_END + "After.", "After.")):
+            self.all_splits("</think>\n\n" + broken + suffix, True, ("", answer, []), tools=self.TOOLS)
+        self.all_splits("</think>Example: " + broken, True, ("", "Example: " + broken, []), tools=self.TOOLS)
+
+    def test_damaged_dsml_with_only_a_word_and_three_closers(self):
+        word = "<｜DSML｜ they_code"
+        tail = word + "</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n" + CALLS_END
+        for reason in ("", "draft"):
+            self.all_splits(reason + "</think>\n\n" + tail + "After.", True, (reason, "After.", []), tools=self.TOOLS)
+        self.all_splits("</think>plain answer\n\n", True, ("", "plain answer\n\n", []), tools=self.TOOLS)
+        for literal in (word, tail[:-1], "Example: " + tail, "<｜DSML｜ calls — example>"):
+            self.all_splits(literal, False, ("", literal, []), tools=self.TOOLS)
+        self.assertEqual(parse(tail, False, tools=None)[1], tail)
 
     def test_single_call_after_reasoning(self):
         text = "Let me check</think>\n\n" + CALLS + invoke("get_time", city="Tokyo") + CALLS_END

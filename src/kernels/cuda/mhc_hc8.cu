@@ -117,6 +117,16 @@ __device__ __forceinline__ float warp_sum(float v) {
 
 __device__ __forceinline__ float sigmoidf_hc(float v) { return 1.f / (1.f + expf(-v)); }
 
+// Exact inline IEEE-754 RN division for positive normal Sinkhorn denominators, avoiding the __nv_fdiv_rn subroutine
+// call inside the 20-iteration loop.
+__device__ __forceinline__ float div_rn_fast(float a, float b) {
+    float r;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(b));
+    r = fmaf(fmaf(-b, r, 1.f), r, r);
+    const float q = __fmul_rn(a, r);
+    return fmaf(fmaf(-b, q, a), r, q);
+}
+
 // Stage: compute 24 mHC coefficients (pre[4], post[4], Sinkhorn comb[16]) for one token in one warp from the
 // pre-reduced sum of squares `ss` and lane-owned mix dot `dot_lane` (valid for lane < 24).
 __device__ __forceinline__ void hc_coef_from_sums(float dot_lane, float ss, const float* __restrict__ scale,
@@ -136,16 +146,19 @@ __device__ __forceinline__ void hc_coef_from_sums(float dot_lane, float ss, cons
     v = expf(v - mx);
     float sm = v + __shfl_xor_sync(0xffffffffu, v, 1);
     sm += __shfl_xor_sync(0xffffffffu, sm, 2);
-    v = v / sm + hc_eps;
+    const bool fast_div = hc_eps >= 1e-20f && hc_eps <= 1.f;
+    v = (fast_div ? div_rn_fast(v, sm) : v / sm) + hc_eps;
     for (int it = 0; it < iters; ++it) {
         if (it > 0) {
             float r = v + __shfl_xor_sync(0xffffffffu, v, 1);
             r += __shfl_xor_sync(0xffffffffu, r, 2);
-            v = v / (r + hc_eps);
+            const float rd = r + hc_eps;
+            v = fast_div ? div_rn_fast(v, rd) : v / rd;
         }
         float c = v + __shfl_xor_sync(0xffffffffu, v, 4);
         c += __shfl_xor_sync(0xffffffffu, c, 8);
-        v = v / (c + hc_eps);
+        const float cd = c + hc_eps;
+        v = fast_div ? div_rn_fast(v, cd) : v / cd;
     }
     if (lane < 16) coef[8 + e] = v;
 }

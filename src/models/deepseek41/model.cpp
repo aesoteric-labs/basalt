@@ -32,6 +32,7 @@
 #include "models/deepseek41/dfly_meta.hpp"
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
+#include "models/deepseek41/prefill_ffn.hpp"
 #include "models/deepseek41/session.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
 #include "models/deepseek41/vhead_policy.hpp"
@@ -113,9 +114,10 @@ bool alloc_vhead_buffers(int dev, size_t pb, size_t wsb, void*& proxy, void*& ws
 
 }  // namespace
 
-uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
+uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t, bool exact_bf16_router) {
     if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") return 0;
     if (is_hc_fn_f32(name, t.type, t.bytes)) return kernels::hc8_matrix_bytes(t.bytes / 4);
+    if (t.type == 0 && exact_bf16_router && is_router_weight(name)) return t.bytes / 2;
     return t.bytes;
 }
 
@@ -207,10 +209,13 @@ bool DsModel::load(core::LoadPlan& plan, const std::string& ple_io, uint64_t ple
 
     // dense tensors to the device; the token embedding and the Engram table stay in the file.
     // Pack all dense weights per active card into one 256B-aligned slab (+256B tail guard for vectorized reads).
+    const auto is_narrow_router = [&](const std::string& name, const TensorRef& t) {
+        return t.type == 0 && router_bf16_.count(name) != 0 && (!has_overrides || overrides.overrides.count(name) == 0);
+    };
     const auto align256 = [](uint64_t n) -> uint64_t { return (n + 255ull) & ~uint64_t(255u); };
     std::array<uint64_t, kMaxSplitCards> card_bytes{};
     for (const auto& [name, t] : pack_.tensors) {
-        const uint64_t bytes = tensor_dev_bytes(name, t);
+        const uint64_t bytes = tensor_dev_bytes(name, t, is_narrow_router(name, t));
         if (bytes == 0) continue;
         const int tl = model::pack_json::tensor_layer(name);
         card_bytes[(size_t) (tl >= 0 ? card_of(tl) : head_card())] += align256(bytes);
@@ -235,13 +240,14 @@ bool DsModel::load(core::LoadPlan& plan, const std::string& ple_io, uint64_t ple
     std::map<int, std::vector<std::pair<void*, int64_t>>> hc8_repack;
     const int dense_file = plan.file_fd(embd_fd_);
     for (const auto& [name, t] : pack_.tensors) {
-        const uint64_t bytes = tensor_dev_bytes(name, t);
+        const bool narrow_router = is_narrow_router(name, t);
+        const uint64_t bytes = tensor_dev_bytes(name, t, narrow_router);
         if (bytes == 0) continue;
         const int tl = model::pack_json::tensor_layer(name);
         const int card = tl >= 0 ? card_of(tl) : head_card();
         const bool use_hc8 = is_hc_fn_f32(name, t.type, t.bytes);
-        DevTensor d{static_cast<uint8_t*>(dense_slab_[(size_t) card]) + card_off[(size_t) card], t.type, bytes,
-                    card_device(card), use_hc8, t.shape};
+        DevTensor d{static_cast<uint8_t*>(dense_slab_[(size_t) card]) + card_off[(size_t) card],
+                    narrow_router ? 30 : t.type, bytes, card_device(card), use_hc8, t.shape};
         card_off[(size_t) card] += align256(bytes);
         const DevTensor& dt = dev_.emplace(name, std::move(d)).first->second;
         total += dt.bytes;
@@ -267,7 +273,7 @@ bool DsModel::load(core::LoadPlan& plan, const std::string& ple_io, uint64_t ple
             core::LoadItem it;
             it.file = dense_file; it.off = t.offset; it.bytes = t.bytes;
             it.dev = dt.ptr; it.device = dt.device;
-            it.conv = use_hc8 ? core::Conv::F32ToQ8_0 : core::Conv::Copy;
+            it.conv = use_hc8 ? core::Conv::F32ToQ8_0 : narrow_router ? core::Conv::Bf16High : core::Conv::Copy;
             plan.add(it);
             if (use_hc8) hc8_repack[dt.device].emplace_back(dt.ptr, (int64_t) (t.bytes / 128));
         }
@@ -325,32 +331,6 @@ static std::vector<int> cache_ratios(const Geometry& g) {
     for (int il = 0; il < g.n_layers; ++il)
         if (ctxp::owns_cache(il, g.compress_ratio[(size_t) il])) ratios.push_back(g.compress_ratio[(size_t) il]);
     return ratios;
-}
-
-std::vector<int> DsModel::card_cache_ratios(int card) const {
-    const Geometry& g = pack_.geo;
-    std::vector<int> ratios;
-    for (int il = 0; il < g.n_layers; ++il)
-        if (card_has_kv(card, il)) ratios.push_back(g.compress_ratio[(size_t) il]);
-    return ratios;
-}
-
-uint64_t DsModel::context_bytes() const { return ctxp::context_bytes(context(), cache_ratios(pack_.geo), cache_format_); }
-
-uint64_t DsModel::context_bytes(int card) const {
-    return ctxp::context_bytes(context(), card_cache_ratios(card), cache_format_);
-}
-
-int64_t DsModel::keep_positions(int64_t backed) const {
-    return prefillp::keep_positions(backed, cache_ratios(pack_.geo), cache_format_);
-}
-
-int64_t DsModel::keep_positions(int64_t backed, int card) const {
-    return prefillp::keep_positions(backed, card_cache_ratios(card), cache_format_);
-}
-
-int64_t DsModel::rewind_keep_positions(int64_t backed, int64_t min_keep, int card) const {
-    return prefillp::rewind_keep_positions(backed, min_keep, card_cache_ratios(card), cache_format_);
 }
 
 core::ExpertTierSpec DsModel::tier_spec(int card, bool for_plan) const {
@@ -748,6 +728,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     embd_fd_ = platform::open_fd_utf8(pack_.gguf_path);
     experts_fd_ = platform::open_fd_utf8(pack_.experts_range.path);
     if (embd_fd_ < 0 || experts_fd_ < 0) return {model::Status::Error, "deepseek41: cannot open " + (embd_fd_ < 0 ? pack_.gguf_path : pack_.experts_range.path)};
+    if (!scan_exact_bf16_routers(embd_fd_, err)) return {model::Status::Error, "deepseek41: " + err};
     CacheFormat fmt = CacheFormat::Fp8;
     if (!req.kv.empty() && !ctxp::cache_format(req.kv, fmt)) return {model::Status::Error, "deepseek41: --kv " + req.kv + ": fp8 or fp16"};
     set_cache_format(fmt);
@@ -810,10 +791,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     if (!req.proj_edit.empty() && !load_proj_edit_device(req.proj_edit, err))
         return {model::Status::Error, "deepseek41: " + err};
     if (!resolve_context(req.max_context, err)) return {model::Status::Error, err};
-    // the first session (the drafter takes its memory with it), then the KV pool and the expert tier, sized from what it
-    // leaves, opened by the first session; what those share queues its reads in the start's plan. The slots beside it are
-    // made once the tier is placed: the start's placement is the one-slot placement, and their own buffers come out of
-    // the pool's budget
+    // First session opens the drafter, KV pool, and expert tier; additional slots come out of the pool budget.
     planning_ = &reads;
     model::Result r;
     {
@@ -829,9 +807,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         r = {model::Status::Error, "deepseek41: cannot query the free device memory: " + why};
         return false;
     };
-    // Pre-allocate the optional 2-bit verify-head proxy on the head card before kv_pool_.set_budget() and
-    // ExpertTier::open() when the head card has ample expert VRAM headroom (>= 50x proxy size, <= 2% of expert VRAM),
-    // so kv_pool_, homes, copies, and fetch scratch see exact remaining VRAM with zero drift.
+    // Pre-allocate the optional 2-bit verify-head proxy on head_card() before kv_pool_/ExpertTier when >= 50x headroom.
     if (r.ok()) {
         const VheadHeadInfo vh = inspect_vhead_head(*this);
         uint64_t free_b = 0;
@@ -921,9 +897,9 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
         core::OnDevice here(card_device((int) c));
         if (!shared_tier_[c].tier->attach(err)) return {model::Status::Error, err};
     }
-    // Pack the pre-allocated 2-bit Q6_K/Q8_0 verify-head proxy (when plan() reserved it on a head card with >= 50x
-    // expert VRAM headroom), or fall back to post-tier zero-slot-loss allocation when all experts fit or the tier is
-    // explicitly capped. Tight cards stay at 0 bytes and 0 displaced slots.
+    if (cards() == 1 && !shared_tier_.empty() && shared_tier_[0].tier)
+        warm_cpu_prefill_rates(*this, *shared_tier_[0].tier, card_device(0), tier_lo(0), tier_layers(0));
+    // Pack the pre-allocated 2-bit verify-head proxy (or allocate post-tier when zero slots are displaced).
     const VheadHeadInfo vh = inspect_vhead_head(*this);
     const bool explicit_cap = tiers_.expert_cache > 0 || diag_tier_vram_ >= 0;
     const auto can_fit_vhead = [&](int card, uint64_t need_bytes) -> bool {

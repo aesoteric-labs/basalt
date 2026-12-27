@@ -165,7 +165,7 @@ template <bool kPacked, bool kFused>
 __global__ void __launch_bounds__(kBlockThreads, 3)
 mqa_tc_kernel(MqaArgs a, int total_tiles, int n_splits, __half* o_part, float* ml) {
     kernels::pdl_wait();
-    kernels::pdl_launch_dependents();
+    if constexpr (kFused) kernels::pdl_launch_dependents();
     __shared__ MqaTcSmem sm;
     const int g = (int) blockIdx.x;
     const int t = (int) blockIdx.y;
@@ -213,7 +213,7 @@ template <bool kPacked, bool kFused>
 __global__ void __launch_bounds__(kBlockThreads, 3)
 mqa_tc_batch_kernel(MqaBatchArgs a, int row0, int total_tiles, int n_splits, __half* o_part, float* ml) {
     kernels::pdl_wait();
-    kernels::pdl_launch_dependents();
+    if constexpr (kFused) kernels::pdl_launch_dependents();
     __shared__ MqaTcSmem sm;
     const int g = (int) blockIdx.x;
     const int local_r = (int) blockIdx.y;
@@ -264,7 +264,7 @@ template <bool kPacked, bool kFused>
 __global__ void __launch_bounds__(kBlockThreads, 3)
 mqa_tc_batch_dev_kernel(MqaBatchDevArgs a, int row0, int total_tiles, int n_splits, __half* o_part, float* ml) {
     kernels::pdl_wait();
-    kernels::pdl_launch_dependents();
+    if constexpr (kFused) kernels::pdl_launch_dependents();
     __shared__ MqaTcSmem sm;
     const int g = (int) blockIdx.x;
     const int local_r = (int) blockIdx.y;
@@ -341,7 +341,6 @@ template <class W, class C, int HB>
 __global__ void __launch_bounds__(kBlockThreads) mqa_partial_kernel(MqaArgs a, int n_win, int n_chunks_total, float* o_part,
                                                                     float* ml) {
     kernels::pdl_wait();
-    kernels::pdl_launch_dependents();
     const int slot = blockIdx.x;
     const bool kWindow = slot < n_win;
     const int c = kWindow ? slot : slot - n_win;
@@ -399,7 +398,6 @@ template <class W, class C, int HB>
 __global__ void __launch_bounds__(kBlockThreads) mqa_partial_batch_kernel(MqaBatchArgs a, int row0, int n_win,
                                                                           int n_chunks_total, float* o_part, float* ml) {
     kernels::pdl_wait();
-    kernels::pdl_launch_dependents();
     const int slot = blockIdx.x;
     const bool kWindow = slot < n_win;
     const int c = kWindow ? slot : slot - n_win;
@@ -463,7 +461,6 @@ template <class W, class C, int HB>
 __global__ void __launch_bounds__(kBlockThreads)
 mqa_partial_batch_dev_kernel(MqaBatchDevArgs a, int row0, int n_win, int n_chunks_total, float* o_part, float* ml) {
     kernels::pdl_wait();
-    kernels::pdl_launch_dependents();
     const int slot = blockIdx.x;
     const bool kWindow = slot < n_win;
     const int c = kWindow ? slot : slot - n_win;

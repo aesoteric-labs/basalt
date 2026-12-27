@@ -74,7 +74,8 @@ rms_norm_rows_kernel(const float* x, const float* __restrict__ w, int n, float e
 }
 
 // Stage: collapse the four hyper-connection streams of one token with pre[0..3] (the arithmetic of hc_pre), store
-// the collapsed row, and normalise it.
+// the collapsed row when requested, and normalise it.
+template <bool SaveCur>
 __global__ void __launch_bounds__(kThreads)
 hc_pre_rms_norm_kernel(const float* x, const float* pre, int pre_stride,
                        const float* __restrict__ w, int n, float eps, float* __restrict__ cur,
@@ -101,7 +102,7 @@ hc_pre_rms_norm_kernel(const float* x, const float* pre, int pre_stride,
                 acc.z = fmaf(q.z, p[s], acc.z); acc.w = fmaf(q.w, p[s], acc.w);
             }
             v[c] = acc;
-            reinterpret_cast<float4*>(cur + (size_t) t * n)[i] = acc;
+            if constexpr (SaveCur) reinterpret_cast<float4*>(cur + (size_t) t * n)[i] = acc;
         }
     }
     rms_scale_store(v, n, w, eps, out + (size_t) t * n, red);
@@ -145,8 +146,9 @@ void rms_norm_rows(const float* x, const float* w, int n_tokens, int n, float ep
 void hc_pre_rms_norm(const float* x, const float* pre, int pre_stride, const float* w, int n_tokens, int n, float eps,
                      float* cur, float* out, void* stream) {
     check_geometry(n);
-    launch_pdl(hc_pre_rms_norm_kernel, dim3(n_tokens), dim3(kThreads), 0, (cudaStream_t) stream, x, pre, pre_stride, w, n,
-               eps, cur, out);
+    const auto kernel = cur ? hc_pre_rms_norm_kernel<true> : hc_pre_rms_norm_kernel<false>;
+    launch_pdl(kernel, dim3(n_tokens), dim3(kThreads), 0, (cudaStream_t) stream, x, pre, pre_stride, w, n, eps, cur,
+               out);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
