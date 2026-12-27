@@ -193,6 +193,26 @@ int main() {
             roundtrip(p, chunk + 1, cards);
             vmm::free_host(p, mapped);
         }
+        if (host_vmm) {
+            int before = -1;
+            ck(cudaGetDevice(&before));
+            uint64_t current_limit = 0;
+            std::string current_why;
+            const bool current_known = host_vmm_pin_budget(current_limit, current_why, /*all_devices=*/false);
+            uint64_t avail_limit = 0;
+            std::string avail_why;
+            const bool avail_known =
+                host_vmm_available_budget(avail_limit, avail_why, /*all_devices=*/false, nullptr, 0);
+            int after_avail = -1;
+            ck(cudaGetDevice(&after_avail));
+            require(after_avail == before, "available VMM budget probe changed the current card");
+            if constexpr (kBoundHostRegistration) {
+                require(!avail_known || !current_known || avail_limit <= current_limit,
+                        "available VMM budget must not exceed host VMM pin budget");
+            } else {
+                require(!avail_known || avail_limit > 0, "unbounded host VMM budget probe returned zero");
+            }
+        }
         uint64_t mapped = 99;
         require(vmm::alloc_host(0, mapped) == nullptr && mapped == 0, "empty host mapping");
         require(vmm::alloc_host(~uint64_t(0), mapped) == nullptr && mapped == 0, "host mapping overflow");
