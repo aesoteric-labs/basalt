@@ -378,17 +378,43 @@ void launch_q8_mma(const void* w0, float* y0, int n0, const void* w1, float* y1,
                (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x, n_in, ncols);
 }
 
+int current_sm_count() noexcept {
+    static std::atomic<int> cached[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    int n = cached[dev].load(std::memory_order_acquire);
+    if (n == 0) {
+        if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || n <= 0) {
+            (void) cudaGetLastError();
+            return 0;
+        }
+        cached[dev].store(n, std::memory_order_release);
+    }
+    return n;
+}
+
 template <int TREE>
 void dispatch_q8_tree(const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, int n_in,
                       int ncols, cudaStream_t s) {
-    const int rows = n0 + (w1 != nullptr ? n1 : 0);
-    if (rows >= 4096) {
-        if (ncols > 32) launch_q8_mma<TREE, 64, 64, 4, 2, 2>(w0, y0, n0, w1, y1, n1, x, n_in, ncols, s);
-        else launch_q8_mma<TREE, 64, 32, 4, 1, 3>(w0, y0, n0, w1, y1, n1, x, n_in, ncols, s);
-    } else if (ncols <= 32) {
-        launch_q8_mma<TREE, 16, 32, 1, 2, 3>(w0, y0, n0, w1, y1, n1, x, n_in, ncols, s);
-    } else {
-        launch_q8_mma<TREE, 32, 32, 2, 2, 2>(w0, y0, n0, w1, y1, n1, x, n_in, ncols, s);
+    switch (dense_sk_q8_pick_config(n0, w1 != nullptr ? n1 : 0, ncols, current_sm_count())) {
+        case DenseSkQ8Config::M64N64:
+            launch_q8_mma<TREE, 64, 64, 4, 2, 2>(w0, y0, n0, w1, y1, n1, x, n_in, ncols, s);
+            break;
+        case DenseSkQ8Config::M64N32:
+            launch_q8_mma<TREE, 64, 32, 4, 1, 3>(w0, y0, n0, w1, y1, n1, x, n_in, ncols, s);
+            break;
+        case DenseSkQ8Config::M32N32:
+            launch_q8_mma<TREE, 32, 32, 2, 2, 2>(w0, y0, n0, w1, y1, n1, x, n_in, ncols, s);
+            break;
+        case DenseSkQ8Config::M32N16:
+            launch_q8_mma<TREE, 32, 16, 2, 2, 3>(w0, y0, n0, w1, y1, n1, x, n_in, ncols, s);
+            break;
+        case DenseSkQ8Config::M16N32:
+            launch_q8_mma<TREE, 16, 32, 1, 2, 3>(w0, y0, n0, w1, y1, n1, x, n_in, ncols, s);
+            break;
     }
 }
 

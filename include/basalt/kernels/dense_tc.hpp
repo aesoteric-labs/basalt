@@ -54,6 +54,47 @@ bool dense_sk_supported(int n_in, int ncols, int n_out0, int n_out1, const void*
 void dense_sk(const void* w0, float* y0, int n_out0, const void* w1, float* y1, int n_out1, const void* x_q8_1, int n_in, int ncols,
               void* stream);
 
+/// Tile configuration selected by `dense_sk_q8` for a single or paired Q8_0 projection.
+enum class DenseSkQ8Config {
+    M64N64,  ///< BM=64, BN=64, WM=4, WN=2, ST=2
+    M64N32,  ///< BM=64, BN=32, WM=4, WN=1, ST=3
+    M32N32,  ///< BM=32, BN=32, WM=2, WN=2, ST=2
+    M32N16,  ///< BM=32, BN=16, WM=2, WN=2, ST=3
+    M16N32,  ///< BM=16, BN=32, WM=1, WN=2, ST=3
+};
+
+/// Selects the `dense_sk_q8` tile shape from matrix row counts `(n0, n1)`, column count `ncols`, and device
+/// `sm_count`. On high-SM devices (`sm_count >= 120`), splits `rows >= 4096` projections whose `BM=64` grid would
+/// under-fill SMs (`ctas_64 < sm_count`) down to `BM=32` to double SM occupancy (using `BN=16` when `ncols <= 16`).
+inline constexpr DenseSkQ8Config dense_sk_q8_pick_config(int n0, int n1, int ncols, int sm_count) noexcept {
+    const int rows = n0 + n1;
+    if (rows >= 4096) {
+        if (ncols > 32) return DenseSkQ8Config::M64N64;
+        const int ctas_64 = ((n0 + 63) / 64) + (n1 > 0 ? (n1 + 63) / 64 : 0);
+        if (sm_count >= 120 && ctas_64 < sm_count) {
+            return ncols <= 16 ? DenseSkQ8Config::M32N16 : DenseSkQ8Config::M32N32;
+        }
+        return DenseSkQ8Config::M64N32;
+    }
+    return ncols <= 32 ? DenseSkQ8Config::M16N32 : DenseSkQ8Config::M32N32;
+}
+
+/// Grid CTA count spawned by `dense_sk_q8` for `(n0, n1, ncols)` under `cfg`.
+inline constexpr int dense_sk_q8_cta_count(int n0, int n1, int ncols, DenseSkQ8Config cfg) noexcept {
+    const int bm = (cfg == DenseSkQ8Config::M64N64 || cfg == DenseSkQ8Config::M64N32) ? 64
+                   : (cfg == DenseSkQ8Config::M16N32 ? 16 : 32);
+    const int bn = cfg == DenseSkQ8Config::M64N64 ? 64 : (cfg == DenseSkQ8Config::M32N16 ? 16 : 32);
+    const int gx = ((n0 + bm - 1) / bm) + (n1 > 0 ? (n1 + bm - 1) / bm : 0);
+    const int gy = (ncols + bn - 1) / bn;
+    return gx * gy;
+}
+
+/// Pure dispatch predicate for `dense_tc`: true when a wide Q8_0 call (`ncols > 8`) delegates to single-pass
+/// `dense_sk_q8` instead of looping over 8-column `dense_tc_tile` passes.
+inline constexpr bool dense_tc_uses_sk_q8(int ggml_type, int ncols, bool sk_q8_ok) noexcept {
+    return ggml_type == 8 && ncols > 8 && sk_q8_ok;
+}
+
 /// Q8_0 projections on int8 tensor cores (dense_sk_q8.cu; any ncols >= 1, n_in a multiple of 256): matches dense_tc's
 /// layout tree bit for bit whenever n_in is a multiple of 512.  w1 null: one matrix.
 bool dense_sk_q8_supported(int n_in, int ncols, int n_out0, int n_out1, const void* w0, const void* w1,

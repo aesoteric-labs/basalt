@@ -213,6 +213,40 @@ int main() {
             CHECK(ds41_dense_pair_plan(8, 8, 5120, 1280, 512, 32, false, true, false) == Ds41DensePairOp::Separate);
             CHECK(ds41_dense_pair_plan(8, 8, 2304, 1024, 1024, 16, false, true, false) ==
                   Ds41DensePairOp::DenseSkQ8Pair);
+
+            // dense_sk_q8 SM occupancy dispatch policy (high-SM devices vs smaller SM counts)
+            using basalt::kernels::DenseSkQ8Config;
+            using basalt::kernels::dense_sk_q8_cta_count;
+            using basalt::kernels::dense_sk_q8_pick_config;
+            using basalt::kernels::dense_tc_uses_sk_q8;
+            // High-SM device (188 SMs): wo_b (5120), sh_down (5120), and sh_gate+sh_up (2304+2304) double CTAs via BM=32
+            CHECK(dense_sk_q8_pick_config(5120, 0, 24, 188) == DenseSkQ8Config::M32N32);
+            CHECK(dense_sk_q8_cta_count(5120, 0, 24, DenseSkQ8Config::M32N32) == 160);
+            CHECK(dense_sk_q8_pick_config(5120, 0, 12, 188) == DenseSkQ8Config::M32N16);
+            CHECK(dense_sk_q8_cta_count(5120, 0, 12, DenseSkQ8Config::M32N16) == 160);
+            CHECK(dense_sk_q8_pick_config(5120, 0, 16, 188) == DenseSkQ8Config::M32N16);
+            CHECK(dense_sk_q8_pick_config(2304, 2304, 24, 188) == DenseSkQ8Config::M32N32);
+            CHECK(dense_sk_q8_cta_count(2304, 2304, 24, DenseSkQ8Config::M32N32) == 144);
+            CHECK(dense_sk_q8_pick_config(2304, 2304, 12, 188) == DenseSkQ8Config::M32N16);
+            CHECK(dense_sk_q8_cta_count(2304, 2304, 12, DenseSkQ8Config::M32N16) == 144);
+            // Already SM-saturated shapes (attn_q_b 32768 -> 512 CTAs >= 188) and wide ncols > 32 stay on BM=64
+            CHECK(dense_sk_q8_pick_config(32768, 0, 24, 188) == DenseSkQ8Config::M64N32);
+            CHECK(dense_sk_q8_cta_count(32768, 0, 24, DenseSkQ8Config::M64N32) == 512);
+            CHECK(dense_sk_q8_pick_config(5120, 0, 48, 188) == DenseSkQ8Config::M64N64);
+            // Smaller SM counts (84 SMs) stay on M64N32 for rows >= 4096, ncols <= 32
+            CHECK(dense_sk_q8_pick_config(5120, 0, 24, 84) == DenseSkQ8Config::M64N32);
+            CHECK(dense_sk_q8_pick_config(2304, 2304, 16, 84) == DenseSkQ8Config::M64N32);
+            // Small row counts (< 4096) keep M16N32 for ncols <= 32 and M32N32 for ncols > 32
+            CHECK(dense_sk_q8_pick_config(1280, 0, 16, 188) == DenseSkQ8Config::M16N32);
+            CHECK(dense_sk_q8_pick_config(1280, 0, 48, 188) == DenseSkQ8Config::M32N32);
+            // Single-pass dense_tc promotion for all Q8_0 wide widths (including ncols = 9..16)
+            CHECK(!dense_tc_uses_sk_q8(8, 8, true));
+            CHECK(dense_tc_uses_sk_q8(8, 9, true));
+            CHECK(dense_tc_uses_sk_q8(8, 12, true));
+            CHECK(dense_tc_uses_sk_q8(8, 16, true));
+            CHECK(dense_tc_uses_sk_q8(8, 24, true));
+            CHECK(!dense_tc_uses_sk_q8(8, 16, false));
+            CHECK(!dense_tc_uses_sk_q8(14, 16, true));
         }
     }
 

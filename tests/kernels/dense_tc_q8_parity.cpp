@@ -86,7 +86,7 @@ constexpr Shape kShapes[] = {
     {"2048->4096", 2048, 4096},
 };
 
-constexpr int kWidths[] = {1, 4, 6, 16, 32};
+constexpr int kWidths[] = {1, 4, 6, 12, 16, 24, 32};
 
 bool check_shape(const Shape& sh, cudaStream_t s) {
     constexpr int kMaxT = 32;
