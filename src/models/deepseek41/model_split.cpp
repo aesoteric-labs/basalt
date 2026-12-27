@@ -126,7 +126,7 @@ model::SplitSpec DsModel::build_split_spec(const model::GpuCards& c, const model
     for (int l = 0; l < g.n_layers; ++l) {
         uint64_t bytes = 0;
         for (const auto& [name, t] : pack_.tensors)
-            if (model::pack_json::tensor_layer(name) == l) bytes += tensor_dev_bytes(name, t);
+            if (model::pack_json::tensor_layer(name) == l) bytes += tensor_dev_bytes(name, t, router_stored_bf16(name, t));
         bytes += layer_cache_bytes(g, l, want_ctx, cache_format_);
         s.layer.push_back(bytes);
     }
@@ -135,7 +135,7 @@ model::SplitSpec DsModel::build_split_spec(const model::GpuCards& c, const model
     uint64_t global_bytes = 0;
     for (const auto& [name, t] : pack_.tensors)
         if (model::pack_json::tensor_layer(name) < 0 && name != "token_embd.weight" && name != "per_layer_token_embd.weight")
-            global_bytes += tensor_dev_bytes(name, t);
+            global_bytes += tensor_dev_bytes(name, t, router_stored_bf16(name, t));
     if (nc > 0) s.fixed[nc - 1] += global_bytes;
 
     uint64_t dsp_head = 0, dsp_other = 0, dsp_w_head = 0, dsp_w_other = 0;
@@ -161,7 +161,8 @@ model::SplitSpec DsModel::build_split_spec(const model::GpuCards& c, const model
         }
         uint64_t layer_dense_sum = 0;
         for (const auto& [name, t] : pack_.tensors)
-            if (model::pack_json::tensor_layer(name) >= 0) layer_dense_sum += tensor_dev_bytes(name, t);
+            if (model::pack_json::tensor_layer(name) >= 0)
+                layer_dense_sum += tensor_dev_bytes(name, t, router_stored_bf16(name, t));
         const size_t draft_idx = forced_card >= 0 ? (size_t) forced_card : (nc > 0 ? nc - 1 : 0);
         const uint64_t est_card_dense =
             (nc > 0 ? layer_dense_sum / nc : 0) + (nc > 0 && draft_idx == nc - 1 ? global_bytes : 0);
@@ -391,6 +392,58 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
     model::LoadRequest empty_req;
     const model::LoadRequest& rq = req_ ? *req_ : empty_req;
     return build_split_spec(c, rq, want, split_room_, &split_spec_, &split_dsp_head_, &split_dsp_other_);
+}
+
+bool DsModel::scan_exact_bf16_routers(int fd, std::string& err) {
+    router_bf16_.clear();
+    if (fd < 0) return true;
+    for (const auto& [name, t] : pack_.tensors) {
+        if (t.type == 0 && is_router_weight(name)) {
+            bool exact = false;
+            if (!f32_range_is_bf16(fd, t.offset, t.bytes, exact, err)) {
+                err = name + ": " + err;
+                return false;
+            }
+            if (exact) router_bf16_.insert(name);
+        }
+    }
+    return true;
+}
+
+std::vector<int> DsModel::card_cache_ratios(int card) const {
+    const Geometry& g = pack_.geo;
+    std::vector<int> ratios;
+    for (int il = 0; il < g.n_layers; ++il)
+        if (card_has_kv(card, il)) ratios.push_back(g.compress_ratio[(size_t) il]);
+    return ratios;
+}
+
+uint64_t DsModel::context_bytes() const {
+    std::vector<int> ratios;
+    for (int il = 0; il < pack_.geo.n_layers; ++il)
+        if (ctxp::owns_cache(il, pack_.geo.compress_ratio[(size_t) il]))
+            ratios.push_back(pack_.geo.compress_ratio[(size_t) il]);
+    return ctxp::context_bytes(context(), ratios, cache_format_);
+}
+
+uint64_t DsModel::context_bytes(int card) const {
+    return ctxp::context_bytes(context(), card_cache_ratios(card), cache_format_);
+}
+
+int64_t DsModel::keep_positions(int64_t backed) const {
+    std::vector<int> ratios;
+    for (int il = 0; il < pack_.geo.n_layers; ++il)
+        if (ctxp::owns_cache(il, pack_.geo.compress_ratio[(size_t) il]))
+            ratios.push_back(pack_.geo.compress_ratio[(size_t) il]);
+    return prefillp::keep_positions(backed, ratios, cache_format_);
+}
+
+int64_t DsModel::keep_positions(int64_t backed, int card) const {
+    return prefillp::keep_positions(backed, card_cache_ratios(card), cache_format_);
+}
+
+int64_t DsModel::rewind_keep_positions(int64_t backed, int64_t min_keep, int card) const {
+    return prefillp::rewind_keep_positions(backed, min_keep, card_cache_ratios(card), cache_format_);
 }
 
 bool DsModel::split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) {

@@ -2,6 +2,7 @@
 #include "models/deepseek41/dspark_kernels.hpp"
 
 #include "basalt/kernels/mxfp4_scale.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_fm.cuh"
 
 #include <cuda_fp16.h>
@@ -67,22 +68,28 @@ __device__ __forceinline__ void stage_q8(const Q81* __restrict__ x, int nb, XBlo
     }
 }
 
-// The E2M1 values doubled as int8 (the block scale supplies the other factor of two), by magnitude code.
-constexpr uint32_t kPos0 = 0x03020100u, kPos1 = 0x0c080604u;   //  0  1  2  3 |  4  6  8  12
-constexpr uint32_t kNeg0 = 0xfdfeff00u, kNeg1 = 0xf4f8fafcu;   //  0 -1 -2 -3 | -4 -6 -8 -12
-
-// The four nibbles in the low 16 bits of `q` as int8 values, in nibble order (the sign select is ggml's
-// get_int_from_table_16; MIT, Copyright (c) 2023-2026 The ggml authors).
-__device__ __forceinline__ int e2m1x4(uint32_t q) {
-    const uint32_t pos = __byte_perm(kPos0, kPos1, q), neg = __byte_perm(kNeg0, kNeg1, q);
-    return (int) __byte_perm(pos, neg, 0x3210 | ((q & 0x8888u) >> 1));
+// E2M1 values doubled to signed bytes via register prmt.b32, matching the 4-nibble lookup bit-for-bit.
+__device__ __forceinline__ uint32_t mx4_four(uint32_t x) {
+    uint32_t a, b;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(a) : "r"(0x8281807fu), "r"(0x8b878583u), "r"(x));
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(b) : "r"(0x7d7e7f7fu), "r"(0x74787a7cu), "r"(x ^ 0x8888u));
+    return a + b - 0x7f7f7f7fu;
 }
+
+__device__ __forceinline__ int2 mx4_signed_pair(uint32_t word) {
+    const uint32_t a = mx4_four(word), b = mx4_four(word >> 16);
+    return make_int2((int) __byte_perm(a, b, 0x6420), (int) __byte_perm(a, b, 0x7531));
+}
+
+__device__ __forceinline__ int e2m1x4(uint32_t q) { return (int) mx4_four(q); }
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
     for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
     return v;
 }
+
+#include "models/deepseek41/dspark_moe_cpasync.cuh"
 
 // The words of one MXFP4 row in global memory (4-byte aligned, `nb` blocks of 17 bytes) a lane needs: blocks lane,
 // lane + 32, ... A block starts at byte 17 * b, so its misalignment is b & 3. The caller pads the matrix by 16 bytes:
@@ -133,9 +140,11 @@ __global__ void __launch_bounds__(256) k_gate_up(const unsigned char* __restrict
                                                  const unsigned char* __restrict__ uw,
                                                  const void* const* __restrict__ gw_ptrs,
                                                  const void* const* __restrict__ uw_ptrs, int n_in, int n_ff,
-                                                 const Q81* __restrict__ x, const int32_t* __restrict__ ids, int k,
-                                                 float clamp, const int32_t* __restrict__ live, int live_stride,
+                                                 const Q81* x, const int32_t* ids, int k,
+                                                 float clamp, const int32_t* live, int live_stride,
                                                  kernels::Q81Fm* __restrict__ h_q8) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     extern __shared__ __align__(16) unsigned char smem[];
     __shared__ float res[kGateUpRowGroups][8];
     const int nb = n_in / kMxfp4BlockElems;
@@ -179,8 +188,10 @@ __global__ void __launch_bounds__(256) k_gate_up(const unsigned char* __restrict
 template <int ITERS>
 __global__ void __launch_bounds__(256) k_down(const unsigned char* __restrict__ dw,
                                               const void* const* __restrict__ dw_ptrs, int n_ff, int n_out,
-                                              const Q81* __restrict__ h, const int32_t* __restrict__ ids, int k,
-                                              const int32_t* __restrict__ live, int live_stride, float* __restrict__ d) {
+                                              const Q81* h, const int32_t* ids, int k,
+                                              const int32_t* live, int live_stride, float* __restrict__ d) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     extern __shared__ __align__(16) unsigned char smem[];
     const int nb = n_ff / kMxfp4BlockElems;
     const size_t row_bytes = (size_t) nb * kMxfp4BlockBytes;
@@ -217,8 +228,9 @@ __global__ void __launch_bounds__(256) k_down(const unsigned char* __restrict__ 
 // 1-CTA counting sort of `pairs = n_tokens * k` routed pairs by expert ID into fixed-cap tiles of <= kMoeGroupTileM.
 // Dead pairs (filtered by `live`) are collected in bucket `n_experts` and emitted as tiles with `expert = -1`.
 __global__ void __launch_bounds__(128)
-k_dspark_moe_group(const int32_t* __restrict__ ids, int n_tokens, int k, int n_experts,
-                   const int32_t* __restrict__ live, int live_stride, DsparkMoeGroupHdr* __restrict__ hdr) {
+k_dspark_moe_group(const int32_t* ids, int n_tokens, int k, int n_experts,
+                   const int32_t* live, int live_stride, DsparkMoeGroupHdr* __restrict__ hdr) {
+    kernels::pdl_wait();
     __shared__ int32_t counts[kMoeGroupMaxExperts + 1];
     __shared__ int32_t base_off[kMoeGroupMaxExperts + 1];
     __shared__ int32_t cursor[kMoeGroupMaxExperts + 1];
@@ -293,6 +305,8 @@ k_dspark_moe_group(const int32_t* __restrict__ ids, int n_tokens, int k, int n_e
             tiles[t0 + ti] = DsparkMoeTile{expert, p0 + off, cnt};
         }
     }
+    __syncthreads();
+    kernels::pdl_launch_dependents();
 }
 
 // Stages `count` (<= kMoeGroupTileM) q8_1 rows into bank-conflict-free SoA SMEM (36 bytes/block, nibble order).
@@ -376,8 +390,10 @@ template <int ITERS>
 __global__ void __launch_bounds__(256, 2)
 k_gate_up_grouped(const unsigned char* __restrict__ gw, const unsigned char* __restrict__ uw,
                   const void* const* __restrict__ gw_ptrs, const void* const* __restrict__ uw_ptrs, int n_in, int n_ff,
-                  const Q81* __restrict__ x, int k, float clamp, const DsparkMoeGroupHdr* __restrict__ hdr,
+                  const Q81* x, int k, float clamp, const DsparkMoeGroupHdr* hdr,
                   kernels::Q81Fm* __restrict__ h_q8) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     extern __shared__ __align__(16) unsigned char smem[];
     __shared__ float res[kMoeGroupTileM][kGateUpRowGroups][8];
     __shared__ int32_t s_pair_ids[kMoeGroupTileM];
@@ -436,7 +452,9 @@ k_gate_up_grouped(const unsigned char* __restrict__ gw, const unsigned char* __r
 template <int ITERS>
 __global__ void __launch_bounds__(256, 2)
 k_down_grouped(const unsigned char* __restrict__ dw, const void* const* __restrict__ dw_ptrs, int n_ff, int n_out,
-               const Q81* __restrict__ h, const DsparkMoeGroupHdr* __restrict__ hdr, float* __restrict__ d) {
+               const Q81* h, const DsparkMoeGroupHdr* hdr, float* __restrict__ d) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     extern __shared__ __align__(16) unsigned char smem[];
     const int tile_idx = (int) blockIdx.y;
     if (tile_idx >= hdr->n_tiles) return;
@@ -493,8 +511,10 @@ k_down_grouped(const unsigned char* __restrict__ dw, const void* const* __restri
 }
 
 __global__ void __launch_bounds__(128)
-k_record_routed_ids(const int32_t* __restrict__ ids, int pairs, int k, const int32_t* __restrict__ live,
+k_record_routed_ids(const int32_t* ids, int pairs, int k, const int32_t* live,
                     int live_stride, int32_t* __restrict__ out_ids) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     for (int p = (int) threadIdx.x; p < pairs; p += 128) {
         bool is_live = true;
         if (live) {
@@ -507,8 +527,10 @@ k_record_routed_ids(const int32_t* __restrict__ ids, int pairs, int k, const int
     }
 }
 
-__global__ void k_combine(const float* __restrict__ d, const float* __restrict__ w, const float* __restrict__ shared,
+__global__ void k_combine(const float* d, const float* w, const float* shared,
                           int k, int n, float* __restrict__ out) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (i >= n) return;
     float s = 0.f;
@@ -536,15 +558,16 @@ void dspark_moe_group(const int32_t* ids, int n_tokens, int k, int n_experts, co
                       int live_stride, void* group_ws, void* stream) {
     if (n_tokens <= 0 || k <= 0 || n_experts <= 0 || n_experts > kMoeGroupMaxExperts || !group_ws)
         throw std::invalid_argument("dspark_moe_group: shape");
-    k_dspark_moe_group<<<1, 128, 0, (cudaStream_t) stream>>>(ids, n_tokens, k, n_experts, live_rows, live_stride,
-                                                             static_cast<DsparkMoeGroupHdr*>(group_ws));
+    kernels::launch_pdl(k_dspark_moe_group, dim3(1), dim3(128), 0, (cudaStream_t) stream, ids, n_tokens, k, n_experts,
+                        live_rows, live_stride, static_cast<DsparkMoeGroupHdr*>(group_ws));
     check("dspark_moe_group");
 }
 
 void dspark_record_routed_ids(const int32_t* ids, int n_tokens, int k, const int32_t* live_rows, int live_stride,
                               int32_t* out_ids, void* stream) {
     if (n_tokens <= 0 || k <= 0 || !ids || !out_ids) return;
-    k_record_routed_ids<<<1, 128, 0, (cudaStream_t) stream>>>(ids, n_tokens * k, k, live_rows, live_stride, out_ids);
+    kernels::launch_pdl(k_record_routed_ids, dim3(1), dim3(128), 0, (cudaStream_t) stream, ids, n_tokens * k, k,
+                        live_rows, live_stride, out_ids);
     check("dspark_record_routed_ids");
 }
 
@@ -560,23 +583,34 @@ void dspark_moe_gate_up(const void* gate_w, const void* up_w, int n_in, int n_ff
     const int max_tiles = (n_tokens > 0 && k > 0 && n_experts > 0)
                               ? dspark_moe_max_tiles(n_tokens * k, n_experts, true)
                               : 0;
-    if (group_ws && n_experts > 0 && n_experts <= kMoeGroupMaxExperts && n_tokens > 2 && k > 0 &&
-        max_tiles <= 65535 && grouped_smem <= 46080) {
-        const dim3 grid((unsigned) (n_ff / (kGateUpRowGroups * (kRowsPerBlock / 2))), (unsigned) max_tiles);
-        auto kern = iters <= 3 ? k_gate_up_grouped<3> : iters <= 5 ? k_gate_up_grouped<5> : k_gate_up_grouped<6>;
-        kern<<<grid, 256, grouped_smem, (cudaStream_t) stream>>>(
-            (const unsigned char*) gate_w, (const unsigned char*) up_w, gate_ptrs, up_ptrs, n_in, n_ff,
-            (const Q81*) x_q8_1, k, clamp, static_cast<const DsparkMoeGroupHdr*>(group_ws),
-            static_cast<kernels::Q81Fm*>(h_q8_1));
-        check("dspark_moe_gate_up_grouped");
-        return;
+    if (group_ws && n_experts > 0 && n_experts <= kMoeGroupMaxExperts && k > 0 && max_tiles <= 65535) {
+        if (!gate_ptrs && !up_ptrs && n_in >= 1024 && (n_in % 1024) == 0 && (n_ff % 32) == 0 &&
+            (reinterpret_cast<uintptr_t>(gate_w) & 15u) == 0u && (reinterpret_cast<uintptr_t>(up_w) & 15u) == 0u) {
+            const dim3 grid((unsigned) (n_ff / 32), (unsigned) max_tiles);
+            kernels::launch_pdl(k_gate_up_cpasync, grid, dim3(512), 0, (cudaStream_t) stream,
+                                static_cast<const uint8_t*>(gate_w), static_cast<const uint8_t*>(up_w), n_in, n_ff,
+                                static_cast<const Q81*>(x_q8_1), k, clamp,
+                                static_cast<const DsparkMoeGroupHdr*>(group_ws), static_cast<kernels::Q81Fm*>(h_q8_1));
+            check("dspark_moe_gate_up_cpasync");
+            return;
+        }
+        if (n_tokens > 2 && grouped_smem <= 46080) {
+            const dim3 grid((unsigned) (n_ff / (kGateUpRowGroups * (kRowsPerBlock / 2))), (unsigned) max_tiles);
+            auto kern = iters <= 3 ? k_gate_up_grouped<3> : iters <= 5 ? k_gate_up_grouped<5> : k_gate_up_grouped<6>;
+            kernels::launch_pdl(kern, grid, dim3(256), grouped_smem, (cudaStream_t) stream,
+                                (const unsigned char*) gate_w, (const unsigned char*) up_w, gate_ptrs, up_ptrs, n_in,
+                                n_ff, (const Q81*) x_q8_1, k, clamp, static_cast<const DsparkMoeGroupHdr*>(group_ws),
+                                static_cast<kernels::Q81Fm*>(h_q8_1));
+            check("dspark_moe_gate_up_grouped");
+            return;
+        }
     }
     const size_t smem = (size_t) nb * sizeof(XBlock);
     const dim3 grid(n_ff / (kGateUpRowGroups * (kRowsPerBlock / 2)), n_tokens * k);
     auto kern = iters <= 3 ? k_gate_up<3> : iters <= 5 ? k_gate_up<5> : k_gate_up<6>;
-    kern<<<grid, 256, smem, (cudaStream_t) stream>>>((const unsigned char*) gate_w, (const unsigned char*) up_w,
-                                                    gate_ptrs, up_ptrs, n_in, n_ff, (const Q81*) x_q8_1, ids, k, clamp,
-                                                    live_rows, live_stride, static_cast<kernels::Q81Fm*>(h_q8_1));
+    kernels::launch_pdl(kern, grid, dim3(256), smem, (cudaStream_t) stream, (const unsigned char*) gate_w,
+                        (const unsigned char*) up_w, gate_ptrs, up_ptrs, n_in, n_ff, (const Q81*) x_q8_1, ids, k, clamp,
+                        live_rows, live_stride, static_cast<kernels::Q81Fm*>(h_q8_1));
     check("dspark_moe_gate_up");
 }
 
@@ -591,28 +625,37 @@ void dspark_moe_down(const void* down_w, int n_ff, int n_out, const void* h_q8_1
     const int max_tiles = (n_tokens > 0 && k > 0 && n_experts > 0)
                               ? dspark_moe_max_tiles(n_tokens * k, n_experts, true)
                               : 0;
-    if (group_ws && n_experts > 0 && n_experts <= kMoeGroupMaxExperts && n_tokens > 2 && k > 0 &&
-        max_tiles <= 65535 && grouped_smem <= 46080) {
-        const dim3 grid((unsigned) (n_out / (kRowGroups * kRowsPerBlock)), (unsigned) max_tiles);
-        auto kern = iters <= 3 ? k_down_grouped<3> : iters <= 5 ? k_down_grouped<5> : k_down_grouped<6>;
-        kern<<<grid, 256, grouped_smem, (cudaStream_t) stream>>>(
-            (const unsigned char*) down_w, down_ptrs, n_ff, n_out, (const Q81*) h_q8_1,
-            static_cast<const DsparkMoeGroupHdr*>(group_ws), d);
-        check("dspark_moe_down_grouped");
-        return;
+    if (group_ws && n_experts > 0 && n_experts <= kMoeGroupMaxExperts && k > 0 && max_tiles <= 65535) {
+        if (!down_ptrs && n_ff == 2304 && (n_out % 16) == 0 && (reinterpret_cast<uintptr_t>(down_w) & 15u) == 0u) {
+            const dim3 grid((unsigned) (n_out / 16), (unsigned) max_tiles);
+            kernels::launch_pdl(k_down_cpasync<kDownBlks2304>, grid, dim3(256), 0, (cudaStream_t) stream,
+                                static_cast<const uint8_t*>(down_w), n_out, static_cast<const Q81*>(h_q8_1),
+                                static_cast<const DsparkMoeGroupHdr*>(group_ws), d);
+            check("dspark_moe_down_cpasync");
+            return;
+        }
+        if (n_tokens > 2 && grouped_smem <= 46080) {
+            const dim3 grid((unsigned) (n_out / (kRowGroups * kRowsPerBlock)), (unsigned) max_tiles);
+            auto kern = iters <= 3 ? k_down_grouped<3> : iters <= 5 ? k_down_grouped<5> : k_down_grouped<6>;
+            kernels::launch_pdl(kern, grid, dim3(256), grouped_smem, (cudaStream_t) stream,
+                                (const unsigned char*) down_w, down_ptrs, n_ff, n_out, (const Q81*) h_q8_1,
+                                static_cast<const DsparkMoeGroupHdr*>(group_ws), d);
+            check("dspark_moe_down_grouped");
+            return;
+        }
     }
     const size_t smem = (size_t) nb * sizeof(XBlock);
     const dim3 grid(n_out / (kRowGroups * kRowsPerBlock), n_tokens * k);
     auto kern = iters <= 3 ? k_down<3> : iters <= 5 ? k_down<5> : k_down<6>;
-    kern<<<grid, 256, smem, (cudaStream_t) stream>>>((const unsigned char*) down_w, down_ptrs, n_ff, n_out,
-                                                    (const Q81*) h_q8_1, ids, k, live_rows, live_stride, d);
+    kernels::launch_pdl(kern, grid, dim3(256), smem, (cudaStream_t) stream, (const unsigned char*) down_w, down_ptrs,
+                        n_ff, n_out, (const Q81*) h_q8_1, ids, k, live_rows, live_stride, d);
     check("dspark_moe_down");
 }
 
 void dspark_moe_combine(const float* d, const float* w, const float* shared, int n_tokens, int k, int n, float* out,
                         void* stream) {
     const dim3 grid((n + 255) / 256, n_tokens);
-    k_combine<<<grid, 256, 0, (cudaStream_t) stream>>>(d, w, shared, k, n, out);
+    kernels::launch_pdl(k_combine, grid, dim3(256), 0, (cudaStream_t) stream, d, w, shared, k, n, out);
     check("dspark_moe_combine");
 }
 

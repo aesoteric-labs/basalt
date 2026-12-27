@@ -37,8 +37,9 @@ constexpr int kMaxTok = 8;          // tokens per logits launch
 constexpr int kLogitThreads = 256;  // one block per gate row
 constexpr int kMaxVec = 8;          // float4 per thread: n_embd <= 4 * kMaxVec * kLogitThreads
 constexpr int kMaxExpert = 512;
-constexpr int kRowsMinTok = 9;      // tokens from which a launch takes several gate rows a block
+constexpr int kRowsMinTok = 9;      // tokens from which an FP32 launch takes the register-cached path
 constexpr int kWideTok = 32;        // tokens from which a 2304-wide launch takes 8 gate rows a block (a batch window)
+constexpr int kXregWindowTok = 17;  // tokens from which a BF16 gate's batch window takes the register-cached path
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -55,17 +56,21 @@ __device__ __forceinline__ float4 load_w4(const uint16_t* __restrict__ p, int i)
                        __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xffff0000u));
 }
 
+#include "router_5120.cuh"
+
 // Stage: one gate row against up to kMaxTok token vectors. The row is loaded once into registers, each thread owns
 // fixed columns, and the warp and block sums run in a fixed order for every token.
-template <typename W>
+template <typename W, int NV = 0>
 __device__ void router_logits_row(const W* __restrict__ gate_row, const float* x, int n_embd,
                                   int n_tokens, float* __restrict__ logits, int n_expert, int row, float* red) {
+    // Full groups of columns need no per-thread bounds checks.
+    constexpr int count = NV ? NV : kMaxVec;
     const int n4 = n_embd >> 2;
-    float4 w[kMaxVec];
+    float4 w[count];
 #pragma unroll
-    for (int c = 0; c < kMaxVec; ++c) {
+    for (int c = 0; c < count; ++c) {
         const int i = threadIdx.x + c * kLogitThreads;
-        if (i < n4) w[c] = load_w4(gate_row, i);
+        if (NV || i < n4) w[c] = load_w4(gate_row, i);
     }
     // the gate row is constant: it is read while the kernel before finishes (inside a PdlScope)
     pdl_wait();
@@ -77,9 +82,9 @@ __device__ void router_logits_row(const W* __restrict__ gate_row, const float* x
         const float4* xv = reinterpret_cast<const float4*>(x + (size_t) t * n_embd);
         float acc = 0.f;
 #pragma unroll
-        for (int c = 0; c < kMaxVec; ++c) {
+        for (int c = 0; c < count; ++c) {
             const int i = threadIdx.x + c * kLogitThreads;
-            if (i < n4) {
+            if (NV || i < n4) {
                 const float4 v = xv[i];
                 acc = fmaf(w[c].x, v.x, acc);
                 acc = fmaf(w[c].y, v.y, acc);
@@ -99,7 +104,7 @@ __device__ void router_logits_row(const W* __restrict__ gate_row, const float* x
     }
 }
 
-template <typename W>
+template <typename W, int NV = 0>
 __global__ void __launch_bounds__(kLogitThreads)
 router_logits_kernel(const float* x, const W* __restrict__ gate, int n_embd, int n_expert,
                      int n_tokens, float* __restrict__ logits) {
@@ -107,8 +112,8 @@ router_logits_kernel(const float* x, const W* __restrict__ gate, int n_embd, int
     const int row = blockIdx.x;
     // blockIdx.y: a group of kMaxTok tokens of the launch
     const int t0 = blockIdx.y * kMaxTok;
-    router_logits_row(gate + (size_t) row * n_embd, x + (size_t) t0 * n_embd, n_embd, min(kMaxTok, n_tokens - t0), logits + (size_t) t0 * n_expert,
-                      n_expert, row, red);
+    router_logits_row<W, NV>(gate + (size_t) row * n_embd, x + (size_t) t0 * n_embd, n_embd, min(kMaxTok, n_tokens - t0),
+                             logits + (size_t) t0 * n_expert, n_expert, row, red);
 }
 
 // The same logits, MT token vectors held in registers per thread while sweeping e_per_block gate rows from L2:
@@ -215,11 +220,15 @@ template <bool kPrior>
 __device__ void router_select_token(const float* logits, const float* __restrict__ bias, int n_expert,
                                     int k, float scale, int gate, int32_t* __restrict__ ids, float* __restrict__ weights,
                                     SelectScratch& sh, const ResidentTabs& held, float prior) {
-    const int e = threadIdx.x, lane = e & 31, warp = e >> 5, nw = n_expert >> 5;
-    float s = score(logits[e], gate);
-    float b = bias ? s + bias[e] : s;
-    if (kPrior && held.held(e)) b += prior;
-    if (isnan(b)) { b = -INFINITY; s = 0.f; }
+    // the block is whole warps (blockDim.x = n_expert rounded up to 32); threads past n_expert are padding scoring -inf
+    const int e = threadIdx.x, lane = e & 31, warp = e >> 5, nw = blockDim.x >> 5;
+    float s = 0.f, b = -INFINITY;
+    if (e < n_expert) {
+        s = score(logits[e], gate);
+        b = bias ? s + bias[e] : s;
+        if (kPrior && held.held(e)) b += prior;
+        if (isnan(b)) { b = -INFINITY; s = 0.f; }
+    }
     float m = b;
 #pragma unroll
     for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
@@ -241,7 +250,7 @@ __device__ void router_select_token(const float* logits, const float* __restrict
     if (nw < k) {
         sh.lb[e] = b;
         sh.le[e] = e;
-        if (e == 0) sh.n = n_expert;
+        if (e == 0) sh.n = blockDim.x;
     } else if (cand) {
         const int i = atomicAdd(&sh.n, 1);
         sh.lb[i] = b;
@@ -449,7 +458,7 @@ router_select_warp_kernel(const float* logits, const float* __restrict__ bias, i
 template <typename W>
 void router_logits_impl(const float* x, const W* gate, int n_tokens, const RouterArgs& a, float* logits, void* stream) {
     if (n_tokens <= 0) return;
-    if (a.n_expert % 32 || a.n_expert > kMaxExpert || a.n_embd % 128 || a.n_embd > 4 * kMaxVec * kLogitThreads || a.k < 1 || a.k > 16 || a.k > a.n_expert)
+    if (a.n_expert < 1 || a.n_expert > kMaxExpert || a.n_embd % 128 || a.n_embd > 4 * kMaxVec * kLogitThreads || a.k < 1 || a.k > 16 || a.k > a.n_expert)
         throw std::invalid_argument("router: unsupported geometry");
     cudaStream_t st = (cudaStream_t) stream;
     constexpr int kLaunchTok = kMaxTok * 65535;   // grid.y limit
@@ -458,9 +467,10 @@ void router_logits_impl(const float* x, const W* gate, int n_tokens, const Route
     const bool xreg3 = a.n_embd == 4 * 3 * kLogitThreads;
     const bool xreg5 = a.n_embd == 4 * 5 * kLogitThreads;
     const bool rows2_2304 = n_tokens >= 2 && a.n_embd == 2304 && a.n_expert % 2 == 0;
+    const int xreg_min = std::is_same_v<W, uint16_t> ? kXregWindowTok : kRowsMinTok;
     for (int t0 = 0; t0 < n_tokens; t0 += kLaunchTok) {
         const int nt = n_tokens - t0 < kLaunchTok ? n_tokens - t0 : kLaunchTok;
-        if (nt >= kRowsMinTok && (xreg3 || xreg5)) {
+        if (nt >= xreg_min && (xreg3 || xreg5)) {
             const int blocks_e = nt >= 1024 ? 1 : nt >= 512 ? 2 : nt >= 256 ? 4 : nt >= 32 ? 8 : 16;
             const int e_per_block = (a.n_expert + blocks_e - 1) / blocks_e;
             const int gx = (a.n_expert + e_per_block - 1) / e_per_block;
@@ -475,7 +485,50 @@ void router_logits_impl(const float* x, const W* gate, int n_tokens, const Route
                            logits + (size_t) t0 * a.n_expert);
             continue;
         }
+        if constexpr (std::is_same_v<W, uint16_t>) {
+            if (a.n_embd == 5120 && nt >= 2 && nt <= 5 && a.n_expert % 4 == 0) {
+                const auto go = [&]<int NT>() {
+                    launch_pdl(router_logits_5120_bf16_stream_kernel<4, NT>, dim3(a.n_expert / 4), dim3(kLogitThreads), 0, st,
+                               x + (size_t) t0 * a.n_embd, gate, a.n_expert, logits + (size_t) t0 * a.n_expert);
+                };
+                switch (nt) {
+                    case 2: go.template operator()<2>(); break;
+                    case 3: go.template operator()<3>(); break;
+                    case 4: go.template operator()<4>(); break;
+                    default: go.template operator()<5>(); break;
+                }
+                continue;
+            }
+            if (a.n_embd == 5120 && nt >= 6 && a.n_expert % 4 == 0) {
+                launch_pdl(router_logits_5120_bf16_kernel<4>, dim3(a.n_expert / 4, (nt + kMaxTok - 1) / kMaxTok), dim3(kLogitThreads), 0, st,
+                           x + (size_t) t0 * a.n_embd, gate, a.n_expert, nt, logits + (size_t) t0 * a.n_expert);
+                continue;
+            }
+        }
         if constexpr (std::is_same_v<W, float>) {
+            if (a.n_embd == 5120 && nt >= 2 && nt <= 6 && a.n_expert % 3 == 0) {
+                const auto go = [&]<int NT>() {
+                    launch_pdl(router_logits_5120_kernel<3, NT>, dim3(a.n_expert / 3), dim3(kLogitThreads), 0, st,
+                               x + (size_t) t0 * a.n_embd, gate, a.n_expert, logits + (size_t) t0 * a.n_expert);
+                };
+                switch (nt) {
+                    case 2: go.template operator()<2>(); break;
+                    case 3: go.template operator()<3>(); break;
+                    case 4: go.template operator()<4>(); break;
+                    case 5: go.template operator()<5>(); break;
+                    default: go.template operator()<6>(); break;
+                }
+                continue;
+            }
+            if (a.n_embd == 5120 && nt >= 7 && nt <= 8 && a.n_expert >= 64 && a.n_expert % 4 == 0) {
+                if (nt == 7)
+                    launch_pdl(router_logits_5120_kernel<4, 7>, dim3(a.n_expert / 4), dim3(kLogitThreads), 0, st,
+                               x + (size_t) t0 * a.n_embd, gate, a.n_expert, logits + (size_t) t0 * a.n_expert);
+                else
+                    launch_pdl(router_logits_5120_kernel<4, 8>, dim3(a.n_expert / 4), dim3(kLogitThreads), 0, st,
+                               x + (size_t) t0 * a.n_embd, gate, a.n_expert, logits + (size_t) t0 * a.n_expert);
+                continue;
+            }
             if (rows2_2304 && nt >= kWideTok && a.n_expert % 8 == 0) {
                 launch_pdl(router_logits_2304_kernel<8>, dim3(a.n_expert / 8, (nt + kMaxTok - 1) / kMaxTok), dim3(kLogitThreads), 0, st,
                            x + (size_t) t0 * a.n_embd, gate, a.n_expert, nt, logits + (size_t) t0 * a.n_expert);
@@ -487,7 +540,14 @@ void router_logits_impl(const float* x, const W* gate, int n_tokens, const Route
                 continue;
             }
         }
-        launch_pdl(router_logits_kernel<W>, dim3(a.n_expert, (nt + kMaxTok - 1) / kMaxTok), dim3(kLogitThreads), 0, st,
+        auto kernel = router_logits_kernel<W>;
+        if constexpr (std::is_same_v<W, uint16_t>) {
+            if (xreg3) kernel = router_logits_kernel<W, 3>;
+            else if (xreg5) kernel = router_logits_kernel<W, 5>;
+        } else if constexpr (std::is_same_v<W, float>) {
+            if (xreg5) kernel = router_logits_kernel<W, 5>;
+        }
+        launch_pdl(kernel, dim3(a.n_expert, (nt + kMaxTok - 1) / kMaxTok), dim3(kLogitThreads), 0, st,
                    x + (size_t) t0 * a.n_embd, gate, a.n_embd, a.n_expert, nt, logits + (size_t) t0 * a.n_expert);
     }
 }
@@ -500,6 +560,13 @@ void router_logits(const float* x, const float* gate, int n_tokens, const Router
 
 void router(const float* x, const float* gate, const float* bias, int n_tokens, const RouterArgs& a, float* logits,
             int32_t* ids, float* weights, void* stream) {
+    // Overlap the small per-token selection grid with router_logits' tail when no outer PdlScope is active.
+    if (!pdl_state().on && n_tokens < 64) {
+        const PdlScope pdl(true, true);
+        router_logits(x, gate, n_tokens, a, logits, stream);
+        router_select(logits, bias, n_tokens, a, ids, weights, stream);
+        return;
+    }
     router_logits(x, gate, n_tokens, a, logits, stream);
     router_select(logits, bias, n_tokens, a, ids, weights, stream);
 }
@@ -510,6 +577,13 @@ void router_logits_bf16(const float* x, const uint16_t* gate, int n_tokens, cons
 
 void router_bf16(const float* x, const uint16_t* gate, const float* bias, int n_tokens, const RouterArgs& a, float* logits,
                  int32_t* ids, float* weights, void* stream) {
+    const int pdl_cap = a.n_embd == 5120 ? kXregWindowTok : 64;
+    if (!pdl_state().on && n_tokens < pdl_cap) {
+        const PdlScope pdl(true, true);
+        router_logits_bf16(x, gate, n_tokens, a, logits, stream);
+        router_select(logits, bias, n_tokens, a, ids, weights, stream);
+        return;
+    }
     router_logits_bf16(x, gate, n_tokens, a, logits, stream);
     router_select(logits, bias, n_tokens, a, ids, weights, stream);
 }
@@ -517,11 +591,12 @@ void router_bf16(const float* x, const uint16_t* gate, const float* bias, int n_
 void router_select(const float* logits, const float* bias, int n_tokens, const RouterArgs& a, int32_t* ids, float* weights,
                    void* stream) {
     if (n_tokens <= 0) return;
-    if (a.n_expert % 32 || a.n_expert > kMaxExpert || a.k < 1 || a.k > 16 || a.k > a.n_expert)
+    if (a.n_expert < 1 || a.n_expert > kMaxExpert || a.k < 1 || a.k > 16 || a.k > a.n_expert)
         throw std::invalid_argument("router_select: unsupported geometry");
     cudaStream_t st = (cudaStream_t) stream;
+    const int n_thread = (a.n_expert + 31) & ~31;   // whole warps; the generic kernel pads the experts past n_expert
     if (a.prior > 0.0f && a.held.n > 0)
-        launch_pdl(router_select_kernel<true>, dim3(n_tokens), dim3(a.n_expert), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
+        launch_pdl(router_select_kernel<true>, dim3(n_tokens), dim3(n_thread), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
                    (int) a.gate, ids, weights, a.held, a.prior);
     else if (a.n_expert == 128)
         launch_pdl(router_select_warp_kernel<128>, dim3((n_tokens + 3) / 4), dim3(128), 0, st, logits, bias, n_tokens, a.k, a.weight_scale,
@@ -530,7 +605,7 @@ void router_select(const float* logits, const float* bias, int n_tokens, const R
         launch_pdl(router_select_warp_kernel<256>, dim3((n_tokens + 3) / 4), dim3(128), 0, st, logits, bias, n_tokens, a.k, a.weight_scale,
                    (int) a.gate, ids, weights);
     else
-        launch_pdl(router_select_kernel<false>, dim3(n_tokens), dim3(a.n_expert), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
+        launch_pdl(router_select_kernel<false>, dim3(n_tokens), dim3(n_thread), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
                    (int) a.gate, ids, weights, a.held, 0.0f);
     if (!stream) cudaStreamSynchronize(nullptr);
 }

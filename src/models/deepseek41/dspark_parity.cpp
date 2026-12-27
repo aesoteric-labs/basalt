@@ -4,6 +4,7 @@
 #include "dspark_parity_util.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "models/deepseek41/dspark.hpp"
@@ -203,6 +204,40 @@ int main() {
                           std::memcmp(o1.data(), o_got.data() + (size_t) kRow * o_row, o_row * 4) == 0;
         std::printf("%-22s %s\n", "moe width indep", same ? "bitwise" : "FAIL");
         if (!same) ++failures;
+    }
+    {   // grouped cp.async + PDL-chained grouped cp.async (exercises k_down_cpasync<72> weight preloading): full and live=2
+        Dev<uint8_t> dgws(dspark_moe_group_workspace_bytes(kT, kK, kE));
+        Dev<uint8_t> ghq(basalt::kernels::native_q8_1_bytes(kT * kK * kFF, 1));
+        Dev<float> gout((size_t) kT * kK * kOut);
+        Dev<int32_t> dlive2(std::vector<int32_t>{2});
+        const size_t live_hq = basalt::kernels::native_q8_1_bytes(2 * kK * kFF, 1), live_o = (size_t) 2 * kK * kOut;
+
+        bool pok = true;
+        check(cudaMemset(gout.p, 0x55, gout.n * sizeof(float)), "gout poison pdl");
+        {
+            const basalt::kernels::PdlScope pdl(true, true);
+            dspark_moe_group(did.p, kT, kK, kE, nullptr, 0, dgws.p, qs);
+            dspark_moe_gate_up(dg.p, du.p, kIn, kFF, dxq.p, did.p, kT, kK, 10.f, nullptr, ghq.p, qs, 0, dgws.p, kE);
+            dspark_moe_down(dd.p, kFF, kOut, ghq.p, did.p, kT, kK, nullptr, gout.p, qs, 0, dgws.p, kE);
+        }
+        check(cudaStreamSynchronize(qs), "grouped moe pdl");
+        pok = pok && ghq.down() == hq_got && gout.down() == o_got;
+
+        check(cudaMemset(gout.p, 0x55, gout.n * sizeof(float)), "gout poison pdl live=2");
+        {
+            const basalt::kernels::PdlScope pdl(true, true);
+            dspark_moe_group(did.p, kT, kK, kE, dlive2.p, 0, dgws.p, qs);
+            dspark_moe_gate_up(dg.p, du.p, kIn, kFF, dxq.p, did.p, kT, kK, 10.f, dlive2.p, ghq.p, qs, 0, dgws.p, kE);
+            dspark_moe_down(dd.p, kFF, kOut, ghq.p, did.p, kT, kK, dlive2.p, gout.p, qs, 0, dgws.p, kE);
+        }
+        check(cudaStreamSynchronize(qs), "grouped moe pdl live=2");
+        const auto gp2 = gout.down();
+        const auto ghp2 = ghq.down();
+        pok = pok && std::memcmp(o_got.data(), gp2.data(), live_o * 4) == 0 &&
+              std::memcmp(hq_got.data(), ghp2.data(), live_hq) == 0;
+        for (size_t i = live_o; i < gp2.size(); ++i) pok = pok && gp2[i] == 0.f;
+        std::printf("%-22s %s\n", "moe grouped pdl", pok ? "bitwise" : "FAIL");
+        if (!pok) ++failures;
     }
 
     // ---- combine
@@ -416,6 +451,22 @@ int main() {
     const double bytes = (double) kT * kK * (2.0 * kFF * mxfp4_row_bytes(kIn) + (double) kOut * mxfp4_row_bytes(kFF));
     std::printf("bench: 5 rows x top-3 expert layer %.1f us (%.0f GB/s of pair-reads)\n", 1000.0 * ms / kReps,
                 bytes / (ms / kReps * 1e-3) / 1e9);
+    {
+        Dev<uint8_t> dgws_b(dspark_moe_group_workspace_bytes(kT, kK, kE));
+        float ms_g = 0;
+        cudaEventRecord(e0, qs);
+        for (int i = 0; i < kReps; ++i) {
+            const basalt::kernels::PdlScope pdl(true, true);
+            dspark_moe_group(did.p, kT, kK, kE, nullptr, 0, dgws_b.p, qs);
+            dspark_moe_gate_up(dg.p, du.p, kIn, kFF, dxq.p, did.p, kT, kK, 10.f, nullptr, dhq.p, qs, 0, dgws_b.p, kE);
+            dspark_moe_down(dd.p, kFF, kOut, dhq.p, did.p, kT, kK, nullptr, dout.p, qs, 0, dgws_b.p, kE);
+        }
+        cudaEventRecord(e1, qs);
+        cudaEventSynchronize(e1);
+        cudaEventElapsedTime(&ms_g, e0, e1);
+        std::printf("bench: 5 rows x top-3 grouped cpasync+PDL %.1f us (%.0f GB/s of pair-reads)\n",
+                    1000.0 * ms_g / kReps, bytes / (ms_g / kReps * 1e-3) / 1e9);
+    }
 
     // ---- staged latents: a verify window's rows projected together (8 slots, as DsparkDrafter::stage) and the accepted
     // ones committed into a ring hold the bits a projection of only those rows would write (as DsparkDrafter::inject)

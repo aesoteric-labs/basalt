@@ -1,5 +1,6 @@
 // src/models/deepseek41/ops_kernels_attn.cpp - KernelOps attention: compressor arguments, attention rows and the tier check.
 #include "models/deepseek41/ops_kernels_internal.hpp"
+#include "basalt/kernels/pdl.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -205,7 +206,7 @@ bool KernelOps::attention_rows_full_graph(int il, int R, const float* x, float* 
         ds41_dense_proj_pair_fuses(qa->type, wkv->type, kAttnEmbd, kAttnQRank, kLatent, R, qa->ptr, wkv->ptr, xq_);
     if (!fuse_qkv) {
         if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
-        kernels::pdl_state().plain = 1;
+        const kernels::PdlScope pdl_off(false);
         ds41_dense_proj(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
         kv_window_batch_dev(kvraw_, (const float*) kvn->ptr, d_hdr->wpos, R, g_.rms_eps, sc_->freq[kind], d_rings,
                             d_hdr->row_seg, fmt_, br_[0]);
@@ -213,32 +214,32 @@ bool KernelOps::attention_rows_full_graph(int il, int R, const float* x, float* 
 
     if (compressing || indexing) {
         if (!after(ms, br_[1], br_ev_[1])) return failed("attention branch");
-        kernels::pdl_state().plain = 1;
-    }
-    if (compressing) {
-        CompressBatchDevArgs ca;
-        ca.ratio = ratio;
-        ca.rms_eps = g_.rms_eps;
-        ca.n_embd = kAttnEmbd;
-        ca.w_kv = (const uint16_t*) wc->ptr;
-        ca.w_gate = wg ? (const uint16_t*) wg->ptr : nullptr;
-        ca.norm_w = (const float*) cn->ptr;
-        ca.w_idx_k = ik ? (const uint16_t*) ik->ptr : nullptr;
-        ca.idx_k_norm_w = ikn ? (const float*) ikn->ptr : nullptr;
-        ca.rope_freq = sc_->freq[1];
-        ca.format = fmt_;
-        ca.row_seg = d_hdr->row_seg;
-        ca.row_local = d_hdr->row_local;
-        ca.seg_nr = d_hdr->seg_nr;
-        ca.seg_state_kv = d_hdr->st_kv[kv_slot];
-        ca.seg_state_score = d_hdr->st_sc[kv_slot];
-        ca.seg_comp_kv = d_hdr->comp_kv[kv_slot];
-        ca.seg_comp_ik = d_hdr->comp_ik[kv_slot];
-        ca.seg_cws = d_hdr->cws_l[kv_slot];
-        compress_batch_dev(ca, x, d_hdr->wpos, R, cws_, br_[1]);
-    }
-    if (indexing) {
-        gemv_bf16((const uint16_t*) ipj->ptr, x, R, kAttnEmbd, kIdxHeads, idx_iw_, br_[1]);
+        const kernels::PdlScope pdl_off(false);
+        if (compressing) {
+            CompressBatchDevArgs ca;
+            ca.ratio = ratio;
+            ca.rms_eps = g_.rms_eps;
+            ca.n_embd = kAttnEmbd;
+            ca.w_kv = (const uint16_t*) wc->ptr;
+            ca.w_gate = wg ? (const uint16_t*) wg->ptr : nullptr;
+            ca.norm_w = (const float*) cn->ptr;
+            ca.w_idx_k = ik ? (const uint16_t*) ik->ptr : nullptr;
+            ca.idx_k_norm_w = ikn ? (const float*) ikn->ptr : nullptr;
+            ca.rope_freq = sc_->freq[1];
+            ca.format = fmt_;
+            ca.row_seg = d_hdr->row_seg;
+            ca.row_local = d_hdr->row_local;
+            ca.seg_nr = d_hdr->seg_nr;
+            ca.seg_state_kv = d_hdr->st_kv[kv_slot];
+            ca.seg_state_score = d_hdr->st_sc[kv_slot];
+            ca.seg_comp_kv = d_hdr->comp_kv[kv_slot];
+            ca.seg_comp_ik = d_hdr->comp_ik[kv_slot];
+            ca.seg_cws = d_hdr->cws_l[kv_slot];
+            compress_batch_dev(ca, x, d_hdr->wpos, R, cws_, br_[1]);
+        }
+        if (indexing) {
+            gemv_bf16((const uint16_t*) ipj->ptr, x, R, kAttnEmbd, kIdxHeads, idx_iw_, br_[1]);
+        }
     }
 
     QPathWeights qw{qa->ptr, qa->type, (const float*) qan->ptr, qb->ptr, qb->type, g_.rms_eps};
@@ -246,16 +247,18 @@ bool KernelOps::attention_rows_full_graph(int il, int R, const float* x, float* 
         ds41_dense_proj_pair(qa->type, qa->ptr, qr_, kAttnQRank, wkv->type, wkv->ptr, kvraw_, kLatent, xq_, kAttnEmbd,
                              R, stream);
         if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
-        kernels::pdl_state().plain = 1;
-        kv_window_batch_dev(kvraw_, (const float*) kvn->ptr, d_hdr->wpos, R, g_.rms_eps, sc_->freq[kind], d_rings,
-                            d_hdr->row_seg, fmt_, br_[0]);
+        {
+            const kernels::PdlScope pdl_off(false);
+            kv_window_batch_dev(kvraw_, (const float*) kvn->ptr, d_hdr->wpos, R, g_.rms_eps, sc_->freq[kind], d_rings,
+                                d_hdr->row_seg, fmt_, br_[0]);
+        }
         q_norm_q8_1(qr_, (const float*) qan->ptr, g_.rms_eps, R, xq2_, stream);
     } else {
         q_latent(xq_, qw, R, qr_, xq2_, stream);
     }
     if (indexing) {
         if (!after(ms, br_[1], br_ev_[2])) return failed("attention branch");
-        kernels::pdl_state().plain = 1;
+        const kernels::PdlScope pdl_off(false);
         IndexerBatchDevArgs iba;
         iba.mode = index_mode(il);
         iba.ratio = ratio;
@@ -343,14 +346,14 @@ bool KernelOps::attention_rows_pre_graph(int il, int R, const float* x, void* st
         ds41_dense_proj_pair_fuses(qa->type, wkv->type, kAttnEmbd, kAttnQRank, kLatent, R, qa->ptr, wkv->ptr, xq_);
     if (!fuse_qkv) {
         if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
-        kernels::pdl_state().plain = 1;
+        const kernels::PdlScope pdl_off(false);
         ds41_dense_proj(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
         kv_window_batch_dev(kvraw_, (const float*) kvn->ptr, d_hdr->wpos, R, g_.rms_eps, sc_->freq[kind], d_rings,
                             d_hdr->row_seg, fmt_, br_[0]);
     }
     if (indexing) {
         if (!after(ms, br_[1], br_ev_[1])) return failed("attention branch");
-        kernels::pdl_state().plain = 1;
+        const kernels::PdlScope pdl_off(false);
         gemv_bf16((const uint16_t*) ipj->ptr, x, R, kAttnEmbd, kIdxHeads, idx_iw_, br_[1]);
     }
     QPathWeights qw{qa->ptr, qa->type, (const float*) qan->ptr, qb->ptr, qb->type, g_.rms_eps};
@@ -358,9 +361,11 @@ bool KernelOps::attention_rows_pre_graph(int il, int R, const float* x, void* st
         ds41_dense_proj_pair(qa->type, qa->ptr, qr_, kAttnQRank, wkv->type, wkv->ptr, kvraw_, kLatent, xq_, kAttnEmbd,
                              R, stream);
         if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
-        kernels::pdl_state().plain = 1;
-        kv_window_batch_dev(kvraw_, (const float*) kvn->ptr, d_hdr->wpos, R, g_.rms_eps, sc_->freq[kind], d_rings,
-                            d_hdr->row_seg, fmt_, br_[0]);
+        {
+            const kernels::PdlScope pdl_off(false);
+            kv_window_batch_dev(kvraw_, (const float*) kvn->ptr, d_hdr->wpos, R, g_.rms_eps, sc_->freq[kind], d_rings,
+                                d_hdr->row_seg, fmt_, br_[0]);
+        }
         q_norm_q8_1(qr_, (const float*) qan->ptr, g_.rms_eps, R, xq2_, stream);
     } else {
         q_latent(xq_, qw, R, qr_, xq2_, stream);
@@ -551,7 +556,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         ds41_dense_proj_pair_fuses(qa->type, wkv->type, kAttnEmbd, kAttnQRank, kLatent, R, qa->ptr, wkv->ptr, xq_);
     if (!fuse_qkv) {
         if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
-        kernels::pdl_state().plain = 1;
+        const kernels::PdlScope pdl_off(false);
         ds41_dense_proj(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
         run_kv_win();
     }
@@ -559,59 +564,59 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     // the compressor and the indexer's head weights read only x: beside the query path as well
     const int ks = ratio ? kv_source(il) : -1;
     const bool compressing = ratio && ks == il, indexing = ratio && index_source(il) == il;
+    IndexerBatchArgs iba;
     if (compressing || indexing) {
         if (!after(ms, br_[1], br_ev_[1])) return failed("attention branch");
-        kernels::pdl_state().plain = 1;
-    }
-    if (compressing) {
-        if (!W("attn_compressor_kv.weight") || !W("attn_compressor_norm.weight") ||
-            (ratio == 2 && !W("attn_compressor_gate.weight"))) {
-            err = "deepseek41: layer " + std::to_string(il) + " lacks compressor tensors";
-            return false;
-        }
-        for (int i = 0; i < n_segs; ++i) {
-            const CompressArgs ca = seg[i]->compress_args(il);
-            const float* xs = x + (size_t) row0[i] * kAttnEmbd;
-            if (nr[i] > 1) compress_window(ca, xs, dpos(i), nr[i], seg[i]->cws_l_[il], br_[1]);
-            else compress(ca, xs, dpos(i), 1, cws_, br_[1]);
-        }
-    }
-    IndexerBatchArgs iba;
-    if (indexing) {
-        const DevTensor *iqb = W("indexer.attn_q_b.weight"), *ipj = W("indexer.proj.weight");
-        if (!iqb || !ipj) {
-            err = "deepseek41: layer " + std::to_string(il) + " lacks indexer tensors";
-            return false;
-        }
-        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-        const bool capturing =
-            cudaStreamIsCapturing(ms, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone;
-        const int max_n_comp = ctx_ / ratio + 1;
-        iba.mode = index_mode(il);
-        iba.ratio = ratio;
-        iba.format = fmt_;
-        iba.n_embd = kAttnEmbd;
-        iba.w_q = (const uint16_t*) iqb->ptr;
-        iba.w_proj = (const uint16_t*) ipj->ptr;
-        iba.rope_freq = freq_[1];
-        iba.n_segs = n_segs;
-        iba.n_rows = R;
-        iba.cand_ids = cand_;
-        iba.cand_n = cand_n_;
-        iba.out_ids = ids_;
-        iba.out_n = idn_;
-        for (int i = 0; i < n_segs; ++i) {
-            iba.comp_ik[i] = seg[i]->comp_ik_[ks];
-            iba.seg_row0[i] = row0[i];
-            iba.seg_nr[i] = nr[i];
-            if (!capturing && seg[i]->staged_pos_ >= 0) {
-                const int64_t max_p = seg[i]->staged_pos_ + nr[i] - 1;
-                iba.seg_n_comp[i] = std::max(1, std::min(max_n_comp, (int) (max_p / ratio) + 1));
-            } else {
-                iba.seg_n_comp[i] = max_n_comp;
+        const kernels::PdlScope pdl_off(false);
+        if (compressing) {
+            if (!W("attn_compressor_kv.weight") || !W("attn_compressor_norm.weight") ||
+                (ratio == 2 && !W("attn_compressor_gate.weight"))) {
+                err = "deepseek41: layer " + std::to_string(il) + " lacks compressor tensors";
+                return false;
+            }
+            for (int i = 0; i < n_segs; ++i) {
+                const CompressArgs ca = seg[i]->compress_args(il);
+                const float* xs = x + (size_t) row0[i] * kAttnEmbd;
+                if (nr[i] > 1) compress_window(ca, xs, dpos(i), nr[i], seg[i]->cws_l_[il], br_[1]);
+                else compress(ca, xs, dpos(i), 1, cws_, br_[1]);
             }
         }
-        indexer_weights_batch(iba, x, idx_iw_, br_[1]);
+        if (indexing) {
+            const DevTensor *iqb = W("indexer.attn_q_b.weight"), *ipj = W("indexer.proj.weight");
+            if (!iqb || !ipj) {
+                err = "deepseek41: layer " + std::to_string(il) + " lacks indexer tensors";
+                return false;
+            }
+            cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+            const bool capturing =
+                cudaStreamIsCapturing(ms, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone;
+            const int max_n_comp = ctx_ / ratio + 1;
+            iba.mode = index_mode(il);
+            iba.ratio = ratio;
+            iba.format = fmt_;
+            iba.n_embd = kAttnEmbd;
+            iba.w_q = (const uint16_t*) iqb->ptr;
+            iba.w_proj = (const uint16_t*) ipj->ptr;
+            iba.rope_freq = freq_[1];
+            iba.n_segs = n_segs;
+            iba.n_rows = R;
+            iba.cand_ids = cand_;
+            iba.cand_n = cand_n_;
+            iba.out_ids = ids_;
+            iba.out_n = idn_;
+            for (int i = 0; i < n_segs; ++i) {
+                iba.comp_ik[i] = seg[i]->comp_ik_[ks];
+                iba.seg_row0[i] = row0[i];
+                iba.seg_nr[i] = nr[i];
+                if (!capturing && seg[i]->staged_pos_ >= 0) {
+                    const int64_t max_p = seg[i]->staged_pos_ + nr[i] - 1;
+                    iba.seg_n_comp[i] = std::max(1, std::min(max_n_comp, (int) (max_p / ratio) + 1));
+                } else {
+                    iba.seg_n_comp[i] = max_n_comp;
+                }
+            }
+            indexer_weights_batch(iba, x, idx_iw_, br_[1]);
+        }
     }
 
     // query path; its latent is also the indexer's input
@@ -620,8 +625,10 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         ds41_dense_proj_pair(qa->type, qa->ptr, qr_, kAttnQRank, wkv->type, wkv->ptr, kvraw_, kLatent, xq_, kAttnEmbd,
                              R, stream);
         if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
-        kernels::pdl_state().plain = 1;
-        run_kv_win();
+        {
+            const kernels::PdlScope pdl_off(false);
+            run_kv_win();
+        }
         q_norm_q8_1(qr_, (const float*) qan->ptr, g_.rms_eps, R, xq2_, stream);
     } else {
         q_latent(xq_, qw, R, qr_, xq2_, stream);
@@ -629,7 +636,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     if (indexing) {
         // the selection waits for the latent, the batched head weights and the layer's index keys
         if (!after(ms, br_[1], br_ev_[2])) return failed("attention branch");
-        kernels::pdl_state().plain = 1;
+        const kernels::PdlScope pdl_off(false);
         indexer_rank_batch(iba, qr_, qpos, idx_iq_, idx_iw_, iws_, iws_bytes_, br_[1]);
         for (int i = 0; i < n_segs; ++i) {
             if (seg[i]->dfly_sel_) {
@@ -638,7 +645,6 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
                         cudaMemcpyAsync(seg[i]->dfly_sel_ + s * (size_t) kMaxT * kTopK,
                                         ids_ + (size_t) row0[i] * kTopK,
                                         (size_t) nr[i] * kTopK * sizeof(int32_t), cudaMemcpyDeviceToDevice, br_[1]);
-                        if (i + 1 < n_segs) kernels::pdl_state().plain = 1;
                     }
                 }
             }
@@ -898,8 +904,12 @@ bool KernelOps::ensure_tier(std::string& err) {
 }
 
 // Hardware copy-engine D2H DMA to pinned host activations (graph-capturable and uses D2H independently of H2D expert
-// copies); the host reads h_x_ after stage_ids lands on the main stream behind row_ev_[1].
+// copies); for small GGUF/MXFP4 decode windows (T <= 8), fuses host staging and Q8_1 quantization into one pass.
 void KernelOps::stage_rows(int T, const float* x, void* stream) {
+    if (d_x_host_ && ex_xq_ && !ex_xf32_ && T <= 8) {
+        stage_rows_q8_1(x, d_x_host_, ex_xq_, T, g_.n_embd, stream);
+        return;
+    }
     if (const cudaError_t e = cudaMemcpyAsync(h_x_, x, (size_t) T * (size_t) g_.n_embd * sizeof(float),
                                               cudaMemcpyDeviceToHost, (cudaStream_t) stream);
         e != cudaSuccess) {
@@ -912,6 +922,10 @@ void KernelOps::stage_rows(int T, const float* x, void* stream) {
 // Compute-kernel copy to mapped pinned host activations for whole-stage CUDA graphs: avoids Copy-Engine D2H memcpy
 // nodes alongside multi-stream forks, which deadlock the external miss side stream while miss_wait spins on CUDA 12.x.
 void KernelOps::stage_rows_mapped(int T, const float* x, void* stream) {
+    if (d_x_host_ && ex_xq_ && !ex_xf32_) {
+        stage_rows_q8_1(x, d_x_host_, ex_xq_, T, g_.n_embd, stream);
+        return;
+    }
     if (d_x_host_) copy_rows(x, d_x_host_, T * g_.n_embd, stream);
     if (ex_xq_) kernels::quantize_q8_1_rows(x, T, g_.n_embd, ex_xq_, stream);
     if (ex_xf32_) kernels::exl3_copy_rows(x, (float*) ex_xf32_, (int64_t) T * g_.n_embd, stream);

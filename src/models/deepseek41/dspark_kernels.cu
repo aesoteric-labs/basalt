@@ -29,9 +29,11 @@ __device__ float block_sum(float v, float* scratch) {
     return t;
 }
 
-__global__ void k_kv_rope(const float* __restrict__ raw, const float* __restrict__ norm_w,
+__global__ void k_kv_rope(const float* raw, const float* __restrict__ norm_w,
                           const int32_t* __restrict__ pos, float eps, const float* __restrict__ freq,
                           float* __restrict__ kv_out, __half* __restrict__ ring, int ring_slots) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     __shared__ float sh[kLatentW];
     __shared__ float red[32];
     const int t = blockIdx.x, c = threadIdx.x;
@@ -188,8 +190,8 @@ void check(const char* what) {
 
 void dspark_kv_rope(const float* raw, const float* norm_w, const int32_t* pos, int n_tokens, float eps,
                     const float* rope_freq, float* kv_out, uint16_t* ring, int ring_slots, void* stream) {
-    k_kv_rope<<<n_tokens, kLatentW, 0, (cudaStream_t) stream>>>(raw, norm_w, pos, eps, rope_freq, kv_out,
-                                                                 reinterpret_cast<__half*>(ring), ring_slots);
+    kernels::launch_pdl(k_kv_rope, dim3(n_tokens), dim3(kLatentW), 0, (cudaStream_t) stream, raw, norm_w, pos, eps,
+                        rope_freq, kv_out, reinterpret_cast<__half*>(ring), ring_slots);
     check("dspark_kv_rope");
 }
 
@@ -198,6 +200,8 @@ namespace {
 __global__ void k_block_inputs(const int32_t* __restrict__ meta, int n_meta, const float4* __restrict__ emb,
                                const float4* __restrict__ mask, int n4, int32_t* __restrict__ dmeta, float4* __restrict__ x,
                                float4* __restrict__ cur) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int r = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
     if (r == 0 && blockIdx.x == 0)
         for (int j = threadIdx.x; j < n_meta; j += blockDim.x) dmeta[j] = meta[j];
@@ -215,6 +219,8 @@ __global__ void k_block_inputs_batch(const int32_t* __restrict__ meta, int meta_
                                      int32_t* __restrict__ dmeta, int32_t* __restrict__ dpos_flat,
                                      int32_t* __restrict__ dsel_flat, int32_t* __restrict__ dlive_slot,
                                      int32_t* __restrict__ dtok_batch, float4* __restrict__ x, float4* __restrict__ cur) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int r = blockIdx.y;
     const int s = r / rows_per_slot;
     const int t = r % rows_per_slot;
@@ -241,8 +247,10 @@ __global__ void k_block_inputs_batch(const int32_t* __restrict__ meta, int meta_
     cur[(size_t) r * n4 + i] = v0;
 }
 
-__global__ void k_compact_rows(const float4* __restrict__ src, int src_rows_per_slot, int dst_rows_per_slot, int n4,
+__global__ void k_compact_rows(const float4* src, int src_rows_per_slot, int dst_rows_per_slot, int n4,
                                float4* __restrict__ dst) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
     const int r = blockIdx.y;
     const int s = r / dst_rows_per_slot;
     const int t = r % dst_rows_per_slot;
@@ -270,9 +278,10 @@ __global__ void k_commit_rows(const uint4* __restrict__ staged, int stage_slots,
 void dspark_block_inputs(const int32_t* meta, int n_meta, const float* emb, const float* mask, int n, int rows,
                          int32_t* dmeta, float* x, float* cur, void* stream) {
     const int n4 = n / 4;
-    k_block_inputs<<<dim3((unsigned) ((n4 + 255) / 256), (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(
-        meta, n_meta, reinterpret_cast<const float4*>(emb), reinterpret_cast<const float4*>(mask), n4, dmeta,
-        reinterpret_cast<float4*>(x), reinterpret_cast<float4*>(cur));
+    kernels::launch_pdl(k_block_inputs, dim3((unsigned) ((n4 + 255) / 256), (unsigned) rows), dim3(256), 0,
+                        (cudaStream_t) stream, meta, n_meta, reinterpret_cast<const float4*>(emb),
+                        reinterpret_cast<const float4*>(mask), n4, dmeta, reinterpret_cast<float4*>(x),
+                        reinterpret_cast<float4*>(cur));
     check("dspark_block_inputs");
 }
 
@@ -281,10 +290,10 @@ void dspark_block_inputs_batch(const int32_t* meta, int meta_stride, int n_slots
                                int32_t* dlive_slot, int32_t* dtok_batch, float* x, float* cur, void* stream) {
     const int n4 = n / 4;
     const int total_rows = n_slots * rows_per_slot;
-    k_block_inputs_batch<<<dim3((unsigned) ((n4 + 255) / 256), (unsigned) total_rows), 256, 0, (cudaStream_t) stream>>>(
-        meta, meta_stride, reinterpret_cast<const float4*>(emb), reinterpret_cast<const float4*>(mask), n4,
-        rows_per_slot, dmeta, dpos_flat, dsel_flat, dlive_slot, dtok_batch, reinterpret_cast<float4*>(x),
-        reinterpret_cast<float4*>(cur));
+    kernels::launch_pdl(k_block_inputs_batch, dim3((unsigned) ((n4 + 255) / 256), (unsigned) total_rows), dim3(256), 0,
+                        (cudaStream_t) stream, meta, meta_stride, reinterpret_cast<const float4*>(emb),
+                        reinterpret_cast<const float4*>(mask), n4, rows_per_slot, dmeta, dpos_flat, dsel_flat,
+                        dlive_slot, dtok_batch, reinterpret_cast<float4*>(x), reinterpret_cast<float4*>(cur));
     check("dspark_block_inputs_batch");
 }
 
@@ -292,8 +301,9 @@ void dspark_compact_rows(const float* src, int n_slots, int src_rows_per_slot, i
                          float* dst, void* stream) {
     const int n4 = n / 4;
     const int total_rows = n_slots * dst_rows_per_slot;
-    k_compact_rows<<<dim3((unsigned) ((n4 + 255) / 256), (unsigned) total_rows), 256, 0, (cudaStream_t) stream>>>(
-        reinterpret_cast<const float4*>(src), src_rows_per_slot, dst_rows_per_slot, n4, reinterpret_cast<float4*>(dst));
+    kernels::launch_pdl(k_compact_rows, dim3((unsigned) ((n4 + 255) / 256), (unsigned) total_rows), dim3(256), 0,
+                        (cudaStream_t) stream, reinterpret_cast<const float4*>(src), src_rows_per_slot,
+                        dst_rows_per_slot, n4, reinterpret_cast<float4*>(dst));
     check("dspark_compact_rows");
 }
 

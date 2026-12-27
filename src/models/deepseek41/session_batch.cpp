@@ -615,12 +615,14 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                     for (int t = 0; t < R; ++t) copy_rows(x_ + (size_t) t * kHcMult * n, cur_ + (size_t) t * n, (int) n, st);
                 rms_norm(cur_, wf(il, "attn_norm.weight"), R, (int) n, g_.rms_eps, normed_, st);
             }
-            DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[0], 0));
-            if (!pre_prev && !need_x0()) broadcast_streams(cur_, x_, R, (int) n, mix_st_);
-            kernels::pdl_state().plain = 1;
-            run_hc_mixes(x_, il, "hc_attn_fn.weight", "hc_attn_scale.weight", "hc_attn_base.weight", R, hca, coef_a_,
-                         mix_st_);
-            DS_CUDA(cudaEventRecord(mix_ev_[1], mix_st_));
+            {
+                const kernels::PdlScope pdl_off(false);
+                DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[0], 0));
+                if (!pre_prev && !need_x0()) broadcast_streams(cur_, x_, R, (int) n, mix_st_);
+                run_hc_mixes(x_, il, "hc_attn_fn.weight", "hc_attn_scale.weight", "hc_attn_base.weight", R, hca,
+                             coef_a_, mix_st_);
+                DS_CUDA(cudaEventRecord(mix_ev_[1], mix_st_));
+            }
             if (!wpos[card]) wpos[card] = op_[card]->window_positions(host_pos, R, st);
             if (!op_[card]->attention_rows(il, v.n, card_segs, r0, nr, R, wpos[card], normed_, attn_out_, st, err_))
                 return false;
@@ -628,16 +630,21 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
             kernels::pdl_state().plain = 1;
             hc_post_pre_rms_norm(attn_out_, x_, coef_a_, kHcCoef, wf(il, "ffn_norm.weight"), R, (int) n, g_.rms_eps,
                                  x2_, cur_, normed_, st);
-            DS_CUDA(cudaEventRecord(mix_ev_[2], stream_));
-            DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[2], 0));
-            kernels::pdl_state().plain = 1;
-            run_hc_mixes(x2_, il, "hc_ffn_fn.weight", "hc_ffn_scale.weight", "hc_ffn_base.weight", R, hca, coef_f,
-                         mix_st_);
-            DS_CUDA(cudaEventRecord(mix_ev_[3], mix_st_));
-            DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
-            DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
-            ops_->stage_rows(R, normed_, row_st_);
-            DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
+            {
+                const kernels::PdlScope pdl_off(false);
+                DS_CUDA(cudaEventRecord(mix_ev_[2], stream_));
+                DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[2], 0));
+                run_hc_mixes(x2_, il, "hc_ffn_fn.weight", "hc_ffn_scale.weight", "hc_ffn_base.weight", R, hca, coef_f,
+                             mix_st_);
+                DS_CUDA(cudaEventRecord(mix_ev_[3], mix_st_));
+            }
+            {
+                const kernels::PdlScope pdl_off(false);
+                DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
+                DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
+                ops_->stage_rows(R, normed_, row_st_);
+                DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
+            }
             if (lossy_) {   // the lossy routing flags: the experts the GPUs hold, as a solo window routes
                 ra.held = lossy_->held_tabs(il);
                 ra.prior = lossy_->route_prior();
