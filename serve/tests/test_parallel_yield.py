@@ -651,7 +651,8 @@ class YieldFairnessUnit(unittest.TestCase):
 
         # After one 512-token slice (well under YIELD_PROGRESS_TOKENS=16384), wait until YIELD_PROGRESS_S elapses.
         e._note_read(["PP", "50512", "564819", "1000", "512.0"])
-        resume_t = e.prompt_progress()["resume_t"]
+        resume_t = e._resume_monotonic()
+        self.assertNotIn("resume_t", e.prompt_progress())
         self.assertFalse(e._yield_progress_ready(e.YIELDS_MAX, 50000, 50000, resume_t - 5.0, now=resume_t + 1.0))
         # Restore latency before RESUME must not burn the prefill quantum, and once YIELD_PROGRESS_S passes after
         # RESUME with forward progress, yielding unlocks immediately.

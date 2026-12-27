@@ -249,7 +249,8 @@ class EngineSlots:
         if advanced >= self.YIELD_PROGRESS_TOKENS:
             return True
         if advanced > 0 and run_started_at > 0.0 and self.YIELD_PROGRESS_S > 0.0:
-            t0 = max(run_started_at, float(pp.get("resume_t") or 0.0))
+            resume_t = self._resume_monotonic() if hasattr(self, "_resume_monotonic") else 0.0
+            t0 = max(run_started_at, resume_t)
             cur = time.monotonic() if now is None else now
             return cur - t0 >= self.YIELD_PROGRESS_S
         return False

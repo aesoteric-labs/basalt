@@ -202,6 +202,9 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             pass
         tl.state = state
 
+    def _resume_monotonic(self) -> float:
+        return float(getattr(self.__dict__.setdefault("_ptl", threading.local()), "resume_t", 0.0) or 0.0)
+
     def _note_resume(self, line: str) -> None:
         """A `RESUME <reused> [<prompt> <max_new>]` line: reused tokens and post-respell prompt/cap."""
         f = line.split()
@@ -209,7 +212,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             n = int(f[1])
         except (IndexError, ValueError):
             return
-        update = {"cache": n, "resume_t": time.monotonic()}
+        update = {"cache": n}
         if len(f) >= 4:
             try:
                 eff_prompt, eff_cap = int(f[2]), int(f[3])
@@ -220,6 +223,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                 pass
         tl = self.__dict__.setdefault("_ptl", threading.local())
         tl.state = {**(getattr(tl, "state", None) or {}), **update}
+        tl.resume_t = time.monotonic()
 
     def _set_resume_effective(self, eff_prompt: int | None, eff_cap: int | None) -> None:
         """Update this thread's live prompt/cap in logical pass coordinates after a batch sub-run commits."""
@@ -232,7 +236,9 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         tl.state = state
 
     def _reset_read(self) -> None:
-        self.__dict__.setdefault("_ptl", threading.local()).state = None
+        tl = self.__dict__.setdefault("_ptl", threading.local())
+        tl.state = None
+        tl.resume_t = 0.0
 
     def __init__(self, engine_bin: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False):
