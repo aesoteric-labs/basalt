@@ -30,9 +30,16 @@ INVOKE_HEAD = re.compile(r'^' + re.escape(INVOKE_START) + r' name="([^"]*)">')
 PARAM_HEAD = re.compile(r'^' + re.escape(PARAM_START) + r' name="([^"]*)" string="(true|false)">')
 INVOKE_PREFIX = INVOKE_START + ' name="'
 PARAM_PREFIX = PARAM_START + ' name="'
+_BROKEN_PARAM = f'<{enc.dsml_token}<parameter name="'
+_BROKEN_NAME = f'<{enc.dsml_token} name="'
+_BARE_WORD = re.compile(re.escape(f"<{enc.dsml_token} ") + r"\w+")
+_ORPHAN_END = "\n".join((PARAM_END, INVOKE_END, CALLS_END))
+_HEADER_LIMIT = 512  # bound the undecided text even if a damaged header never ends
+_BROKEN_HEAD = re.compile(r'(?:' + re.escape(_BROKEN_PARAM) + '|' + re.escape(_BROKEN_NAME)
+                          + r'[^"<>\n]+">\n' + re.escape(PARAM_PREFIX) + r')[^"<>\n]+" string="(?:true|false)">')
 DSML_MARK = "\U000F2000"                # stands for the DSML marker while a message is rendered
-_REASONING_HOLD = (THINK_END, CALLS_GAP + CALLS_START, CALLS_START)
-_CONTENT_HOLD = (CALLS_GAP + CALLS_START, CALLS_START)
+_REASONING_HOLD = (THINK_END, CALLS_START)
+_CONTENT_HOLD = (CALLS_START,)
 _VALUE_HOLD = (PARAM_END,)
 _JSON_ENCODE = json.JSONEncoder(ensure_ascii=False).encode
 
@@ -80,9 +87,15 @@ class DeepseekParser:
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = True):
         self.state = "reasoning" if thinking else "content"
+        self.reasoned = False
+        self.pending: list[str] | None = None
         self.buf = ""
+        # The server waits for an empty buf before closing thinking. A gap is safe to cut, a partial tag is not.
+        self._gap: list[str] = []
+        self.tools_offered = bool(tools)
+        self._answer_start = self.tools_offered
         self.stream_tools = stream_tools
-        self.sub = "between"            # inside a call block: between | invoke | value
+        self.sub = "between"            # inside a call block: between | invoke | value | orphan
         self.call: ToolCall | None = None
         self.args: dict = {}
         self.first = True               # no argument written yet
@@ -105,12 +118,25 @@ class DeepseekParser:
         self.call = None
 
     # ------------------------------------------------------------------ text outside the call block
+    def _take_text(self, tags: tuple[str, ...]) -> str:
+        end = len(self.buf) - frontend.hold_back(self.buf, tags)
+        text, self.buf = self.buf[:end], self.buf[end:]
+        head = text.rstrip() if self.state == "reasoning" else text.rstrip("\n")
+        if len(head) < end:
+            self._gap.append(text[len(head):])
+        return head
+
+    def _restore_gap(self) -> None:
+        self.buf = "".join(self._gap) + self.buf
+        self._gap.clear()
+
     def _reasoning(self, out: list) -> bool:
         """Advance reasoning; True when the state changed."""
         buf = self.buf
         if not buf:
             return False
-        if "<" not in buf and not buf.endswith("\n"):
+        if "<" not in buf and not buf[-1].isspace():
+            self.reasoned = self.reasoned or bool(buf.strip())
             out.append(Event("reasoning", buf))
             self.buf = ""
             return False
@@ -118,6 +144,11 @@ class DeepseekParser:
         if end >= 0 and (calls < 0 or end < calls):
             if end:
                 out.append(Event("reasoning", buf[:end]))
+                self.reasoned = self.reasoned or bool(buf[:end].strip())
+            if not self.reasoned:
+                # A close before any reasoning (whitespace is none) can precede the reasoning itself. Do not
+                # publish ambiguous text yet.
+                self.pending = []
             self.buf, self.state = buf[end + len(THINK_END):], "content"
             return True
         if calls >= 0:                  # the thinking ran straight into the calls
@@ -126,16 +157,83 @@ class DeepseekParser:
                 out.append(Event("reasoning", text))
             self.buf, self.state, self.sub, self.block_called = buf[calls + len(CALLS_START):], "call", "between", False
             return True
+        text = self._take_text(_REASONING_HOLD)
+        if text:
+            self.reasoned = self.reasoned or bool(text.strip())
+            out.append(Event("reasoning", text))
+        return False
+
+    def _after_empty(self, out: list) -> bool:
+        """After a close with no reasoning before it, a second close settles the channel: the text between the two is
+        the reasoning, and what follows is the answer. A call or the end of the reply settles it as ordinary text.
+        A second close that may be a literal tag in the answer keeps the whole prefix as text. The characters around
+        it decide, because the markers cannot tell the two apart:
+          - a quote mark or backtick before it, and a quote, punctuation or space after it: literal;
+          - a space or tab before it, and a space, tab, quote or punctuation after it (`the </think> tag`,
+            `Use </think>.`): literal, so `draft </think> answer` is text, not a boundary;
+          - anything else, including a space on one side only (`draft </think>answer`): a boundary.
+        A second close that ends the reply after a space or quote waits for the next character."""
+        buf = self.buf
+        end, calls = buf.find(THINK_END), buf.find(CALLS_START)
+        if calls >= 0 and (end < 0 or calls < end):
+            self.buf = "".join(self.pending) + buf
+            self.pending = None
+            return True
+        if end >= 0:
+            prefix = "".join(self.pending) + buf[:end]
+            rest = buf[end + len(THINK_END):]
+            # A quoted tag or a literal tag pair can be part of an answer about the format.
+            if prefix.endswith(('"', "'", "`", " ", "\t")) and not rest:
+                return False
+            quoted = prefix.endswith(('"', "'", "`")) and rest[0] in "\"'`.,;:!? )]"
+            standalone = prefix.endswith((" ", "\t")) and rest[0] in " \t.,;:!?)]\"'`"
+            if quoted or standalone or enc.thinking_start_token in prefix:
+                self.buf = prefix + buf[end:]
+            else:
+                if prefix:
+                    out.append(Event("reasoning", prefix))
+                self.buf = rest
+            self.pending = None
+            return True
         keep = frontend.hold_back(buf, _REASONING_HOLD)
         if len(buf) > keep:
-            out.append(Event("reasoning", buf[:len(buf) - keep]))
+            self.pending.append(buf[:len(buf) - keep])
             self.buf = buf[len(buf) - keep:]
         return False
 
     def _content(self, out: list) -> bool:
+        if self.pending is not None:
+            return self._after_empty(out)
         buf = self.buf
         if not buf:
             return False
+        if self._answer_start:
+            # A damaged opening can leave a parameter with no invocation. Only recognize
+            # a complete header at the start of the answer, never an example after prose.
+            start = buf.lstrip("\n")
+            if not start:
+                self._gap.append(buf)
+                self.buf = ""
+                return False
+            if _BROKEN_HEAD.match(start, 0, _HEADER_LIMIT):
+                self._answer_start = False
+                self.state, self.sub = "call", "orphan"
+                return True
+            if _BROKEN_PARAM.startswith(start) or _BROKEN_NAME.startswith(start):
+                return False
+            # A bare word in place of the header is ambiguous until all three closers arrive.
+            word = _BARE_WORD.match(start, 0, _HEADER_LIMIT)
+            if word and word.end() < _HEADER_LIMIT:
+                if start.startswith(_ORPHAN_END, word.end()):
+                    self._answer_start = False
+                    self.buf = start[word.end() + len(_ORPHAN_END):]
+                    return True
+                if len(start) - word.end() < len(_ORPHAN_END) and _ORPHAN_END.startswith(start[word.end():]):
+                    return False
+            if start.startswith((_BROKEN_PARAM, _BROKEN_NAME)) and len(start) < _HEADER_LIMIT:
+                if ">" not in start or (start.startswith(_BROKEN_NAME) and start.count(">") == 1):
+                    return False
+            self._answer_start = False
         if "<" not in buf and not buf.endswith("\n"):
             out.append(Event("content", buf))
             self.buf = ""
@@ -147,10 +245,9 @@ class DeepseekParser:
                 out.append(Event("content", text))
             self.buf, self.state, self.sub, self.block_called = buf[calls + len(CALLS_START):], "call", "between", False
             return True
-        keep = frontend.hold_back(buf, _CONTENT_HOLD)
-        if len(buf) > keep:
-            out.append(Event("content", buf[:len(buf) - keep]))
-            self.buf = buf[len(buf) - keep:]
+        text = self._take_text(_CONTENT_HOLD)
+        if text:
+            out.append(Event("content", text))
         return False
 
     # ------------------------------------------------------------------ the call block
@@ -189,11 +286,26 @@ class DeepseekParser:
                 if self.pstring and self.stream_tools:
                     out.append(Event("tool_args", _encode_str(text)[1:-1], self.call))
             return False
+        if self.sub == "orphan":
+            end = self.buf.find(CALLS_END)
+            if end < 0:
+                keep = frontend.hold_back(self.buf, (CALLS_END,))
+                self.buf = self.buf[-keep:] if keep else ""
+                return False
+            self.buf, self.state = self.buf[end + len(CALLS_END):], "content"
+            return True
         if self.sub == "between":
             s = self.buf.lstrip()
             if s.startswith(CALLS_END):
                 self.buf, self.state = s[len(CALLS_END):], "content"
                 return True
+            # A parameter outside an invoke has no recipient. Never infer a tool from its arguments.
+            if self.tools_offered and s:
+                if s.startswith(PARAM_PREFIX):
+                    self.sub = "orphan"
+                    return True
+                if PARAM_PREFIX.startswith(s):
+                    return False
             m = INVOKE_HEAD.match(s)
             if m:
                 self.call = ToolCall(name=m.group(1), arguments={})
@@ -242,6 +354,11 @@ class DeepseekParser:
 
     # ------------------------------------------------------------------ interface
     def feed(self, delta: str) -> list[Event]:
+        if self._gap:
+            if not self.buf and (delta.isspace() if self.state == "reasoning" else not delta.strip("\n")):
+                self._gap.append(delta)
+                return []
+            self._restore_gap()
         if not self.buf and delta and "<" not in delta:
             if self.state == "call":
                 if self.sub == "value":
@@ -249,7 +366,14 @@ class DeepseekParser:
                     if self.pstring and self.stream_tools:
                         return [Event("tool_args", _encode_str(delta)[1:-1], self.call)]
                     return []
-            elif not delta.endswith("\n"):
+            elif not delta[-1].isspace():
+                if self.pending is not None:
+                    self.pending.append(delta)
+                    return []
+                if self.state == "reasoning":
+                    self.reasoned = self.reasoned or bool(delta.strip())
+                else:
+                    self._answer_start = False
                 return [Event(self.state, delta)]
         self.buf += delta
         out: list[Event] = []
@@ -267,6 +391,14 @@ class DeepseekParser:
         """End of generation: flush what is held. A call cut off mid-way is closed without a "tool_call"; text
         that was only the start of a marker is text."""
         out: list[Event] = []
+        if self._gap:
+            self._restore_gap()
+        if self.pending is not None:
+            self.buf = "".join(self.pending) + self.buf
+            self.pending = None
+            # No second thinking close arrived. Apply the same answer checks as for a normal close.
+            out.extend(self.feed(""))
+            self._restore_gap()
         if self.state == "call":
             if self.call is not None:
                 if self.sub == "value":
@@ -280,7 +412,7 @@ class DeepseekParser:
                     self._pvalue_parts = []
                 self._args(out, "}")
                 self.call = None
-            elif not self.block_called:
+            elif not self.block_called and self.sub != "orphan":
                 out.append(Event("content", CALLS_START + self.buf))
         elif self.buf:
             out.append(Event("reasoning" if self.state == "reasoning" else "content", self.buf))

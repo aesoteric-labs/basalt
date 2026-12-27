@@ -16,7 +16,8 @@ from serve.engine.process_lines import check_cache_scope, request_err
 
 
 # A prompt that shares at least this many tokens with an idle slot's conversation (up to a checkpoint, as a common
-# system prompt) goes to that slot rather than an empty one, though it does not continue all the slot holds.
+# system prompt) goes to that slot rather than an empty one, though it does not continue all the slot holds - unless
+# that conversation is more than twice as long as the shared start (`pick_slot`).
 SHARED_HEAD_MIN = 1024
 _UNSET = object()
 
@@ -753,6 +754,9 @@ class EngineSlots:
         that slot is busy and reuses it on a new conversation rather than taking an unowned slot.
         A session may also continue its own latest turn checkpoint when the client omits the reply's thinking.
         A shared system prompt alone does not continue a conversation.
+        A shared start does not take the slot of a conversation more than twice as long while a slot the
+        prompt may take (the session's own included) is empty, or holds next to nothing else and costs far
+        less to take.
         Read-only: `claim_slot` records the choice."""
         slot_scope = getattr(self, "slot_scope", None)
 
@@ -799,15 +803,35 @@ class EngineSlots:
                 return head
             return min(pool, key=lambda b: (self.slot_held[b] > 0, self.slot_used[b]))
 
+        def place(pool: list[int], own=()) -> int:
+            # a shared start is not worth a conversation more than twice as long, which would be read again when it goes on
+            # (a slot whose latest turn the prompt continues stays its choice unless another session owns it)
+            top = best(pool)
+            own_turn = top in turns and scope_ok(top) and self.slot_owner.get(top) in (None, session)
+            head = 0 if own_turn or held_prefix(top) > 0 or is_cancelled(top) else shared_head(top)
+            if not 0 < head * 2 < self.slot_held[top]:
+                return top
+            pool = [*pool, *own]
+            empty = [b for b in pool if self.slot_held[b] == 0]
+            if empty:
+                return min(empty, key=lambda b: self.slot_used[b])
+
+            def cost(b):   # tokens to read again: the slot's own beyond the shared start, and the start this slot lacks
+                return self.slot_held[b] + head - 2 * shared_head(b)
+            # else one with next to nothing of its own: short chats may take turns in it, and part once they have grown
+            low = min((b for b in pool if b == top or self.slot_held[b] - shared_head(b) < SHARED_HEAD_MIN),
+                      key=lambda b: (cost(b), self.slot_used[b]))
+            return low if cost(low) * 8 < cost(top) else top
+
         mine = [b for b in free if not no_store and session is not None and self.slot_owner.get(b) == session and scope_ok(b)]
+        unowned = [b for b in free if b not in self.slot_owner]   # slot_owner is keyed by slot
         if mine:
             top = best(mine)
             if pin_session or held_prefix(top) > 0 or (is_cancelled(top) and shared_head(top) > 0) or self.slot_held[top] == 0:
                 return top
-        unowned = [b for b in free if b not in self.slot_owner]   # slot_owner is keyed by slot
         if unowned:
-            return best(unowned)
-        return best(mine or free)
+            return place(unowned, mine)
+        return place(mine or free)
 
     def slot_choice_note(self, slot: int, meet: list[int], size: int, session: str | None = None,
                          turns=()) -> str | None:

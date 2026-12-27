@@ -188,7 +188,7 @@ def _schemas() -> dict:
             {"type": "object", "properties": {"type": {"const": "tool_use"}, "id": {"type": "string"},
                                               "name": {"type": "string"}, "input": {"type": "object"}}},
             {"type": "object", "properties": {"type": {"const": "tool_result"}, "tool_use_id": {"type": "string"},
-                                              "content": {}}}]},
+                                              "is_error": {"type": "boolean"}, "content": {}}}]},
         "MessagesRequest": {"type": "object", "properties": {
             "model": {"type": "string"},
             "messages": {"type": "array", "items": {"type": "object", "properties": {
