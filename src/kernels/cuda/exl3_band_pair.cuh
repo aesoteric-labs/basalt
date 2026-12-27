@@ -756,6 +756,11 @@ exl3_pair_bands_v8_dev_narrow_kernel(PairV8DevArgs a, bool skip_wide) {
 template<int NWARP>
 __global__ void __launch_bounds__(32 * NWARP, NWARP == 4 ? 4 : (NWARP == 5 ? 3 : (NWARP == 6 ? 3 : 2)))
 exl3_pair_bands_v8_dev_wide_kernel(PairV8DevArgs a) {
+    if (a.d_max_group_rows && *a.d_max_group_rows <= 4) {
+        pdl_launch_dependents();
+        pdl_wait();
+        return;
+    }
     __shared__ float part[2][NWARP][8][16];
     alignas(16) __shared__ uint32_t wsmem[NWARP][2][256];
     const int pbands = a.n_out / 32, m = (int) blockIdx.x / pbands, pb = (int) blockIdx.x % pbands, kt_n = a.n_in / 16;

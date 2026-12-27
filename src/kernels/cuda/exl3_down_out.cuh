@@ -45,6 +45,7 @@ struct PairV8DevDownOutArgs {
     float* out;
     long long cap;
     int n_in, n_out;
+    const int32_t* d_max_group_rows;
 };
 
 struct DownOutGroupSmem {
@@ -437,6 +438,11 @@ __device__ __forceinline__ void exl3_pair_down_out_v8_dev_wide_stage(
     const PairV8DevDownOutArgs& a, unsigned bx, unsigned by, unsigned gy_stride,
     float (&part)[2][NWARP][8][16], uint32_t (&wsmem)[NWARP][2][256], float (&dn_buf)[8][kHad],
     DownOutGroupSmem& sg) {
+    if (a.d_max_group_rows && *a.d_max_group_rows <= 4) {
+        pdl_launch_dependents();
+        pdl_wait();
+        return;
+    }
     const int ob = (int) bx;
     pdl_launch_dependents();
     {

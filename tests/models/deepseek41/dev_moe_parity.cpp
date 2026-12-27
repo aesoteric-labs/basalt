@@ -704,6 +704,86 @@ int main(int argc, char** argv) {
         }
     }
 
+    // 3b. Whole-stage-style graph (zero conditional nodes) with device-side `d_max_group_rows` wide early-exit guard:
+    //     captures once with `wide_cond_gu = 0, wide_cond_dn = 0, d_max_group_rows = &d_plan->max_group_rows`,
+    //     asserts the captured graph contains zero `cudaGraphNodeTypeConditional` nodes, and replays both
+    //     `max_group_rows <= 4` (early exit) and `max_group_rows > 4` (wide execution) bit-exact vs eager!
+    {
+        constexpr int R = 16;
+        const int n_entries = R * kTopK;
+        const int cap_groups = std::min(n_entries, kNExpert);
+        const int grid_groups = ds::dev_moe_grid_groups(n_entries, kNExpert);
+        CUDA_OK(cudaMemcpy(d_ptab, h_ptab_all.data(), (size_t) kNExpert * sizeof(uint64_t), cudaMemcpyHostToDevice));
+
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        CUDA_OK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
+        {
+            k::PdlScope pdl(true, /*first_plain=*/true);
+            ds::launch_ds41_dev_moe_plan(d_ids, n_entries, kTopK, d_ptab, kNExpert, d_plan, d_ids_map, d_gen,
+                                         d_status_map, st, /*wide_cond_gu=*/0ull, /*wide_cond_dn=*/0ull);
+            k::exl3_expert_grouped_v8_dev(kNEmbd, kNFf, d_descs, d_ids, d_plan->grp_ptr, d_plan->grp_start,
+                                          &d_plan->n_groups, d_plan->ent_dst, d_plan->ent_tok, cap_groups, n_entries,
+                                          d_x, d_scr, d_rows_dev, st, grid_groups, kSwigluClamp, R,
+                                          /*wide_cond_gu=*/0ull, /*wide_cond_dn=*/0ull, &d_plan->max_group_rows);
+            ds::launch_ds41_wsum_dev_all_hits(d_rows_dev, d_w, d_ids, d_plan, d_sh, R, kTopK, kNEmbd, d_out_dev, st);
+        }
+        CUDA_OK(cudaStreamEndCapture(st, &graph));
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+        size_t n_nodes = 0;
+        CUDA_OK(cudaGraphGetNodes(graph, nullptr, &n_nodes));
+        std::vector<cudaGraphNode_t> nodes(n_nodes);
+        if (n_nodes > 0) CUDA_OK(cudaGraphGetNodes(graph, nodes.data(), &n_nodes));
+        for (cudaGraphNode_t node : nodes) {
+            cudaGraphNodeType nt = cudaGraphNodeTypeEmpty;
+            CUDA_OK(cudaGraphNodeGetType(node, &nt));
+            CHECK(nt != cudaGraphNodeTypeConditional);
+        }
+#endif
+        CUDA_OK(cudaGraphInstantiateWithFlags(&exec, graph, 0));
+        CUDA_OK(cudaGraphDestroy(graph));
+
+        for (int scenario = 0; scenario < 2; ++scenario) {
+            std::vector<int32_t> h_ids((size_t) n_entries);
+            if (scenario == 0) {
+                // Strictly max_group_rows <= 4: exercises device-side wide early exit.
+                for (int t = 0; t < R; ++t)
+                    for (int j = 0; j < kTopK; ++j)
+                        h_ids[(size_t) (t * kTopK + j)] = (t * kTopK + j) % kNExpert;
+            } else {
+                // Hot experts (> 4 and > 8 rows): exercises wide kernels through the same graph.
+                for (int t = 0; t < R; ++t)
+                    for (int j = 0; j < kTopK; ++j)
+                        h_ids[(size_t) (t * kTopK + j)] = j < 2 ? j : ((t * kTopK + j) % kNExpert);
+            }
+            std::vector<float> sentinel((size_t) R * kNEmbd, -9999.5f);
+            CUDA_OK(cudaMemcpyAsync(d_out_dev, sentinel.data(), sentinel.size() * sizeof(float),
+                                    cudaMemcpyHostToDevice, st));
+            CUDA_OK(cudaMemcpyAsync(d_ids, h_ids.data(), (size_t) n_entries * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, st));
+            gen = ds::dev_moe_next_gen(gen);
+            CUDA_OK(cudaMemcpyAsync(d_gen, &gen, sizeof(uint32_t), cudaMemcpyHostToDevice, st));
+            CUDA_OK(cudaGraphLaunch(exec, st));
+            CUDA_OK(cudaStreamSynchronize(st));
+
+            ds::Ds41DevMoePlan h_plan{};
+            CUDA_OK(cudaMemcpy(&h_plan, d_plan, sizeof(h_plan), cudaMemcpyDeviceToHost));
+            CHECK(scenario == 0 ? h_plan.max_group_rows <= 4 : h_plan.max_group_rows > 4);
+            std::vector<float> got((size_t) R * kNEmbd), ref((size_t) R * kNEmbd);
+            CUDA_OK(cudaMemcpy(got.data(), d_out_dev, got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+            // Eager reference (d_max_group_rows = nullptr) must match bit for bit.
+            k::exl3_expert_grouped_v8_dev(kNEmbd, kNFf, d_descs, d_ids, d_plan->grp_ptr, d_plan->grp_start,
+                                          &d_plan->n_groups, d_plan->ent_dst, d_plan->ent_tok, cap_groups, n_entries,
+                                          d_x, d_scr, d_rows_ref, st, grid_groups, kSwigluClamp, R);
+            ds::launch_ds41_wsum_dev_all_hits(d_rows_ref, d_w, d_ids, d_plan, d_sh, R, kTopK, kNEmbd, d_out_ref, st);
+            CUDA_OK(cudaStreamSynchronize(st));
+            CUDA_OK(cudaMemcpy(ref.data(), d_out_ref, ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            CHECK(std::memcmp(got.data(), ref.data(), got.size() * sizeof(float)) == 0);
+        }
+        CUDA_OK(cudaGraphExecDestroy(exec));
+    }
+
     // 4. Optional microbench (--bench): DS41 5120x2304 K=6 fused v8_dev latency across T = {1, 4, 8, 16, 32, 48}.
     if (do_bench) {
         CUDA_OK(cudaMemcpy(d_ptab, h_ptab_all.data(), (size_t) kNExpert * sizeof(uint64_t), cudaMemcpyHostToDevice));

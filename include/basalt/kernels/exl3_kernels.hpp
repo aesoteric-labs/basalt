@@ -78,13 +78,15 @@ unsigned exl3_expert_grouped_v8_dev_wide_mask(int64_t n_embd, int64_t n_ff, int6
 /// descriptor via `expert_descs[ent_expert_ids[ent_dst[grp_start[g]]]]` with no host sync and block-uniform rate
 /// dispatch. Optional `wide_cond_gu` / `wide_cond_dn` carry `cudaGraphConditionalHandle` values (0 = unconditional)
 /// used during CUDA graph capture to skip the wide kernel launches when `max_group_rows <= 4` at replay time.
+/// Optional `d_max_group_rows` points to device memory holding the actual max rows per group so unconditional wide
+/// kernels exit immediately on the device when `*d_max_group_rows <= 4` without requiring conditional graph nodes.
 void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDesc* expert_descs,
                                 const int32_t* ent_expert_ids, const unsigned long long* grp_ptr,
                                 const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
                                 const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const float* x,
                                 void* scratch, float* out, void* stream, int64_t grid_groups = 0,
                                 float swiglu_limit = 0.f, int max_group_rows = 0, uint64_t wide_cond_gu = 0,
-                                uint64_t wide_cond_dn = 0);
+                                uint64_t wide_cond_dn = 0, const int32_t* d_max_group_rows = nullptr);
 
 /// One expert blob's gate and up in the original basis as fp16, interleaved as the prompt path reads them: row 2r =
 /// gate row r, row 2r+1 = up row r, n_embd values each.

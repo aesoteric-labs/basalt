@@ -445,6 +445,7 @@ struct PairV8DevArgs {
     long long cap;
     int n_mat, n_in, n_out;
     int is_down;
+    const int32_t* d_max_group_rows;
 };
 
 template<int NWARP>

@@ -166,11 +166,16 @@ bool KernelOps::enqueue_dev_moe_graph_impl(int il, int T, const float* x, const 
     // 2. Shared expert runs immediately inside the graph while the host wakes up from the status word.
     if (!shared_impl(il, T, x, sh_out, stream, err)) return false;
     // 3. All VRAM-resident STQ PAIR1 hits run inside the graph via exl3_expert_grouped_v8_dev.
+    //    When wide conditional graph nodes are disabled (whole-stage graphs or eager launches), pass the device-side
+    //    max_group_rows pointer so wide kernels exit immediately on the device whenever every group has <= 4 rows.
+    const int32_t* d_max_rows_guard =
+        (wide_cond_gu == 0ull || wide_cond_dn == 0ull) ? &sc_->d_dev_plan->max_group_rows : nullptr;
     kernels::exl3_expert_grouped_v8_dev(g_.n_embd, g_.n_ff_exp, layer_descs, ids, sc_->d_dev_plan->grp_ptr,
                                         sc_->d_dev_plan->grp_start, &sc_->d_dev_plan->n_groups,
                                         sc_->d_dev_plan->ent_dst, sc_->d_dev_plan->ent_tok, cap_groups, n_entries,
                                         (const float*) ex_xf32_, ex_scr_, ex_rows_, stream, grid_groups,
-                                        g_.clamp_exp[(size_t) il], /*max_group_rows=*/T, wide_cond_gu, wide_cond_dn);
+                                        g_.clamp_exp[(size_t) il], /*max_group_rows=*/T, wide_cond_gu, wide_cond_dn,
+                                        d_max_rows_guard);
     // 4. Conditional all-hit weighted sum + shared add into ffn_sum_ (no-op when n_misses != 0).
     launch_ds41_wsum_dev_all_hits(ex_rows_, w, ids, sc_->d_dev_plan, sh_out, T, K, g_.n_embd, ffn_sum, stream);
     return true;
