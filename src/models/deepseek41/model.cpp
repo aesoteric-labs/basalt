@@ -32,6 +32,7 @@
 #include "models/deepseek41/dfly_meta.hpp"
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
+#include "models/deepseek41/prefill_ffn.hpp"
 #include "models/deepseek41/session.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
 #include "models/deepseek41/vhead_policy.hpp"
@@ -809,10 +810,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     if (!req.proj_edit.empty() && !load_proj_edit_device(req.proj_edit, err))
         return {model::Status::Error, "deepseek41: " + err};
     if (!resolve_context(req.max_context, err)) return {model::Status::Error, err};
-    // the first session (the drafter takes its memory with it), then the KV pool and the expert tier, sized from what it
-    // leaves, opened by the first session; what those share queues its reads in the start's plan. The slots beside it are
-    // made once the tier is placed: the start's placement is the one-slot placement, and their own buffers come out of
-    // the pool's budget
+    // First session opens the drafter, KV pool, and expert tier; additional slots come out of the pool budget.
     planning_ = &reads;
     model::Result r;
     {
@@ -828,9 +826,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         r = {model::Status::Error, "deepseek41: cannot query the free device memory: " + why};
         return false;
     };
-    // Pre-allocate the optional 2-bit verify-head proxy on the head card before kv_pool_.set_budget() and
-    // ExpertTier::open() when the head card has ample expert VRAM headroom (>= 50x proxy size, <= 2% of expert VRAM),
-    // so kv_pool_, homes, copies, and fetch scratch see exact remaining VRAM with zero drift.
+    // Pre-allocate the optional 2-bit verify-head proxy on head_card() before kv_pool_/ExpertTier when >= 50x headroom.
     if (r.ok()) {
         const VheadHeadInfo vh = inspect_vhead_head(*this);
         uint64_t free_b = 0;
@@ -920,9 +916,9 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
         core::OnDevice here(card_device((int) c));
         if (!shared_tier_[c].tier->attach(err)) return {model::Status::Error, err};
     }
-    // Pack the pre-allocated 2-bit Q6_K/Q8_0 verify-head proxy (when plan() reserved it on a head card with >= 50x
-    // expert VRAM headroom), or fall back to post-tier zero-slot-loss allocation when all experts fit or the tier is
-    // explicitly capped. Tight cards stay at 0 bytes and 0 displaced slots.
+    if (cards() == 1 && !shared_tier_.empty() && shared_tier_[0].tier)
+        warm_cpu_prefill_rates(*this, *shared_tier_[0].tier, card_device(0), tier_lo(0), tier_layers(0));
+    // Pack the pre-allocated 2-bit verify-head proxy (or allocate post-tier when zero slots are displaced).
     const VheadHeadInfo vh = inspect_vhead_head(*this);
     const bool explicit_cap = tiers_.expert_cache > 0 || diag_tier_vram_ >= 0;
     const auto can_fit_vhead = [&](int card, uint64_t need_bytes) -> bool {

@@ -120,6 +120,7 @@ struct LoadRequest {
     std::string proj_edit;            ///< runtime rank-r output-projection edit path (empty: off)
     std::string weight_override;      ///< safetensors file or directory overriding dense tensors at load time (empty: off)
     bool diag_tier_frozen = false;    ///< diagnostic: the VRAM tier keeps what it holds, no bus copy and no promotion
+    bool reproducible = false;        ///< --reproducible: fixed rules instead of measured/calibrated heuristics
     std::string kv;                   ///< --kv: the KV storage as the model names it, checked by its flags (empty: default)
     std::string ple_io = "direct";    ///< --ple-io: n-gram table read mode ("direct", "buffered", or "ram")
     int64_t ple_row_cache = 1048576;  ///< --ple-row-cache: bounded row cache entries (0 disables)

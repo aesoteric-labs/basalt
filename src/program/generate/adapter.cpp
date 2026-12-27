@@ -442,6 +442,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.proj_edit = o.proj_edit;
     lreq.weight_override = o.weight_override;
     lreq.diag_tier_frozen = o.diag_tier_frozen;
+    lreq.reproducible = o.reproducible;
     lreq.kv = o.kv;
     lreq.ple_io = o.ple_io;
     lreq.ple_row_cache = o.ple_row_cache;

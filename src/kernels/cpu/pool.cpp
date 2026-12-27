@@ -109,7 +109,8 @@ void ExpertPool::diag(std::FILE* f) const {
     const uint64_t h = head_.load();
     std::fprintf(f, "  expert pool: epoch %u, batch epoch %u: %u of %u jobs claimed, %u done; %u of %d workers parked, "
                     "%u sleeping; mode %d\n", epoch_.load(), (uint32_t) (h >> 32), (uint32_t) h & 0xffffu,
-                 (uint32_t) (h >> 16) & 0xffffu, done_.load(), parked_.load(), n_, sleepers_.load(), mode_);
+                 (uint32_t) (h >> 16) & 0xffffu, done_.load(), parked_.load(), n_, sleepers_.load(),
+                 mode_.load(std::memory_order_relaxed));
     std::fprintf(f, "  expert pool active workers: %d\n", active_.load());
     std::fprintf(f, "  expert pool threads:");
     for (int i = 0; i < n_; ++i) {
@@ -495,7 +496,9 @@ void ExpertPool::help_until_ready(int e, uint32_t epoch, const uint8_t* down, si
 }
 
 void ExpertPool::drain(int id, uint32_t epoch) {
-    if (mode_ == 9) {
+    // Late workers read atomic mode_ and acquire group maps before any claim; stale epochs fail claim().
+    const int mode = mode_.load(std::memory_order_acquire);
+    if (mode == 9) {
         drain_groups(id, epoch);
         return;
     }
@@ -505,8 +508,11 @@ void ExpertPool::drain(int id, uint32_t epoch) {
         const uint32_t i = (uint32_t) ci;
         if (id >= 0) wstate_[(size_t) id].store(ci, std::memory_order_relaxed);
         else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
-        if (mode_ == 7) {
+        if (mode == 7) {
             idle_fn_(idle_ctx_, (int) i, active_.load(std::memory_order_relaxed), idle_halt_);
+            done_.fetch_add(1, std::memory_order_release);
+        } else if (mode == 10) {
+            par_fn_(par_ctx_, par_base_ + ci);
             done_.fetch_add(1, std::memory_order_release);
         } else {
             // a native layer in one batch: gate/up parts, then down parts, each down part after its expert's quantize
@@ -711,8 +717,7 @@ void ExpertPool::native_quantize(int e) {
 
 int ExpertPool::set_active_workers(int k) {
     k = (std::min)((std::max)(k, 1), n_);
-    // Between batches only: with a shared pool a batch may be in flight on the OTHER card's driver, and the workers
-    // park at its end - the gate is the wait for that, so the count changes with everyone parked.
+    // Wait for the other driver's batch before parking workers to change the count.
     batch_gate_.acquire();
     set_active_locked(k);
     batch_gate_.release();
@@ -758,17 +763,13 @@ void ExpertPool::tune_step(double ms, double bytes) {
 
 void ExpertPool::idle_start(IdleFn fn, void* ctx, int jobs) {
     if (n_ == 1 || fn == nullptr) return;
-    // The gate, because `mode_` is plain and a worker reads it after claiming: a native batch's producer holds the
-    // gate until its last job is done, so with the gate taken here the `mode_ = 7` write below can never race a
-    // worker's successful claim of a NATIVE index (which would then be dispatched through idle_fn_ as a worker
-    // index).  The previous batch's claims are dead when the gate is taken - its finish waited `done == n` before
-    // releasing - and `idle_stop` below kills a live idle batch the same way before the write.
+    // Native and parallel batches hold the gate until completion; drain any prior idle batch before switching.
     batch_gate_.acquire();
     idle_stop();
     idle_fn_ = fn;
     idle_ctx_ = ctx;
     idle_halt_.store(false, std::memory_order_relaxed);
-    mode_ = 7;
+    mode_.store(7, std::memory_order_relaxed);
     njobs_ = jobs > 0 ? jobs : active_.load(std::memory_order_relaxed);
     begin_batch(njobs_);   // the host does not drain it
     idle_live_ = true;
@@ -778,8 +779,7 @@ void ExpertPool::idle_start(IdleFn fn, void* ctx, int jobs) {
 void ExpertPool::idle_stop() {
     if (!idle_live_) return;
     idle_halt_.store(true, std::memory_order_release);
-    // no job of the idle batch can be claimed from here on (a late worker's claim fails), and the claimed ones end
-    // before the next batch resets `done`
+    // Close the idle batch to new claims and wait for existing claims before the next batch resets done_.
     uint64_t h = head_.load(std::memory_order_acquire);
     uint32_t claimed = 0;
     for (;;) {
@@ -791,16 +791,16 @@ void ExpertPool::idle_stop() {
     }
     wait_done((int) claimed);
     idle_live_ = false;
-    mode_ = 0;
+    mode_.store(0, std::memory_order_relaxed);
 }
 
 void ExpertPool::run_phase(int mode, int n_tasks) {
     idle_stop();
-    mode_ = mode;
+    mode_.store(mode, std::memory_order_relaxed);
     njobs_ = n_tasks;
     const uint32_t e = begin_batch(n_tasks);
     drain(-1, e);
-    wait_done(mode == 7 || n_tasks <= 0 ? n_tasks : n_tasks + 1);
+    wait_done(mode == 7 || mode == 10 || n_tasks <= 0 ? n_tasks : n_tasks + 1);
     hstate_.store(kIdle, std::memory_order_relaxed);
     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
 }
@@ -868,14 +868,11 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
 
 bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
     if (n <= 0) return false;
-    // One driver at a time (a pool shared by the split's two tiers): the gate is ours until finish. A layer that runs
-    // whole in start ends the batch there, and with it the hold. pend_tasks_ is only written under the gate so a
-    // waiting driver never clears an active batch's count before acquiring.
+    // Hold the gate through finish (or until this call completes); clear pend_tasks_ only under the gate.
     batch_gate_.acquire();
     pend_tasks_ = 0;
     batch_held_.store(true, std::memory_order_release);
     if (n > kMaxSplitMulti) {
-        // the whole layer runs here (no start/finish split), so this is where the host drains its share
         core::window_clock::Timer t(core::window_clock::Part::cpu_offload);
         run_split_multi_native_locked(f, jobs, n);
         batch_held_.store(false, std::memory_order_release);
@@ -886,7 +883,6 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
     int tasks = split_multi_batch(f, jobs, n, pend_gu_share_);
     idle_stop();
     if (n_groups_ > 0) {
-        // each group's share of the rows in its own list, the same parts per expert in each
         const int G = n_groups_;
         group_gu_parts_ = (std::min)((int) f.n_ff / G, (std::max)(1, (fused_gu_parts_ + G - 1) / G));
         group_d_parts_ = (std::min)((int) f.n_embd / G, (std::max)(1, (fused_d_parts_ + G - 1) / G));
@@ -894,7 +890,7 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
         for (int e = 0; e < n; ++e) fused_[(size_t) e].gu_left.store(G * group_gu_parts_, std::memory_order_relaxed);
         const int per = n * (group_gu_parts_ + group_d_parts_);
         tasks = G * per;
-        mode_ = 9;
+        mode_.store(9, std::memory_order_release);
         njobs_ = tasks;
         done_.store(0, std::memory_order_relaxed);
         const uint32_t ep = epoch_.load(std::memory_order_relaxed) + 1;
@@ -906,7 +902,7 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
         pend_n_ = n;
         return true;
     }
-    mode_ = 8;
+    mode_.store(8, std::memory_order_relaxed);
     njobs_ = tasks;
     pend_epoch_ = begin_batch(tasks);
     pend_tasks_ = tasks;
@@ -915,9 +911,7 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
 }
 
 double ExpertPool::finish_split_multi_native() {
-    // Only the driver whose start_split_multi_native returned true should call finish: pend_tasks_ is read under that
-    // hold, and batch_held_ guards against a stray unshared finish releasing nothing.  The timer sits below that
-    // check: a stray finish holds nothing and must time nothing.
+    // Only the driver whose start returned true owns the gate; skip timing and release on a stray finish.
     if (!batch_held_.load(std::memory_order_acquire)) return 0.0;
     core::window_clock::Timer t(core::window_clock::Part::cpu_offload);
     if (pend_tasks_ > 0) {
@@ -934,7 +928,7 @@ double ExpertPool::finish_split_multi_native() {
         ms_multi_gu += ms * pend_gu_share_;
         ms_multi_down += ms * (1.0 - pend_gu_share_);
         multi_bytes += (int64_t) pend_n_ * (int64_t) nfmt_->bytes;
-        mode_ = 0;
+        mode_.store(0, std::memory_order_relaxed);
         pend_tasks_ = 0;
         if (tune_low_ > 0) tune_step(ms, (double) pend_n_ * (double) nfmt_->bytes);
     } else {
@@ -958,19 +952,39 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
 
 void ExpertPool::run_split_multi_native_locked(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
     if (n <= 0) return;
-    // more distinct experts than buffers: run them in batches
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
         const int nb = (std::min)(kMaxSplitMulti, n - b0);
         const auto a = std::chrono::steady_clock::now();
         double gu_share = 0;
         run_phase(8, split_multi_batch(f, jobs + b0, nb, gu_share));
-        // the three steps are not timed apart: the batch's time is shared out by the bytes of the two projections
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
         ms_multi_gu += ms * gu_share;
         ms_multi_down += ms * (1.0 - gu_share);
     }
     multi_bytes += (int64_t) n * (int64_t) f.bytes;
-    mode_ = 0;
+    mode_.store(0, std::memory_order_relaxed);
+}
+
+void ExpertPool::parallel_for(int n_tasks, ParallelFn fn, void* ctx) {
+    if (n_tasks <= 0 || fn == nullptr) return;
+    if (n_ <= 1 || active_.load(std::memory_order_relaxed) <= 1 || n_tasks == 1) {
+        for (int i = 0; i < n_tasks; ++i) fn(ctx, i);
+        return;
+    }
+    batch_gate_.acquire();
+    par_fn_ = fn;
+    par_ctx_ = ctx;
+    // The batch head has a 16-bit count. Workers report indices in the caller's full range.
+    for (int base = 0; base < n_tasks;) {
+        par_base_ = base;
+        const int chunk = (std::min)(0xffff, n_tasks - base);
+        run_phase(10, chunk);
+        base += chunk;
+    }
+    par_fn_ = nullptr;
+    par_ctx_ = nullptr;
+    mode_.store(0, std::memory_order_relaxed);
+    batch_gate_.release();
 }
 
 }  // namespace basalt::kernels::cpu
