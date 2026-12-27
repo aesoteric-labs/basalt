@@ -28,6 +28,7 @@
 #include <array>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -71,8 +72,10 @@ inline void dense_f32(const DevTensor& w, const float* x, void* scratch_q8_1, fl
     ds41_dense_proj(w.type, w.ptr, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
+class AttnBatch;
 class DsparkDrafter;
 class DflyDrafter;
+class Prefill;
 class Session;
 
 /// The most second cards whose expert tiers a start uses (gpu-mode peer takes no more cards than the main card and these).
@@ -176,7 +179,33 @@ public:
     /// The session currently holding a standing prompt workspace (`short_prompt_` or `between_hold_`): any session
     /// needing prompt room, KV growth, image encoding, or memory replans releases it first.
     prefillp::HeldPrompt& held_prompt() const { return held_prompt_; }
-    bool release_held_prompt(void* except = nullptr) const { return held_prompt_.release_if(except); }
+    bool release_held_prompt(void* except = nullptr) const {
+        const bool had = held_prompt_.release_if(except);
+        if (!except) clear_shared_prefill();
+        return had;
+    }
+    /// Reusable short-prompt Prefill and AttnBatch workspaces shared across sessions (rebound per slot with zero GPU allocs).
+    std::mutex& shared_prefill_mutex() const { return shared_prefill_mu_; }
+    std::shared_ptr<Prefill>& shared_prefill() const { return shared_prefill_; }
+    std::shared_ptr<Prefill> shared_prefill_copy() const {
+        std::lock_guard<std::mutex> lk(shared_prefill_mu_);
+        return shared_prefill_;
+    }
+    bool has_shared_prefill() const {
+        std::lock_guard<std::mutex> lk(shared_prefill_mu_);
+        return shared_prefill_ != nullptr;
+    }
+    bool is_shared_prefill(const std::shared_ptr<Prefill>& p) const {
+        std::lock_guard<std::mutex> lk(shared_prefill_mu_);
+        return p && p == shared_prefill_;
+    }
+    void set_shared_prefill(std::shared_ptr<Prefill> p) const {
+        std::lock_guard<std::mutex> lk(shared_prefill_mu_);
+        shared_prefill_ = std::move(p);
+    }
+    std::shared_ptr<AttnBatch>& shared_attn_batch(int card) const { return shared_attn_batch_[(size_t) card]; }
+    int& shared_attn_batch_cap(int card) const { return shared_attn_batch_cap_[(size_t) card]; }
+    void clear_shared_prefill() const;
     /// The single session currently holding instantiated solo head/tail CUDA graphs (at most one session runs solo at
     /// a time, so handing ownership to another session releases the previous owner's solo graphs first).
     SoloGraphOwner<Session>& solo_graph_owner() const { return solo_graph_owner_; }
@@ -360,6 +389,10 @@ private:
     mutable std::array<std::shared_ptr<void>, kMaxSplitCards> ops_scratch_, window_rows_, batch_graphs_;   // before shared_tier_: peers drain before ex_rows_ is freed
     mutable std::array<SharedTier, kMaxSplitCards> shared_tier_;
     mutable prefillp::HeldPrompt held_prompt_;
+    mutable std::mutex shared_prefill_mu_;
+    mutable std::shared_ptr<Prefill> shared_prefill_;
+    mutable std::array<std::shared_ptr<AttnBatch>, kMaxSplitCards> shared_attn_batch_;
+    mutable std::array<int, kMaxSplitCards> shared_attn_batch_cap_{};
     mutable SoloGraphOwner<Session> solo_graph_owner_;
     mutable std::shared_ptr<kernels::cpu::ExpertPool> split_pool_;   // gpu-mode split: one CPU pool all cards' tiers join
     mutable std::weak_ptr<DsparkDrafter> shared_drafter_;

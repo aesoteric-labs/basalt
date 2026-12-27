@@ -51,10 +51,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                     release_held_prompt();
                 } else {
                     // growing an existing workspace (e.g. between_hold -> solo): drop without reclaiming and re-lending
-                    m_.held_prompt().clear_if(this);
-                    for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
-                    prefill_.reset();
-                    between_hold_ = false;
+                    drop_prefill();
                 }
             }
             open_prompt_path(plan_tokens);
@@ -145,11 +142,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         std::string err;
         if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
             if (any_kv_pool_short() && prefill_) {
-                m_.held_prompt().clear_if(this);
-                for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
-                prefill_.reset();
-                short_prompt_ = false;
-                between_hold_ = false;
+                drop_prefill();
                 err.clear();
                 if (step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) return {};
             }
@@ -294,10 +287,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         if (short_prompt_) {
             release_held_prompt();
         } else {
-            m_.held_prompt().clear_if(this);
-            for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
-            prefill_.reset();
-            between_hold_ = false;
+            drop_prefill();
         }
     }
     if (!in_prompt_ || pos == 0) {
@@ -381,9 +371,41 @@ bool Session::split_stq_peer_eligible() const {
 // The prompt workspaces for the largest chunk the free memory carries (a long context's caches have taken part of
 // the card). The estimate picks the first size to try, and the free memory left after the allocation confirms it.
 bool Session::make_prefill_fit(int tokens, std::string& err, int min_chunk) {
-    // one session at a time keeps a standing prompt workspace (`short_prompt_` or `between_hold_`): the holder's goes first
-    m_.release_held_prompt(this);
     const prefillp::Dims d = m_.prompt_dims();
+    const int eff_min = std::max(min_chunk, prefillp::kMinChunk);
+    const int max_short = prefillp::short_chunk(d);
+    // One session at a time holds a standing prompt workspace bound to its ops/streams. Detach a standing
+    // short-prompt holder without freeing VRAM so we can rebind the shared Prefill + AttnBatch directly across slots;
+    // any `between_hold` holder releases fully so its lent tier slots return first.
+    m_.held_prompt().detach_short_if(this);
+    if (std::shared_ptr<Prefill> shared = m_.shared_prefill_copy();
+        shared && prefillp::short_prefill_reusable(short_prompt_, shared->capacity(), tokens, max_short) &&
+        shared->capacity() >= eff_min) {
+        LayerOps* ops_a[kMaxSplitCards] = {};
+        void* sts[kMaxSplitCards] = {};
+        for (int c = 0; c < nc_; ++c) {
+            ops_a[c] = op_[(size_t) c].get();
+            sts[c] = stream_on(c);
+        }
+        if (shared->rebind(ops_a, sts, nc_, err)) {
+            prefill_ = std::move(shared);
+            m_.held_prompt().set(this, /*is_between_hold=*/false, [this] { release_held_prompt(); },
+                                 [this] { detach_short_prompt(); });
+            return true;
+        }
+        err.clear();
+        shared.reset();
+        m_.clear_shared_prefill();
+    } else if (m_.has_shared_prefill()) {
+        // Long prompt or cached short workspace too small for `tokens` / `eff_min`: release VRAM before planning
+        // without clearing `short_prompt_` (which `open_prompt_path` set for the incoming request).
+        if (m_.held_prompt().owner == this && !m_.held_prompt().between_hold) m_.held_prompt().clear_if(this);
+        if (prefill_) {
+            prefill_->detach();
+            prefill_.reset();
+        }
+        m_.clear_shared_prefill();
+    }
     // what every card holds is what the chunk gets: a split sizes to the tighter card
     uint64_t free_b = ~0ull, total_b = 0;
     std::string why;
@@ -402,11 +424,10 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int min_chunk) {
         if (const core::ExpertTier* tier = op_[(size_t) c]->expert_tier(te)) floor_b = std::max(floor_b, tier->free_floor());
     const bool beside = short_prompt_;
     const uint64_t margin = std::max(beside ? prefillp::kShortMargin : prefillp::kMargin, floor_b);
-    const int eff_min = std::max(min_chunk, prefillp::kMinChunk);
     // a short read keeps its reusable short_chunk workspace when the tiers leave room for it; when they do not,
     // plan for its own size: the chunk this prompt needs may be smaller and still fit beside them, so the run
     // reads it without lending the VRAM expert tier
-    int plan_t = beside ? prefillp::short_chunk(d) : tokens;   // the token count the standing plan was made for
+    int plan_t = beside ? max_short : tokens;   // the token count the standing plan was made for
     prefillp::Fit fit = prefillp::plan_chunk(d, free_b, margin, plan_t, prefillp::kMaxChunk,
                                              beside && tokens < plan_t ? plan_t : eff_min);
     if (beside && !fit.chunk && tokens < plan_t) {
@@ -435,10 +456,17 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int min_chunk) {
         }
         if (fits) {
             cudaGetLastError();   // a larger size that did not fit left its error behind
-            if (short_prompt_) m_.held_prompt().set(this, /*is_between_hold=*/false, [this] { release_held_prompt(); });
+            if (short_prompt_) {
+                m_.set_shared_prefill(prefill_);
+                m_.held_prompt().set(this, /*is_between_hold=*/false, [this] { release_held_prompt(); },
+                                     [this] { detach_short_prompt(); });
+            }
             return true;
         }
-        prefill_.reset();
+        if (prefill_) {
+            prefill_->detach();
+            prefill_.reset();
+        }
         if (!e.empty()) err = e;
     }
     if (err.empty()) err = "deepseek41: not enough free device memory for the prompt workspaces";
@@ -546,11 +574,7 @@ bool Session::ensure_positions_for_prompt(int64_t positions, std::string& err) {
     if (!any_kv_pool_short() || !prefill_) return false;
     // The caches take their memory before the prompt workspaces do: release an existing workspace and retry
     // so KV grows first and make_prefill_fit re-sizes the workspace to the remaining room.
-    m_.held_prompt().clear_if(this);
-    for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
-    prefill_.reset();
-    short_prompt_ = false;
-    between_hold_ = false;
+    drop_prefill();
     err.clear();
     return ensure_positions(positions, err);
 }
@@ -561,11 +585,7 @@ bool Session::ensure_positions_for_prompt(int64_t positions, std::string& err) {
 model::Result Session::prompt_failed(const std::string& err, model::Status status) {
     in_prompt_ = false;
     reopen_plan_ = 0;
-    for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
-    m_.held_prompt().clear_if(this);
-    prefill_.reset();
-    short_prompt_ = false;
-    between_hold_ = false;
+    drop_prefill();
     std::string e;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
@@ -624,12 +644,42 @@ void Session::decay_tier_use() {
     }
 }
 
-void Session::release_held_prompt() {
+void Session::detach_short_prompt() {
+    if (m_.held_prompt().owner == this && !m_.held_prompt().between_hold) m_.held_prompt().clear_if(this);
+    if (!short_prompt_ && (!prefill_ || !m_.is_shared_prefill(prefill_))) return;
+    for (int c = 0; c < nc_; ++c) {
+        core::OnDevice here(cs_[(size_t) c].dev);
+        cudaStreamSynchronize(stream_on(c));
+    }
+    if (prefill_) prefill_->detach();
+    prefill_.reset();
+    short_prompt_ = false;
+}
+
+void Session::drop_prefill() {
+    const bool owns_shared = (prefill_ && m_.is_shared_prefill(prefill_)) ||
+                             (m_.held_prompt().owner == this && !m_.held_prompt().between_hold);
     m_.held_prompt().clear_if(this);
-    if (short_prompt_) {
-        for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
+    for (int c = 0; c < nc_; ++c) {
+        core::OnDevice here(cs_[(size_t) c].dev);
+        cudaStreamSynchronize(stream_on(c));
+    }
+    if (prefill_) {
+        prefill_->detach();
         prefill_.reset();
-        short_prompt_ = false;
+    }
+    short_prompt_ = false;
+    between_hold_ = false;
+    if (owns_shared) m_.clear_shared_prefill();
+}
+
+void Session::release_held_prompt() {
+    const bool was_short = short_prompt_ || (prefill_ && m_.is_shared_prefill(prefill_)) ||
+                           (m_.held_prompt().owner == this && !m_.held_prompt().between_hold);
+    m_.held_prompt().clear_if(this);
+    if (was_short) {
+        detach_short_prompt();
+        m_.clear_shared_prefill();
         return;
     }
     if (between_hold_) {
@@ -705,10 +755,7 @@ void Session::close_prompt_path(bool reset_prompt, bool warm_for_decode, bool re
         }
         return;
     }
-    m_.held_prompt().clear_if(this);
-    for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
-    prefill_.reset();
-    between_hold_ = false;
+    drop_prefill();
     const bool do_restore = warm_for_decode || restore_lent;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);

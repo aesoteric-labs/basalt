@@ -211,6 +211,26 @@ public:
     int32_t* cand_ids() const override { return cand_; }
     int32_t* cand_n() const override { return cand_n_; }
 
+    void rebind(const AttnCaches& caches) override {
+        detach();
+        c_ = caches;
+    }
+
+    void detach() override {
+        core::OnDevice g(dev_);
+        if (pos_live_) {
+            cudaEventSynchronize(pos_copied_);
+            pos_live_ = false;
+        }
+        if (fixed_stage_live_) {
+            cudaEventSynchronize(fixed_copied_);
+            fixed_stage_live_ = false;
+        }
+        c_ = {};
+        chunk_pos0_ = -1;
+        chunk_n_ = 0;
+    }
+
 private:
     // positions, window bounds and visible compressed rows of the whole chunk
     void upload_positions(int64_t pos0, int T, cudaStream_t st) {

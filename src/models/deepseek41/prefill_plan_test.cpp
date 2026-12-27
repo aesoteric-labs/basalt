@@ -816,6 +816,59 @@ int main() {
         CHECK(cpu_prefill_take(bad, ram_short, 4000, 0.0, blob, row_b, row_b, 12288) == 0);
     }
 
+    // Shared short-prompt workspace reuse, AttnBatch cacheability boundaries, and HeldPrompt detach semantics.
+    {
+        // MMQ default (kShortChunk = 1024):
+        CHECK(short_prefill_reusable(true, kShortChunk, 256));
+        CHECK(short_prefill_reusable(true, kShortChunk, kShortChunk));
+        // Prompts in (kShortChunk, kShortPrompt] chunk at kShortChunk and reuse the standing kShortChunk workspace.
+        CHECK(short_prefill_reusable(true, kShortChunk, 1536));
+        CHECK(short_prefill_reusable(true, kShortChunk, kShortPrompt));
+        // A shrunk cached workspace reuses for smaller prompts and reallocates when a larger short chunk arrives.
+        CHECK(short_prefill_reusable(true, 512, 256));
+        CHECK(short_prefill_reusable(true, 512, 512));
+        CHECK(!short_prefill_reusable(true, 512, 1024));
+        CHECK(!short_prefill_reusable(true, 512, kShortPrompt));
+        // STQ compact short chunk (kStqShortChunk = 512):
+        CHECK(short_prefill_reusable(true, kStqShortChunk, 256, kStqShortChunk));
+        CHECK(short_prefill_reusable(true, kStqShortChunk, kStqShortChunk, kStqShortChunk));
+        CHECK(!short_prefill_reusable(true, 256, 384, kStqShortChunk));
+        CHECK(!short_prefill_reusable(true, kStqShortChunk, 256, 0));
+        // Long prompts and empty/zero states never reuse.
+        CHECK(!short_prefill_reusable(false, kShortChunk, 512));
+        CHECK(!short_prefill_reusable(true, 0, 256));
+        CHECK(!short_prefill_reusable(true, kShortChunk, 0));
+
+        CHECK(!attn_batch_cacheable(0));
+        CHECK(!attn_batch_cacheable(-1));
+        CHECK(attn_batch_cacheable(256));
+        CHECK(attn_batch_cacheable(kShortChunk));
+        CHECK(!attn_batch_cacheable(kShortChunk + 1));
+        CHECK(!attn_batch_cacheable(kMaxChunk));
+        // STQ cacheability caps at kStqShortChunk (512):
+        CHECK(attn_batch_cacheable(kStqShortChunk, kStqShortChunk));
+        CHECK(!attn_batch_cacheable(kStqShortChunk + 1, kStqShortChunk));
+        CHECK(!attn_batch_cacheable(kShortChunk, kStqShortChunk));
+
+        // HeldPrompt::detach_short_if detaches short-prompt holders without releasing, and releases between_hold fully.
+        HeldPrompt hp;
+        int s0 = 0, s1 = 1;
+        int released = 0, detached = 0;
+        hp.set(&s0, /*is_between_hold=*/false, [&] { ++released; }, [&] { ++detached; });
+        CHECK(!hp.detach_short_if(&s0));
+        CHECK(released == 0 && detached == 0 && hp.owner == &s0);
+        CHECK(hp.detach_short_if(&s1));
+        CHECK(released == 0 && detached == 1 && hp.owner == nullptr);
+
+        hp.set(&s0, /*is_between_hold=*/true, [&] { ++released; }, [&] { ++detached; });
+        CHECK(hp.detach_short_if(&s1));
+        CHECK(released == 1 && detached == 1 && hp.owner == nullptr);
+
+        hp.set(&s0, /*is_between_hold=*/false, [&] { ++released; }, [&] { ++detached; });
+        CHECK(hp.release_if());
+        CHECK(released == 2 && detached == 1 && hp.owner == nullptr);
+    }
+
     if (g_fail) return 1;
     std::printf("prefill_plan_test: ok\n");
     return 0;

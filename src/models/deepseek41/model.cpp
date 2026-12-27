@@ -32,6 +32,7 @@
 #include "models/deepseek41/dfly_meta.hpp"
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
+#include "models/deepseek41/prefill.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"
 #include "models/deepseek41/session.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
@@ -165,7 +166,28 @@ void DsModel::release_batch_graphs() const {
     for (int c = 0; c < nc_; ++c) (void) release_batch_graphs(c);
 }
 
+void DsModel::clear_shared_prefill() const {
+    std::shared_ptr<Prefill> pf;
+    std::array<std::shared_ptr<AttnBatch>, kMaxSplitCards> batches;
+    {
+        std::lock_guard<std::mutex> lk(shared_prefill_mu_);
+        pf = std::move(shared_prefill_);
+        for (int c = 0; c < nc_; ++c) {
+            batches[(size_t) c] = std::move(shared_attn_batch_[(size_t) c]);
+            shared_attn_batch_cap_[(size_t) c] = 0;
+        }
+    }
+    pf.reset();
+    for (int c = 0; c < nc_; ++c) {
+        if (batches[(size_t) c]) {
+            core::OnDevice here(card_device(c));
+            batches[(size_t) c].reset();
+        }
+    }
+}
+
 DsModel::~DsModel() {
+    clear_shared_prefill();
     release_batch_graphs();
     // Drain and close both split tiers (and their PeerExperts streams) BEFORE freeing pinned host rows or
     // ops_scratch_ (which owns ex_rows_ for P2P scatter).

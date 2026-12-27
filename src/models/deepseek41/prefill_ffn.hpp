@@ -95,6 +95,10 @@ public:
     /// Stops any in-flight ahead-prefetch thread and drains FFN side streams on mid-chunk abort or error.
     virtual void abort_chunk() {}
     virtual void clear_route_hist() {}
+    /// Detaches from the current session's LayerOps, stopping prefetch and draining internal streams.
+    virtual void detach() = 0;
+    /// Rebinds to another session's LayerOps without reallocating GPU workspaces.
+    virtual bool rebind(LayerOps& ops, std::string& err) = 0;
 };
 
 /// FFN built over `ops`' expert tier (layer_ops.hpp). With gpu-mode split, `card` says which card's layers it runs: its

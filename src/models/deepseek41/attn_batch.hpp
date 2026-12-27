@@ -60,6 +60,10 @@ public:
     /// Candidate block ids `[cap][kMaxCandBlocks]` and counts `[cap]` written by L20 Level1 and read by Level2 layers.
     virtual int32_t* cand_ids() const { return nullptr; }
     virtual int32_t* cand_n() const { return nullptr; }
+    /// Rebinds to another session's caches without reallocating the scratch workspaces.
+    virtual void rebind(const AttnCaches& caches) = 0;
+    /// Drains pending host-to-device staging copies and clears session cache pointers while idle.
+    virtual void detach() = 0;
 };
 
 /// The workspaces of a batch of up to `max_tokens` tokens per call. They are a prompt's workspaces: opened and

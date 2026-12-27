@@ -39,6 +39,19 @@ constexpr int kStqStepTailTokens = 256;            // wider decode-window fallba
 constexpr int kShortPrompt = 2048;                 // a prompt this short takes no staged groups and reads beside a tier's copies
 constexpr int kShortChunk = 1024;                  // ... in chunks of this many tokens (MMQ packs)
 constexpr int kStqShortChunk = 512;                // standing short-prompt chunk size for STQ/EXL3 packs beside the VRAM tier
+
+/// Whether a cached short-prompt workspace of capacity `cached_cap` satisfies a new short prompt of `tokens`
+/// without reallocating (short prompts cap their reusable chunk at `max_short_chunk` even for prompts up to
+/// `short_prompt_limit`).
+inline bool short_prefill_reusable(bool short_prompt, int cached_cap, int tokens, int max_short_chunk = kShortChunk) {
+    return short_prompt && cached_cap > 0 && tokens > 0 && max_short_chunk > 0 &&
+           cached_cap >= std::min(tokens, max_short_chunk);
+}
+
+/// Whether an AttnBatch sized for `max_tokens` belongs in the model's reusable short-prompt cache.
+inline bool attn_batch_cacheable(int max_tokens, int max_short_chunk = kShortChunk) {
+    return max_tokens > 0 && max_tokens <= max_short_chunk;
+}
 constexpr double kPreRouteCycles = 4.3e6;           // main card SM-cycles a token takes in a layer before its routing (MMQ dense)
 constexpr double kPreRouteCyclesMxfp8 = 1.5e6;      // main card SM-cycles a token takes before routing (MXFP8 dense, measured)
 constexpr int64_t kAheadPairs = 50000;              // (token, slot) pairs from which a chunk stages its groups ahead: past a short chunk
@@ -310,17 +323,20 @@ struct HeldPrompt {
     void* owner = nullptr;
     bool between_hold = false;
     std::function<void()> release;
+    std::function<void()> detach;
 
-    void set(void* who, bool is_between_hold, std::function<void()> fn) {
+    void set(void* who, bool is_between_hold, std::function<void()> fn, std::function<void()> detach_fn = nullptr) {
         owner = who;
         between_hold = is_between_hold;
         release = std::move(fn);
+        detach = std::move(detach_fn);
     }
     void clear_if(void* who) {
         if (owner == who) {
             owner = nullptr;
             between_hold = false;
             release = nullptr;
+            detach = nullptr;
         }
     }
     bool release_if(void* except = nullptr) {
@@ -328,8 +344,23 @@ struct HeldPrompt {
         auto fn = std::move(release);
         owner = nullptr;
         between_hold = false;
+        detach = nullptr;
         if (fn) fn();
         return true;
+    }
+    /// Detaches a standing short-prompt holder without freeing the shared workspace; falls back to full release
+    /// when the current holder owns a `between_hold` workspace (which must restore lent tier slots).
+    bool detach_short_if(void* except = nullptr) {
+        if (!owner || owner == except) return false;
+        if (!between_hold && detach) {
+            auto fn = std::move(detach);
+            owner = nullptr;
+            between_hold = false;
+            release = nullptr;
+            fn();
+            return true;
+        }
+        return release_if(except);
     }
 };
 

@@ -390,6 +390,8 @@ private:
     void settle_tier();
     void forget_tier_use();
     void decay_tier_use();
+    void detach_short_prompt();
+    void drop_prefill();
     void release_held_prompt();
     bool has_any_batch_graphs() const {
         for (int c = 0; c < nc_; ++c)
@@ -709,7 +711,7 @@ private:
     uint32_t split_pipe_busy_mask_ = 0;            // bit s = pipeline stage s is currently busy with another microbatch
     CardState cs_[kMaxSplitCards];
     float* h_feat_ = nullptr;                      // the feature rows a stage waits for, per slot and row
-    std::unique_ptr<Prefill> prefill_;
+    std::shared_ptr<Prefill> prefill_;
     bool short_prompt_ = false;   // prefill_ is a short read's and stays between reads
     bool between_hold_ = false;   // prefill_ is a bounded-lend concurrent workspace kept open across between-window chunks
     bool in_prompt_ = false;      // a multi-chunk prompt is in flight (more chunks follow)

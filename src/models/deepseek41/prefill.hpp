@@ -71,6 +71,10 @@ public:
     virtual void close_split_shares() {}
     /// Maximum tokens per chunk this workspace was allocated for (0 if unknown).
     virtual int capacity() const { return 0; }
+    /// Rebinds this workspace to another session's LayerOps and streams without reallocating device memory.
+    virtual bool rebind(LayerOps* const* ops, void* const* stream, int n_cards, std::string& err) = 0;
+    /// Detaches from the current session's LayerOps, streams, and callbacks while keeping device workspaces alive.
+    virtual void detach() = 0;
     /// True when split-mode peer prefill helpers are currently open on at least one card.
     virtual bool split_shares_open() const { return false; }
     /// True when every eligible split card already has an open STQ peer helper covering `total_tokens`.

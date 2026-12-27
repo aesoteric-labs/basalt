@@ -27,9 +27,7 @@ PrefillImpl::PrefillImpl(DsModel& m, LayerOps* const* ops, void* const* stream, 
 }
 
 PrefillImpl::~PrefillImpl() {
-    sync_streams();
-    close_split_shares();
-    finish_reads(ahead_);
+    detach();
     for (int il = 0; il < g_.n_layers && (size_t) il * 3 + 2 < ev_.size(); ++il) {
         core::OnDevice here(dev_[(size_t) m_.card_of(il)]);
         for (int q = 0; q < 3; ++q)
@@ -41,19 +39,8 @@ PrefillImpl::~PrefillImpl() {
     }
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(dev_[c]);
-        if (cd_[c].batch_open) op_[c]->close_batch();
-        if (cd_[c].stage_st) cudaStreamSynchronize(cd_[c].stage_st);   // a copy still landing reads rows_all
-        for (void* p : cd_[c].allocs) cudaFree(p);
-        for (cudaEvent_t e : cd_[c].wait_ev)
-            if (e) cudaEventDestroy(e);
-        for (cudaEvent_t e : cd_[c].stage_host)
-            if (e) cudaEventDestroy(e);
-        if (cd_[c].stage_free) cudaEventDestroy(cd_[c].stage_free);
-        if (cd_[c].stage_ready) cudaEventDestroy(cd_[c].stage_ready);
-        if (cd_[c].stage_raw) cudaFree(cd_[c].stage_raw);
-        if (cd_[c].stage_st) cudaStreamDestroy(cd_[c].stage_st);
+        cd_[c].release_gpu();
         if (rep_ev_[c]) cudaEventDestroy(rep_ev_[c]);
-        cd_[c].ffn.reset();
     }
     for (int k = 0; k + 1 < nc_; ++k) {
         if (ev_link_[k]) {
@@ -227,6 +214,63 @@ void PrefillImpl::close_split_shares() {
     split_shares_.close(nc_, ffns);
 }
 
+void PrefillImpl::detach() {
+    sync_streams();
+    close_split_shares();
+    cancel_ahead();
+    progress = {};
+    live = {};
+    stop = {};
+    layer_tap = {};
+    chunk_done = {};
+    cut_ = 0;
+    left_rows_ = false;
+    stopped_ = false;
+    err_.clear();
+    for (int c = 0; c < nc_; ++c) {
+        core::OnDevice here(dev_[c]);
+        if (cd_[c].stage_st) cudaStreamSynchronize(cd_[c].stage_st);
+        if (cd_[c].ffn) cd_[c].ffn->detach();
+        if (cd_[c].batch_open && op_[c]) op_[c]->close_batch();
+        cd_[c].batch_open = false;
+        op_[c] = nullptr;
+        st_[c] = nullptr;
+    }
+}
+
+bool PrefillImpl::rebind(LayerOps* const* ops, void* const* stream, int n_cards, std::string& err) {
+    if (!ops || !stream || n_cards != nc_) {
+        err = "deepseek41: prefill rebind card count mismatch";
+        return false;
+    }
+    bool same = true;
+    for (int c = 0; c < nc_; ++c) {
+        if (!ops[c] || !stream[c]) {
+            err = "deepseek41: null ops or stream in prefill rebind";
+            return false;
+        }
+        if (op_[c] != ops[c] || st_[c] != (cudaStream_t) stream[c] || !cd_[c].batch_open) same = false;
+    }
+    if (same) return true;
+    detach();
+    for (int c = 0; c < nc_; ++c) {
+        core::OnDevice here(dev_[c]);
+        op_[c] = ops[c];
+        st_[c] = (cudaStream_t) stream[c];
+        if (cd_[c].ffn && !cd_[c].ffn->rebind(*op_[c], err)) {
+            detach();
+            return false;
+        }
+        cd_[c].batch_open = op_[c]->open_batch(cap_, err);
+        if (!cd_[c].batch_open) {
+            detach();
+            return false;
+        }
+        if (cd_[c].stage_free) cudaEventRecord(cd_[c].stage_free, st_[c]);
+    }
+    return true;
+}
+
 int PrefillImpl::skip_layer() const {
     if (!m_.tiers().prompt_skip) return -1;
     int yl = -1;
@@ -370,6 +414,7 @@ bool PrefillImpl::stage_engram(size_t k, int card, int T, const EngramInfo& en, 
 
 void PrefillImpl::sync_streams() {
     for (int c = 0; c < nc_; ++c) {
+        if (!st_[c]) continue;
         core::OnDevice here(dev_[c]);
         cudaStreamSynchronize(st_[c]);
     }

@@ -61,12 +61,7 @@ model::Result Session::prefill_batch(ModelSession* const* sessions, const model:
         if (!s->ensure_positions(r.pos + r.n_tokens, err)) {
             if (s->any_kv_pool_short()) {
                 m_.release_held_prompt();
-                if (prefill_) {
-                    for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
-                    prefill_.reset();
-                    short_prompt_ = false;
-                    between_hold_ = false;
-                }
+                if (prefill_) drop_prefill();
                 err.clear();
                 if (s->ensure_positions(r.pos + r.n_tokens, err)) continue;
             }
@@ -100,10 +95,7 @@ model::Result Session::prefill_batch(ModelSession* const* sessions, const model:
         if (short_prompt_) {
             release_held_prompt();
         } else {
-            m_.held_prompt().clear_if(this);
-            for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
-            prefill_.reset();
-            between_hold_ = false;
+            drop_prefill();
         }
     }
     open_prompt_path(plan_tokens);
@@ -229,7 +221,7 @@ batch_prefill_ready:
     }
 
     struct CallbackGuard {
-        std::unique_ptr<Prefill>& pf;
+        std::shared_ptr<Prefill>& pf;
         ~CallbackGuard() {
             if (pf) {
                 pf->progress = nullptr;

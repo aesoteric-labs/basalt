@@ -105,7 +105,7 @@ using namespace prefill_ffn_detail;
 class PrefillFfnImpl final : public PrefillFfn {
 public:
     PrefillFfnImpl(const DsModel& m, LayerOps& ops, int cap, int card)
-        : m_(m), g_(m.geo()), ops_(ops), cap_(cap), device_(m.card_device(card)), tier_lo_(m.tier_lo(card)),
+        : m_(m), g_(m.geo()), ops_(&ops), cap_(cap), device_(m.card_device(card)), tier_lo_(m.tier_lo(card)),
           tier_n_(m.tier_layers(card)) {}
     // prefill_ffn.cpp
     ~PrefillFfnImpl() override;
@@ -121,6 +121,8 @@ public:
     const std::vector<float>& route_hist() const override { return route_hist_; }
     void abort_chunk() override;
     void clear_route_hist() override { route_hist_.clear(); }
+    void detach() override;
+    bool rebind(LayerOps& ops, std::string& err) override;
 private:
     void record_route_hist(int il, const std::vector<std::vector<int32_t>>& by) {
         const int tl = il - tier_lo_;
@@ -229,7 +231,7 @@ private:
 
     const DsModel& m_;
     const Geometry& g_;
-    LayerOps& ops_;
+    LayerOps* ops_ = nullptr;
     core::ExpertTier* tier_ = nullptr;
     bool tier_tried_ = false;
     prefill::PeerShare* split_share_ = nullptr;

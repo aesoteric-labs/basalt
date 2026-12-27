@@ -68,6 +68,8 @@ public:
     void open_split_shares(int total_tokens) override;
     void close_split_shares() override;
     int capacity() const override { return cap_; }
+    bool rebind(LayerOps* const* ops, void* const* stream, int n_cards, std::string& err) override;
+    void detach() override;
     bool split_shares_open() const override { return split_shares_.any_open(nc_); }
     bool split_stq_ready(int total_tokens) const override {
         return split_shares_.stq_all_ready(nc_, std::min(cap_, total_tokens), dev_, peer_mat_, op_);
@@ -133,6 +135,24 @@ private:
         cudaEvent_t stage_ready = nullptr;
         cudaEvent_t stage_free = nullptr;
         std::vector<cudaEvent_t> wait_ev;
+
+        void release_gpu() {
+            if (stage_st) cudaStreamSynchronize(stage_st);   // a copy still landing reads rows_all
+            ffn.reset();   // drain the ID stream before freeing its source, even if recording completion failed
+            for (void* p : allocs) cudaFree(p);
+            allocs.clear();
+            for (cudaEvent_t e : wait_ev)
+                if (e) cudaEventDestroy(e);
+            wait_ev.clear();
+            for (cudaEvent_t& e : stage_host) {
+                if (e) cudaEventDestroy(e);
+                e = nullptr;
+            }
+            if (stage_free) { cudaEventDestroy(stage_free); stage_free = nullptr; }
+            if (stage_ready) { cudaEventDestroy(stage_ready); stage_ready = nullptr; }
+            if (stage_raw) { cudaFree(stage_raw); stage_raw = nullptr; }
+            if (stage_st) { cudaStreamDestroy(stage_st); stage_st = nullptr; }
+        }
     };
 
     uint8_t* raw(const EngramReads& r, size_t layer) const {

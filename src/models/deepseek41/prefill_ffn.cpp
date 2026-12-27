@@ -66,7 +66,7 @@ bool PrefillFfnImpl::init(std::string& err) {
     }
     // the host buffers were allocated with the tier, before it took the free RAM
     tier_tried_ = true;
-    tier_ = ops_.expert_tier(err);
+    tier_ = ops_->expert_tier(err);
     if (!tier_) {
         if (err.empty()) err = "deepseek41: the prompt path needs the expert tier";
         return false;
@@ -339,6 +339,70 @@ void PrefillFfnImpl::abort_chunk() {
         if (h_done_[i]) cudaEventSynchronize(h_done_[i]);
 }
 
+void PrefillFfnImpl::detach() {
+    core::OnDevice here(device_);
+    cancel_peer_prepared();
+    stop_prefetch();
+    if (copy_) cudaStreamSynchronize(copy_);
+    if (dq_st_) cudaStreamSynchronize(dq_st_);
+    if (ids_st_) cudaStreamSynchronize(ids_st_);
+    if (cpu_hrows_pending_ && cpu_hrows_done_ev_) {
+        cudaEventSynchronize(cpu_hrows_done_ev_);
+        cpu_hrows_pending_ = false;
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (h_done_[i]) cudaEventSynchronize(h_done_[i]);
+        if (dq_done_[i]) cudaEventSynchronize(dq_done_[i]);
+        if (dq_free_[i]) cudaEventSynchronize(dq_free_[i]);
+    }
+    for (Stage& b : stage_) {
+        if (b.copied) cudaEventSynchronize(b.copied);
+        if (b.done) cudaEventSynchronize(b.done);
+    }
+    for (Stage& b : dstage_) {
+        if (b.copied) cudaEventSynchronize(b.copied);
+        if (b.done) cudaEventSynchronize(b.done);
+    }
+    for (const auto& o : pf_out_) pf_events_.push_back(o.first);
+    pf_out_.clear();
+    pf_ready_ = 0;
+    pf_released_ = 0;
+    pf_failed_ = false;
+    pf_stop_ = false;
+    issued_ = 0;
+    consumed_ = 0;
+    ops_ = nullptr;
+    tier_ = nullptr;
+    tier_tried_ = false;
+    split_share_ = nullptr;
+    split_rates_ = {};
+    split_stq_ = nullptr;
+    split_stq_rates_ = {};
+    ahead_ = false;
+    ahead_primed_ = false;
+    ids_staged_layer_ = -1;
+    ids_staged_tokens_ = 0;
+    ids_x_f16_ready_ = false;
+    run_layers_ = 0;
+    layer_tokens_.clear();
+    on_peer_.clear();
+    route_hist_.clear();
+}
+
+bool PrefillFfnImpl::rebind(LayerOps& ops, std::string& err) {
+    detach();
+    ops_ = &ops;
+    tier_tried_ = true;
+    tier_ = ops_->expert_tier(err);
+    if (!tier_) {
+        if (err.empty()) err = "deepseek41: the prompt path needs the expert tier";
+        ops_ = nullptr;
+        tier_tried_ = false;
+        return false;
+    }
+    return true;
+}
+
 void PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x) {
     core::OnDevice here(device_);
     cudaStream_t st = (cudaStream_t) stream;
@@ -381,10 +445,10 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     const int K = g_.n_used;
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
     cudaStream_t st = (cudaStream_t) stream;
-    if (!tier_ && !tier_tried_) {
+    if (!tier_ && !tier_tried_ && ops_) {
         tier_tried_ = true;
         std::string terr;
-        tier_ = ops_.expert_tier(terr);
+        tier_ = ops_->expert_tier(terr);
         if (!tier_ && !terr.empty()) basalt::log::warn("basalt deepseek41", "prefill reads experts from the file (%s)", terr.c_str());
     }
     if (layer_is_exl3(el)) {
