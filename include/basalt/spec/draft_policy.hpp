@@ -66,14 +66,16 @@ public:
     void observe_cost(int t, double round_ms);
 
     double lookup_rate(int match) const;   // current q for a match length
-    double chance_rate(float chance) const;   // current q for a draft stated at `chance`
+    double chance_rate(float chance) const;   // current pooled q for a draft stated at `chance`
+    double chance_rate(int pos, float chance) const;   // position-calibrated q for draft `pos` (0-based)
     double cost_ms(int t) const;           // measured or scaled round time of a window of t tokens
 
 private:
     static constexpr int kChanceBins = 9;
+    static constexpr int kChancePos = 8;
     static int bucket(int match);
     static int chance_bin(float chance);
-    double best_rate() const;              // the highest q any stated chance gets
+    double best_rate(int pos) const;       // the highest q any stated chance gets at draft position `pos`
     bool unmeasured(int t) const;          // a size measured too few times, or too long ago, to trust its cost
     bool recent(int t) const;              // measured within the last rounds
     double base(int t) const;              // a size's cost relative to the scale, measured or inferred
@@ -93,6 +95,7 @@ private:
     std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};    // tokens committed by MTP windows of that size
     std::array<double, kBuckets> ok_{}, bad_{};            // lookup drafts accepted / windows cut short, decayed
     std::array<double, kChanceBins> c_ok_{}, c_n_{};       // drafter drafts accepted / tested, by stated chance, decayed
+    std::array<std::array<double, kChanceBins>, kChancePos> cp_ok_{}, cp_n_{};   // per-position counts, shrunk to pooled
 };
 
 }  // namespace basalt::spec

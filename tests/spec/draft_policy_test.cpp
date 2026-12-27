@@ -248,6 +248,52 @@ int run_draft_policy_test() {
               "observe_cost: learns flat resident cost curve across early windows");
         check(p.chance_rate(0.05f) == q0, "observe_cost: leaves drafter confidence bins untouched");
     }
+    {
+        // Position-calibrated chance_rate(pos, c): high pos0 acceptance must not over-credit weak pos3/pos4
+        // when the drafter states the same confidence across positions, while unseen positions shrink to pooled.
+        DraftPolicy p(6, 0.03, true, 0.55);
+        const float same_ch[5] = {0.82f, 0.82f, 0.82f, 0.82f, 0.82f};
+        check(p.chance_rate(5, 0.82f) == p.chance_rate(0.82f),
+              "position chance_rate: unseen position falls back to pooled rate");
+        // Conditional acceptance: pos0=0.80, pos1=0.65, pos2=0.60, pos3=0.55, pos4=0.20 (stated 0.82 at every pos).
+        static constexpr float kCond[5] = {0.80f, 0.65f, 0.60f, 0.55f, 0.20f};
+        std::mt19937 rng(1337);
+        std::uniform_real_distribution<float> u(0.0f, 1.0f);
+        for (int i = 0; i < 1500; ++i) {
+            int a = 0;
+            while (a < 5 && u(rng) < kCond[a]) ++a;
+            p.observe_chances(same_ch, 6, a);
+        }
+        const double r0 = p.chance_rate(0, 0.82f);
+        const double r4 = p.chance_rate(4, 0.82f);
+        const double pooled = p.chance_rate(0.82f);
+        check(r0 > 0.72 && r4 < 0.35 && r0 - r4 > 0.40 && r4 < pooled - 0.25,
+              "position chance_rate: separates weak tail position from strong pos0 at same stated confidence");
+        check(p.chance_rate(5, 0.82f) == pooled,
+              "position chance_rate: untouched higher position still falls back cleanly to pooled rate");
+
+        // Steep position-decay curve (joint ~73.6 / 44.3 / 26.1 / 17.5 / 8.3%) prunes weak pos5 under spilled cost,
+        // while high-acceptance positions keep the full 5-draft window.
+        DraftPolicy steep(6, 0.03, true, 0.55), strong(6, 0.03, true, 0.55);
+        const float mild_ch[5] = {0.75f, 0.72f, 0.72f, 0.72f, 0.72f};
+        static constexpr float kSteepCond[5] = {0.736f, 0.602f, 0.589f, 0.670f, 0.474f};
+        static constexpr float kStrongCond[5] = {0.95f, 0.92f, 0.90f, 0.88f, 0.86f};
+        for (int i = 0; i < 800; ++i) {
+            const int t = 1 + (i % 6);
+            steep.observe_cost(t, ds_cost(t));
+            strong.observe_cost(t, ds_cost(t));
+            int a_st = 0;
+            while (a_st < 5 && u(rng) < kSteepCond[a_st]) ++a_st;
+            steep.observe_chances(mild_ch, 6, a_st);
+            int a_hi = 0;
+            while (a_hi < 5 && u(rng) < kStrongCond[a_hi]) ++a_hi;
+            strong.observe_chances(mild_ch, 6, a_hi);
+        }
+        check(steep.window(mild_ch, 5) < 6,
+              "position window: prunes unprofitable pos5 on steep position-decay acceptance curve");
+        check(strong.window(mild_ch, 5) == 6,
+              "position window: keeps full 5-draft window when all positions have high acceptance");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

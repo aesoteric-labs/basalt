@@ -35,6 +35,7 @@ constexpr int kProbes = 3;       // a lookup window size is tried this often bef
 constexpr float kChanceEdge[] = {0.3f, 0.5f, 0.7f, 0.8f, 0.9f, 0.95f, 0.98f, 0.995f};
 constexpr double kChanceDecay = 0.98;
 constexpr double kChancePriorN = 10.0;
+constexpr double kPosPriorN = 4.0;      // shrinkage weight of a position bin toward the pooled bin rate
 constexpr double kProbeChance = 0.85;   // the joint chance at which a drafter window one row past the best is probed
 
 }  // namespace
@@ -69,12 +70,21 @@ double DraftPolicy::chance_rate(float chance) const {
     return (c_ok_[b] + kChancePriorN * c) / (c_n_[b] + kChancePriorN);
 }
 
-// each bin's rate at its top edge (a chance of 1 in the last bin): no stated chance gets more
-double DraftPolicy::best_rate() const {
+double DraftPolicy::chance_rate(int pos, float chance) const {
+    const int b = chance_bin(chance);
+    const int p = std::clamp(pos, 0, kChancePos - 1);
+    const double pooled = chance_rate(chance);
+    return (cp_ok_[p][b] + kPosPriorN * pooled) / (cp_n_[p][b] + kPosPriorN);
+}
+
+// each bin's rate at its top edge (a chance of 1 in the last bin) for draft position `pos`
+double DraftPolicy::best_rate(int pos) const {
+    const int p = std::clamp(pos, 0, kChancePos - 1);
     double hi = 0.0;
     for (int b = 0; b < kChanceBins; ++b) {
         const double top = b < kChanceBins - 1 ? (double) kChanceEdge[b] : 1.0;
-        hi = std::max(hi, (c_ok_[b] + kChancePriorN * top) / (c_n_[b] + kChancePriorN));
+        const double pooled = (c_ok_[b] + kChancePriorN * top) / (c_n_[b] + kChancePriorN);
+        hi = std::max(hi, (cp_ok_[p][b] + kPosPriorN * pooled) / (cp_n_[p][b] + kPosPriorN));
     }
     return hi;
 }
@@ -144,7 +154,7 @@ DraftPolicy::Pick DraftPolicy::choose_window(const float* chance, int n, int loo
 double DraftPolicy::drafter_tokens(const float* chance, int t) const {
     double e = 1.0, all = 1.0;
     for (int i = 0; i + 1 < t; ++i) {
-        all *= chance_rate(chance[i]);
+        all *= chance_rate(i, chance[i]);
         e += all;
     }
     return e;
@@ -184,7 +194,7 @@ int DraftPolicy::window(const float* chance, int n) const {
     double e = 1.0, all = 1.0, best = 1.0 / cost_ms(1);
     int best_t = 1;
     for (int t = 2; t <= most; ++t) {
-        all *= chance_rate(chance[t - 2]);
+        all *= chance_rate(t - 2, chance[t - 2]);
         e += all;
         const double r = e / cost_ms(t);
         if (r > best) { best = r; best_t = t; }
@@ -193,13 +203,13 @@ int DraftPolicy::window(const float* chance, int n) const {
     // likely accepted, so a guessed or stale cost cannot keep the window from ever growing
     if (best_t < most && unmeasured(best_t + 1)) {
         double joint = 1.0;
-        for (int i = 0; i < best_t; ++i) joint *= chance_rate(chance[i]);
+        for (int i = 0; i < best_t; ++i) joint *= chance_rate(i, chance[i]);
         if (joint >= kProbeChance) ++best_t;
     }
     return best_t;
 }
 
-// window()'s choice with draft j's chance known and the later ones at best_rate(): the windows without draft j are
+// window()'s choice with draft j's chance known and the later ones at best_rate(pos): the windows without draft j are
 // priced exactly; one with it wins only above them (E grows with every chance), or by the probe one row past t = j + 1
 bool DraftPolicy::may_verify(const float* chance, int j, int n) const {
     const int most = std::clamp(n + 1, 1, max_t_);
@@ -207,15 +217,14 @@ bool DraftPolicy::may_verify(const float* chance, int j, int n) const {
     double e = 1.0, all = 1.0, best = 1.0 / cost_ms(1);
     int best_t = 1;
     for (int t = 2; t <= j + 1; ++t) {
-        all *= chance_rate(chance[t - 2]);
+        all *= chance_rate(t - 2, chance[t - 2]);
         e += all;
         const double r = e / cost_ms(t);
         if (r > best) { best = r; best_t = t; }
     }
-    const double hi = best_rate();
-    double joint = all * chance_rate(chance[j]);
+    double joint = all * chance_rate(j, chance[j]);
     for (int t = j + 2; t <= most; ++t) {
-        all *= t == j + 2 ? chance_rate(chance[j]) : hi;
+        all *= t == j + 2 ? chance_rate(j, chance[j]) : best_rate(t - 2);
         e += all;
         if (e / cost_ms(t) > best) return true;
     }
@@ -233,8 +242,12 @@ void DraftPolicy::observe_chances(const float* chance, int t, int accepted) {
     const int tested = std::min(t - 1, accepted + 1);
     for (int i = 0; i < tested; ++i) {
         const int b = chance_bin(chance[i]);
-        c_ok_[b] = kChanceDecay * c_ok_[b] + (i < accepted ? 1.0 : 0.0);
+        const int p = std::clamp(i, 0, kChancePos - 1);
+        const double hit = i < accepted ? 1.0 : 0.0;
+        c_ok_[b] = kChanceDecay * c_ok_[b] + hit;
         c_n_[b] = kChanceDecay * c_n_[b] + 1.0;
+        cp_ok_[p][b] = kChanceDecay * cp_ok_[p][b] + hit;
+        cp_n_[p][b] = kChanceDecay * cp_n_[p][b] + 1.0;
     }
 }
 

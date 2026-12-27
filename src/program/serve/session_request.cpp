@@ -70,7 +70,7 @@ int SessionRequest::grammar_extend_limit(int n_in, bool from_sfx, int sfx_match)
     int lim = 0;
     double joint = 1.0;
     for (; lim < n_in; ++lim) {
-        joint *= from_sfx ? rt_.policy->lookup_rate(sfx_match) : rt_.policy->chance_rate(conf_[(size_t) lim]);
+        joint *= from_sfx ? rt_.policy->lookup_rate(sfx_match) : rt_.policy->chance_rate(lim, conf_[(size_t) lim]);
         if (joint < 0.60) break;
     }
     return lim;

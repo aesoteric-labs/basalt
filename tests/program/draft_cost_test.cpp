@@ -2,6 +2,7 @@
 // (heteroscedastic miss jitter, single- and multi-concurrency transitions, high-acceptance pos4/pos5 retention,
 // outlier clamping, periodic refresh recovery, and low-acceptance pruning).
 #include "program/serve/batch_plan.hpp"
+#include "basalt/spec/draft_policy.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -198,6 +199,187 @@ int main() {
         int hi_sum = 0;
         for (int r : hi_sh) hi_sum += r;
         check(hi_sum == 24, "DraftCost: high-acceptance C=4 keeps all 24 rows (all pos4/pos5)");
+    }
+
+    // 6. Solo-round (active_slots == 1) gating and high-off_card_share protection:
+    //    Prunes unprofitable pos5 (~8.3% joint) on partial-VRAM hosts while keeping full 5 drafts for high-acc code.
+    {
+        check(should_use_draft_cost(false, 6, false, false, true, 384, 0.531, false, 1),
+              "DraftCost: solo round enabled on partial-VRAM host (off_card_share >= 0.15)");
+        check(!should_use_draft_cost(false, 6, false, false, true, 384, 0.05, false, 1),
+              "DraftCost: solo round stays disabled on full/high-hit VRAM host");
+        check(!should_use_draft_cost(false, 6, false, true, false, 0, 0.0, true, 1),
+              "DraftCost: solo round ignores force_full_draft when off_card_share < 0.15");
+        check(!should_use_draft_cost(true, 6, false, false, true, 384, 0.531, false, 1),
+              "DraftCost: solo round stays disabled under --reproducible");
+
+        DraftCost solo;
+        solo.set_experts(384, 8);
+        solo.observe_draft(6.0);
+        const Joint steep_solo(1, {0.736, 0.443, 0.261, 0.175, 0.083});
+        const Joint high_solo(1, {0.95, 0.90, 0.85, 0.80, 0.75});
+        for (int rd = 0; rd < 48; ++rd) {
+            const Rows sh = solo.shares(steep_solo, 6, 64);
+            solo.observe(1, sh[0], partial_vram_ms(1, sh[0], 0.35, 12.0, 0.25, 0.85));
+        }
+        check(solo.ready(), "DraftCost: solo round calibrates cleanly");
+        const Rows steep_sh = solo.shares(steep_solo, 6, 64);
+        const Rows high_sh = solo.shares(high_solo, 6, 64);
+        check(steep_sh[0] < 6 && steep_sh[0] >= 3,
+              "DraftCost: solo round prunes unprofitable 8.3% pos5 under partial-VRAM miss cost");
+        check(high_sh[0] == 6,
+              "DraftCost: solo round keeps full 5 drafts when pos5 acceptance is high");
+    }
+
+    // 7. Concurrency-bucketed C=2 low-miss -> C=6..8 convex high-miss pricing:
+    //    High-concurrency miss-cost surge must not be under-priced by prior C=2 low-miss history,
+    //    and returning to C=2 must retain C=2's lower marginal cost.
+    {
+        DraftCost dc;
+        dc.set_experts(384, 8);
+        dc.observe_draft(6.0);
+        const auto convex_ms = [](int C, int R) {
+            const double rho = 0.35;
+            const double u = partial_vram_ms(C, R, rho, 0.0, 0.0, 1.0);
+            // Cache overflow raises miss cost superlinearly once working set grows at C=6..8.
+            const double c_eff = C <= 2 ? 0.35 : C <= 4 ? 0.65 : 1.35;
+            const double b_eff = C <= 2 ? 0.20 : C <= 4 ? 0.45 : 1.40;
+            return 12.0 + b_eff * (double) R + c_eff * u;
+        };
+        const Joint c2_steep(2, {0.736, 0.443, 0.261, 0.175, 0.083});
+        const Joint c8_steep(8, {0.736, 0.443, 0.261, 0.175, 0.083});
+        for (int rd = 0; rd < 120; ++rd) {
+            const Rows sh = dc.shares(c2_steep, 6, 64);
+            int R = 0;
+            for (int r : sh) R += r;
+            dc.observe(2, R, convex_ms(2, R));
+        }
+        int c2_before = 0;
+        for (int r : dc.shares(c2_steep, 6, 64)) c2_before += (r - 1);
+        for (int rd = 0; rd < 80; ++rd) {
+            const Rows sh = dc.shares(c8_steep, 6, 64);
+            int R = 0;
+            for (int r : sh) R += r;
+            dc.observe(8, R, convex_ms(8, R));
+        }
+        const double pred_c8_wide = dc.predict(8, 48);
+        const double true_c8_wide = convex_ms(8, 48);
+        const Rows c8_sh = dc.shares(c8_steep, 6, 64);
+        int c8_dl = 0;
+        for (int r : c8_sh) c8_dl += (r - 1);
+        const double c8_mean_dl = (double) c8_dl / 8.0;
+        const Rows c2_after_sh = dc.shares(c2_steep, 6, 64);
+        int c2_after = 0;
+        for (int r : c2_after_sh) c2_after += (r - 1);
+        std::printf("  convex C=2->8: pred(8,48)=%.1f true=%.1f c8_mean_dl=%.2f c2_dl=%.2f->%.2f\n",
+                    pred_c8_wide, true_c8_wide, c8_mean_dl, (double) c2_before / 2.0, (double) c2_after / 2.0);
+        check(std::fabs(pred_c8_wide - true_c8_wide) / true_c8_wide < 0.10,
+              "DraftCost: C=6..8 bucket predicts convex high-concurrency cost within 10% after C=2 history");
+        check(c8_mean_dl <= 2.5,
+              "DraftCost: C=8 prunes unprofitable pos3/pos4/pos5 drafts under convex miss cost");
+        check((double) c2_after / 2.0 > c8_mean_dl,
+              "DraftCost: returning to C=2 preserves C=2's lower marginal cost bucket");
+    }
+
+    // 8. Widened PCIe miss-jitter hysteresis ([0.65, 1.50], signed streak >= 8, kRefreshEvery = 256):
+    //    Steady +/-30% jitter must not trigger full-width probe storms.
+    {
+        std::mt19937 rng(2026);
+        std::uniform_real_distribution<double> jit(0.70, 1.35);
+        DraftCost dc;
+        dc.set_experts(384, 8);
+        dc.observe_draft(6.0);
+        const Joint c6_steep(6, {0.736, 0.443, 0.261, 0.175, 0.083});
+        int wide_after_cal = 0;
+        int steady_rounds = 0;
+        for (int rd = 0; rd < 500; ++rd) {
+            const Rows sh = dc.shares(c6_steep, 6, 64);
+            int R = 0;
+            for (int r : sh) R += r;
+            const double base = partial_vram_ms(6, R, 0.35, 10.0, 1.20, 1.15);
+            dc.observe(6, R, base * jit(rng));
+            if (rd >= 100) {
+                ++steady_rounds;
+                if (R == 36) ++wide_after_cal;
+            }
+        }
+        std::printf("  jitter C=6: wide_probes=%d/%d\n", wide_after_cal, steady_rounds);
+        check(wide_after_cal <= 4,
+              "DraftCost: +/-30% PCIe miss jitter does not trigger full-5-draft probe storms");
+    }
+
+    // 9. Dynamic DSpark dn trimming (next_draft_cap) + closed-loop position-calibrated DraftPolicy integration:
+    //    Trims dn on calibrated steady low-acc rounds, keeps full dn during calibration/refresh/concurrency shifts,
+    //    and immediately expands to 5 when a slot transitions to high-acceptance drafts.
+    {
+        DraftCost dc;
+        dc.set_experts(384, 8);
+        dc.observe_draft(6.0);
+        check(dc.next_draft_cap(8, 1, 5) == 5,
+              "next_draft_cap: returns full max_drafts while uncalibrated");
+
+        // Calibrate position-aware DraftPolicy on realistic position-decay acceptance curve.
+        basalt::spec::DraftPolicy pol(6, 0.03, true, 0.531);
+        const float stated[5] = {0.75f, 0.72f, 0.72f, 0.72f, 0.72f};
+        static constexpr float kCond[5] = {0.736f, 0.602f, 0.589f, 0.670f, 0.474f};
+        std::mt19937 rng(777);
+        std::uniform_real_distribution<float> u(0.0f, 1.0f);
+        for (int i = 0; i < 600; ++i) {
+            int a = 0;
+            while (a < 5 && u(rng) < kCond[a]) ++a;
+            pol.observe_chances(stated, 6, a);
+        }
+
+        // Closed-loop C=8 simulation where dn from round t caps drafts available in round t+1.
+        std::vector<int> avail_dn(8, 5);
+        int trimmed_rounds = 0;
+        int steady_cnt = 0;
+        int max_dn_steady = 0;
+        for (int rd = 0; rd < 220; ++rd) {
+            Joint joint(8);
+            for (int i = 0; i < 8; ++i) {
+                double all = 1.0;
+                for (int k = 0; k < avail_dn[(size_t) i]; ++k) {
+                    all *= pol.chance_rate(k, stated[k]);
+                    joint[(size_t) i].push_back(all);
+                }
+            }
+            const Rows sh = dc.shares(joint, 6, 64);
+            int R = 0;
+            for (int r : sh) R += r;
+            dc.observe(8, R, partial_vram_ms(8, R, 0.35, 10.0, 1.40, 1.25));
+            int batch_dn = 1;
+            for (int i = 0; i < 8; ++i) {
+                const int dn_i = dc.next_draft_cap(8, sh[(size_t) i] - 1, 5);
+                avail_dn[(size_t) i] = dn_i;
+                if (dn_i > batch_dn) batch_dn = dn_i;
+            }
+            if (rd >= 60 && rd < 200) {
+                ++steady_cnt;
+                if (batch_dn < 5) ++trimmed_rounds;
+                if (batch_dn > max_dn_steady) max_dn_steady = batch_dn;
+            }
+        }
+        std::printf("  dn trim C=8: trimmed=%d/%d max_dn_steady=%d\n", trimmed_rounds, steady_cnt, max_dn_steady);
+        check(trimmed_rounds >= steady_cnt - 2 && max_dn_steady <= 4,
+              "next_draft_cap: trims DSpark dn below 5 on calibrated steady C=8 rounds");
+        check(dc.next_draft_cap(8, 4, 5) == 5,
+              "next_draft_cap: high-acceptance slot (taken=4) gets full 5 drafts without starvation");
+        check(dc.next_draft_cap(4, 1, 5) == 5,
+              "next_draft_cap: concurrency drop (8 -> 4) restores full 5 drafts immediately");
+        check(dc.next_draft_cap(8, 1, 5) < 5,
+              "next_draft_cap: steady C=8 trims back to taken+1");
+
+        // Advance to round 255 (one before kRefreshEvery == 256) and confirm full 5 drafts ahead of refresh.
+        while (dc.next_draft_cap(8, 1, 5) < 5) {
+            const Joint j(8, {0.736, 0.443, 0.261});
+            const Rows sh = dc.shares(j, 6, 64);
+            int R = 0;
+            for (int r : sh) R += r;
+            dc.observe(8, R, partial_vram_ms(8, R, 0.35, 10.0, 1.40, 1.25));
+        }
+        check(dc.next_draft_cap(8, 1, 5) == 5,
+              "next_draft_cap: restores full 5 drafts ahead of periodic kRefreshEvery=256 refresh");
     }
 
     std::printf("%s\n", g_fail ? "FAILED" : "draft_cost_test: ok");
