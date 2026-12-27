@@ -60,7 +60,9 @@ void dump_common(const CommonOptions& o) {
     put("pool_affinity", o.pool_affinity); put("resident_budget", o.resident_budget); put("expert_cache", o.expert_cache);
     put("peer_reserve_mib", o.peer_reserve_mib); put("no_prompt_skip", o.no_prompt_skip); put("kv", o.kv);
     put("kv_resident", o.kv_resident); put("ple_io", o.ple_io); put("ple_row_cache", o.ple_row_cache); put("diag_rows", o.diag_rows);
-    put("diag_gpu_cut", o.diag_gpu_cut); put("expert_profile", o.expert_profile); put("vram_reserve_mib", o.vram_reserve_mib);
+    put("diag_gpu_cut", o.diag_gpu_cut); put("expert_profile", o.expert_profile);
+    put("expert_profile_save", o.expert_profile_save); put("expert_profile_save_min", o.expert_profile_save_min);
+    put("vram_reserve_mib", o.vram_reserve_mib);
     put("vram_reserve_given", o.vram_reserve_given); put("grammar", o.grammar); put("script_filter", o.script_filter);
     put("more_samplers", o.more_samplers); put("kv_floor", o.kv_floor); put("batch", o.batch);
     put("max_running", o.max_running); put("resident_budget_given", o.resident_budget_given); put("pool_affinity_given", o.pool_affinity_given);
@@ -106,7 +108,7 @@ void dump_qwen4exp(const basalt::models::qwen4exp::Options& o) {
     put("qwen4exp.gpu_only_full", o.gpu_only_full); put("qwen4exp.mmap_experts", o.mmap_experts); put("qwen4exp.shared_expert_arena", o.shared_expert_arena);
     put("qwen4exp.resident_cpu_experts", o.resident_cpu_experts); put("qwen4exp.resident_pin", o.resident_pin); put("qwen4exp.resident_headroom", o.resident_headroom);
     put("qwen4exp.resident_soft", o.resident_soft); put("qwen4exp.resident_cpu_explicit", o.resident_cpu_explicit); put("qwen4exp.peer_adapt_swaps", o.peer_adapt_swaps);
-    put("qwen4exp.peer_exclusive", o.peer_exclusive); put("qwen4exp.expert_profile_save", o.expert_profile_save); put("qwen4exp.expert_profile_save_min", o.expert_profile_save_min);
+    put("qwen4exp.peer_exclusive", o.peer_exclusive);
     put("qwen4exp.gpu_stages", o.gpu_stages); put("qwen4exp.stats", o.stats); put("qwen4exp.vram_elastic", o.vram_elastic);
     put("qwen4exp.vram_segment_mib", o.vram_segment_mib); put("qwen4exp.prefill_chunk", o.prefill_chunk); put("qwen4exp.prefill_auto", o.prefill_auto);
     put("qwen4exp.prefill_given", o.prefill_given); put("qwen4exp.prefill_auto_max", o.prefill_auto_max); put("qwen4exp.prefill_auto_fit", o.prefill_auto_fit);

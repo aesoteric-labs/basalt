@@ -49,6 +49,9 @@ CASES = [
     ("qwen4exp", ["--ple-io", "ram"], None, 'ple_io="ram"'),                          # a flag of some models
     ("deepseek41", ["--ple-io", "buffered"], None, 'ple_io="buffered"'),
     ("deepseek41", ["--ple-row-cache", "2097152"], None, "ple_row_cache=2097152"),
+    ("deepseek41", ["--expert-profile-save", "/var/cache/basalt/ds41.prof"], None, 'expert_profile_save="/var/cache/basalt/ds41.prof"'),
+    ("deepseek41", ["--expert-profile-save-every", "5"], None, "expert_profile_save_min=5"),
+    ("gemma4", ["--expert-profile-save", "/tmp/gemma.prof"], 2, "unknown argument: --expert-profile-save"),
     ("deepseek41", ["--ple-io", "bogus"], 2, "--ple-io bogus: direct (the default), buffered or ram"),
     ("gemma4", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),
     ("-", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),

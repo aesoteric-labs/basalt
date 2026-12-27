@@ -7,6 +7,7 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/core/profile_learning.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/shipped_profiles.hpp"
 #include "basalt/log.hpp"
@@ -406,11 +407,20 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.sessions = std::max(o.batch, 1);
     lreq.vision = o.vision;
     lreq.expert_profile = o.expert_profile;
+    auto non_empty_file = [](const std::string& p) {
+        uint64_t bytes = 0;
+        return basalt::platform::file_size(p, bytes) && bytes > 0;
+    };
+    if (!basalt::core::resolve_expert_profile_save(o.serve, o.model, o.native_shards, o.expert_profile_save,
+                                                   o.expert_profile_save_min, lreq.expert_profile,
+                                                   lreq.expert_profile_save, lreq.expert_profile_save_min,
+                                                   non_empty_file, err))
+        return false;
     const std::string key = profile_key(model_file.meta());
     {   // what the engine ships for this pack must be there; --expert-profile stands in for the main one
         std::vector<std::string> need;
         for (const std::string& name : adapter.shipped_profiles(key)) {
-            if (!(name == key + ".prof" && !o.expert_profile.empty())) need.push_back(name);
+            if (!(name == key + ".prof" && !lreq.expert_profile.empty())) need.push_back(name);
         }
         const std::string miss = basalt::core::missing_shipped_profile(basalt::platform::install_root() + "/data/profiles", need);
         if (!miss.empty()) {
