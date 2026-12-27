@@ -335,7 +335,8 @@ public:
     /// second card, core::policy::peer_bus_count of them cross its own link into its scratch slots instead (`peer`, marked
     /// `fetched`); their VRAM tier copies follow off the token path. How many the main card's link started; `await_fetch`
     /// makes `main` wait for them.
-    int fetch(int layer, Lookup& lk, const Use* use = nullptr);
+    /// Keep reads the CPU pool warmed on the CPU. Split only the cold misses with the bus.
+    int fetch(int layer, Lookup& lk, const Use* use = nullptr, const std::vector<int>* warm = nullptr);
     /// fetch over a window of up to kMaxRows rows: expert i has the rows [start[i], start[i + 1]) of the window's entries.
     /// With `pipeline_waves`, splits large main-card H2D batches into 2 waves signaled via `await_fetch_wave()`.
     /// With `multi_chunk`, misses assigned to PCIe beyond one scratch bank are queued (`lk.fetch_queued`) and streamed
@@ -604,7 +605,7 @@ private:
     /// With `defer_copy` (non-home, `whole`, not `later`), claims the slot and returns its event in `*out_event` so the
     /// caller can submit a batched H2D transfer via `copy_blobs_h2d` and record the event after it.
     int32_t claim(int layer, int e, const uint8_t* src, cudaStream_t stream, bool homes_too = false, bool whole = false,
-                  bool later = false, bool defer_copy = false, int* out_event = nullptr);
+                  bool later = false, bool defer_copy = false, int* out_event = nullptr, uint64_t recent_span = 0);
     /// Tightest-fitting empty, non-busy dynamic slot of `layer` with capacity >= `need_bytes` (`base_` only when
     /// `homes_.main == 0`, plus `ext_` when open), or -1.
     int32_t empty_slot_for(int layer, uint64_t need_bytes) const;
@@ -612,7 +613,9 @@ private:
     /// least looked up, skipping experts this very lookup uses), or -1; `best` gets its last use (the current tick when
     /// every slot is in use by this lookup). When `need_bytes > 0`, only slots with capacity >= `need_bytes` qualify.
     /// When `max_out_bytes > 0`, home slots (`homes_.main > 0` in `base_`) whose current owner exceeds `max_out_bytes` are skipped.
-    int32_t oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes = 0, uint64_t max_out_bytes = 0) const;
+    /// A nonzero recent_span protects slots used within that many layer lookups.
+    int32_t oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes = 0, uint64_t max_out_bytes = 0,
+                        uint64_t recent_span = 0) const;
     /// Byte capacity of a main-card slot (exact multi-class size when base_cap_ is active, else layer max blob_bytes).
     uint64_t slot_cap(int layer, int32_t slot) const;
     /// Computes per-layer base slot counts (weighted by layer_weights when copies-only + weighted, else uniform per_layer).
@@ -751,6 +754,8 @@ private:
     int fetch_queue_idx_[kMaxK] = {};
     bool fetch_queue_protect_lru_ = false;
     bool fetch_queue_single_miss_ = false;
+    uint64_t fetch_queue_recent_span_ = 0;
+    bool fetch_had_prefetch_ = false;
     int prefetch_layer_ = -1;
     int prefetch_bank_ = -1;
     int prefetch_count_ = 0;
@@ -821,7 +826,8 @@ private:
     void end_fetch_h2d(size_t bytes, int count, cudaError_t ce, bool accumulate = false);
     void note_cpu_start(int jobs, bool reading);
     void note_cpu_finish(bool had_cpu, double worker_ms);
-    int fetch_impl(int layer, Lookup& lk, const Use* use, const int* start, bool pipeline_waves, bool multi_chunk);
+    int fetch_impl(int layer, Lookup& lk, const Use* use, const int* start, bool pipeline_waves, bool multi_chunk,
+                   const std::vector<int>* warm = nullptr);
     bool earns_fetch_slot(int layer, const Lookup& lk, int i) const;
     bool held(int layer, int e) const;
     int32_t* held_dev_ = nullptr;            ///< [layer * n_expert + e] 0 when a GPU holds it, else -1 (device)

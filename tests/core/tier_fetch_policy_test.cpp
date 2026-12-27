@@ -526,6 +526,36 @@ int main() {
         }
     }
 
+    // 7. Recent-hit victim protection (look_score) during single-card read-ahead / prefetch cache warming.
+    {
+        // Untouched slots (stamp == 0), disabled span (recent_span == 0), and future stamps never get a bonus.
+        CHECK(look_score(0, 0, 100, 320) == 0);
+        CHECK(look_score(3, 0, 100, 320) == 0 + 3);
+        CHECK(look_score(3, 99, 100, 0) == 3);
+        CHECK(look_score(3, 105, 100, 320) == 3);   // monotonic guard: no unsigned underflow when stamp > now
+        // Exact 8-window boundary for a 40-layer DeepSeek-V4.1 tier (recent_span = 8 * 40 = 320 ticks).
+        constexpr uint64_t span = 8ull * 40ull;
+        CHECK(look_score(2, 1000 - span, 1000, span) == 4);       // inclusive boundary gets +2
+        CHECK(look_score(2, 1000 - span - 1, 1000, span) == 2);   // 1 tick past boundary gets 0 bonus
+        CHECK(look_score(kLookCap, 999, 1000, span) == kLookCap + 2);
+
+        // Victim selection comparison: slot 0 is stale (looks=3, stamp=100), slot 1 had a recent burst
+        // (looks=2, stamp=960 = 1 window ago). Without recent_span, raw looks evicts slot 1; with
+        // recent_span = 8 * 40, look_score gives slot 1 score 4 > slot 0 score 3 so stale slot 0 gives way
+        // while raw looks_ stays unchanged for admission checks.
+        const uint16_t raw_looks[2] = {3, 2};
+        const uint64_t stamps[2] = {100, 960};
+        const uint64_t now = 1000;
+        auto pick = [&](uint64_t rspan) {
+            const uint16_t s0 = look_score(raw_looks[0], stamps[0], now, rspan);
+            const uint16_t s1 = look_score(raw_looks[1], stamps[1], now, rspan);
+            return yields_before(s0, stamps[0], s1, stamps[1]) ? 0 : 1;
+        };
+        CHECK(pick(0) == 1);      // baseline evicts recent burst
+        CHECK(pick(span) == 0);   // recent-hit protection evicts stale slot 0 instead
+        CHECK(raw_looks[0] == 3 && raw_looks[1] == 2);
+    }
+
     if (g_fail) return 1;
     std::printf("tier_fetch_policy_test: ok\n");
     return 0;

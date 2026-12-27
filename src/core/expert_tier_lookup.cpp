@@ -151,6 +151,7 @@ void ExpertTier::land_all() {
 
 void ExpertTier::settle() {
     clear_prefetch();
+    fetch_had_prefetch_ = false;
     std::string err;
     if (!await_reads(err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());
     // Drain fetch_stream_ before land_all() so compact-RAM apply() memcpys never race an in-flight H2D read.
@@ -166,6 +167,7 @@ void ExpertTier::settle() {
 
 void ExpertTier::begin_token(int n_tokens) {
     clear_prefetch();
+    fetch_had_prefetch_ = false;
     if (!uses_.empty() && core::policy::use_half_life(token_, (uint64_t) n_tokens))
         for (uint16_t& u : uses_) u >>= 1;
     if (!looks_.empty() && core::policy::crosses(token_, (uint64_t) n_tokens, (uint64_t) s_.victim_half_life))
@@ -536,7 +538,7 @@ void ExpertTier::finish_cpu() {
 }
 
 int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes,
-                                uint64_t max_out_bytes) const {
+                                uint64_t max_out_bytes, uint64_t recent_span) const {
     int32_t slot = -1;
     best = ~0ull;
     uint16_t best_looks = 0;
@@ -554,7 +556,7 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
             const uint64_t st = empty ? 0 : stamp_[base + o];
             if (!looks_.empty()) {   // by use: an empty slot first (tightest fit), and an expert this very lookup uses stays
                 if (!empty && st == tick_) continue;
-                const uint16_t lk = empty ? 0 : looks_[base + o];
+                const uint16_t lk = empty ? 0 : core::policy::look_score(looks_[base + o], st, tick_, recent_span);
                 bool take = false;
                 if (slot < 0) take = true;
                 else if (empty != best_empty) take = empty;
@@ -653,7 +655,7 @@ int32_t ExpertTier::empty_slot_for(int layer, uint64_t need_bytes) const {
 }
 
 int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t stream, bool homes_too, bool whole, bool later,
-                          bool defer_copy, int* out_event) {
+                          bool defer_copy, int* out_event, uint64_t recent_span) {
     const size_t in = (size_t) layer * (size_t) n_expert_ + (size_t) e;
     if (inflight_[in] != 0) return -1;
     if (claims_ >= claim_cap_ || free_events_.empty()) {
@@ -669,7 +671,7 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
         if (in_place >= 0)
             max_out_bytes = std::min(ram_place_cap(layer, in_place), ram_place_cap(layer, spare_[(size_t) layer]));
     }
-    const int32_t slot = oldest_slot(layer, homes_too, best, bytes, max_out_bytes);
+    const int32_t slot = oldest_slot(layer, homes_too, best, bytes, max_out_bytes, recent_span);
     if (slot < 0 || best == tick_) return -1;   // every fitting slot is in use by this very lookup
     const bool home = homes_.main > 0 && slot < base_slots();
     const int32_t o = owner_[(size_t) slot];

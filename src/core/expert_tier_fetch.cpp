@@ -11,12 +11,12 @@
 
 namespace basalt::core {
 
-int ExpertTier::fetch(int layer, Lookup& lk, const Use* use) {
-    return fetch_impl(layer, lk, use, nullptr, false, false);
+int ExpertTier::fetch(int layer, Lookup& lk, const Use* use, const std::vector<int>* warm) {
+    return fetch_impl(layer, lk, use, nullptr, false, false, warm);
 }
 
 int ExpertTier::fetch_rows(int layer, Lookup& lk, const int* start, bool pipeline_waves, bool multi_chunk) {
-    return fetch_impl(layer, lk, nullptr, start, pipeline_waves, multi_chunk);
+    return fetch_impl(layer, lk, nullptr, start, pipeline_waves, multi_chunk, nullptr);
 }
 
 int ExpertTier::prefetch_predicted(int layer, const int32_t* pred_ids, int n_pred) {
@@ -105,13 +105,15 @@ bool ExpertTier::earns_fetch_slot(int layer, const Lookup& lk, int i) const {
 }
 
 int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* start, bool pipeline_waves,
-                           bool multi_chunk) {
+                           bool multi_chunk, const std::vector<int>* warm) {
     fetch_active_.store(false, std::memory_order_relaxed);   // an early return leaves no stale fetch for finish_cpu to observe
     fetch_scratch_used_ = false;
     fetch_waves_ = 0;
     fetch_queue_layer_ = layer;
     fetch_queue_n_ = 0;
     fetch_queue_pos_ = 0;
+    fetch_queue_recent_span_ = 0;
+    fetch_had_prefetch_ = false;
     // with the RAM tier caching the file the bus stays with the reads and the promotions
     if (s_.diag_tier_frozen || reads_.is_open()) {
         clear_prefetch();
@@ -121,6 +123,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     const int bank = fetch_scratch_bank_;
     // Consume any in-flight speculative prefetch for `(layer, bank)` before pricing remaining unpredicted misses.
     const bool have_pf = use_scratch && prefetch_layer_ == layer && prefetch_bank_ == bank && prefetch_count_ > 0;
+    fetch_had_prefetch_ = have_pf;
     const int pf_count = have_pf ? prefetch_count_ : 0;
     const uint64_t pf_used_bytes = have_pf ? prefetch_used_bytes_ : 0ull;
     int pf_hits = 0;
@@ -152,11 +155,15 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         fetch_scratch_bank_bytes_ > scratch_off ? fetch_scratch_bank_bytes_ - scratch_off : 0ull;
     int np = 0, nf = 0;
     uint64_t miss_bytes = 0, max_miss_blob = 0;
+    const auto warmed = [&](int i) {
+        return warm && std::find(warm->begin(), warm->end(), lk.experts[i]) != warm->end();
+    };
     const auto eligible = [&](int i) {
-        return !lk.dropped[i] && pinned(layer, lk.experts[i]) && (use_scratch || s_.admit_uses == 0 || lk.again[i]);
+        return !lk.dropped[i] && pinned(layer, lk.experts[i]) &&
+               (warm || use_scratch || s_.admit_uses == 0 || lk.again[i]);
     };
     for (int i = 0; i < lk.k; ++i)
-        if (!lk.dev[i] && !lk.peer[i] && !lk.dropped[i]) {
+        if (!lk.dev[i] && !lk.peer[i] && !lk.dropped[i] && !warmed(i)) {
             if (eligible(i)) {
                 const uint64_t aligned = (blob_bytes_at(layer, lk.experts[i]) + 255ull) & ~uint64_t(255u);
                 ++np;
@@ -178,23 +185,32 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                            fetch_scratch_bank_bytes_ >= max_miss_blob;
     const float share = bus_share_[regime].load(std::memory_order_relaxed);
     const uint32_t obs = bus_obs_[regime].load(std::memory_order_relaxed);
-    const uint64_t cap_bank_bytes = can_multi ? fetch_scratch_bank_bytes_ : avail_bank_bytes;
-    const int measured = !pc
-        ? core::policy::minimax_bus_count(np, nf, use_scratch, miss_bytes, cap_bank_bytes,
-                                          bus_ms_per_mib_, cpu_ms_per_exp_[regime], can_multi, max_miss_blob)
-        : -1;
-    int left = measured >= 0 ? measured : core::policy::adaptive_bus_count(np, nf, share);
-    const bool ram_only_single = homes_.file == 0 && !pc;
-    const double avg_mib = np > 0 ? ((double) miss_bytes / (double) np) / (1024.0 * 1024.0) : 0.0;
-    const uint32_t probe_mask =
-        core::policy::bus_probe_mask(obs, share, bus_ms_per_mib_, cpu_ms_per_exp_[regime], ram_only_single);
-    const bool skip_probe =
-        core::policy::skip_bus_probe(obs, avg_mib, bus_ms_per_mib_, cpu_ms_per_exp_[regime], ram_only_single);
-    if (nf == 0 && np >= 2 && left >= np && !skip_probe &&
-        (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & probe_mask) == 0)
-        left = np - 1;
-    else if (left == 0 && np >= 1 && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 255u) == 0)
-        left = 1;
+    bool observe = true;
+    int left;
+    if (warm) {
+        const bool probe = np > 0 && np + nf >= 2 && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 7u) == 0;
+        const auto split = core::policy::cold_bus_split(np, nf, share, probe);
+        left = split.copies;
+        observe = split.observe;
+    } else {
+        const uint64_t cap_bank_bytes = can_multi ? fetch_scratch_bank_bytes_ : avail_bank_bytes;
+        const int measured = !pc
+            ? core::policy::minimax_bus_count(np, nf, use_scratch, miss_bytes, cap_bank_bytes,
+                                              bus_ms_per_mib_, cpu_ms_per_exp_[regime], can_multi, max_miss_blob)
+            : -1;
+        left = measured >= 0 ? measured : core::policy::adaptive_bus_count(np, nf, share);
+        const bool ram_only_single = homes_.file == 0 && !pc;
+        const double avg_mib = np > 0 ? ((double) miss_bytes / (double) np) / (1024.0 * 1024.0) : 0.0;
+        const uint32_t probe_mask =
+            core::policy::bus_probe_mask(obs, share, bus_ms_per_mib_, cpu_ms_per_exp_[regime], ram_only_single);
+        const bool skip_probe =
+            core::policy::skip_bus_probe(obs, avg_mib, bus_ms_per_mib_, cpu_ms_per_exp_[regime], ram_only_single);
+        if (nf == 0 && np >= 2 && left >= np && !skip_probe &&
+            (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & probe_mask) == 0)
+            left = np - 1;
+        else if (left == 0 && np >= 1 && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 255u) == 0)
+            left = 1;
+    }
     const double link0 = (size_t) layer < rates_.size() ? rates_[(size_t) layer].link0 : 1.0;
     const double link1 = (size_t) layer < rates_.size() ? rates_[(size_t) layer].link1 : 1.0;
     int far = pc ? std::min(core::policy::adaptive_peer_bus_count(left, link0, link1), pc->scratch_free()) : 0;
@@ -208,7 +224,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     uint64_t ord_bytes[kMaxK] = {};
     const bool per_exp = has_per_expert(layer);
     for (int i = lk.k - 1; i >= 0; --i) {
-        if (lk.dev[i] || lk.peer[i] || !eligible(i)) continue;   // pinned sources only
+        if (lk.dev[i] || lk.peer[i] || !eligible(i) || warmed(i)) continue;   // pinned sources only
         order[n_ord++] = i;
         if (per_exp) {
             ord_earns[i] = use_scratch && protect_lru && earns_fetch_slot(layer, lk, i);
@@ -224,9 +240,17 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                 if (ord_earns[a] != ord_earns[b]) return ord_earns[a];
                 if (ord_bytes[a] != ord_bytes[b]) return ord_bytes[a] < ord_bytes[b];
             }
+            if (warm && !looks_.empty()) {
+                const size_t offset = (size_t) layer * (size_t) n_expert_;
+                return looks_[offset + lk.experts[a]] > looks_[offset + lk.experts[b]];
+            }
             return lk.again[a] && !lk.again[b];
         });
     }
+    // With one card and read-ahead (CPU pool warming or speculative H2D prefetch), permanent slot claims
+    // give a burst of hits in the last eight windows a short lead over stale counts.
+    const uint64_t recent_span = (warm || have_pf) && !pc ? 8ull * (uint64_t) n_layers_ : 0;
+    fetch_queue_recent_span_ = recent_span;
     int far_started = 0;
     struct FetchItem {
         int lk_idx = -1;
@@ -249,7 +273,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                                                       : (!protect_lru || earns_fetch_slot(layer, lk, i)));
         if (far > 0 && pc->scratch_fits(e_bytes)) {
             --left;
-            if (admit) {
+            if (admit && (!warm || earns_fetch_slot(layer, lk, i))) {
                 const int32_t slot = claim(layer, lk.experts[i], lk.host[i], copy_stream_, false, false, /*later=*/true);
                 if (slot < 0 && !use_scratch) continue;
             }
@@ -263,7 +287,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
             const uint8_t* const orig_host = lk.host[i];
             if (admit)
                 slot = claim(layer, lk.experts[i], orig_host, fetch_stream_, false, /*whole=*/true, /*later=*/false,
-                             /*defer_copy=*/true, &ev);
+                             /*defer_copy=*/true, &ev, recent_span);
             if (slot >= 0) {
                 --left;
                 const uint8_t* dst = slot_ptr(slot);
@@ -437,7 +461,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         cudaStreamWaitEvent(copy_stream_, fetch_ev_, 0);   // keep background promotions behind this layer's critical-path fetch
         if (core::PeerExperts* p = peer_for(layer)) p->copies_after(fetch_ev_);
     }
-    if (started > 0 || far_started > 0) {
+    if (observe && (started > 0 || far_started > 0)) {
         fetch_main_ = started > 0;
         fetch_peer_ = far_started > 0 ? pc : nullptr;
         fetch_active_.store(true, std::memory_order_release);   // finish_cpu weighs the fetch event(s) against the CPU share
@@ -488,7 +512,7 @@ int ExpertTier::fetch_next_chunk(int layer, Lookup& lk, bool pipeline_waves, std
         int ev = -1;
         if (admit)
             slot = claim(layer, lk.experts[i], orig_host, fetch_stream_, false, /*whole=*/true, /*later=*/false,
-                         /*defer_copy=*/true, &ev);
+                         /*defer_copy=*/true, &ev, fetch_queue_recent_span_);
         if (slot >= 0) {
             const uint8_t* dst = slot_ptr(slot);
             h2d_dst[n_h2d] = const_cast<uint8_t*>(dst);
@@ -636,6 +660,8 @@ void ExpertTier::release_fetch(cudaStream_t main) {
 void ExpertTier::promote(int layer, const Lookup& lk) {
     if (s_.diag_tier_frozen) return;
     const bool compact_layer = !ram_compact_.empty() && ram_compact_[(size_t) layer];
+    const uint64_t recent_span =
+        (fetch_had_prefetch_ && fetch_queue_layer_ == layer && peers_.empty()) ? 8ull * (uint64_t) n_layers_ : 0;
     for (int i = 0; i < lk.k; ++i) {
         const bool from_scratch = lk.scratch[i];
         if ((!from_scratch && (lk.dev[i] || lk.fetched[i])) || lk.dropped[i] || !pinned(layer, lk.experts[i])) continue;   // pinned sources only
@@ -664,7 +690,8 @@ void ExpertTier::promote(int layer, const Lookup& lk) {
         }
         const uint8_t* const src = lk.host[i] ? lk.host[i] : ram_ptr(layer, lk.experts[i]);
         if (!move_to_peer(layer, lk.experts[i], src))
-            claim(layer, lk.experts[i], src, copy_stream_, /*homes_too=*/true, /*whole=*/false, /*later=*/true);
+            claim(layer, lk.experts[i], src, copy_stream_, /*homes_too=*/true, /*whole=*/false, /*later=*/true,
+                  /*defer_copy=*/false, /*out_event=*/nullptr, recent_span);
     }
 }
 

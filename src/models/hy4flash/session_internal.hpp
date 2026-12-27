@@ -425,6 +425,10 @@ private:
     static core::ExpertTier::Reserve tier_reserve() { return expert_tier_reserve(); }
     bool ensure_tier(std::string& err);
     bool moe(int l, int R, std::string& err, bool fuse_tail = false);
+    bool warm_routes_ = false;
+    std::vector<int> warm_ids_;
+    bool warm_experts(int tl, int rows, std::string& err);
+    void moe_router(int l, int R, int32_t* ids, bool lossy);
     void moe_head(int l, int R, bool prompt);
     void moe_tail(int l, int R);
 
