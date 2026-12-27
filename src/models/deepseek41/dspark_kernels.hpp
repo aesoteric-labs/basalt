@@ -58,7 +58,8 @@ void dspark_moe_combine(const float* d, const float* w, const float* shared, int
                         void* stream);
 
 /// kv = rope(rms_norm(raw) * norm_w) for rows of 512 with the last 64 dims rotated at pos[t]; written to kv_out
-/// [T][512] (fp32, may be null) and, when `ring` is not null, as fp16 to slot pos % ring_slots of ring.
+/// [T][512] (fp32, may be null) and, when `ring` is not null, as fp16 to slot pos % ring_slots of ring (or linearly
+/// to row `t` when `ring_slots <= 0`).
 void dspark_kv_rope(const float* raw, const float* norm_w, const int32_t* pos, int n_tokens, float eps,
                     const float* rope_freq, float* kv_out, uint16_t* ring, int ring_slots, void* stream);
 

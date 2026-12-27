@@ -133,10 +133,11 @@ struct DsparkDrafter::Impl {
     // scratch (sized for batch_cap * kT rows)
     float *x = nullptr, *x2 = nullptr, *cur = nullptr, *normed = nullptr, *attn_o = nullptr, *ffn_sum = nullptr,
           *sh_out = nullptr, *coef_a = nullptr, *coef_f[2] = {nullptr, nullptr}, *hc_ws = nullptr, *rlogits = nullptr,
-          *rw = nullptr, *kvraw = nullptr, *blockkv = nullptr, *qr = nullptr, *q = nullptr, *attn = nullptr,
+          *rw = nullptr, *kvraw = nullptr, *qr = nullptr, *q = nullptr,
           *oa = nullptr, *mws = nullptr, *sh_g = nullptr, *sh_u = nullptr, *sh_h = nullptr,
           *moe_d = nullptr, *logits = nullptr, *col = nullptr, *w1p = nullptr, *dconf = nullptr, *hcout = nullptr,
           *feat = nullptr, *mainx = nullptr, *mainxn = nullptr;
+    uint16_t* blockkv = nullptr;   // [cap_rows][kLatent] fp16 block-local KV rows for TC sparse MQA
     void *xq = nullptr, *xq2 = nullptr, *sh_q1 = nullptr, *sh_q2 = nullptr, *moe_hq = nullptr, *moe_group_ws = nullptr,
          *am_ws = nullptr, *am_ws_batch = nullptr, *sample_ws = nullptr, *vhead_ws = nullptr;
     int32_t *ids = nullptr, *dmeta = nullptr, *dpos = nullptr, *dstart = nullptr, *dn = nullptr, *dlim = nullptr,

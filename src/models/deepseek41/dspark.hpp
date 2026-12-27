@@ -125,8 +125,8 @@ public:
                      const DsparkDrawMeta* draw = nullptr);
     /// Waits for the block.
     bool draft_end(DsparkDraft& out, std::string& err);
-    /// Runs `count` blocks in batched GPU passes (chunked internally), producing outputs bitwise identical to calling
-    /// `draft_begin` + `draft_end` for each item in turn.
+    /// Runs `count` blocks in batched GPU passes (chunked internally), matching calling `draft_begin` + `draft_end`
+    /// for each item in turn.
     bool draft_batch(const DsparkBatchItem* items, int count, DsparkDraft* out, std::string& err);
     /// Forgets window `w`'s rows at or above `pos`: another conversation's rows are not to be read.
     void forget_from(int w, int64_t pos);

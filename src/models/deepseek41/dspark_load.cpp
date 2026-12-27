@@ -49,7 +49,7 @@ struct ScratchOffsets {
     // Overlay branch 1: body-only intermediates (dead before run_head / run_head_batch begins)
     size_t x = 0, x2 = 0, attn_o = 0, ffn_sum = 0, sh_out = 0;
     size_t coef_a = 0, coef_f[2] = {};
-    size_t hc_ws = 0, rlogits = 0, rw = 0, ids = 0, blockkv = 0, qr = 0, q = 0, attn = 0, oa = 0, mws = 0;
+    size_t hc_ws = 0, rlogits = 0, rw = 0, ids = 0, blockkv = 0, qr = 0, q = 0, oa = 0, mws = 0;
     size_t sh_g = 0, sh_u = 0, sh_h = 0, moe_d = 0, xq2 = 0, sh_q1 = 0, sh_q2 = 0, moe_hq = 0, moe_group_ws = 0;
     // Overlay branch 2: head-only intermediates (logits + col; non-null for vhead score/rescore & overflow fallback)
     size_t logits = 0, col = 0;
@@ -125,10 +125,9 @@ ScratchOffsets plan_scratch_slab(int batch_cap, int mws_rows, size_t n_windows, 
     o.rlogits = sb.reserve((size_t) cap_rows * kExperts * sizeof(float));
     o.rw = sb.reserve((size_t) cap_rows * kUsed * sizeof(float));
     o.ids = sb.reserve((size_t) cap_rows * kUsed * sizeof(int32_t));
-    o.blockkv = sb.reserve((size_t) cap_rows * kLatent * sizeof(float));
+    o.blockkv = sb.reserve((size_t) cap_rows * kLatent * sizeof(uint16_t));
     o.qr = sb.reserve((size_t) cap_rows * kAttnQRank * sizeof(float));
     o.q = sb.reserve((size_t) cap_rows * kAttnHeads * kAttnHeadDim * sizeof(float));
-    o.attn = sb.reserve((size_t) cap_rows * kAttnHeads * kAttnHeadDim * sizeof(float));
     o.oa = sb.reserve(attn_out_scratch_floats(cap_rows) * sizeof(float));
     o.mws = sb.reserve((sparse_mqa_workspace_floats(mws_rows, kT) + 64) * sizeof(float));
     o.sh_g = sb.reserve((size_t) cap_rows * kFF * sizeof(float));
@@ -803,10 +802,9 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
     rlogits = slab_ptr<float>(scratch_slab, so.rlogits);
     rw = slab_ptr<float>(scratch_slab, so.rw);
     ids = slab_ptr<int32_t>(scratch_slab, so.ids);
-    blockkv = slab_ptr<float>(scratch_slab, so.blockkv);
+    blockkv = slab_ptr<uint16_t>(scratch_slab, so.blockkv);
     qr = slab_ptr<float>(scratch_slab, so.qr);
     q = slab_ptr<float>(scratch_slab, so.q);
-    attn = slab_ptr<float>(scratch_slab, so.attn);
     oa = slab_ptr<float>(scratch_slab, so.oa);
     mws = slab_ptr<float>(scratch_slab, so.mws);
     sh_g = slab_ptr<float>(scratch_slab, so.sh_g);

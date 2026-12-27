@@ -247,6 +247,20 @@ int main() {
         }
     }
     verdict("kv rope", dstest::compare(dkv.down(), kv_ref, 1e-2), 1e-5);
+    {   // linear FP16 output (ring_slots == 0) matches the ring FP16 slots written for the same rows bit for bit
+        Dev<uint16_t> dkv_f16((size_t) kT * 512);
+        dspark_kv_rope(draw.p, dnw.p, dpos.p, kT, 1e-20f, dfreq.p, nullptr, dkv_f16.p, 0, nullptr);
+        check(cudaDeviceSynchronize(), "kv_rope f16 linear");
+        const auto got_lin = dkv_f16.down();
+        const auto got_ring = dring.down();
+        bool same = true;
+        for (int t = 0; t < kT && same; ++t) {
+            const size_t rslot = (size_t) (pos[t] % 132);
+            same = std::memcmp(&got_lin[(size_t) t * 512], &got_ring[rslot * 512], 512 * sizeof(uint16_t)) == 0;
+        }
+        std::printf("%-22s %s\n", "kv rope f16 linear", same ? "bitwise" : "FAIL");
+        if (!same) ++failures;
+    }
 
     // ---- stream mean, per row and independent of how many rows share a launch
     {

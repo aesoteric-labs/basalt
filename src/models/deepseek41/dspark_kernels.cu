@@ -49,7 +49,10 @@ __global__ void k_kv_rope(const float* __restrict__ raw, const float* __restrict
         o = (c & 1) ? x0 * s + x1 * co : x0 * co - x1 * s;
     }
     if (kv_out) kv_out[(size_t) t * kLatentW + c] = o;
-    if (ring) ring[(size_t) (pos[t] % ring_slots) * kLatentW + c] = __float2half(o);
+    if (ring) {
+        const size_t dst_row = ring_slots > 0 ? (size_t) (pos[t] % ring_slots) : (size_t) t;
+        ring[dst_row * kLatentW + c] = __float2half(o);
+    }
 }
 
 __global__ void k_hc_mean(const float* x, int n, float* __restrict__ out, int out_stride) {
