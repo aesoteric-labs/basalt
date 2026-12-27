@@ -61,7 +61,7 @@ int main() {
     {
         double sum_dl = 0.0;
         double sum_pos5 = 0.0;
-        constexpr int kSeeds = 6;
+        constexpr int kSeeds = 12;
         for (int s = 0; s < kSeeds; ++s) {
             std::mt19937 rng(997u * (unsigned) s + 17u);
             DraftCost dc;

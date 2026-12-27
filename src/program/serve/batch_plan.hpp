@@ -634,7 +634,9 @@ private:
     static int bucket_of(int n_slots) { return n_slots <= 1 ? 0 : n_slots <= 3 ? 1 : n_slots <= 5 ? 2 : 3; }
     // Exact active-set 3-variable NNLS on unit-RMS scaled columns with a scale-invariant relative ridge,
     // enumerating all 7 non-empty active subsets so correlated (R, U) columns converge cleanly.
-    bool solve_nnls(const double m[3][3], const double v[3], double y2, double w, double out_p[3],
+    // Single-concurrency MoE fits keep a moderate ridge on linear slope `b` (2e-3) to prevent collinear jitter
+    // from collapsing `c -> 0`, while multi-concurrency fits relax it to 1e-4 once `R` and `U` separate.
+    bool solve_nnls(const double m[3][3], const double v[3], double y2, double w, bool multi_n, double out_p[3],
                     double& out_obj) const {
         if (w <= 0.0) return false;
         double norm[3], g[3][3], r[3];
@@ -644,7 +646,7 @@ private:
             for (int j = 0; j < 3; ++j)
                 g[i][j] = norm[i] > 0.0 && norm[j] > 0.0 ? m[i][j] / (norm[i] * norm[j]) : 0.0;
         }
-        const double reg[3] = {1e-6, (e_ > 0 && k_ > 0) ? 1e-4 : 1e-5, 1e-5};
+        const double reg[3] = {1e-6, (e_ > 0 && k_ > 0) ? (multi_n ? 1e-4 : 2e-3) : 1e-5, 1e-5};
         double best_obj = 1e300;
         bool found = false;
         double best_p[3] = {0.0, 0.0, 0.0};
@@ -725,7 +727,7 @@ private:
         for (int idx = 0; idx < kNumRhos; ++idx) {
             const int c = order[idx];
             double p[3] = {}, obj = 0.0;
-            if (!solve_nnls(m[c], v[c], y2[c], w, p, obj)) continue;
+            if (!solve_nnls(m[c], v[c], y2[c], w, multi_n, p, obj)) continue;
             const double margin = multi_n ? 1e-12 : std::max(1e-12, 0.002 * std::max(best_obj, 1e-6 * w));
             if (best_c < 0 || obj < best_obj - margin) {
                 best_obj = obj;
