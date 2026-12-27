@@ -59,7 +59,7 @@ template <class Slot>
 bool prompt_window_queue(std::deque<std::string>& lines, std::vector<Slot>& slots) {
     for (size_t i = 0; i < lines.size();) {
         const std::string& cmd = lines[i];
-        if (cmd == "TRACE" || cmd.rfind("PFREE ", 0) == 0) { ++i; continue; }   // passed over, not popped
+        if (cmd == "TRACE" || cmd.rfind("PFREE ", 0) == 0 || cmd.rfind("BYIELD ", 0) == 0) { ++i; continue; }   // passed over, not popped
         if (cmd.rfind("BSTOP ", 0) != 0) return false;
         const int b = std::atoi(cmd.c_str() + 6);
         if (b < 0 || b >= (int) slots.size() || !slots[(size_t) b].active) { ++i; continue; }
@@ -113,6 +113,13 @@ inline bool admission_gridded(bool batch_on, int admit_slot, size_t n_slots, boo
 
 inline bool admission_can_yield(int admit_slot, size_t n_slots, bool has_ppl, int prompt_cache) {
     return admit_slot >= 0 && n_slots > 1 && (size_t) admit_slot < n_slots && !has_ppl && prompt_cache > 0;
+}
+
+/// Whether a completed non-final prompt part (`root_at`, `turn_at`, etc.) may yield immediately before starting the
+/// next part if `BYIELD` arrived during the final chunk of the part.
+inline bool should_yield_after_part(int64_t at, int64_t n, int64_t window_read_max, bool batch_running,
+                                    int window_rows, int alone_rows) {
+    return at < n - 1 && n - 1 - at > window_read_max && (batch_running ? window_rows > 0 : alone_rows > 0);
 }
 
 /// `one_part`: a read beside running slots shorter than the model's prefill_between_min_rows, read whole.

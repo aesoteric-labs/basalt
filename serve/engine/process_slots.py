@@ -225,8 +225,34 @@ class EngineSlots:
 
     YIELDS_MAX = 2                # times one prompt read may give way before making progress
     YIELD_PROGRESS_TOKENS = 16384 # prefill tokens of forward progress that earn another yield
+    YIELD_PROGRESS_S = 2.0        # seconds of forward prefill progress that earn another yield (bounds slow-tok/s TTFT)
     WAIT_URGENT_S = 15.0          # wait duration after which any queued request becomes urgent (FIFO)
     PARKED_PROMPTS_MAX_BYTES = 32 * 1024 * 1024   # RAM budget for parked prefix keys
+
+    def _yield_progress_ready(self, yields: int, last_yield_at: int, base_cached: int, run_started_at: float,
+                              now: float | None = None) -> bool:
+        """Whether a running prompt read has made enough forward progress to give way again via BYIELD.
+
+        Under `YIELDS_MAX` yields, a prompt yields immediately. Once `YIELDS_MAX` is reached (or after urgent
+        promotion), it must make genuine forward progress before yielding again: either `YIELD_PROGRESS_TOKENS`
+        newly prefilled tokens (fast hardware) or at least one newly prefilled token and `YIELD_PROGRESS_S` seconds
+        of net prefill wall time since RESUME / run start. Bounding by wall time prevents a 500K-token monolith
+        running at slow concurrent tok/s from starving short prompts for minutes while still guaranteeing steady
+        forward progress on every turn.
+        """
+        if yields < self.YIELDS_MAX:
+            return True
+        pp = self.prompt_progress()
+        cached = max(base_cached, int(pp.get("cache") or 0))
+        pos = max(cached, int(pp.get("read") or 0))
+        advanced = pos - max(last_yield_at, cached)
+        if advanced >= self.YIELD_PROGRESS_TOKENS:
+            return True
+        if advanced > 0 and run_started_at > 0.0 and self.YIELD_PROGRESS_S > 0.0:
+            t0 = max(run_started_at, float(pp.get("resume_t") or 0.0))
+            cur = time.monotonic() if now is None else now
+            return cur - t0 >= self.YIELD_PROGRESS_S
+        return False
 
     def _wait_pass_limit(self) -> int:
         return min(4, max(2, int(getattr(self, "batch", 0) or 0) // 2))

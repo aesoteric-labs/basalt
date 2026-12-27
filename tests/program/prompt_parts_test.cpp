@@ -1,5 +1,6 @@
 // tests/program/prompt_parts_test.cpp - where a prompt read from token 0 places the chain's root (header-only, CPU).
 #include "program/serve/prompt_parts.hpp"
+#include "program/serve/prompt_window.hpp"
 
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/program/conv_cache.hpp"
@@ -622,6 +623,28 @@ int run_prompt_parts_test() {
         auto co_hit = basalt::program::serve::chain_or_slot(basalt::program::serve::SlotStart<ScopedCk>{}, 0, solo_chain, 0,
                                                             eligible, "scope_b", 60, t0 + 10000000000ull);
         check(co_hit.slot == 0 && co_hit.tokens == 5, "chain_or_slot: same scope in solo chain hits");
+    }
+    {
+        using basalt::program::serve::prompt_window_queue;
+        using basalt::program::serve::should_yield_after_part;
+        struct Slot { bool active, stop; };
+        std::vector<Slot> slots = {{true, false}, {false, false}};
+        std::deque<std::string> commands = {"BYIELD 1", "BSTOP 0"};
+        check(prompt_window_queue(commands, slots) && slots[0].stop &&
+                  commands == std::deque<std::string>{"BYIELD 1"},
+              "prompt_window_queue passes over pending BYIELD without dropping it so trailing BSTOP still applies");
+        check(should_yield_after_part(2048, 564819, 32, true, 4096, 0),
+              "should_yield_after_part allows yielding after non-final part during concurrent batch decode");
+        check(!should_yield_after_part(2048, 564819, 32, true, 0, 8192),
+              "should_yield_after_part refuses concurrent yield when model has no batch window grid");
+        check(should_yield_after_part(2048, 564819, 32, false, 4096, 8192),
+              "should_yield_after_part allows yielding after non-final part when model has solo yield grid");
+        check(!should_yield_after_part(2048, 564819, 32, false, 4096, 0),
+              "should_yield_after_part refuses solo yield when model has no alone grid");
+        check(!should_yield_after_part(564818, 564819, 32, true, 4096, 8192),
+              "should_yield_after_part refuses yield at final prompt token");
+        check(!should_yield_after_part(564800, 564819, 32, true, 4096, 8192),
+              "should_yield_after_part skips yield when remaining tail folds into decode windows");
     }
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;

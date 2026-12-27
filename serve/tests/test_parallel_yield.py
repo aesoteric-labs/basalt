@@ -637,6 +637,276 @@ class YieldFairnessUnit(unittest.TestCase):
         self.assertTrue(e_disk.conv_cache_enabled)
         self.assertEqual(e_disk.parked_prompts_cap, 64)
 
+    def test_yield_progress_ready_time_quantum_bounds_slow_monolith_and_respects_resume(self):
+        e = _stub_engine(4)
+        e.YIELD_PROGRESS_S = 2.0
+        # Below YIELDS_MAX, yielding is allowed immediately without waiting on progress or time.
+        self.assertTrue(e._yield_progress_ready(0, 0, 0, 100.0, now=100.0))
+        self.assertTrue(e._yield_progress_ready(e.YIELDS_MAX - 1, 0, 0, 100.0, now=100.0))
+
+        # At YIELDS_MAX with zero forward progress past RESUME/last_yield_at, time alone must NOT trigger a yield.
+        e._reset_read()
+        e._note_resume("RESUME 50000")
+        self.assertFalse(e._yield_progress_ready(e.YIELDS_MAX, 50000, 50000, 100.0, now=120.0))
+
+        # After one 512-token slice (well under YIELD_PROGRESS_TOKENS=16384), wait until YIELD_PROGRESS_S elapses.
+        e._note_read(["PP", "50512", "564819", "1000", "512.0"])
+        resume_t = e.prompt_progress()["resume_t"]
+        self.assertFalse(e._yield_progress_ready(e.YIELDS_MAX, 50000, 50000, resume_t - 5.0, now=resume_t + 1.0))
+        # Restore latency before RESUME must not burn the prefill quantum, and once YIELD_PROGRESS_S passes after
+        # RESUME with forward progress, yielding unlocks immediately.
+        self.assertTrue(e._yield_progress_ready(e.YIELDS_MAX, 50000, 50000, resume_t - 5.0, now=resume_t + 2.0))
+
+        # Fast hardware reaching YIELD_PROGRESS_TOKENS unlocks immediately even before YIELD_PROGRESS_S.
+        e._note_read(["PP", str(50000 + e.YIELD_PROGRESS_TOKENS), "564819", "50", "327680.0"])
+        self.assertTrue(e._yield_progress_ready(e.YIELDS_MAX, 50000, 50000, resume_t, now=resume_t + 0.05))
+
+    def test_short_prompt_preempts_slow_500k_monolith_within_time_quantum(self):
+        """A short prompt arriving while a 565K monolith is mid-prefill past YIELDS_MAX finishes within 1-2 slices
+        instead of waiting for 16,384 tokens."""
+        e = _stub_engine(4)
+        e.max_context = 1048576
+        e.YIELD_PROGRESS_S = 0.06
+        e.YIELD_PROGRESS_TOKENS = 16384
+        # Pre-seed slot 1 with 1058 tokens (tiny cached prompt) and slot 2 with 277444 tokens (warm cached prompt).
+        e._hold(1, 1058, prompt=(_prompt_key(list(range(1058))), 1058))
+        e._hold(2, 277444, prompt=(_prompt_key(list(range(277444))), 277444))
+        monolith_n = 564819
+        monolith_slice = 512
+        slice_delay_s = 0.03
+        # Monolith starts already past YIELDS_MAX (as after 2 prior yields or urgent promotion) at pos=100000.
+        e._hold(0, 100000)
+        monolith_pos = 100000
+        monolith_yield_positions = []
+        finish_times = {}
+        short_started = threading.Event()
+        monolith_running = threading.Event()
+        byield_ev = threading.Event()
+        state_lock = threading.Lock()
+        active_cmd = [None]
+
+        def drive_monolith(slot: int):
+            nonlocal monolith_pos
+            e.lines.put(f"RESUME {monolith_pos}")
+            monolith_running.set()
+            slices_this_turn = 0
+            while monolith_pos < monolith_n:
+                time.sleep(slice_delay_s)
+                with state_lock:
+                    monolith_pos = min(monolith_n, monolith_pos + monolith_slice)
+                    pos = monolith_pos
+                slices_this_turn += 1
+                e.lines.put(f"PP {pos} {monolith_n} {int(slices_this_turn * slice_delay_s * 1000)} 512.0")
+                if byield_ev.is_set() and pos < monolith_n:
+                    byield_ev.clear()
+                    monolith_yield_positions.append(pos)
+                    e.lines.put(f"YIELDED {slot} {pos}")
+                    e.lines.put(f"DONE 0 {monolith_n} 10.0 0.0 cancel 0 0 100000")
+                    e.lines.put(f"BADM {slot} 0")
+                    return
+                # Cap the mock monolith after yielding twice so the test finishes quickly once short prompts complete.
+                if len(monolith_yield_positions) >= 2 and slices_this_turn >= 2:
+                    monolith_pos = monolith_n
+            e.lines.put("T 70")
+            e.lines.put(f"DONE 1 {monolith_n} 10.0 1.0 stop 0 0 100000")
+            e.lines.put(f"BADM {slot} 0")
+
+        def fake_send(cmd: str):
+            if cmd.startswith("PMATCH "):
+                h = int(cmd.split()[1])
+                if h == 10:
+                    e.lines.put(f"PMATCH 10 {monolith_pos}:{monolith_pos} 0:1058 0:277444 0:0")
+                elif h == 11:
+                    e.lines.put(f"PMATCH 11 0:{monolith_pos} 1058:1058 0:277444 0:0")
+                elif h == 12:
+                    e.lines.put(f"PMATCH 12 0:{monolith_pos} 0:1058 277444:277444 0:0")
+            elif cmd.startswith("BYIELD "):
+                byield_ev.set()
+            elif cmd.startswith("BGEN "):
+                parts = cmd.split()
+                slot = int(parts[1])
+                ref = parts[-1]
+                active_cmd[0] = (slot, ref)
+                if ref == "#10":
+                    threading.Thread(target=drive_monolith, args=(slot,), daemon=True).start()
+                elif ref == "#11":
+                    e.lines.put("RESUME 1058")
+                    e.lines.put("T 71")
+                    e.lines.put("DONE 1 1059 1.0 1.0 stop 0 0 1058")
+                    e.lines.put(f"BADM {slot} 0")
+                elif ref == "#12":
+                    e.lines.put("RESUME 277444")
+                    e.lines.put("T 72")
+                    e.lines.put("DONE 1 277764 2.0 1.0 stop 0 0 277444")
+                    e.lines.put(f"BADM {slot} 0")
+
+        e._send = fake_send
+        # Force the monolith to start as promoted (yields == YIELDS_MAX), exercising the post-YIELDS_MAX time gate.
+        orig_take = e._take_control
+
+        def promote_monolith(cancel, plen, after_epoch=None, **kw):
+            gen = orig_take(cancel, plen, after_epoch=after_epoch, **kw)
+            try:
+                while True:
+                    yield next(gen)
+            except StopIteration as stop:
+                if plen > 400000:
+                    e._ctl_promoted = True
+                return stop.value
+
+        e._take_control = promote_monolith
+        outs = {}
+        errors = []
+
+        def run_req(name, handle, req_ids):
+            try:
+                t0 = time.monotonic()
+                toks = [t for t in e._generate_batched(req_ids, {"handle": handle, "gen": 1}, len(req_ids), 16, {},
+                                                       threading.Event(), None, None, None) if t is not None]
+                outs[name] = toks
+                finish_times[name] = time.monotonic() - t0
+            except BaseException as exc:  # noqa: BLE001
+                errors.append((name, exc))
+
+        mono_ids = [5] * monolith_n
+        s1_ids = list(range(1058)) + [999]
+        s4_ids = list(range(277444)) + [888] * 320
+
+        t_mono = threading.Thread(target=run_req, args=("monolith", 10, mono_ids))
+        t_mono.start()
+        self.assertTrue(monolith_running.wait(5))
+
+        t_s1 = threading.Thread(target=run_req, args=("s1", 11, s1_ids))
+        t_s1.start()
+        t_s1.join(5)
+        self.assertFalse(t_s1.is_alive())
+        short_started.set()
+
+        # Second short prompt arrives after monolith resumes past YIELDS_MAX -> still yields within YIELD_PROGRESS_S.
+        time.sleep(0.02)
+        t_s4 = threading.Thread(target=run_req, args=("s4", 12, s4_ids))
+        t_s4.start()
+        t_s4.join(5)
+        self.assertFalse(t_s4.is_alive())
+        t_mono.join(10)
+        self.assertFalse(t_mono.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(outs, {"s1": [71], "s4": [72], "monolith": [70]})
+        # Both short prompts preempted the monolith after far fewer than YIELD_PROGRESS_TOKENS (16,384) tokens!
+        self.assertGreaterEqual(len(monolith_yield_positions), 2, monolith_yield_positions)
+        self.assertLess(monolith_yield_positions[0] - 100000, 4096, monolith_yield_positions)
+        self.assertLess(monolith_yield_positions[1] - monolith_yield_positions[0], 4096, monolith_yield_positions)
+        self.assertLess(finish_times["s1"], 1.0, finish_times)
+        self.assertLess(finish_times["s4"], 1.0, finish_times)
+        self.assertFalse(any(e.slot_busy))
+        self.assertEqual((e.waiting, e.wait_lens), (0, []))
+
+    def test_continuous_short_prompts_cannot_starve_long_monolith_under_time_quantum(self):
+        """Under nonstop short-prompt arrivals, a long prompt promoted past YIELDS_MAX makes strictly positive
+        forward progress (>= YIELD_PROGRESS_S) on every resumed turn and completes without starving."""
+        e = _stub_engine(4)
+        e.YIELD_PROGRESS_S = 0.05
+        e.YIELD_PROGRESS_TOKENS = 16384
+        e.WAIT_URGENT_S = 0.15
+        long_n = 8192
+        slice_rows = 512
+        long_pos = 0
+        yield_positions = []
+        turn_durations = []
+        byield_ev = threading.Event()
+        long_done = threading.Event()
+        state_lock = threading.Lock()
+
+        def drive_long(slot: int):
+            nonlocal long_pos
+            t0 = time.monotonic()
+            e.lines.put(f"RESUME {long_pos}")
+            while long_pos < long_n:
+                time.sleep(0.02)
+                with state_lock:
+                    long_pos = min(long_n, long_pos + slice_rows)
+                    pos = long_pos
+                e.lines.put(f"PP {pos} {long_n} 20 512.0")
+                if byield_ev.is_set() and pos < long_n:
+                    byield_ev.clear()
+                    yield_positions.append(pos)
+                    turn_durations.append(time.monotonic() - t0)
+                    e.lines.put(f"YIELDED {slot} {pos}")
+                    e.lines.put(f"DONE 0 {long_n} 10.0 0.0 cancel 0 0 0")
+                    e.lines.put(f"BADM {slot} 0")
+                    return
+            e.lines.put("T 80")
+            e.lines.put(f"DONE 1 {long_n} 10.0 1.0 stop 0 0 0")
+            e.lines.put(f"BADM {slot} 0")
+
+        def fake_send(cmd: str):
+            if cmd.startswith("PMATCH "):
+                h = int(cmd.split()[1])
+                if h == 1:
+                    e.lines.put(f"PMATCH 1 {long_pos}:{long_pos} 0:0 0:0 0:0")
+                else:
+                    e.lines.put(f"PMATCH {h} 0:{long_pos} 0:0 0:0 0:0")
+            elif cmd.startswith("BYIELD "):
+                byield_ev.set()
+            elif cmd.startswith("BGEN "):
+                parts = cmd.split()
+                slot, ref = int(parts[1]), parts[-1]
+                if ref == "#1":
+                    threading.Thread(target=drive_long, args=(slot,), daemon=True).start()
+                else:
+                    e.lines.put("RESUME 0")
+                    e.lines.put("T 81")
+                    e.lines.put("DONE 1 64 1.0 1.0 stop 0 0 0")
+                    e.lines.put(f"BADM {slot} 0")
+
+        e._send = fake_send
+        errors = []
+        short_done = []
+
+        def run_long():
+            try:
+                toks = [t for t in e._generate_batched([3] * long_n, {"handle": 1, "gen": 1}, long_n, 16, {},
+                                                       threading.Event(), None, None, None) if t is not None]
+                self.assertEqual(toks, [80])
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(("long", exc))
+            finally:
+                long_done.set()
+
+        def run_short(idx: int):
+            try:
+                toks = [t for t in e._generate_batched([7] * 64, {"handle": idx, "gen": 1}, 64, 16, {},
+                                                       threading.Event(), None, None, None) if t is not None]
+                short_done.append((idx, toks))
+            except BaseException as exc:  # noqa: BLE001
+                errors.append((f"short-{idx}", exc))
+
+        t_long = threading.Thread(target=run_long)
+        t_long.start()
+        short_threads = []
+        for idx in range(2, 18):
+            if long_done.is_set():
+                break
+            th = threading.Thread(target=run_short, args=(idx,))
+            th.start()
+            short_threads.append(th)
+            time.sleep(0.025)
+        t_long.join(15)
+        for th in short_threads:
+            th.join(10)
+        self.assertFalse(t_long.is_alive())
+        self.assertFalse(any(th.is_alive() for th in short_threads))
+        self.assertEqual(errors, [])
+        self.assertEqual(len(short_done), len(short_threads))
+        # Past YIELDS_MAX, every subsequent yield required strictly forward progress AND >= YIELD_PROGRESS_S wall time.
+        self.assertGreater(len(yield_positions), e.YIELDS_MAX, yield_positions)
+        for prev, cur in zip(yield_positions[e.YIELDS_MAX - 1:], yield_positions[e.YIELDS_MAX:]):
+            self.assertGreater(cur, prev, yield_positions)
+        for dt in turn_durations[e.YIELDS_MAX:]:
+            self.assertGreaterEqual(dt, e.YIELD_PROGRESS_S * 0.9, turn_durations)
+        self.assertFalse(any(e.slot_busy))
+        self.assertEqual((e.waiting, e.wait_lens), (0, []))
+
 
 if __name__ == "__main__":
     unittest.main()

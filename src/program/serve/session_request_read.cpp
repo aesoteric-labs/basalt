@@ -343,6 +343,8 @@ Flow SessionRequest::read_to(int64_t to) {
                         return Flow::error;
                     if (!rt_.drain_split_pipeline()) return Flow::error;
                     if (runtime_.halted()) { cancelled = true; return Flow::quit; }
+                    if (grid > 0 && (batch_running || rt_.session().prefill_alone_rows() > 0) && yield_admission())
+                        return Flow::quit;
                     continue;   // the synchronized chunk already reported its progress
                 }
             }
@@ -393,6 +395,10 @@ Flow SessionRequest::read_to(int64_t to) {
         return Flow::error;
     }
     if (part_checkpoint(to) && to == turn_at && to != root_at && turn_anchor) mark_turn_anchor(runtime_.checks, to);
+    if (should_yield_after_part(at, n, kWindowReadMax, rt_.batch_running(), rt_.session().prefill_window_rows(),
+                                rt_.session().prefill_alone_rows()) &&
+        !runtime_.halted() && yield_admission())
+        return Flow::quit;
     if (after_image && can_yield && n - 1 - at > kWindowReadMax && !runtime_.halted() && yield_requested()) return park_prompt(0);
     return Flow::proceed;
 }

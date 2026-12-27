@@ -209,7 +209,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             n = int(f[1])
         except (IndexError, ValueError):
             return
-        update = {"cache": n}
+        update = {"cache": n, "resume_t": time.monotonic()}
         if len(f) >= 4:
             try:
                 eff_prompt, eff_cap = int(f[2]), int(f[3])

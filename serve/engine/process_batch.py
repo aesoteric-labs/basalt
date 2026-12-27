@@ -277,13 +277,8 @@ class EngineBatch:
             total = int(pp.get("total") or 0) or size()
             return max(1, total - read_pos(base_cached))
 
-        def may_yield(base_cached: int) -> bool:
-            if yields < self.YIELDS_MAX:
-                return True
-            pp = self.prompt_progress()
-            cached = max(base_cached, int(pp.get("cache") or 0))
-            pos = max(cached, int(pp.get("read") or 0))
-            return pos - max(last_yield_at, cached) >= self.YIELD_PROGRESS_TOKENS
+        def may_yield(base_cached: int, run_started_at: float) -> bool:
+            return self._yield_progress_ready(yields, last_yield_at, base_cached, run_started_at)
 
         def make_coalesce_cand():
             pb_cap = int((self.info or {}).get("prefill_batch") or 0)
@@ -378,6 +373,7 @@ class EngineBatch:
                         head = f"GENI {left}{gen_keys()} {embeddings}" if embeddings else f"GEN {left}{gen_keys()}"
                     self._reset_read()
                     resume_synced = False
+                    solo_t0 = time.monotonic()
                     self._send(f"{head} {ref()}")
                     if stamps is not None:                  # a solo run reads the prompt at once
                         stamps.setdefault("admitted", time.time())
@@ -395,7 +391,8 @@ class EngineBatch:
 
                     def ask_solo_yield():
                         nonlocal yield_sent, reserved, reserved_gen
-                        if (not yield_sent and not out and not pending and can_yield() and may_yield(solo_cached) and
+                        if (not yield_sent and not out and not pending and can_yield()
+                                and may_yield(solo_cached, solo_t0) and
                                 self._shorter_waiting(remaining(solo_cached), 2 if solo_slot is None else 1)):
                             if solo_slot is None:
                                 with self.slot_cv:      # slot the partial read will wait in
@@ -679,6 +676,7 @@ class EngineBatch:
                                 self._reset_read()
                                 resume_synced = False
                                 admit0 = len(out)
+                                admit_t0 = time.monotonic()
                                 self._send(f"{head} {ref()}")
                                 # admitted from here, unless the KV pool sends it back to wait (below)
                                 stamped = stamps is not None and "admitted" not in stamps
@@ -694,7 +692,7 @@ class EngineBatch:
 
                                 def ask_yield():    # a shorter request waits: the read gives way at its next chunk boundary
                                     nonlocal asked
-                                    if (not asked and can_yield() and may_yield(admit_cached) and
+                                    if (not asked and can_yield() and may_yield(admit_cached, admit_t0) and
                                             self._shorter_waiting(remaining(admit_cached))):
                                         self._send(f"BYIELD {slot}")
                                         asked = True
