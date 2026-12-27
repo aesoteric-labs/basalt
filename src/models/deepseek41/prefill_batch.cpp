@@ -270,9 +270,12 @@ bool PrefillImpl::chunk_batch(const BatchSegment* segs, const int* row0, int n_s
     if (!en.layers.empty()) issue_batch_reads(cur, segs, row0, n_segs, T);
 
     const int n_run = g_.n_layers;
+    // Nothing reads what leaves the last layer here (each prompt's last token runs as a decode step): once its
+    // attention has written the cache, the batch chunk is done. A dump still gets all of it.
+    const int n_ffn = g_.n_layers - (dump_dir_.empty() ? 1 : 0);
     for (int c = 0; c < nc_; ++c) {
         const size_t lo = (size_t) m_.tier_lo(c);
-        const size_t hi = std::min((size_t) n_run, lo + (size_t) m_.tier_layers(c));
+        const size_t hi = std::min((size_t) n_ffn, lo + (size_t) m_.tier_layers(c));
         if (cd_[c].ffn && lo < hi) cd_[c].ffn->chunk_layers(std::vector<int>(hi - lo, T));
     }
 
@@ -383,26 +386,28 @@ bool PrefillImpl::chunk_batch(const BatchSegment* segs, const int* row0, int n_s
         cudaEventRecord(ev_[(size_t) il * 3 + 1], st);
         if (!replicate_kv_after_batch(card, il, segs, row0, n_segs, T)) return false;
 
-        // Shared post-attention hc_post + FFN pre-collapse/norm, FFN mix, router, shared FFN, and routed FFN.
-        float* coef_f = cd.coef_f[il & 1];
-        hc_post_pre_rms_norm(cd.attn, cd.x, cd.coef_a, kHcCoef, wf(il, "ffn_norm.weight"), T, (int) n, g_.rms_eps,
-                             cd.x2, cd.cur, cd.normed, st);
-        run_hc_mixes_prompt(cd.x2, il, "hc_ffn_fn.weight", "hc_ffn_scale.weight", "hc_ffn_base.weight", T, hca, cd,
-                            coef_f, st);
-        const float* bias = wf(il, "exp_probs_b.bias");
-        run_router(il, cd.normed, bias, T, ra, cd, st);
-        if (cd.ffn) {
-            cd.ffn->prepare_routed(il, T, cd.ids, st, cd.normed);
-            if (!cd.ffn->shared(il, T, cd.normed, cd.sh, st, err)) return fail(err);
-            if (!cd.ffn->routed(il, T, cd.normed, cd.ids, cd.rw, cd.moe, st, err)) return fail(err);
-        } else {
-            if (!op_[card]->routed_experts_batch(il, 0, T, cd.normed, cd.ids, cd.rw, K, cd.moe, (int) n, st, err))
-                return fail(err);
-            if (!op_[card]->shared_expert_batch(il, 0, T, cd.normed, cd.sh, (int) n, st, err)) return fail(err);
+        if (il < n_ffn) {
+            // Shared post-attention hc_post + FFN pre-collapse/norm, FFN mix, router, shared FFN, and routed FFN.
+            float* coef_f = cd.coef_f[il & 1];
+            hc_post_pre_rms_norm(cd.attn, cd.x, cd.coef_a, kHcCoef, wf(il, "ffn_norm.weight"), T, (int) n, g_.rms_eps,
+                                 cd.x2, cd.cur, cd.normed, st);
+            run_hc_mixes_prompt(cd.x2, il, "hc_ffn_fn.weight", "hc_ffn_scale.weight", "hc_ffn_base.weight", T, hca, cd,
+                                coef_f, st);
+            const float* bias = wf(il, "exp_probs_b.bias");
+            run_router(il, cd.normed, bias, T, ra, cd, st);
+            if (cd.ffn) {
+                cd.ffn->prepare_routed(il, T, cd.ids, st, cd.normed);
+                if (!cd.ffn->shared(il, T, cd.normed, cd.sh, st, err)) return fail(err);
+                if (!cd.ffn->routed(il, T, cd.normed, cd.ids, cd.rw, cd.moe, st, err)) return fail(err);
+            } else {
+                if (!op_[card]->routed_experts_batch(il, 0, T, cd.normed, cd.ids, cd.rw, K, cd.moe, (int) n, st, err))
+                    return fail(err);
+                if (!op_[card]->shared_expert_batch(il, 0, T, cd.normed, cd.sh, (int) n, st, err)) return fail(err);
+            }
+            add(cd.moe, cd.sh, cd.sum, (int) ((size_t) T * n), st);
+            hc_post(cd.sum, cd.x2, coef_f, kHcCoef, T, (int) n, cd.x, st);
+            pre_prev = coef_f;
         }
-        add(cd.moe, cd.sh, cd.sum, (int) ((size_t) T * n), st);
-        hc_post(cd.sum, cd.x2, coef_f, kHcCoef, T, (int) n, cd.x, st);
-        pre_prev = coef_f;
         cudaEventRecord(ev_[(size_t) il * 3 + 2], st);
         if (live && il + 1 < n_run) {
             ticks_[(size_t) il] = {&live, (int) ((int64_t) T * (il + 1) / n_run)};
