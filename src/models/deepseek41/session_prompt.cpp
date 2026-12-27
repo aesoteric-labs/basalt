@@ -592,9 +592,27 @@ void Session::open_prompt_path(int n_tokens) {
     if (!t || prefill_) return;
     short_prompt_ = n_tokens <= prefillp::short_prompt_limit(m_.prompt_dims());   // its workspaces fit beside the copies
     if (short_prompt_) return;
+    const uint64_t need = prefill_lend_bytes(n_tokens);
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
-        if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e)) tc->shrink();
+        core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e);
+        if (!tc) continue;
+        // For long prompts that immediately call lend_tiers(prefill_lend_bytes), preserve segmented ext_ so
+        // lend() can unmap only the exact tail segments needed instead of closing the whole extension arena.
+        if (n_tokens >= kLendTierTokens && tc->partial_lend() && tc->mapped_ext() > 0) continue;
+        // For medium prompts (short_prompt_limit < n_tokens < kLendTierTokens), borrow only from segmented ext_
+        // when its mapped tail covers the shortfall, preserving base slots for decode.
+        if (need > 0 && !tc->frozen() && tc->partial_lend() && tc->mapped_ext() > 0) {
+            uint64_t free_b = 0, total_b = 0;
+            std::string why;
+            if (core::device_memory(-1, free_b, total_b, why)) {
+                const uint64_t target = need + tc->free_floor();
+                if (free_b >= target) continue;
+                const uint64_t miss = target - free_b;
+                if (miss <= (uint64_t) tc->mapped_ext() && tc->lend_bytes(miss)) continue;
+            }
+        }
+        tc->shrink();
     }
 }
 

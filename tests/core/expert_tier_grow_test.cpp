@@ -7,6 +7,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/platform/file.hpp"
+#include "expert_tier_loan.hpp"
 
 #include <cuda_runtime.h>
 
@@ -282,6 +283,8 @@ int main() {
         CHECK(cudaSetDevice(0) == cudaSuccess);
         t0.reset();
     }
+
+#include "expert_tier_grow_test_segmented.inc"
 
     cudaFreeHost(h_rows);
     platform::close_fd(fd);

@@ -263,13 +263,21 @@ public:
     /// dynamic slots with strictly hotter pinned RAM experts (queued asynchronously on `copy_stream_` when
     /// `async_swaps` is true), and seeds `looks_` up to `kLookCap / 2` for prompt-hot experts. No-op when frozen.
     void warm_from_hist(const float* hist, int64_t len, bool async_swaps = false);
-    /// Whether lend() can give up part of the base arena (ExpertTierSpec::lend_segment, copies, a segmented arena).
-    bool partial_lend() const { return !live_.empty(); }
+    /// Whether lend() can give up part of the base or extension arena (ExpertTierSpec::lend_segment, copies, a segmented arena).
+    bool partial_lend() const { return !live_.empty() || ext_partial_lend(); }
     /// Leaves `bytes` device bytes free above the floor by giving up the fewest slots: the ones beside the base arena,
     /// then each layer's last base slots in proportion to its share (the arena's tail holds every layer's last ones).
     /// First the most recently used experts of each layer move into the slots it keeps. False, with nothing given up,
     /// when all of them would not free that much (or without partial_lend). reclaim() maps them again (refilled with restore).
     bool lend(uint64_t bytes);
+    /// Gives up at least `miss` device bytes directly from the segmented extension/base arena (without querying free VRAM).
+    bool lend_bytes(uint64_t miss);
+    /// Remaps segmented base/extension segments up to `boundary` (at most `full_mapped_bytes()` combined) and restores them.
+    bool reclaim_to(int64_t boundary, std::string& err);
+    /// Total currently mapped bytes across base and (when VMM-segmented) extension arenas.
+    int64_t mapped_base() const { return cache_.mapped_bytes() + (ext_partial_lend() ? ext_.mapped_bytes() : 0); }
+    /// Currently mapped bytes of the extension arena (0 when closed).
+    int64_t mapped_ext() const { return ext_per_layer_ > 0 ? ext_.mapped_bytes() : 0; }
     /// An explicit new --vram-reserve-mib (`mib` < 0: the start's): the one time the size is planned again after the
     /// start. The slots that fit above the new reserve are opened; the response reports them.
     bool replan(int64_t mib, std::string& err);
@@ -434,7 +442,9 @@ public:
     const kernels::cpu::NativeFmt& fmt(int layer) const { return fmt_[(size_t) layer]; }
 
     /// The VRAM slots open now, every layer's.
-    int64_t slots() const { return live_base() + (int64_t) n_layers_ * ext_per_layer_; }
+    int64_t slots() const { return live_base() + ext_live_slots(); }
+    int64_t ext_per_layer() const { return ext_per_layer_; }
+    int64_t ext_live_slots() const;
     /// The experts the GPUs hold now: the main card's (the caller's device) and each second card's slots and the VRAM their
     /// slots take; and the slots' sum, what the engine reports as its expert slots.
     struct CardSlots { int device = 0; int64_t slots = 0; uint64_t bytes = 0; };
@@ -671,6 +681,14 @@ private:
     void keep_hottest(const std::vector<int64_t>& keep);
     core::ExpertCache ext_;                 ///< slots beside the base arena, open only while no prompt workspace is
     int64_t ext_per_layer_ = 0;             ///< slots each layer owns in `ext_`
+    int64_t ext_lo(int layer) const { return (int64_t) layer * ext_per_layer_; }
+    int64_t ext_slots() const { return (int64_t) n_layers_ * ext_per_layer_; }
+    int64_t ext_live_n(int layer) const;
+    bool ext_partial_lend() const { return ext_per_layer_ > 0 && ext_.segmented() && !ext_live_.empty(); }
+    void count_ext_live();
+    void keep_hottest_ext(const std::vector<int64_t>& keep_ext);
+    std::vector<int32_t> ext_phys_;         ///< [ext logical slot] physical slot in ext_ (empty when identity)
+    std::vector<int64_t> ext_live_;         ///< [layer] mapped ext_ slots prefix when ext_ is segmented
     /// [ext slot] byte capacity of each ext_ slot when multi-class mixed-rate sizing is active (empty = uniform max_blob).
     std::vector<uint64_t> ext_cap_;
     bool ram_queued_ = false;               ///< the RAM tier's reads are in the start's pass

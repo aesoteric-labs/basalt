@@ -80,7 +80,11 @@ bool ExpertTier::base_ready() {
 bool ExpertTier::finish_bulk() {
     flush_bulk();
     const bool base_ok = base_ready();
-    if (bulk_pending_.empty() && !ext_zero_pending_) return base_ok;
+    if (bulk_pending_.empty() && !ext_zero_pending_) {
+        const bool ok = base_ok && !bulk_submit_failed_;
+        bulk_submit_failed_ = false;
+        return ok;
+    }
     const cudaError_t ce = cudaStreamSynchronize(copy_stream_);
     if (ce != cudaSuccess)
         basalt::log::error(s_.area.c_str(), "tier restore sync: %s", cudaGetErrorString(ce));
@@ -118,6 +122,8 @@ bool ExpertTier::finish_bulk() {
         if (ext_zero_pending_) {   // its zeroing was part of the failed batch; a later grow opens it again
             ext_.close();
             ext_cap_.clear();
+            ext_phys_.clear();
+            ext_live_.clear();
             ext_per_layer_ = 0;
             owner_.resize((size_t) nb);
             busy_.resize((size_t) nb);
@@ -139,11 +145,11 @@ void ExpertTier::restore_enqueue(bool ranked_too, const float* hist) {
     const int64_t nb = base_slots();
     std::vector<int32_t> hist_order;
     for (int l = 0; l < n_layers_; ++l) {
-        const int64_t lo = base_lo_[(size_t) l], xlo = nb + (int64_t) l * ext_per_layer_;
+        const int64_t lo = base_lo_[(size_t) l], xlo = nb + ext_lo(l);
         int64_t empty = 0;
         if (homes_.main == 0)
             for (int64_t s = lo; s < lo + live_n(l); ++s) empty += owner_[(size_t) s] < 0 && !busy_[(size_t) s];
-        for (int64_t s = xlo; ext_per_layer_ && s < xlo + ext_per_layer_; ++s)
+        for (int64_t s = xlo; ext_per_layer_ && s < xlo + ext_live_n(l); ++s)
             empty += owner_[(size_t) s] < 0 && !busy_[(size_t) s];
         if (empty <= 0) continue;
         const auto placed_or_held = [&](int e) {
@@ -205,8 +211,8 @@ void ExpertTier::warm_from_hist(const float* hist, int64_t len, bool async_swaps
                 if (owner_[(size_t) s] < 0 && !busy_[(size_t) s]) { any_empty = true; break; }
         }
         if (!any_empty && ext_per_layer_ > 0) {
-            const int64_t xlo = nb + (int64_t) l * ext_per_layer_;
-            for (int64_t s = xlo; s < xlo + ext_per_layer_; ++s)
+            const int64_t xlo = nb + ext_lo(l);
+            for (int64_t s = xlo; s < xlo + ext_live_n(l); ++s)
                 if (owner_[(size_t) s] < 0 && !busy_[(size_t) s]) { any_empty = true; break; }
         }
     }
@@ -304,7 +310,7 @@ void ExpertTier::warm_from_hist(const float* hist, int64_t len, bool async_swaps
                 ebytes[(size_t) e] = blob_bytes_at(l, e);
             }
             dyn_slots.clear();
-            const int64_t lo = base_lo_[(size_t) l], xlo = nb + (int64_t) l * ext_per_layer_;
+            const int64_t lo = base_lo_[(size_t) l], xlo = nb + ext_lo(l);
             auto collect = [&](int64_t s0, int64_t n) {
                 for (int64_t s = s0; s < s0 + n; ++s) {
                     dyn_slots.push_back(
@@ -312,7 +318,7 @@ void ExpertTier::warm_from_hist(const float* hist, int64_t len, bool async_swaps
                 }
             };
             if (homes_.main == 0) collect(lo, live_n(l));
-            if (ext_per_layer_ > 0) collect(xlo, ext_per_layer_);
+            if (ext_per_layer_ > 0) collect(xlo, ext_live_n(l));
             const size_t layer_cap =
                 async_swaps ? std::min({max_async_layer, max_async_total - total_async, free_events_.size()}) : 0;
             const std::vector<core::policy::PrefillWarmSwap> swaps = core::policy::plan_prefill_warm_swaps(

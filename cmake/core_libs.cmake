@@ -230,7 +230,7 @@ add_library(tiers STATIC src/core/expert_source.cpp src/core/expert_source_compl
 target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tiers PUBLIC core kernels kernels_cpu ${_gpu_runtime_target})
 # the routed-expert tier: slots, per-layer LRU, RAM tier with CPU compute, file reads, second cards
-add_library(expert_tier STATIC src/core/expert_tier.cpp src/core/expert_tier_lookup.cpp src/core/expert_tier_fetch.cpp
+add_library(expert_tier STATIC src/core/expert_tier.cpp src/core/expert_tier_ext.cpp src/core/expert_tier_lookup.cpp src/core/expert_tier_fetch.cpp
   src/core/expert_tier_plan.cpp src/core/expert_tier_restore.cpp src/core/expert_tier_ram.cpp src/core/tier_reports.cpp)
 target_include_directories(expert_tier PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(expert_tier PUBLIC model tiers peer_share mmq core kernels kernels_cpu platform ${_gpu_runtime_target})
@@ -290,6 +290,7 @@ if(BUILD_TESTING)
     tests/core/core_header_suite_main.cpp
     tests/core/conversation_cache_test.cpp
     tests/core/conversation_cache_slots_test.cpp
+    tests/core/host_vmm_limit_test.cpp
     tests/core/resident_pack_room_test.cpp)
   target_link_libraries(core_header_tests PRIVATE platform)
   basalt_cpu_test(NAME core_header_tests COMMAND core_header_tests)

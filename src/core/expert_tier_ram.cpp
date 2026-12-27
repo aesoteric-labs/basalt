@@ -245,7 +245,9 @@ void ExpertTier::open_fetch_scratch(bool after_reclaim) {
     const uint64_t ext_reserve =
         (ext_per_layer_ == 0 && ext_n_ > 0)
             ? (any_per_expert() ? tiered_ext_bytes(ext_n_) : (uint64_t) ext_n_ * one_each_)
-            : 0;
+            : (ext_partial_lend() && ext_.mapped_bytes() < ext_.full_mapped_bytes()
+                   ? (uint64_t) (ext_.full_mapped_bytes() - ext_.mapped_bytes())
+                   : 0);
     uint64_t reserve_room = effective_reserve() + (after_reclaim ? 0 : modules_);
     if (!after_reclaim && cap_per_layer_ >= 0 && copies_room_ > 0)
         reserve_room = std::max<uint64_t>(reserve_room, copies_room_ + (256ull << 20));

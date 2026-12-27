@@ -27,7 +27,8 @@ const uint8_t* ExpertTier::blob_of(int layer, int e) const {
 const uint8_t* ExpertTier::slot_ptr(int32_t slot) const {
     const int64_t nb = base_slots();
     if (slot < nb) return cache_.device_slot(phys_.empty() ? slot : phys_[(size_t) slot]);
-    return ext_.device_slot((int32_t) (slot - nb));
+    const int32_t es = (int32_t) (slot - nb);
+    return ext_.device_slot(ext_phys_.empty() ? es : ext_phys_[(size_t) es]);
 }
 
 void ExpertTier::apply(const Pending& p) {
@@ -588,7 +589,7 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
     };
     if (homes_.main == 0 || (homes_too && spare_[(size_t) layer] >= 0))
         scan(base_lo_[(size_t) layer], live_n(layer), homes_.main > 0);
-    if (ext_per_layer_) scan(base_slots() + (int64_t) layer * ext_per_layer_, ext_per_layer_, false);
+    if (ext_per_layer_) scan(base_slots() + ext_lo(layer), ext_live_n(layer), false);
     if (slot < 0 && !looks_.empty()) best = tick_;
     return slot;
 }
@@ -648,7 +649,7 @@ int32_t ExpertTier::empty_slot_for(int layer, uint64_t need_bytes) const {
         }
     };
     if (homes_.main == 0) scan(base_lo_[(size_t) layer], live_n(layer));
-    if (ext_per_layer_) scan(base_slots() + (int64_t) layer * ext_per_layer_, ext_per_layer_);
+    if (ext_per_layer_) scan(base_slots() + ext_lo(layer), ext_live_n(layer));
     return slot;
 }
 
