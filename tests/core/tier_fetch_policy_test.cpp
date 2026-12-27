@@ -234,6 +234,54 @@ int main() {
         CHECK(!all_bus_faster(40, 0, true, 40 * 11 * MiB, 10 * MiB, 0.020, 1.8, /*multi_chunk=*/true, 11 * MiB));
         CHECK(minimax_bus_count(40, 0, true, 40 * 11 * MiB, 10 * MiB, 0.020, 1.8, /*multi_chunk=*/true, 11 * MiB) == 0);
 
+        // High-bandwidth RAM-home bus (0.020 ms/MiB) with moderate CPU (0.85..1.2 ms/exp): wide bursts (12..24 misses)
+        // stay 100% all-bus instead of triggering host memory-bus contention and miss_st wait_word stalls.
+        CHECK(all_bus_faster(12, 0, true, 12 * 11 * MiB, 168 * MiB, 0.020, 1.0));
+        CHECK(all_bus_faster(16, 0, true, 16 * 11 * MiB, 180 * MiB, 0.020, 0.85));
+        CHECK(all_bus_faster(20, 0, true, 20 * 11 * MiB, 240 * MiB, 0.020, 1.0));
+        CHECK(all_bus_faster(14, 0, true, 14 * 12 * MiB, 180 * MiB, 0.020, 0.90));
+        // Mid/slower PCIe (> kFastBusMsPerMib) keeps the standard kAllBusHysteresis = 1.15 bar.
+        CHECK(!all_bus_faster(12, 0, true, 12 * 11 * MiB, 168 * MiB, 0.045, 1.0));
+
+        // Probe mask relaxation & probe skip on fast RAM-home single-GPU buses after calibration.
+        CHECK(bus_probe_mask(3, 0.90f, 0.020, 1.2, /*ram_only=*/true) == 31u);
+        CHECK(bus_probe_mask(kFastBusProbeMinObs, 0.70f, 0.020, 1.2, /*ram_only=*/true) == 1023u);
+        CHECK(bus_probe_mask(kFastBusProbeMinObs, 0.90f, 0.045, 1.2, /*ram_only=*/true) == 31u);
+        CHECK(bus_probe_mask(kFastBusProbeMinObs, 0.90f, 0.020, 1.2, /*ram_only=*/false) == 31u);
+        CHECK(skip_bus_probe(kFastBusProbeMinObs, 11.0, 0.020, 1.0, /*ram_only=*/true));
+        CHECK(!skip_bus_probe(kFastBusProbeMinObs - 1, 11.0, 0.020, 1.0, /*ram_only=*/true));
+        CHECK(!skip_bus_probe(kFastBusProbeMinObs, 11.0, 0.020, 1.0, /*ram_only=*/false));    // file/peer
+        CHECK(!skip_bus_probe(kFastBusProbeMinObs, 11.0, 0.045, 1.0, /*ram_only=*/true));     // slower bus
+        CHECK(!skip_bus_probe(kFastBusProbeMinObs, 11.0, 0.020, 0.50, /*ram_only=*/true));    // fast CPU (eq=0.69 < 0.80)
+
+        // Single-GPU high-VRAM scratch sizing vs 40-layer slot math: enlarging from 7 to 13 slots/bank
+        // (13.5 MB blob -> 167.4 MiB/bank, 334.7 MiB total) takes +154.5 MiB (< half a 420 MiB 40-layer slot)
+        // and fits 8..14 average 11 MiB misses in a single bank without 2-chunk serialization.
+        {
+            const uint64_t blob_135 = 13500000ull;
+            const uint64_t want_7 = (7ull * blob_135) & ~uint64_t(255u);
+            const uint64_t want_13 = (13ull * blob_135) & ~uint64_t(255u);
+            const uint64_t res_7 = fetch_scratch_ext_reserve(want_7, blob_135);
+            const uint64_t res_13 = fetch_scratch_ext_reserve(want_13, blob_135);
+            CHECK(res_13 - res_7 < 160 * MiB);
+            CHECK(want_13 >= 14ull * 11 * MiB);   // 14 average misses fit in one bank
+            const uint64_t one_slot_40l = 420 * MiB;
+            const uint64_t base_keep = 634 * MiB + 256 * MiB;
+            const uint64_t floor_512 = 512 * MiB;
+            // With 800 MiB surplus above base_keep + floor_512: 0 expert slots lost (1 ext slot in both cases).
+            const uint64_t free_roomy = base_keep + floor_512 + 800 * MiB;
+            const int64_t ext_7 = grow_slots(free_roomy, base_keep + res_7, floor_512, one_slot_40l, 179, 384, -1);
+            const int64_t ext_13 = grow_slots(free_roomy, base_keep + res_13, floor_512, one_slot_40l, 179, 384, -1);
+            CHECK(ext_7 == 1 && ext_13 == 1);
+            // Worst-case remainder: at most 1 expert slot/layer lost out of 180.
+            for (uint64_t extra = 0; extra <= 2000; extra += 37) {
+                const uint64_t fb = base_keep + floor_512 + extra * MiB;
+                const int64_t e7 = grow_slots(fb, base_keep + res_7, floor_512, one_slot_40l, 170, 384, -1);
+                const int64_t e13 = grow_slots(fb, base_keep + res_13, floor_512, one_slot_40l, 170, 384, -1);
+                CHECK(e7 >= e13 && e7 - e13 <= 1);
+            }
+        }
+
         // Equilibrium share helper tracks true PCIe-vs-CPU ratio and clamps cleanly to [kBusShareMin, kBusShareMax].
         const float eq_fast = measured_bus_share(12.0, 0.021, 2.0);
         const float eq_slow = measured_bus_share(12.0, 0.087, 0.8);
@@ -399,17 +447,83 @@ int main() {
         CHECK(count_use(seeded_uses[0], 2));    // 2nd decode miss admits it
     }
 
-    // Speculative decode prefetch byte budget: uses 75% of a fetch_scratch bank (256B-aligned), reserving 25%
-    // for unpredicted true misses, and keeps at least one full blob when the bank can hold one.
+    // 6. Speculative decode prefetch byte budget & online rolling hit-rate throttle.
     {
-        constexpr uint64_t MiB = 1ull << 20;
         CHECK(prefetch_byte_budget(0, 10 * MiB) == 0);
         CHECK(prefetch_byte_budget(8 * MiB, 10 * MiB) == 0);
-        CHECK(prefetch_byte_budget(10 * MiB, 10 * MiB) == 10 * MiB);   // tight 1-blob bank still allows 1 blob
-        CHECK(prefetch_byte_budget(80 * MiB, 10 * MiB) == 60 * MiB);   // 75% of 80 MiB = 60 MiB
-        CHECK(prefetch_byte_budget(320 * MiB, 10 * MiB) == 240 * MiB); // 75% of 320 MiB = 240 MiB (leaves 80 MiB)
+        CHECK(prefetch_byte_budget(80 * MiB, 10 * MiB, 0.0, 0) == 0);
+        CHECK(prefetch_byte_budget(10 * MiB, 10 * MiB) == 10 * MiB);          // tight 1-blob bank still allows 1 blob
+        CHECK(prefetch_byte_budget(80 * MiB, 10 * MiB) == 20 * MiB);          // capped at kPrefetchMaxExperts (2 blobs)
+        CHECK(prefetch_byte_budget(320 * MiB, 10 * MiB) == 20 * MiB);         // never consumes 75% of large banks
+        CHECK(prefetch_byte_budget(168 * MiB, 12 * MiB, 0.0, 1) == 12 * MiB); // throttled to 1 expert
+        CHECK(prefetch_byte_budget(168 * MiB, 12 * MiB, 0.0, 5) == 24 * MiB); // clamped at kPrefetchMaxExperts (2)
+        // Time-bounded budget (`kPrefetchWindowMs = 0.55 ms`):
+        // - High-bandwidth bus (0.020 ms/MiB -> 27.5 MiB): fits 2 x 12 MiB experts.
+        // - Mid-bandwidth bus (0.040 ms/MiB -> 13.75 MiB): fits 1 x 12 MiB expert.
+        // - Slow bus (0.087 ms/MiB -> 6.3 MiB < 12 MiB): disables speculative prefetch (0 bytes).
+        CHECK(prefetch_byte_budget(168 * MiB, 12 * MiB, 0.020, 2) == 24 * MiB);
+        const uint64_t mid_b = prefetch_byte_budget(168 * MiB, 12 * MiB, 0.040, 2);
+        CHECK(mid_b >= 12 * MiB && mid_b < 24 * MiB && (mid_b & 255ull) == 0);
+        CHECK(prefetch_byte_budget(168 * MiB, 12 * MiB, 0.087, 2) == 0);
         const uint64_t unaligned = prefetch_byte_budget(300 * MiB + 128, 3 * MiB + 17);
-        CHECK((unaligned & 255ull) == 0 && unaligned >= 225 * MiB && unaligned <= 300 * MiB);
+        const uint64_t one_u = (3 * MiB + 17 + 255ull) & ~uint64_t(255u);
+        CHECK((unaligned & 255ull) == 0 && unaligned == 2 * one_u);
+
+        // PrefetchController: warmup -> high hit rate opens to 2; moderate hit rate holds at 1.
+        {
+            PrefetchController ctl;
+            for (int i = 0; i < 7; ++i) {
+                CHECK(ctl.next_cap() == 1);
+                ctl.observe(1, 1);
+            }
+            CHECK(ctl.next_cap() == 1);   // 7 < warmup 8
+            ctl.observe(1, 1);            // 8/8 = 100% -> opens to 2
+            CHECK(ctl.next_cap() == kPrefetchMaxExperts);
+            // Moderate accuracy (~33%): drops from 2 -> 1 without pausing.
+            PrefetchController mod;
+            for (int i = 0; i < 9; ++i) mod.observe(1, (i % 3 == 0) ? 1 : 0);
+            CHECK(mod.peek_cap() == 1 && mod.cooldown == 0);
+        }
+
+        // PrefetchController: false-positive storm triggers cooldown with exponential backoff 64 -> 128 -> 256
+        // and recovers cleanly when a probe hits and subsequent accuracy returns.
+        {
+            PrefetchController ctl;
+            for (int i = 0; i < 8; ++i) {
+                CHECK(ctl.next_cap() == 1);
+                ctl.observe(1, 0);   // 0% hit rate
+            }
+            CHECK(ctl.cooldown == PrefetchController::kCooldownMin);
+            // 64 skipped layers return 0, then 65th call probes 1 expert.
+            for (uint32_t i = 0; i < PrefetchController::kCooldownMin; ++i) CHECK(ctl.next_cap() == 0);
+            CHECK(ctl.next_cap() == 1 && ctl.probing);
+            // Probe miss doubles backoff to 128.
+            ctl.observe(1, 0);
+            CHECK(!ctl.probing && ctl.cooldown == 128 && ctl.backoff == 128);
+            for (uint32_t i = 0; i < 128; ++i) CHECK(ctl.next_cap() == 0);
+            CHECK(ctl.next_cap() == 1 && ctl.probing);
+            // Second probe miss doubles backoff to cap 256; third caps at 256.
+            ctl.observe(1, 0);
+            CHECK(ctl.cooldown == 256 && ctl.backoff == 256);
+            for (uint32_t i = 0; i < 256; ++i) CHECK(ctl.next_cap() == 0);
+            CHECK(ctl.next_cap() == 1 && ctl.probing);
+            ctl.observe(1, 0);
+            CHECK(ctl.cooldown == PrefetchController::kCooldownMax && ctl.backoff == PrefetchController::kCooldownMax);
+            // Recovery: probe hits -> resets backoff, enters conservative 1-expert mode, then promotes to 2 on hits.
+            for (uint32_t i = 0; i < PrefetchController::kCooldownMax; ++i) CHECK(ctl.next_cap() == 0);
+            CHECK(ctl.next_cap() == 1 && ctl.probing);
+            ctl.observe(1, 1);
+            CHECK(!ctl.probing && ctl.cooldown == 0 && ctl.backoff == PrefetchController::kCooldownMin);
+            CHECK(ctl.peek_cap() == 1);
+            for (int i = 0; i < 5; ++i) {
+                CHECK(ctl.next_cap() == 1);
+                ctl.observe(1, 1);
+            }
+            CHECK(ctl.next_cap() == kPrefetchMaxExperts);
+            // Degradation from high accuracy: sustained misses decay window and pause prefetch.
+            for (int i = 0; i < 32 && ctl.cooldown == 0; ++i) ctl.observe(2, 0);
+            CHECK(ctl.cooldown == PrefetchController::kCooldownMin && ctl.peek_cap() == 0);
+        }
     }
 
     if (g_fail) return 1;

@@ -465,11 +465,41 @@ inline float update_bus_share(float share, bool bus_busy, uint32_t obs = kBusSha
     return next < kBusShareMin ? kBusShareMin : next > kBusShareMax ? kBusShareMax : next;
 }
 
+/// Equilibrium PCIe share implied by measured per-MiB H2D time and per-expert CPU time for an expert of `avg_mib`,
+/// clamped to `[kBusShareMin, kBusShareMax]`, or `-1.0f` when rates are unmeasured.
+inline float measured_bus_share(double avg_mib, double bus_ms_per_mib, double cpu_ms_per_exp) {
+    if (avg_mib <= 0.0 || bus_ms_per_mib <= 0.0 || cpu_ms_per_exp <= 0.0) return -1.0f;
+    const double t_bus = avg_mib * bus_ms_per_mib;
+    const float eq = (float) (cpu_ms_per_exp / (t_bus + cpu_ms_per_exp));
+    return std::clamp(eq, kBusShareMin, kBusShareMax);
+}
+
+/// Per-MiB H2D transfer time ceiling (ms/MiB) below which a link is treated as a high-bandwidth bus.
+constexpr double kFastBusMsPerMib = 0.035;
+
+/// Minimum paired CPU+bus observations before relaxing or skipping forced CPU re-probes on high-bandwidth RAM-home buses.
+constexpr uint32_t kFastBusProbeMinObs = 4;
+
 /// Bitmask controlling how often all-bus layers force a 1-expert CPU re-probe: every 32nd layer during initial
-/// calibration or moderate PCIe ratios, relaxing to 1/256 once calibrated with high PCIe share (>= 0.80) so fast
-/// PCIe GPUs do not stall on CPU wait_word on every decode step.
-inline uint32_t bus_probe_mask(uint32_t obs, float share) {
+/// calibration or moderate PCIe ratios, relaxing to 1/256 once calibrated with high PCIe share (>= 0.80), and
+/// to 1/1024 on high-bandwidth RAM-home buses once initial CPU timing is calibrated.
+inline uint32_t bus_probe_mask(uint32_t obs, float share, double bus_ms_per_mib = 0.0,
+                               double cpu_ms_per_exp = 0.0, bool ram_only = false) {
+    if (ram_only && obs >= kFastBusProbeMinObs && bus_ms_per_mib > 0.0 && bus_ms_per_mib <= kFastBusMsPerMib &&
+        cpu_ms_per_exp > 0.0) {
+        if (share >= 0.80f || measured_bus_share(12.0, bus_ms_per_mib, cpu_ms_per_exp) >= 0.75f) return 1023u;
+    }
     return (obs >= kBusShareFastObs && share >= 0.80f) ? 255u : 31u;
+}
+
+/// True when forced 1-expert CPU re-probes should be skipped on a high-bandwidth RAM-home single-GPU bus because
+/// measured all-bus throughput clearly dominates CPU workers after initial calibration.
+inline bool skip_bus_probe(uint32_t obs, double avg_mib, double bus_ms_per_mib, double cpu_ms_per_exp,
+                           bool ram_only) {
+    if (!ram_only || obs < kFastBusProbeMinObs || avg_mib <= 0.0 || bus_ms_per_mib <= 0.0 ||
+        bus_ms_per_mib > kFastBusMsPerMib || cpu_ms_per_exp <= 0.0)
+        return false;
+    return measured_bus_share(avg_mib, bus_ms_per_mib, cpu_ms_per_exp) >= 0.80f;
 }
 
 /// Exponential moving average helper for positive timing samples (ignores non-positive samples).
@@ -482,8 +512,14 @@ inline double update_ema(double cur, double sample, double alpha = 0.2) {
 /// and host memory-bus contention outweighs the marginal transfer time.
 constexpr double kAllBusHysteresis = 1.15;
 
-/// True when H2D-fetching all `pinned` misses into non-evicting fetch scratch finishes within `kAllBusHysteresis`
-/// of the best minimax bus+CPU split over `1..pinned` CPU experts. Requires measured H2D rate (ms/MiB, backlog-free),
+/// Stronger hysteresis and fixed CPU dispatch/join synchronization overhead (ms) applied on high-bandwidth RAM-home
+/// buses (`bus_ms_per_mib <= kFastBusMsPerMib`), where concurrent CPU workers contend with full-rate DMA on host
+/// memory and stall the miss stream behind host-device join synchronization.
+constexpr double kFastBusAllBusHysteresis = 1.25;
+constexpr double kFastBusCpuJoinMs = 0.15;
+
+/// True when H2D-fetching all `pinned` misses into non-evicting fetch scratch finishes within hysteresis of the
+/// best minimax bus+CPU split over `1..pinned` CPU experts. Requires measured H2D rate (ms/MiB, backlog-free),
 /// measured CPU time per expert (ms), zero file misses, and miss bytes fitting inside one scratch bank (or each blob
 /// fitting inside one bank when `multi_chunk` streams overflow misses across double-buffered banks).
 inline bool all_bus_faster(int pinned, int file, bool use_scratch, uint64_t total_bytes, uint64_t scratch_cap,
@@ -507,7 +543,10 @@ inline bool all_bus_faster(int pinned, int file, bool use_scratch, uint64_t tota
         return std::max((double) (pinned - c) * t_bus, (double) c * t_cpu);
     };
     const double best_split_ms = std::min(split_ms(c_lo), split_ms(c_hi));
-    return bus_ms <= best_split_ms * kAllBusHysteresis;
+    const double eff_split_ms = bus_ms_per_mib <= kFastBusMsPerMib
+                                    ? (best_split_ms * kFastBusAllBusHysteresis + kFastBusCpuJoinMs)
+                                    : (best_split_ms * kAllBusHysteresis);
+    return bus_ms <= eff_split_ms;
 }
 
 /// Minimax-optimal count of `pinned` misses to fetch over PCIe H2D given measured per-MiB bus time and per-expert
@@ -549,15 +588,6 @@ inline int minimax_bus_count(int pinned, int file, bool use_scratch, uint64_t to
         }
     }
     return best_k;
-}
-
-/// Equilibrium PCIe share implied by measured per-MiB H2D time and per-expert CPU time for an expert of `avg_mib`,
-/// clamped to `[kBusShareMin, kBusShareMax]`, or `-1.0f` when rates are unmeasured.
-inline float measured_bus_share(double avg_mib, double bus_ms_per_mib, double cpu_ms_per_exp) {
-    if (avg_mib <= 0.0 || bus_ms_per_mib <= 0.0 || cpu_ms_per_exp <= 0.0) return -1.0f;
-    const double t_bus = avg_mib * bus_ms_per_mib;
-    const float eq = (float) (cpu_ms_per_exp / (t_bus + cpu_ms_per_exp));
-    return std::clamp(eq, kBusShareMin, kBusShareMax);
 }
 
 /// Minimum unidirectional PCIe link rate (bytes/s) considered a high-bandwidth link for enlarged fetch scratch.
@@ -661,16 +691,102 @@ inline int fetch_wave1_count(int n_h2d, int min_count = kFetchWave2MinCount, int
     return wave1_target < n_h2d ? wave1_target : n_h2d - 1;
 }
 
-/// Byte budget of one `fetch_scratch_` bank reserved for speculative lookahead prefetch: uses up to 75% of the bank
-/// (at least one full `max_blob` when the bank holds one), leaving the remaining 25% of the same bank immediately
-/// available for unpredicted true misses without spilling into a second multi-chunk pass.
-inline uint64_t prefetch_byte_budget(uint64_t bank_bytes, uint64_t max_blob_bytes) {
-    if (bank_bytes == 0 || max_blob_bytes == 0 || bank_bytes < max_blob_bytes) return 0;
-    const uint64_t three_quarters = ((bank_bytes * 3ull) / 4ull) & ~uint64_t(255u);
+/// Maximum predicted experts prefetched per layer ahead of attention: bounds head-of-line transfer exposure to the
+/// attention overlap window so false positives never stall true misses queued later on the FIFO fetch stream.
+constexpr int kPrefetchMaxExperts = 2;
+
+/// Target H2D overlap window (ms) for speculative pre-attention prefetch.
+constexpr double kPrefetchWindowMs = 0.55;
+
+/// Byte budget of one `fetch_scratch_` bank reserved for speculative lookahead prefetch: bounded by at most
+/// `max_experts` experts (capped at `kPrefetchMaxExperts`), at most half the bank when the bank holds >= 2 blobs
+/// (leaving room for unpredicted true misses without spilling into a second chunk), and — when measured H2D time
+/// `bus_ms_per_mib > 0` — the bytes transferable within `kPrefetchWindowMs`.
+inline uint64_t prefetch_byte_budget(uint64_t bank_bytes, uint64_t max_blob_bytes, double bus_ms_per_mib = 0.0,
+                                     int max_experts = kPrefetchMaxExperts) {
+    if (bank_bytes == 0 || max_blob_bytes == 0 || bank_bytes < max_blob_bytes || max_experts <= 0) return 0;
+    const uint64_t aligned_bank = bank_bytes & ~uint64_t(255u);
     const uint64_t one_blob = (max_blob_bytes + 255ull) & ~uint64_t(255u);
-    const uint64_t cap = std::min(bank_bytes & ~uint64_t(255u), std::max(three_quarters, one_blob));
-    return cap >= max_blob_bytes ? cap : (bank_bytes & ~uint64_t(255u));
+    if (aligned_bank < one_blob) return 0;
+    const int cap_n = std::min(max_experts, kPrefetchMaxExperts);
+    const uint64_t count_cap = (uint64_t) cap_n * one_blob;
+    const uint64_t half_bank = (aligned_bank / 2ull) & ~uint64_t(255u);
+    const uint64_t bank_cap = std::min(aligned_bank, std::max(half_bank, one_blob));
+    uint64_t budget = std::min(bank_cap, count_cap);
+    if (bus_ms_per_mib > 0.0) {
+        const double mib = kPrefetchWindowMs / bus_ms_per_mib;
+        if (mib <= 0.0) return 0;
+        const uint64_t time_cap = ((uint64_t) (mib * (1024.0 * 1024.0))) & ~uint64_t(255u);
+        if (time_cap < one_blob) return 0;
+        budget = std::min(budget, time_cap);
+    }
+    return budget >= max_blob_bytes ? budget : 0;
 }
+
+/// Online rolling hit-rate throttle for speculative pre-attention expert prefetch. Tracks recent `(issued, hits)`
+/// outcomes with power-of-two halving: starts conservatively at 1 expert during warmup, opens to `kPrefetchMaxExperts`
+/// at >= 50% hit rate, throttles to 1 expert in [25%, 50%), and pauses with exponential cooldown backoff below 25%,
+/// re-probing conservatively with 1 expert once cooldown expires.
+struct PrefetchController {
+    static constexpr uint32_t kWarmupIssued = 8;
+    static constexpr uint32_t kDecayThreshold = 32;
+    static constexpr uint32_t kCooldownMin = 64;
+    static constexpr uint32_t kCooldownMax = 256;
+
+    uint32_t win_issued = 0;
+    uint32_t win_hits = 0;
+    uint32_t cooldown = 0;
+    uint32_t backoff = kCooldownMin;
+    bool probing = false;
+
+    int peek_cap() const noexcept {
+        if (cooldown > 0) return 0;
+        if (probing) return 1;
+        if (win_issued < kWarmupIssued) return 1;
+        if (win_hits * 2u >= win_issued) return kPrefetchMaxExperts;
+        if (win_hits * 4u >= win_issued) return 1;
+        return 0;
+    }
+
+    int next_cap() noexcept {
+        if (cooldown > 0) {
+            --cooldown;
+            if (cooldown == 0) probing = true;
+            return 0;
+        }
+        return peek_cap();
+    }
+
+    void observe(int issued, int hits) noexcept {
+        if (issued <= 0) return;
+        const uint32_t iss = (uint32_t) issued;
+        const uint32_t h = (uint32_t) std::clamp(hits, 0, issued);
+        if (probing) {
+            probing = false;
+            if (h > 0) {
+                backoff = kCooldownMin;
+                cooldown = 0;
+                win_issued = 3;
+                win_hits = 1;
+            } else {
+                backoff = std::min(backoff * 2u, kCooldownMax);
+                cooldown = backoff;
+            }
+            return;
+        }
+        win_issued += iss;
+        win_hits += h;
+        if (win_issued > kDecayThreshold) {
+            win_issued >>= 1;
+            win_hits >>= 1;
+        }
+        if (win_issued >= kWarmupIssued && win_hits * 4u < win_issued) {
+            cooldown = backoff;
+        } else if (win_issued >= kWarmupIssued && win_hits * 2u >= win_issued) {
+            backoff = kCooldownMin;
+        }
+    }
+};
 
 /// The second card's share is queued before its plan, so its grouped kernels run this many groups side by side and stride
 /// over the rest: about the experts a window of `n_tok` rows sends it.

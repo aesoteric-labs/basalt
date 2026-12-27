@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -224,6 +225,27 @@ void test_pred_prefetch_policy_and_filter() {
         int32_t top2[2] = {};
         ds::dev_moe_filter_pred_misses(ids, 12, partial.data(), n_exp, top2, 2, written, total);
         CHECK(written == 2 && total == 4 && top2[0] == 25 && top2[1] == 7);
+
+        // Score-aware ranking (`pred_rw`): equal multiplicity breaks by descending router-weight sum before first index.
+        // Here expert 10 has freq 2 and sum 1.20 > expert 7 (freq 2, sum 0.40), so 10 beats 7 despite appearing later.
+        const float rw[12] = {0.20f, 0.60f, 0.10f, 0.50f, 0.0f, 0.10f, 0.90f, 0.60f, 0.20f, 0.10f, 0.50f, 0.0f};
+        ds::dev_moe_filter_pred_misses(ids, 12, partial.data(), n_exp, out, ds::kDevPredMaxMisses, written, total, rw);
+        CHECK(written == 4 && total == 4);
+        CHECK(out[0] == 25 && out[1] == 10 && out[2] == 7 && out[3] == 300);
+
+        // Single-occurrence misses: higher-score later-token expert (300, w=0.80) beats weaker earlier-token expert (7, w=0.05).
+        const int32_t single_ids[4] = {7, 10, 300, 25};
+        const float single_rw[4] = {0.05f, 0.40f, 0.80f, 0.40f};
+        ds::dev_moe_filter_pred_misses(single_ids, 4, partial.data(), n_exp, out, 4, written, total, single_rw);
+        CHECK(written == 4 && out[0] == 300 && out[1] == 10 && out[2] == 25 && out[3] == 7);
+
+        // Weight quantization handles NaN, Inf, negative, and clamped values deterministically.
+        CHECK(ds::dev_moe_pred_weight_q(0.0f) == 0u);
+        CHECK(ds::dev_moe_pred_weight_q(-1.0f) == 0u);
+        CHECK(ds::dev_moe_pred_weight_q(std::numeric_limits<float>::quiet_NaN()) == 0u);
+        CHECK(ds::dev_moe_pred_weight_q(std::numeric_limits<float>::infinity()) == 0u);
+        CHECK(ds::dev_moe_pred_weight_q(1.0f) == 65536u);
+        CHECK(ds::dev_moe_pred_weight_q(32.0f) == (16u << 16));
     }
 
     // 4. Randomized stress against brute-force reference + lossless hit/miss bookkeeping check.
@@ -330,6 +352,17 @@ void test_stage_span_planner() {
         const auto eng_even = [](int il) { return (il & 1) == 0; };
         const int n = ds::plan_dev_moe_stage_spans(0, 20, true, all_true, all_true, eng_even, spans, 2);
         CHECK(n == 2 && spans[0].lo == 0 && spans[0].hi == 2 && spans[1].lo == 2 && spans[1].hi == 4);
+    }
+
+    // 8. Stage-end background promotion piece budget cap (`dev_moe_stage_pump_pieces`).
+    {
+        CHECK(ds::dev_moe_stage_pump_pieces(0, 8) == 0);
+        CHECK(ds::dev_moe_stage_pump_pieces(14, 0) == 0);
+        CHECK(ds::dev_moe_stage_pump_pieces(1, 4) == 6);
+        CHECK(ds::dev_moe_stage_pump_pieces(4, 6) == 32);
+        CHECK(ds::dev_moe_stage_pump_pieces(14, 24) == ds::kDevMoeStagePumpMaxPieces);
+        CHECK(ds::dev_moe_stage_pump_pieces(25, 24) == ds::kDevMoeStagePumpMaxPieces);
+        CHECK(ds::dev_moe_stage_pump_pieces(40, 24) == ds::kDevMoeStagePumpMaxPieces);
     }
 }
 

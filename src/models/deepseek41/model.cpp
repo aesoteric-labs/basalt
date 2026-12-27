@@ -458,27 +458,26 @@ core::ExpertTierSpec DsModel::tier_spec(int card, bool for_plan) const {
     s.lend_segment = 128ull << 20;
     if (g.n_layers == 40 && s.n_expert == 384 && lo >= 0 && n > 0 && lo + n <= 40)
         s.layer_weights.assign(kLayerSlotWeights + lo, kLayerSlotWeights + lo + n);
-    // Non-evicting flat byte-packed PCIe fetch scratch (2 double-buffered banks): 80 MiB/bank by default, scaling up to
-    // 256-320 MiB/bank on single-GPU high-bandwidth PCIe hosts (reserved from ext_ headroom in plan_ext() so reserve_
-    // and modules_ stay intact) so wide-window miss bursts stream over PCIe.
+    // Non-evicting flat byte-packed PCIe fetch scratch (2 double-buffered banks), sized by link rate and card VRAM.
     uint64_t max_layer_blob = 0;
     for (const auto& tl : s.layers) max_layer_blob = std::max(max_layer_blob, tl.blob_bytes);
     if (max_layer_blob > 0) {
         const bool single_gpu = cards() == 1 && s.gpus.cards.size() <= 1;
         double link_bytes = 0.0;
-        if (single_gpu) {
+        uint64_t vram_bytes = 0, free_b = 0;
+        if (single_gpu && !core::device_is_integrated(card_device(card))) {
             const int dev = card_device(card);
-            if (!core::device_is_integrated(dev)) {
-                const core::DeviceRates rates = core::device_rates(dev);
-                link_bytes = rates.link_bytes;
-                if (!for_plan && link_bytes < core::policy::kFastPcieLinkBytes &&
-                    (link_bytes <= 0.0 || rates.max_pcie_gen >= 5)) {
-                    const double measured_gbps = core::device_h2d_gbps(dev);
-                    if (measured_gbps > 0.0) link_bytes = std::max(link_bytes, measured_gbps * 1e9);
-                }
+            std::string mem_why;
+            if (!core::device_memory(dev, free_b, vram_bytes, mem_why)) vram_bytes = 0;
+            const core::DeviceRates rates = core::device_rates(dev);
+            link_bytes = rates.link_bytes;
+            if (!for_plan && link_bytes < core::policy::kFastPcieLinkBytes &&
+                (link_bytes <= 0.0 || rates.max_pcie_gen >= 5)) {
+                const double measured_gbps = core::device_h2d_gbps(dev);
+                if (measured_gbps > 0.0) link_bytes = std::max(link_bytes, measured_gbps * 1e9);
             }
         }
-        s.fetch_scratch = ctxp::fetch_scratch_slots(max_layer_blob, single_gpu, link_bytes);
+        s.fetch_scratch = ctxp::fetch_scratch_slots(max_layer_blob, single_gpu, link_bytes, vram_bytes);
     }
     s.ring_pieces = prefillp::kRingPieces;
     s.share_max_tokens = prefillp::kMaxChunk;

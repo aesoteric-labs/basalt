@@ -67,7 +67,8 @@ bool Session::enqueue_pred_router(int il, int R, void* st) {
                    wr.pred_rlogits, wr.pred_ids, wr.pred_rw, row_st_);
         launch_ds41_pred_filter(wr.pred_ids, R * g_.n_used, d_ptab_layer, g_.n_expert,
                                 wr.d_pred_ids_host + (size_t) li * (size_t) kDevPredMaxMisses, kDevPredMaxMisses,
-                                wr.d_pred_gen, wr.d_pred_status + (size_t) li * (size_t) kDevStatusStride, row_st_);
+                                wr.d_pred_gen, wr.d_pred_status + (size_t) li * (size_t) kDevStatusStride, row_st_,
+                                wr.pred_rw);
     }
     DS_CUDA(cudaEventRecord(pred_ev_[1], row_st_));
     return true;

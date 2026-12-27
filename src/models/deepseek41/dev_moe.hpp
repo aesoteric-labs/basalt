@@ -34,12 +34,12 @@ void launch_ds41_dev_moe_plan(const int32_t* ids, int n_entries, int k, const ui
 
 /// Plain launch (waits for preceding lookahead router on `row_st_`): filters `pred_ids[0..n_entries)` against the
 /// current device residency table `ptab[0..n_expert)`, ranks unique off-card predicted misses (`ptab[eid] == 0`) by
-/// descending occurrence count (tie-breaking by first occurrence), writes up to `max_out` expert IDs into mapped host
-/// `d_pred_ids_host`, issues a system fence, and publishes `(gen << 32) | (n_written << 16) | n_unique_misses` into
-/// mapped host `*d_pred_status`.
+/// descending occurrence count, descending quantized `pred_rw` weight sum (when non-null), then ascending first
+/// occurrence, writes up to `max_out` expert IDs into mapped host `d_pred_ids_host`, issues a system fence, and
+/// publishes `(gen << 32) | (n_written << 16) | n_unique_misses` into mapped host `*d_pred_status`.
 void launch_ds41_pred_filter(const int32_t* pred_ids, int n_entries, const uint64_t* ptab, int n_expert,
                              int32_t* d_pred_ids_host, int max_out, const uint32_t* d_gen,
-                             uint64_t* d_pred_status, void* stream);
+                             uint64_t* d_pred_status, void* stream, const float* pred_rw = nullptr);
 
 /// PDL-dependent conditional weighted sum + shared-expert add: when `plan->n_misses == 0`, computes
 /// `out[t][i] = sum_{k=0}^{n_rows-1} w[t * n_rows + k] * (ids[t * n_rows + k] < 0 ? 0 : ex_rows[(t * n_rows + k) * n + i])

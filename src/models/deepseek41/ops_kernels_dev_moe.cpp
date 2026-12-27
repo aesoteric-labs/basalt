@@ -341,6 +341,7 @@ bool KernelOps::serve_dev_moe_stage(int il_lo, int il_hi, int T, const float* w,
             // All-hit layer: GPU already ran exl3_expert_grouped_v8_dev + ds41_wsum_dev_all_hits and moved straight
             // to layer il + 1 without blocking. Update exact LRU/hit accounting; promotions pump once after the stage.
             tier_->note_dev_all_hits(tl, layer_ids, n_entries);
+            tier_->clear_prefetch();
             sc_->ids_read = true;
             continue;
         }
@@ -363,9 +364,9 @@ bool KernelOps::serve_dev_moe_stage(int il_lo, int il_hi, int T, const float* w,
         basalt::log::error("basalt deepseek41", "%s", err.c_str());
         return false;
     }
-    // Order all queued promotions behind the whole-stage graph on `st` before launching copy_stream_ H2D work.
+    // Order queued promotions behind the whole-stage graph on `st` and cap background H2D pieces to fit the draft gap.
     tier_->mark_gap(st);
-    tier_->pump(-1, (il_hi - il_lo) * (2 + T));
+    tier_->pump(-1, dev_moe_stage_pump_pieces(il_hi - il_lo, T));
     abort_guard.armed = false;
     return true;
 }
@@ -427,6 +428,7 @@ bool KernelOps::finish_dev_moe_layer(int il, int T, const float* w, float* out, 
         // Every routed expert was a VRAM hit (or dropped by route_tail_skip): GPU graph already ran
         // exl3_expert_grouped_v8_dev and ds41_wsum_dev_all_hits. Update exact LRU/hits accounting and move on!
         tier_->note_dev_all_hits(tl, h_ids_, n_entries);
+        tier_->clear_prefetch();
         if (!sc_->all_layers_dev_stq) {
             for (int r = 0; r < n_entries; ++r) h_ids_[r] = kIdPending;
         } else {

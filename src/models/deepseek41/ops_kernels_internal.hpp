@@ -306,7 +306,8 @@ public:
     }
     void end_window() override {
         harvest_dev_moe_hits();
-        if (tier_) tier_->pump(-1, core::ExpertTier::kAllPieces);
+        if (tier_)
+            tier_->pump(-1, tier_->peers().empty() ? kDevMoeStagePumpMaxPieces : core::ExpertTier::kAllPieces);
     }
     bool attention_batch(int il, int64_t pos0, int n_tokens, const int32_t*, const float* x, float* out, int,
                          void* stream, std::string& err) override;

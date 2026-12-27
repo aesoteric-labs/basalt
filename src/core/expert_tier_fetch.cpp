@@ -22,7 +22,11 @@ int ExpertTier::fetch_rows(int layer, Lookup& lk, const int* start, bool pipelin
 int ExpertTier::prefetch_predicted(int layer, const int32_t* pred_ids, int n_pred) {
     clear_prefetch();
     if (!prefetch_eligible(layer) || !pred_ids || n_pred <= 0 || fetch_scratch_used_) return 0;
-    const uint64_t budget = core::policy::prefetch_byte_budget(fetch_scratch_bank_bytes_, fetch_scratch_max_blob_);
+    const int max_pf = prefetch_ctrl_.next_cap();
+    if (max_pf <= 0) return 0;
+    harvest_fetch_timing();
+    const uint64_t budget =
+        core::policy::prefetch_byte_budget(fetch_scratch_bank_bytes_, fetch_scratch_max_blob_, bus_ms_per_mib_, max_pf);
     if (budget == 0) return 0;
     const int bank = fetch_scratch_bank_;
     uint8_t* const bank_base = fetch_scratch_ + (size_t) bank * (size_t) fetch_scratch_bank_bytes_;
@@ -34,7 +38,7 @@ int ExpertTier::prefetch_predicted(int layer, const int32_t* pred_ids, int n_pre
     int n_pf = 0;
     uint64_t off = 0;
     const size_t layer_base = (size_t) layer * (size_t) n_expert_;
-    for (int i = 0; i < n_pred && n_pf < kMaxK; ++i) {
+    for (int i = 0; i < n_pred && n_pf < max_pf && n_pf < kMaxK; ++i) {
         const int32_t e = pred_ids[i];
         if (e < 0 || e >= n_expert_) continue;
         const size_t idx = layer_base + (size_t) e;
@@ -140,6 +144,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                 }
             }
         }
+        prefetch_ctrl_.observe(pf_count, pf_hits);
     }
     clear_prefetch();
     uint64_t scratch_off = pf_hits > 0 ? pf_used_bytes : 0ull;
@@ -179,8 +184,14 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                                           bus_ms_per_mib_, cpu_ms_per_exp_[regime], can_multi, max_miss_blob)
         : -1;
     int left = measured >= 0 ? measured : core::policy::adaptive_bus_count(np, nf, share);
-    const uint32_t probe_mask = core::policy::bus_probe_mask(obs, share);
-    if (nf == 0 && np >= 2 && left >= np && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & probe_mask) == 0)
+    const bool ram_only_single = homes_.file == 0 && !pc;
+    const double avg_mib = np > 0 ? ((double) miss_bytes / (double) np) / (1024.0 * 1024.0) : 0.0;
+    const uint32_t probe_mask =
+        core::policy::bus_probe_mask(obs, share, bus_ms_per_mib_, cpu_ms_per_exp_[regime], ram_only_single);
+    const bool skip_probe =
+        core::policy::skip_bus_probe(obs, avg_mib, bus_ms_per_mib_, cpu_ms_per_exp_[regime], ram_only_single);
+    if (nf == 0 && np >= 2 && left >= np && !skip_probe &&
+        (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & probe_mask) == 0)
         left = np - 1;
     else if (left == 0 && np >= 1 && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 255u) == 0)
         left = 1;

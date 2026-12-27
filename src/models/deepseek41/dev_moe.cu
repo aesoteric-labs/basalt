@@ -200,17 +200,27 @@ ds41_dev_moe_plan_kernel(const int32_t* ids, int n_entries, int k, const uint64_
                             wide_cond_gu, wide_cond_dn);
 }
 
-__device__ __forceinline__ void ds41_pred_filter_stage(int tid, const int32_t* pred_ids, int n_entries,
-                                                       const uint64_t* ptab, int n_expert, int32_t* d_pred_ids_host,
-                                                       int max_out, const uint32_t* d_gen, uint64_t* d_pred_status) {
+__device__ __forceinline__ uint32_t ds41_pred_weight_q(float w) {
+    if (!isfinite(w) || w <= 0.0f) return 0u;
+    if (w >= 16.0f) return 16u << 16;
+    return static_cast<uint32_t>(w * 65536.0f + 0.5f);
+}
+
+__device__ __forceinline__ void ds41_pred_filter_stage(int tid, const int32_t* pred_ids, const float* pred_rw,
+                                                       int n_entries, const uint64_t* ptab, int n_expert,
+                                                       int32_t* d_pred_ids_host, int max_out, const uint32_t* d_gen,
+                                                       uint64_t* d_pred_status) {
     __shared__ int32_t s_cnt[kDevMoeMaxExperts];
+    __shared__ uint32_t s_wsum[kDevMoeMaxExperts];
     __shared__ int32_t s_first[kDevMoeMaxExperts];
     __shared__ int32_t s_list_id[kDevMoeMaxExperts];
     __shared__ int32_t s_list_cnt[kDevMoeMaxExperts];
+    __shared__ uint32_t s_list_wsum[kDevMoeMaxExperts];
     __shared__ int32_t s_list_first[kDevMoeMaxExperts];
     __shared__ int32_t s_n_miss;
 
     s_cnt[tid] = 0;
+    s_wsum[tid] = 0u;
     s_first[tid] = 0x7fffffff;
     if (tid == 0) s_n_miss = 0;
     __syncthreads();
@@ -219,6 +229,7 @@ __device__ __forceinline__ void ds41_pred_filter_stage(int tid, const int32_t* p
         const int32_t eid = pred_ids[tid];
         if (eid >= 0 && eid < n_expert && ptab[eid] == 0ull) {
             atomicAdd(&s_cnt[eid], 1);
+            if (pred_rw != nullptr) atomicAdd(&s_wsum[eid], ds41_pred_weight_q(pred_rw[tid]));
             atomicMin(&s_first[eid], tid);
         }
     }
@@ -228,6 +239,7 @@ __device__ __forceinline__ void ds41_pred_filter_stage(int tid, const int32_t* p
         const int pos = atomicAdd(&s_n_miss, 1);
         s_list_id[pos] = tid;
         s_list_cnt[pos] = s_cnt[tid];
+        s_list_wsum[pos] = s_wsum[tid];
         s_list_first[pos] = s_first[tid];
     }
     __syncthreads();
@@ -238,25 +250,31 @@ __device__ __forceinline__ void ds41_pred_filter_stage(int tid, const int32_t* p
         for (int o = 0; o < out_n; ++o) {
             int best = o;
             int best_cnt = s_list_cnt[o];
+            uint32_t best_wsum = s_list_wsum[o];
             int best_first = s_list_first[o];
             for (int j = o + 1; j < total; ++j) {
                 const int c = s_list_cnt[j];
+                const uint32_t ws = s_list_wsum[j];
                 const int f = s_list_first[j];
-                if (c > best_cnt || (c == best_cnt && f < best_first)) {
+                if (c > best_cnt || (c == best_cnt && (ws > best_wsum || (ws == best_wsum && f < best_first)))) {
                     best = j;
                     best_cnt = c;
+                    best_wsum = ws;
                     best_first = f;
                 }
             }
             if (best != o) {
                 const int32_t id = s_list_id[best];
                 const int32_t cnt = s_list_cnt[best];
+                const uint32_t ws = s_list_wsum[best];
                 const int32_t fst = s_list_first[best];
                 s_list_id[best] = s_list_id[o];
                 s_list_cnt[best] = s_list_cnt[o];
+                s_list_wsum[best] = s_list_wsum[o];
                 s_list_first[best] = s_list_first[o];
                 s_list_id[o] = id;
                 s_list_cnt[o] = cnt;
+                s_list_wsum[o] = ws;
                 s_list_first[o] = fst;
             }
             if (d_pred_ids_host != nullptr) d_pred_ids_host[o] = s_list_id[o];
@@ -272,10 +290,11 @@ __device__ __forceinline__ void ds41_pred_filter_stage(int tid, const int32_t* p
 }
 
 __global__ void __launch_bounds__(kDevPlanThreads)
-ds41_pred_filter_kernel(const int32_t* pred_ids, int n_entries, const uint64_t* ptab, int n_expert,
-                        int32_t* d_pred_ids_host, int max_out, const uint32_t* d_gen, uint64_t* d_pred_status) {
-    ds41_pred_filter_stage((int) threadIdx.x, pred_ids, n_entries, ptab, n_expert, d_pred_ids_host, max_out, d_gen,
-                           d_pred_status);
+ds41_pred_filter_kernel(const int32_t* pred_ids, const float* pred_rw, int n_entries, const uint64_t* ptab,
+                        int n_expert, int32_t* d_pred_ids_host, int max_out, const uint32_t* d_gen,
+                        uint64_t* d_pred_status) {
+    ds41_pred_filter_stage((int) threadIdx.x, pred_ids, pred_rw, n_entries, ptab, n_expert, d_pred_ids_host, max_out,
+                           d_gen, d_pred_status);
 }
 
 __device__ __forceinline__ void ds41_wsum_dev_all_hits_stage(int i, int t, const float* ex_rows, const float* w,
@@ -378,7 +397,7 @@ void launch_ds41_dev_moe_plan(const int32_t* ids, int n_entries, int k, const ui
 
 void launch_ds41_pred_filter(const int32_t* pred_ids, int n_entries, const uint64_t* ptab, int n_expert,
                              int32_t* d_pred_ids_host, int max_out, const uint32_t* d_gen,
-                             uint64_t* d_pred_status, void* stream) {
+                             uint64_t* d_pred_status, void* stream, const float* pred_rw) {
     if (n_entries <= 0 || n_entries > kDevMoeMaxEntries || n_expert <= 0 || n_expert > kDevMoeMaxExperts ||
         max_out < 0 || max_out > kDevMoeMaxExperts) {
         basalt::log::error("basalt deepseek41",
@@ -387,7 +406,7 @@ void launch_ds41_pred_filter(const int32_t* pred_ids, int n_entries, const uint6
         std::exit(1);
     }
     ds41_pred_filter_kernel<<<1, kDevPlanThreads, 0, (cudaStream_t) stream>>>(
-        pred_ids, n_entries, ptab, n_expert, d_pred_ids_host, max_out, d_gen, d_pred_status);
+        pred_ids, pred_rw, n_entries, ptab, n_expert, d_pred_ids_host, max_out, d_gen, d_pred_status);
 }
 
 void launch_ds41_wsum_dev_all_hits(const float* ex_rows, const float* w, const int32_t* ids,

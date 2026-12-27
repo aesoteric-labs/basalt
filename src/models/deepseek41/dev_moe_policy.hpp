@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 namespace basalt::models::deepseek41 {
@@ -14,6 +15,15 @@ inline constexpr int kDevStatusStride = 8;      ///< uint64_t stride per card-lo
 inline constexpr int kDevDoorbellStride = 16;   ///< uint32_t stride per card-local layer (64 B cache line)
 inline constexpr int kDevPredMaxMisses = 64;    ///< max unique predicted off-card expert IDs published per layer
 inline constexpr int kDevStageMaxSpans = 8;     ///< max whole-stage CUDA graph spans cached per card bucket
+inline constexpr int kDevMoeStagePumpMaxPieces = 32; ///< max 1 MiB background promotion pieces pumped at stage/window end
+
+/// Piece budget (1 MiB/piece) for stage-end background promotion pumping: caps copy-stream H2D bursts so
+/// background promotions fit inside the draft gap without contending with the next window's miss fetches.
+inline constexpr int dev_moe_stage_pump_pieces(int n_layers, int n_tokens) noexcept {
+    if (n_layers <= 0 || n_tokens <= 0) return 0;
+    const int raw = n_layers * (2 + n_tokens);
+    return raw < kDevMoeStagePumpMaxPieces ? raw : kDevMoeStagePumpMaxPieces;
+}
 
 /// Contiguous layer range `[lo, hi)` captured into a single whole-stage CUDA graph with per-layer miss doorbells.
 struct DevMoeStageSpan {
@@ -167,34 +177,47 @@ inline constexpr bool dev_moe_pred_eligible(int n_embd, int n_expert, int n_used
     return n_rows * n_used <= kDevMoeMaxEntries;
 }
 
+/// Deterministic fixed-point quantization of a non-negative router weight (`[0, 16]` -> `[0, 16 << 16]`) so
+/// integer atomic accumulation across threads matches the CPU reference bit-for-bit without overflow up to 512 entries.
+inline uint32_t dev_moe_pred_weight_q(float w) noexcept {
+    if (!std::isfinite(w) || w <= 0.0f) return 0u;
+    if (w >= 16.0f) return 16u << 16;
+    return static_cast<uint32_t>(w * 65536.0f + 0.5f);
+}
+
 /// Pure CPU reference for `ds41_pred_filter_stage`: extracts unique off-card predicted experts (`ptab[eid] == 0`),
-/// ranks them by descending occurrence count then ascending first occurrence, writes up to `max_out` IDs into
-/// `out_ids`, and returns `(out_written, total_unique_misses)`.
+/// ranks them by descending occurrence count, descending quantized router-weight sum (when `pred_rw` is non-null),
+/// then ascending first occurrence, writes up to `max_out` IDs into `out_ids`, and returns `(out_written, total)`.
 inline void dev_moe_filter_pred_misses(const int32_t* pred_ids, int n_entries, const uint64_t* ptab, int n_expert,
-                                       int32_t* out_ids, int max_out, int& out_written, int& out_total) noexcept {
+                                       int32_t* out_ids, int max_out, int& out_written, int& out_total,
+                                       const float* pred_rw = nullptr) noexcept {
     out_written = 0;
     out_total = 0;
     if (!pred_ids || !ptab || n_entries <= 0 || n_entries > kDevMoeMaxEntries || n_expert <= 0 ||
         n_expert > kDevMoeMaxExperts || max_out < 0)
         return;
     int32_t cnt[kDevMoeMaxExperts] = {};
+    uint32_t wsum[kDevMoeMaxExperts] = {};
     int32_t first[kDevMoeMaxExperts];
     for (int e = 0; e < n_expert; ++e) first[e] = 0x7fffffff;
     for (int j = 0; j < n_entries; ++j) {
         const int32_t eid = pred_ids[j];
         if (eid >= 0 && eid < n_expert && ptab[eid] == 0ull) {
             ++cnt[eid];
+            if (pred_rw != nullptr) wsum[eid] += dev_moe_pred_weight_q(pred_rw[j]);
             if (j < first[eid]) first[eid] = j;
         }
     }
     int32_t list_id[kDevMoeMaxExperts];
     int32_t list_cnt[kDevMoeMaxExperts];
+    uint32_t list_wsum[kDevMoeMaxExperts];
     int32_t list_first[kDevMoeMaxExperts];
     int total = 0;
     for (int e = 0; e < n_expert; ++e) {
         if (cnt[e] > 0) {
             list_id[total] = e;
             list_cnt[total] = cnt[e];
+            list_wsum[total] = wsum[e];
             list_first[total] = first[e];
             ++total;
         }
@@ -204,12 +227,15 @@ inline void dev_moe_filter_pred_misses(const int32_t* pred_ids, int n_entries, c
         int best = o;
         for (int j = o + 1; j < total; ++j) {
             if (list_cnt[j] > list_cnt[best] ||
-                (list_cnt[j] == list_cnt[best] && list_first[j] < list_first[best]))
+                (list_cnt[j] == list_cnt[best] &&
+                 (list_wsum[j] > list_wsum[best] ||
+                  (list_wsum[j] == list_wsum[best] && list_first[j] < list_first[best]))))
                 best = j;
         }
         if (best != o) {
             std::swap(list_id[best], list_id[o]);
             std::swap(list_cnt[best], list_cnt[o]);
+            std::swap(list_wsum[best], list_wsum[o]);
             std::swap(list_first[best], list_first[o]);
         }
         if (out_ids != nullptr) out_ids[o] = list_id[o];

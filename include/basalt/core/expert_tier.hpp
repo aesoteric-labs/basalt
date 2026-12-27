@@ -753,6 +753,7 @@ private:
     uint64_t prefetch_used_bytes_ = 0;
     int32_t prefetch_exp_[kMaxK] = {};
     uint8_t* prefetch_ptr_[kMaxK] = {};
+    core::policy::PrefetchController prefetch_ctrl_;
     cudaEvent_t gap_ev_ = nullptr;          ///< the main stream's point the pumped pieces start behind
     bool gap_marked_ = false;               ///< gap_ev_ was recorded for the next pump
     uint64_t tick_ = 0;
