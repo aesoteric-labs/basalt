@@ -121,8 +121,13 @@ bool KernelOps::enqueue_dev_moe_graph_impl(int il, int T, const float* x, const 
     const int grid_groups = dev_moe_grid_groups(n_entries, g_.n_expert);
     uint64_t wide_cond_gu = 0, wide_cond_dn = 0;
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
-    const unsigned wide_mask = kernels::exl3_expert_grouped_v8_dev_wide_mask(
-        g_.n_embd, g_.n_ff_exp, cap_groups, n_entries, grid_groups, T);
+    // Whole-stage doorbell graphs must not contain cudaGraphNodeTypeConditional nodes: on sm_86/CUDA 12.8,
+    // conditional nodes execute via the GPU-side graph scheduler and deadlock external miss_st while
+    // ds41_dev_moe_miss_wait spins. Per-layer graphs (stage_mode == false) have no spinning doorbell wait.
+    const unsigned wide_mask =
+        stage_mode ? 0u
+                   : kernels::exl3_expert_grouped_v8_dev_wide_mask(g_.n_embd, g_.n_ff_exp, cap_groups, n_entries,
+                                                                   grid_groups, T);
     if (wide_mask != 0u) {
         cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
         cudaGraph_t cap_graph = nullptr;

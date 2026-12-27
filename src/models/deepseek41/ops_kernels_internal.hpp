@@ -379,6 +379,7 @@ public:
 
     core::ExpertTier* expert_tier(std::string& err) override { return ensure_tier(err) ? tier_.get() : nullptr; }
     void stage_rows(int T, const float* x, void* stream) override;
+    void stage_rows_mapped(int T, const float* x, void* stream) override;
 
     void stage_ids(int T, const int32_t* ids, void* stream) override {
         copy_words(ids, d_ids_host_, T * g_.n_used, stream);   // after the rows: the host goes on once all of them landed
@@ -478,7 +479,7 @@ private:
     void* ex_plan2_ = nullptr;
     float* ex_rows_ = nullptr;
     ExpertPlan* h_plan_ = nullptr;
-    float *h_x_ = nullptr, *h_rows_ = nullptr, *d_rows_ = nullptr;
+    float *h_x_ = nullptr, *h_rows_ = nullptr, *d_rows_ = nullptr, *d_x_host_ = nullptr;
     int32_t *h_ids_ = nullptr, *h_pos_ = nullptr, *d_ids_host_ = nullptr;
     uint32_t *h_join_ = nullptr, *d_join_ = nullptr;   // the word a layer's weighted sum waits for (mapped)
     int64_t staged_pos_ = -1;

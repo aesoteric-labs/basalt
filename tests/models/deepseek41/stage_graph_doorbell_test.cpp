@@ -2,6 +2,7 @@
 // whole-stage CUDA graphs: multi-layer GPU doorbell (all-hit bypass + miss handoff on side stream + host abort +
 // watchdog wait_abort bound), CardBatchGraphs StageSlot OOM/held-capture lifecycle, and device-indirect dspark_hc_mean_dev.
 #include "basalt/core/dma_batch.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include "models/deepseek41/batch_graphs.hpp"
 #include "models/deepseek41/dev_moe.hpp"
@@ -506,6 +507,280 @@ void test_doorbell_concurrent_graph_and_batch_dma(int dev, cudaStream_t st) {
     CHECK(cudaStreamDestroy(miss_st) == cudaSuccess);
 }
 
+// 7. Multi-stream fork/join (mix_st + row_st copy_rows to mapped host) + 13-layer whole-stage doorbell + side-stream
+//    wait_word/signal_done across 5 consecutive generations: reproduces the production Session::enqueue_batch_layer_full
+//    topology (which deadlocked when row_st used cudaMemcpyAsync D2H instead of kernel copy_rows) and verifies exact
+//    host visibility of h_x written on row_st behind row_ev before ds41_dev_moe_plan publishes m_status.
+void test_doorbell_multistream_mapped_stage_rows(int dev, cudaStream_t st) {
+    CHECK(basalt::kernels::wait_abort_try_init());
+    basalt::kernels::wait_abort_clear();
+    ds::preload_ds41_dev_moe_kernels();
+    ds::preload_ds41_ops_miss_kernels();
+    basalt::kernels::wait_word_preload();
+
+    int least = 0, greatest = 0;
+    CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest) == cudaSuccess);
+    cudaStream_t miss_st = nullptr, mix_st = nullptr, row_st = nullptr, br0 = nullptr, br1 = nullptr;
+    CHECK(cudaStreamCreateWithPriority(&miss_st, cudaStreamNonBlocking, greatest) == cudaSuccess);
+    CHECK(cudaStreamCreateWithPriority(&mix_st, cudaStreamNonBlocking, least) == cudaSuccess);
+    CHECK(cudaStreamCreateWithFlags(&row_st, cudaStreamNonBlocking) == cudaSuccess);
+    CHECK(cudaStreamCreateWithPriority(&br0, cudaStreamNonBlocking, greatest) == cudaSuccess);
+    CHECK(cudaStreamCreateWithPriority(&br1, cudaStreamNonBlocking, greatest) == cudaSuccess);
+    cudaEvent_t ev[8] = {};
+    for (cudaEvent_t& e : ev) CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess);
+
+    constexpr int kLayers = 13;
+    constexpr int kR = 6;
+    constexpr int kK = 6;
+    constexpr int kEntries = kR * kK;
+    constexpr int kN = 5120;
+    constexpr int kExperts = 32;
+
+    DevBuf d_ids, d_ptab, d_plan, d_gen, d_miss_done, d_x[kLayers], d_mix_dst;
+    MappedBuf m_ids, m_status, m_ready, m_abort, m_join, m_x;
+    CHECK(d_ids.alloc(kEntries * sizeof(int32_t)));
+    CHECK(d_ptab.alloc(kExperts * sizeof(uint64_t)));
+    CHECK(d_plan.alloc(sizeof(ds::Ds41DevMoePlan)));
+    CHECK(d_gen.alloc(sizeof(uint32_t)));
+    CHECK(d_miss_done.alloc((size_t) kLayers * ds::kDevDoorbellStride * sizeof(uint32_t)));
+    CHECK(d_mix_dst.alloc((size_t) kR * kN * sizeof(float)));
+    for (int l = 0; l < kLayers; ++l) {
+        CHECK(d_x[l].alloc((size_t) kR * kN * sizeof(float)));
+        std::vector<float> hx((size_t) kR * kN, (float) (l + 1) * 0.25f);
+        CHECK(cudaMemcpy(d_x[l].p, hx.data(), d_x[l].bytes, cudaMemcpyHostToDevice) == cudaSuccess);
+    }
+    CHECK(m_ids.alloc((size_t) kLayers * kEntries * sizeof(int32_t)));
+    CHECK(m_status.alloc((size_t) kLayers * ds::kDevStatusStride * sizeof(uint64_t)));
+    CHECK(m_ready.alloc((size_t) kLayers * ds::kDevDoorbellStride * sizeof(uint32_t)));
+    CHECK(m_abort.alloc(64));
+    CHECK(m_join.alloc(64));
+    CHECK(m_x.alloc((size_t) kR * kN * sizeof(float)));
+
+    std::vector<int32_t> hids(kEntries, 1);
+    hids[0] = 31;   // force 1 miss on every layer so all 13 layers exercise miss_wait + miss_st
+    std::vector<uint64_t> hptab(kExperts, 0x1000ull);
+    hptab[31] = 0ull;
+    CHECK(cudaMemcpy(d_ids.p, hids.data(), d_ids.bytes, cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(d_ptab.p, hptab.data(), d_ptab.bytes, cudaMemcpyHostToDevice) == cudaSuccess);
+
+    ds::CardBatchGraphs bg(dev, 0, kLayers);
+    const int key = ds::batch_graph_key(kR, false);
+    ds::CardBatchGraphs::Bucket& bk = bg.touch_bucket(key, st);
+    ds::CardBatchGraphs::StageSlot* ss = bg.find_or_alloc_stage(bk, 0, kLayers, false, false, false, st);
+    CHECK(ss != nullptr);
+
+    auto body = [&]() {
+        for (int l = 0; l < kLayers; ++l) {
+            // Attention branch forks (br0/br1 at greatest priority) matching KernelOps::attention_rows_full_graph.
+            CHECK(cudaEventRecord(ev[4], st) == cudaSuccess);
+            CHECK(cudaStreamWaitEvent(br0, ev[4], 0) == cudaSuccess);
+            basalt::kernels::pdl_state().plain = 1;
+            ds::copy_rows(d_x[l].as<float>(), d_mix_dst.as<float>(), kR * kN, br0);
+            CHECK(cudaEventRecord(ev[5], st) == cudaSuccess);
+            CHECK(cudaStreamWaitEvent(br1, ev[5], 0) == cudaSuccess);
+            basalt::kernels::pdl_state().plain = 1;
+            ds::copy_rows(d_x[l].as<float>(), d_mix_dst.as<float>(), kR * kN, br1);
+            CHECK(cudaEventRecord(ev[6], br0) == cudaSuccess);
+            CHECK(cudaEventRecord(ev[7], br1) == cudaSuccess);
+            CHECK(cudaStreamWaitEvent(st, ev[6], 0) == cudaSuccess);
+            CHECK(cudaStreamWaitEvent(st, ev[7], 0) == cudaSuccess);
+
+            CHECK(cudaEventRecord(ev[0], st) == cudaSuccess);
+            CHECK(cudaStreamWaitEvent(mix_st, ev[0], 0) == cudaSuccess);
+            basalt::kernels::pdl_state().plain = 1;
+            ds::copy_rows(d_x[l].as<float>(), d_mix_dst.as<float>(), kR * kN, mix_st);
+            CHECK(cudaEventRecord(ev[1], mix_st) == cudaSuccess);
+
+            CHECK(cudaEventRecord(ev[2], st) == cudaSuccess);
+            CHECK(cudaStreamWaitEvent(row_st, ev[2], 0) == cudaSuccess);
+            basalt::kernels::pdl_state().plain = 1;
+            ds::copy_rows(d_x[l].as<float>(), m_x.dev<float>(), kR * kN, row_st);
+            CHECK(cudaEventRecord(ev[3], row_st) == cudaSuccess);
+
+            CHECK(cudaStreamWaitEvent(st, ev[3], 0) == cudaSuccess);
+            basalt::kernels::pdl_state().plain = 1;
+            ds::launch_ds41_dev_moe_plan(d_ids.as<int32_t>(), kEntries, kK, d_ptab.as<uint64_t>(), kExperts,
+                                         d_plan.as<ds::Ds41DevMoePlan>(), m_ids.dev<int32_t>() + (size_t) l * kEntries,
+                                         d_gen.as<uint32_t>(),
+                                         m_status.dev<uint64_t>() + (size_t) l * ds::kDevStatusStride, st);
+            CHECK(cudaStreamWaitEvent(st, ev[1], 0) == cudaSuccess);
+            const size_t doff = (size_t) l * ds::kDevDoorbellStride;
+            ds::launch_ds41_dev_moe_miss_wait(d_plan.as<ds::Ds41DevMoePlan>(), d_gen.as<uint32_t>(), (uint32_t) l,
+                                              m_ready.dev<uint32_t>() + doff, d_miss_done.as<uint32_t>() + doff,
+                                              m_abort.dev<uint32_t>(), basalt::kernels::wait_abort_device_word(), st,
+                                              /*bound_ns=*/3000000000ull);
+        }
+        return true;
+    };
+
+    uint32_t gen = 0;
+    uint32_t jseq = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int rep = 0; rep < 5; ++rep) {
+        gen = ds::dev_moe_next_gen(gen);
+        ds::put_words(&gen, d_gen.p, 1, st);
+        std::string err;
+        CHECK(bg.capture_and_launch_stage(*ss, key, st, true, err, body) ==
+              ds::CardBatchGraphs::StageLaunchStatus::Launched);
+        (void) cudaStreamQuery(st);
+
+        for (int l = 0; l < kLayers; ++l) {
+            const volatile uint64_t* slot = m_status.host<uint64_t>() + (size_t) l * ds::kDevStatusStride;
+            const auto tl0 = std::chrono::steady_clock::now();
+            bool status_ok = false;
+            while (std::chrono::steady_clock::now() - tl0 < std::chrono::seconds(2)) {
+                if (ds::dev_moe_status_gen(*slot) == gen) {
+                    status_ok = true;
+                    break;
+                }
+            }
+            if (!status_ok) {
+                *(volatile uint32_t*) m_abort.host<uint32_t>() = gen;
+                CHECK(status_ok);
+                break;
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            // Verify host immediately sees mapped rows copied by copy_rows on row_st for this layer.
+            const float expect = (float) (l + 1) * 0.25f;
+            const float* hx = m_x.host<float>();
+            CHECK(hx[0] == expect && hx[(size_t) kR * kN - 1] == expect);
+
+            const size_t doff = (size_t) l * ds::kDevDoorbellStride;
+            const volatile uint32_t* rdy = m_ready.host<uint32_t>() + doff;
+            bool rdy_ok = false;
+            while (std::chrono::steady_clock::now() - tl0 < std::chrono::seconds(2)) {
+                if (*rdy == gen) {
+                    rdy_ok = true;
+                    break;
+                }
+            }
+            if (!rdy_ok) {
+                *(volatile uint32_t*) m_abort.host<uint32_t>() = gen;
+                CHECK(rdy_ok);
+                break;
+            }
+            ++jseq;
+            basalt::kernels::wait_word(m_join.dev<uint32_t>(), jseq, miss_st);
+            ds::launch_ds41_dev_moe_signal_done(d_miss_done.as<uint32_t>() + doff, gen, miss_st);
+            (void) cudaStreamQuery(miss_st);
+            std::atomic_thread_fence(std::memory_order_release);
+            *(volatile uint32_t*) m_join.host<uint32_t>() = jseq;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+        }
+        CHECK(cudaStreamSynchronize(miss_st) == cudaSuccess);
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+        CHECK(basalt::kernels::wait_abort_code() == 0);
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(bg.capture_count == 1);
+    CHECK(ms < 1000.0);
+
+    bg.clear(st);
+    for (cudaEvent_t e : ev) CHECK(cudaEventDestroy(e) == cudaSuccess);
+    CHECK(cudaStreamDestroy(br1) == cudaSuccess);
+    CHECK(cudaStreamDestroy(br0) == cudaSuccess);
+    CHECK(cudaStreamDestroy(row_st) == cudaSuccess);
+    CHECK(cudaStreamDestroy(mix_st) == cudaSuccess);
+    CHECK(cudaStreamDestroy(miss_st) == cudaSuccess);
+}
+
+// 8. Stage graph capture structurally rejects forbidden CE D2H memcpy, memset, and conditional nodes.
+void test_stage_graph_rejects_forbidden_nodes(int dev, cudaStream_t st) {
+    DevBuf d_a, d_b;
+    MappedBuf m_h;
+    CHECK(d_a.alloc(4096));
+    CHECK(d_b.alloc(4096));
+    CHECK(m_h.alloc(4096));
+
+    ds::CardBatchGraphs bg(dev, 0, 2);
+    const int k1 = ds::batch_graph_key(2, false);
+    const int k2 = ds::batch_graph_key(4, false);
+    const int k3 = ds::batch_graph_key(6, false);
+    const int k4 = ds::batch_graph_key(8, false);
+
+    // D2H memcpy must be rejected cleanly with FallbackPerLayer.
+    {
+        ds::CardBatchGraphs::Bucket& bk = bg.touch_bucket(k1, st);
+        ds::CardBatchGraphs::StageSlot* ss = bg.find_or_alloc_stage(bk, 0, 1, false, false, false, st);
+        CHECK(ss != nullptr);
+        std::string err;
+        const auto res = bg.capture_and_launch_stage(*ss, k1, st, true, err, [&]() {
+            return cudaMemcpyAsync(m_h.h, d_a.p, 4096, cudaMemcpyDeviceToHost, st) == cudaSuccess;
+        });
+        CHECK(res == ds::CardBatchGraphs::StageLaunchStatus::FallbackPerLayer);
+        CHECK(ss->oom_skip);
+        CHECK(ss->exec == nullptr);
+    }
+    // Memset must be rejected cleanly with FallbackPerLayer.
+    {
+        ds::CardBatchGraphs::Bucket& bk = bg.touch_bucket(k2, st);
+        ds::CardBatchGraphs::StageSlot* ss = bg.find_or_alloc_stage(bk, 0, 1, false, false, false, st);
+        CHECK(ss != nullptr);
+        std::string err;
+        const auto res = bg.capture_and_launch_stage(*ss, k2, st, true, err, [&]() {
+            return cudaMemsetAsync(d_a.p, 0, 256, st) == cudaSuccess;
+        });
+        CHECK(res == ds::CardBatchGraphs::StageLaunchStatus::FallbackPerLayer);
+        CHECK(ss->oom_skip);
+        CHECK(ss->exec == nullptr);
+    }
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+    // Conditional node must be rejected cleanly with FallbackPerLayer.
+    {
+        ds::CardBatchGraphs::Bucket& bk = bg.touch_bucket(k4, st);
+        ds::CardBatchGraphs::StageSlot* ss = bg.find_or_alloc_stage(bk, 0, 1, false, false, false, st);
+        CHECK(ss != nullptr);
+        std::string err;
+        const auto res = bg.capture_and_launch_stage(*ss, k4, st, true, err, [&]() {
+            cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+            cudaGraph_t cg = nullptr;
+            const cudaGraphNode_t* deps = nullptr;
+            size_t ndeps = 0;
+#if CUDART_VERSION >= 13000
+            if (cudaStreamGetCaptureInfo(st, &cs, nullptr, &cg, &deps, nullptr, &ndeps) != cudaSuccess) return false;
+#else
+            if (cudaStreamGetCaptureInfo_v3(st, &cs, nullptr, &cg, &deps, nullptr, &ndeps) != cudaSuccess) return false;
+#endif
+            cudaGraphConditionalHandle ch = 0;
+            if (cudaGraphConditionalHandleCreate(&ch, cg, 0u, cudaGraphCondAssignDefault) != cudaSuccess) return false;
+            cudaGraphNodeParams np{};
+            np.type = cudaGraphNodeTypeConditional;
+            np.conditional.handle = ch;
+            np.conditional.type = cudaGraphCondTypeIf;
+            np.conditional.size = 1;
+            cudaGraphNode_t cnode = nullptr;
+#if CUDART_VERSION >= 13000
+            if (cudaGraphAddNode(&cnode, cg, deps, nullptr, ndeps, &np) != cudaSuccess) return false;
+            return cudaStreamUpdateCaptureDependencies(st, &cnode, nullptr, 1, cudaStreamSetCaptureDependencies) ==
+                   cudaSuccess;
+#else
+            if (cudaGraphAddNode_v2(&cnode, cg, deps, nullptr, ndeps, &np) != cudaSuccess) return false;
+            return cudaStreamUpdateCaptureDependencies_v2(st, &cnode, nullptr, 1, cudaStreamSetCaptureDependencies) ==
+                   cudaSuccess;
+#endif
+        });
+        CHECK(res == ds::CardBatchGraphs::StageLaunchStatus::FallbackPerLayer);
+        CHECK(ss->oom_skip);
+        CHECK(ss->exec == nullptr);
+    }
+#endif
+    // Pure kernel + D2D memcpy is accepted and launches cleanly.
+    {
+        ds::CardBatchGraphs::Bucket& bk = bg.touch_bucket(k3, st);
+        ds::CardBatchGraphs::StageSlot* ss = bg.find_or_alloc_stage(bk, 0, 1, false, false, false, st);
+        CHECK(ss != nullptr);
+        std::string err;
+        const auto res = bg.capture_and_launch_stage(*ss, k3, st, true, err, [&]() {
+            ds::copy_rows(d_a.as<float>(), m_h.dev<float>(), 1024, st);
+            return cudaMemcpyAsync(d_b.p, d_a.p, 4096, cudaMemcpyDeviceToDevice, st) == cudaSuccess;
+        });
+        CHECK(res == ds::CardBatchGraphs::StageLaunchStatus::Launched);
+        CHECK(ss->exec != nullptr);
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+    }
+    bg.clear(st);
+}
+
 }  // namespace
 
 int main() {
@@ -525,6 +800,8 @@ int main() {
     test_dspark_hc_mean_dev_parity(dev, st);
     test_whole_stage_doorbell_and_abort(dev, st);
     test_doorbell_concurrent_graph_and_batch_dma(dev, st);
+    test_doorbell_multistream_mapped_stage_rows(dev, st);
+    test_stage_graph_rejects_forbidden_nodes(dev, st);
 
     CHECK(cudaStreamDestroy(st) == cudaSuccess);
     if (g_fail != 0) {

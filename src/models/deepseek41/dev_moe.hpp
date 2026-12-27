@@ -48,8 +48,9 @@ void launch_ds41_wsum_dev_all_hits(const float* ex_rows, const float* w, const i
                                    const Ds41DevMoePlan* plan, const float* add, int n_tokens, int n_rows, int n,
                                    float* out, void* stream);
 
-/// Default device wait watchdog bound for `launch_ds41_dev_moe_miss_wait` (25 seconds).
-inline constexpr unsigned long long kDevMoeMissWaitBoundNs = 25000000000ull;
+/// Default device wait watchdog bound for `launch_ds41_dev_moe_miss_wait` (15 seconds, strictly below the 20 s host
+/// poll timeout so any stall triggers `wait_abort_code()` cleanly before host abort teardown).
+inline constexpr unsigned long long kDevMoeMissWaitBoundNs = 15000000000ull;
 
 /// Plain launch inside a whole-stage CUDA graph after `exl3_expert_grouped_v8_dev` + `launch_ds41_wsum_dev_all_hits`:
 /// - All-hit fast path (`plan->n_misses == 0`): returns immediately with zero atomics and zero host round-trip.

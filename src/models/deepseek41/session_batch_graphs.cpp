@@ -151,7 +151,8 @@ bool Session::enqueue_batch_post_attn_ffn(int il, int R, bool dev_moe, bool stag
     DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
     DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
     kernels::pdl_state().plain = 1;
-    ops_->stage_rows(R, normed_, row_st_);
+    if (stage_mode) ops_->stage_rows_mapped(R, normed_, row_st_);
+    else ops_->stage_rows(R, normed_, row_st_);
     DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
     RouterArgs ra = ra_in;
     if (lossy_) {

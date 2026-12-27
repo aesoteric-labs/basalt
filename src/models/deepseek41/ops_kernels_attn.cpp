@@ -838,7 +838,8 @@ bool KernelOps::ensure_tier(std::string& err) {
         tier_ = shared.tier;
         h_x_ = shared.h_x;
         h_rows_ = shared.h_rows;
-        if (cudaHostGetDevicePointer((void**) &d_rows_, h_rows_, 0) != cudaSuccess) {
+        if (cudaHostGetDevicePointer((void**) &d_rows_, h_rows_, 0) != cudaSuccess ||
+            cudaHostGetDevicePointer((void**) &d_x_host_, h_x_, 0) != cudaSuccess) {
             err = "deepseek41: cannot map the expert rows";
             return false;
         }
@@ -848,17 +849,19 @@ bool KernelOps::ensure_tier(std::string& err) {
         float*& hx;
         float*& hr;
         float*& dr;
+        float*& dx;
         bool active = true;
         ~HostStageGuard() {
             if (!active) return;
             if (hx) cudaFreeHost(hx);
             if (hr) cudaFreeHost(hr);
-            hx = hr = dr = nullptr;
+            hx = hr = dr = dx = nullptr;
         }
-    } stage_guard{h_x_, h_rows_, d_rows_};
+    } stage_guard{h_x_, h_rows_, d_rows_, d_x_host_};
     if (cudaHostAlloc((void**) &h_x_, (size_t) rows * g_.n_embd * 4, kMapped) != cudaSuccess ||
         cudaHostAlloc((void**) &h_rows_, (size_t) routed * g_.n_embd * 4, kMapped) != cudaSuccess ||
-        cudaHostGetDevicePointer((void**) &d_rows_, h_rows_, 0) != cudaSuccess) {
+        cudaHostGetDevicePointer((void**) &d_rows_, h_rows_, 0) != cudaSuccess ||
+        cudaHostGetDevicePointer((void**) &d_x_host_, h_x_, 0) != cudaSuccess) {
         err = "deepseek41: cannot allocate the pinned expert staging";
         return false;
     }
@@ -902,6 +905,14 @@ void KernelOps::stage_rows(int T, const float* x, void* stream) {
         e != cudaSuccess) {
         basalt::log::error("basalt deepseek41", "stage_rows: cudaMemcpyAsync D2H failed: %s", cudaGetErrorString(e));
     }
+    if (ex_xq_) kernels::quantize_q8_1_rows(x, T, g_.n_embd, ex_xq_, stream);
+    if (ex_xf32_) kernels::exl3_copy_rows(x, (float*) ex_xf32_, (int64_t) T * g_.n_embd, stream);
+}
+
+// Compute-kernel copy to mapped pinned host activations for whole-stage CUDA graphs: avoids Copy-Engine D2H memcpy
+// nodes alongside multi-stream forks, which deadlock the external miss side stream while miss_wait spins on CUDA 12.x.
+void KernelOps::stage_rows_mapped(int T, const float* x, void* stream) {
+    if (d_x_host_) copy_rows(x, d_x_host_, T * g_.n_embd, stream);
     if (ex_xq_) kernels::quantize_q8_1_rows(x, T, g_.n_embd, ex_xq_, stream);
     if (ex_xf32_) kernels::exl3_copy_rows(x, (float*) ex_xf32_, (int64_t) T * g_.n_embd, stream);
 }

@@ -206,6 +206,10 @@ public:
     /// Enqueues what the routed experts read of `n_tokens` normed rows x [n_tokens][n_embd]: their copy in pinned host
     /// memory and the cards' input. stage_ids of the same rows runs after it on the stream or behind it through an event.
     virtual void stage_rows(int n_tokens, const float* x, void* stream) = 0;
+    /// Whole-stage CUDA graph variant of `stage_rows`: writes pinned host rows via a compute kernel into mapped memory
+    /// instead of a Copy-Engine `cudaMemcpyAsync` D2H node (CE D2H nodes combined with multi-stream forks inside a
+    /// whole-stage doorbell graph deadlock the external miss side stream on CUDA 12.x).
+    virtual void stage_rows_mapped(int n_tokens, const float* x, void* stream) { stage_rows(n_tokens, x, stream); }
     /// Enqueues the copy of the router's expert ids [n_tokens][k] to pinned host memory: once they land, the host reads
     /// the rows too.
     virtual void stage_ids(int n_tokens, const int32_t* ids, void* stream) = 0;

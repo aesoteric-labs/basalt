@@ -437,6 +437,66 @@ struct CardBatchGraphs {
                         []() { return false; });
     }
 
+    // Whole-stage doorbell graphs fork child streams (mix_st_, row_st_, br_[]) and spin in ds41_dev_moe_miss_wait
+    // waiting for an external miss_st stream. On CUDA 12.x, capturing a CE D2H/H2D memcpy, memset, or conditional
+    // graph node alongside multi-stream forks inside such a graph deadlocks miss_st. Reject any forbidden node cleanly
+    // before instantiate so a whole-stage doorbell graph can never silently wedge production.
+    static bool stage_graph_has_forbidden_node(cudaGraph_t g, const char*& kind_out) {
+        size_t n = 0;
+        if (cudaGraphGetNodes(g, nullptr, &n) != cudaSuccess || n == 0) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        std::vector<cudaGraphNode_t> nodes(n);
+        if (cudaGraphGetNodes(g, nodes.data(), &n) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            cudaGraphNodeType t = cudaGraphNodeTypeEmpty;
+            if (cudaGraphNodeGetType(nodes[i], &t) != cudaSuccess) {
+                // On CUDA 12.8, cudaGraphNodeGetType returns cudaErrorUnknown (999) for cudaGraphNodeTypeConditional
+                // nodes; fail closed so conditional or unrecognized graph nodes are always rejected safely.
+                (void) cudaGetLastError();
+                kind_out = "conditional/unknown";
+                return true;
+            }
+            if (t == cudaGraphNodeTypeMemset) {
+                kind_out = "memset";
+                return true;
+            }
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+            if (t == cudaGraphNodeTypeConditional) {
+                kind_out = "conditional";
+                return true;
+            }
+#endif
+            if (t == cudaGraphNodeTypeMemcpy) {
+                cudaMemcpy3DParms p{};
+                if (cudaGraphMemcpyNodeGetParams(nodes[i], &p) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    kind_out = "memcpy";
+                    return true;
+                }
+                if (p.kind != cudaMemcpyDeviceToDevice) {
+                    kind_out = (p.kind == cudaMemcpyDeviceToHost)   ? "memcpy D2H"
+                               : (p.kind == cudaMemcpyHostToDevice) ? "memcpy H2D"
+                                                                    : "memcpy";
+                    return true;
+                }
+            }
+            if (t == cudaGraphNodeTypeGraph) {
+                cudaGraph_t child = nullptr;
+                if (cudaGraphChildGraphNodeGetGraph(nodes[i], &child) == cudaSuccess && child &&
+                    stage_graph_has_forbidden_node(child, kind_out)) {
+                    return true;
+                }
+                (void) cudaGetLastError();
+            }
+        }
+        return false;
+    }
+
     // Whole-stage graph capture/launch: never executes `body` eagerly on `!allow_capture` or OOM (which would risk
     // saturating the pushbuffer ahead of an active GPU miss doorbell). Instead returns `FallbackPerLayer` with zero
     // work launched so the caller runs the per-layer path cleanly.
@@ -496,6 +556,16 @@ struct CardBatchGraphs {
                 (void) cudaGetLastError();
                 if (ok) err = std::string("batch stage graph capture: ") + cudaGetErrorString(ce);
                 return StageLaunchStatus::Error;
+            }
+            const char* bad_node = nullptr;
+            if (stage_graph_has_forbidden_node(g, bad_node)) {
+                cudaGraphDestroy(g);
+                slot.oom_skip = true;
+                basalt::log::error("basalt deepseek41",
+                                   "batch stage graph captured forbidden %s node (unsafe with whole-stage doorbell): "
+                                   "falling back to per-layer launch",
+                                   bad_node ? bad_node : "unsafe");
+                return StageLaunchStatus::FallbackPerLayer;
             }
             cudaError_t ci = cudaSuccess;
             const GraphInstantiateResult ir = instantiate_with_oom_fallback(
