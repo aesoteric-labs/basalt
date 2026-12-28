@@ -169,9 +169,11 @@ and conversation without changing the output distribution; seeded and greedy run
 window takes the drafts that pay: of the windows of 1 to 6 rows, the one with the most expected tokens per millisecond, from those
 chances (calibrated by how often drafts of that chance were accepted) and the round times this machine measured for each window
 size (`include/basalt/spec/draft_policy.hpp`). The block drafts at most one token more than the last window used, and at least 2.
-`--spec N` caps the window (default 6: the last accepted token plus the whole block; at most 8). `--spec 0` turns it off. Each
-drafter stage keeps its 32 most routed experts (`--draft-experts`, default 32; 64, 96, 128 or 0 for all), ranked by
-`data/profiles/deepseek41-dspark-3x128.prof`, the same file for a pack with fewer routed experts of its own. The start line:
+`--spec N` caps the window (default 6: the last accepted token plus the whole block; at most 8). `--spec 0` turns it off.
+`--draft-experts` sets per-stage GPU expert residency: `-1` (default, auto) sizes a lossless GPU LRU cache from free VRAM
+(mapped host fallback for misses) and on multi-GPU split stages promotes up to all 128 experts plus VRAM Markov tables when
+the drafter card keeps at least 60% of its local main-model experts resident plus 2 GiB headroom; `0` pins all 128 experts
+in VRAM; `1..128` sets an explicit per-stage LRU cap, seeded from `data/profiles/deepseek41-dspark-3x128.prof`. The start line:
 
 ```
 basalt deepseek41: drafter on GPU 0: 2.41 GiB, 32 of 128 experts per stage, windows of at most 6 tokens (--spec 0: off)

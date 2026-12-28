@@ -117,7 +117,7 @@ struct LoadRequest {
     bool draft = false;               ///< run the drafter the pack carries, if any
     int drafter_device = -1;          ///< diagnostic: the CUDA device it runs on (-1: the main card)
     std::string profile_dir;          ///< the engine's data/profiles, where a model finds the files its name keys
-    int draft_experts = 32;           ///< the drafter's routed experts each stage keeps (0: all)
+    int draft_experts = -1;           ///< per-stage DSpark GPU expert cache slots (-1: auto, 0: all/none by model)
     std::string dfly_model;           ///< standalone DFly2 block drafter checkpoint directory (empty: pack default)
     std::string proj_edit;            ///< runtime rank-r output-projection edit path (empty: off)
     std::string weight_override;      ///< safetensors file or directory overriding dense tensors at load time (empty: off)

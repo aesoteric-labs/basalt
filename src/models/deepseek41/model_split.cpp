@@ -185,10 +185,12 @@ model::SplitSpec DsModel::build_split_spec(const model::GpuCards& c, const model
                 const uint64_t avail = card_room > deduct ? card_room - deduct : 0;
                 uint64_t stage_full_exp = 0;
                 if (on_compute && nc > 1 && !sdev && !pack_.experts.empty() && g.n_layers > 0) {
-                    const int head_layers =
-                        nc >= 3 ? std::max(1, (g.n_layers - 4) / (int) nc) : std::max(1, g.n_layers / (int) nc);
-                    const int lo = idx == nc - 1 ? std::max(0, g.n_layers - head_layers) : 0;
-                    const int hi = idx == nc - 1 ? g.n_layers : std::min(g.n_layers, g.n_layers / (int) nc);
+                    const int base_span = std::max(1, g.n_layers / (int) nc);
+                    const int head_layers = nc >= 3 ? std::max(1, (g.n_layers - 4) / (int) nc) : base_span;
+                    const int lo = idx == nc - 1 ? std::max(0, g.n_layers - head_layers)
+                                                 : std::min(g.n_layers, (int) idx * base_span);
+                    const int hi = idx == nc - 1 ? g.n_layers
+                                                 : std::min(g.n_layers, ((int) idx + 1) * base_span);
                     for (int l = lo; l < hi && (size_t) l < pack_.experts.size(); ++l)
                         stage_full_exp += pack_.experts[(size_t) l].total_bytes(g.n_expert);
                 }
@@ -304,7 +306,8 @@ DsModel::SplitPlanOutcome DsModel::plan_split_layout(const model::GpuCards& comp
             if (devices[(size_t) a] == devices[(size_t) b]) same_dev = true;
 
     // Precompute per-layer dense weight bytes, global head bytes, and full routed-expert bytes so every candidate
-    // cut's exact post-snap DSpark residency and VRAM footprint are evaluated in O(1) without feedback loops.
+    // cut's post-snap DSpark residency and VRAM footprint are estimated in O(1) (within slab/granule alignment of
+    // runtime `free_vram`) without planner-vs-runtime feedback loops.
     std::vector<uint64_t> layer_dense((size_t) g.n_layers, 0);
     uint64_t global_bytes = 0, total_layer_dense = 0;
     for (const auto& [name, t] : pack_.tensors) {
@@ -421,16 +424,19 @@ DsModel::SplitPlanOutcome DsModel::plan_split_layout(const model::GpuCards& comp
             }
     }
 
-    // Recompute exact post-snap DSpark sizing for every compute card on the chosen cut so both 2-GPU Card-0
-    // placement and 3/4-GPU head placement reserve the exact bytes runtime `DsparkDrafter` will allocate.
+    // Recompute post-snap DSpark sizing for every compute card on the chosen cut using each card's own room,
+    // dense weights, and layer range (close estimate of runtime `free_vram` within slab/granule alignment) so
+    // `choose_drafter_card_n` and the final reservation agree with each candidate card's own footprint.
     std::vector<uint64_t> base_no_drafter;
     count_base_for(snapped, base_no_drafter);
     std::vector<DsparkStageSizing> dsp_on((size_t) nc);
+    uint64_t dsp_total_on[ctxp::kMaxSplitCards] = {};
     if (has_dspark) {
         for (int k = 0; k < nc; ++k) {
             const int lo = snapped[(size_t) k];
             const int hi = k + 1 < nc ? snapped[(size_t) k + 1] : g.n_layers;
             dsp_on[(size_t) k] = eval_dspark_card(k, lo, hi);
+            dsp_total_on[k] = dsp_on[(size_t) k].total_bytes;
         }
         out.dsp_head = dsp_on[(size_t) (nc - 1)].total_bytes;
         out.dsp_weights_head = dsp_on[(size_t) (nc - 1)].weights_bytes;
@@ -459,15 +465,11 @@ DsModel::SplitPlanOutcome DsModel::plan_split_layout(const model::GpuCards& comp
         out.drafter_card = ctxp::choose_drafter_card_n(nc, room_v.data(), base_no_drafter.data(),
                                                        expert_slot_bytes.data(), stage_layers.data(),
                                                        out.dsp_head, out.dsp_other, same_dev,
-                                                       (uint64_t) std::max(g.n_used, 1), (uint64_t) g.n_expert);
+                                                       (uint64_t) std::max(g.n_used, 1), (uint64_t) g.n_expert,
+                                                       has_dspark ? dsp_total_on : nullptr);
     if (has_dspark && !out.forced_other_dev && out.drafter_card != nc - 1) {
         out.dsp_other = dsp_on[(size_t) out.drafter_card].total_bytes;
         out.dsp_weights_other = dsp_on[(size_t) out.drafter_card].weights_bytes;
-        if (!same_dev && (size_t) out.drafter_card < room.size() &&
-            base_no_drafter[(size_t) out.drafter_card] + out.dsp_other > room[(size_t) out.drafter_card] &&
-            base_no_drafter[(size_t) (nc - 1)] + out.dsp_head <= room[(size_t) (nc - 1)]) {
-            out.drafter_card = nc - 1;
-        }
     }
     out.need = base_no_drafter;
     if (!out.forced_other_dev && out.dsp_head > 0)

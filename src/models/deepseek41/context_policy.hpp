@@ -124,10 +124,12 @@ inline constexpr double kHeadStageLayerWeight = 1.25;
 
 /// Effective main-layer equivalents for DSpark drafting given its resolved VRAM expert cache capacity `cache_cap`
 /// out of `n_experts`. Full VRAM residency (`cache_cap >= n_experts`) uses `kDsparkStageLayerWeight`; partial LRU
-/// caches add a power-law PCIe miss penalty proportional to `1 - sqrt(cache_cap / n_experts)` so tight-VRAM hosts
-/// automatically offload extra main layers away from a PCIe-bound drafter stage.
+/// caches (including `cache_cap <= 0`, 100% PCIe misses) add a power-law PCIe miss penalty proportional to
+/// `1 - sqrt(cache_cap / n_experts)` so tight-VRAM hosts automatically offload extra main layers away from a
+/// PCIe-bound drafter stage. Callers guard `has_dspark` before calling.
 inline double dspark_stage_layer_weight(int cache_cap, int n_experts = 128) {
-    if (n_experts <= 0 || cache_cap <= 0 || cache_cap >= n_experts) return kDsparkStageLayerWeight;
+    if (n_experts <= 0 || cache_cap >= n_experts) return kDsparkStageLayerWeight;
+    if (cache_cap <= 0) return kDsparkStageLayerWeight + kDsparkPcieMissLayerPenalty;
     const double ratio = std::clamp((double) cache_cap / (double) n_experts, 0.0, 1.0);
     return kDsparkStageLayerWeight + kDsparkPcieMissLayerPenalty * (1.0 - std::sqrt(ratio));
 }
@@ -301,19 +303,26 @@ inline int choose_drafter_card(const uint64_t room[2], const uint64_t base_no_dr
 /// For `nc == 2`, delegates directly to `choose_drafter_card()`.
 /// For `nc >= 3`, prefers `head = nc - 1` when it fits and keeps all DSpark taps + output.weight local without starving
 /// (especially when `stage_layers[head]` is smaller than earlier stages, e.g. `14 | 14 | 12` where `12L + head + draft ~= 14.1L`).
+/// When `drafter_on_card` is non-null, candidate `cand` is priced with `drafter_on_card[cand]` (each card's own
+/// post-snap DSpark footprint) instead of the scalar `drafter_on_head` / `drafter_on_other` pair.
 inline int choose_drafter_card_n(int nc, const uint64_t* room, const uint64_t* base_no_drafter,
                                  const uint64_t* expert_slot_bytes, const int* stage_layers,
                                  uint64_t drafter_on_head, uint64_t drafter_on_other, bool same_device,
-                                 uint64_t expert_floor = 8, uint64_t max_expert_slots = UINT64_MAX) {
+                                 uint64_t expert_floor = 8, uint64_t max_expert_slots = UINT64_MAX,
+                                 const uint64_t* drafter_on_card = nullptr) {
     if (nc <= 1) return 0;
+    const auto card_dsp = [&](int cand) -> uint64_t {
+        if (drafter_on_card) return drafter_on_card[cand];
+        return cand == nc - 1 ? drafter_on_head : drafter_on_other;
+    };
     if (nc == 2)
-        return choose_drafter_card(room, base_no_drafter, expert_slot_bytes, drafter_on_head, drafter_on_other,
+        return choose_drafter_card(room, base_no_drafter, expert_slot_bytes, card_dsp(1), card_dsp(0),
                                    same_device, expert_floor, max_expert_slots);
     const int head = nc - 1;
-    if (same_device || drafter_on_head == 0) return head;
+    if (same_device || card_dsp(head) == 0) return head;
     const auto need_on = [&](int cand, int k) -> uint64_t {
         uint64_t b = base_no_drafter[k];
-        if (k == cand) b += (cand == head ? drafter_on_head : drafter_on_other);
+        if (k == cand) b += card_dsp(cand);
         return b;
     };
     const auto fits = [&](int cand) -> bool {

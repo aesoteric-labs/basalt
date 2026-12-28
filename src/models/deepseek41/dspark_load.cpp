@@ -191,6 +191,7 @@ bool dspark_pack_sizes(const Pack& pack, int sessions, DsparkPackSizes& out, std
         const size_t n_targets = tl ? tl->items.size() : 5;
         DsparkSlabBuilder dense_wb;
         uint64_t markov_bytes = 0, exp_mat_bytes = 0;
+        int n_exp_tensors = 0;
         for (const TensorInfo& t : g.tensors()) {
             uint64_t b = (uint64_t) dspark_tensor_bytes(t);
             if (is_hc_fn_f32(t.name, (int) t.type, b)) b = hc8_matrix_bytes(t.elements());
@@ -199,10 +200,25 @@ bool dspark_pack_sizes(const Pack& pack, int sessions, DsparkPackSizes& out, std
                 continue;
             }
             if (t.name.find("_exps.") != std::string::npos) {
-                if (exp_mat_bytes == 0 && !t.shape.empty() && t.shape.back() > 0) exp_mat_bytes = b / t.shape.back();
+                if (t.type != kMxfp4 || t.shape.empty() || t.shape.back() != (uint64_t) kExperts ||
+                    (b % (uint64_t) kExperts) != 0) {
+                    err = "dspark: unexpected routed expert tensor geometry";
+                    return false;
+                }
+                const uint64_t one = b / (uint64_t) kExperts;
+                if (one == 0 || (exp_mat_bytes != 0 && one != exp_mat_bytes)) {
+                    err = "dspark: unexpected routed expert tensor geometry";
+                    return false;
+                }
+                exp_mat_bytes = one;
+                ++n_exp_tensors;
                 continue;
             }
             dense_wb.reserve((size_t) (b + (t.type == kMxfp4 ? (uint64_t) kMxfp4Pad : 0)));
+        }
+        if (n_exp_tensors != kStages * 3) {
+            err = "dspark: unexpected routed expert tensor count";
+            return false;
         }
         dense_wb.reserve(kRopePairs * sizeof(float));
         dense_wb.reserve((size_t) 4 * (kT - 1) * kN * sizeof(float));
@@ -228,24 +244,6 @@ bool dspark_pack_sizes(const Pack& pack, int sessions, DsparkPackSizes& out, std
         err = std::string("the drafter's section: ") + e.what();
         return false;
     }
-    return true;
-}
-
-bool dspark_vram_bytes(const Pack& pack, int draft_experts, int sessions, uint64_t avail_vram,
-                       uint64_t& weights_head, uint64_t& total_head,
-                       uint64_t& weights_other, uint64_t& total_other, std::string& err,
-                       uint64_t stage_full_expert_bytes, int* resolved_cache_cap_out) {
-    weights_head = total_head = weights_other = total_other = 0;
-    if (resolved_cache_cap_out) *resolved_cache_cap_out = 0;
-    DsparkPackSizes sz;
-    if (!dspark_pack_sizes(pack, sessions, sz, err) || sz.dense_weight_slab_bytes == 0) return err.empty();
-    const DsparkStageSizing h = dspark_vram_for_stage(sz, draft_experts, avail_vram, stage_full_expert_bytes, true);
-    const DsparkStageSizing o = dspark_vram_for_stage(sz, draft_experts, avail_vram, stage_full_expert_bytes, false);
-    weights_head = h.weights_bytes;
-    total_head = h.total_bytes;
-    weights_other = o.weights_bytes;
-    total_other = o.total_bytes;
-    if (resolved_cache_cap_out) *resolved_cache_cap_out = h.cache_cap;
     return true;
 }
 

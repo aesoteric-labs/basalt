@@ -74,14 +74,6 @@ std::vector<std::vector<int>> dspark_ranked_experts(const std::vector<std::pair<
 /// `dspark_vram_for_stage()` without re-opening the pack.
 bool dspark_pack_sizes(const Pack& pack, int sessions, DsparkPackSizes& out, std::string& err);
 
-/// Exact DSpark VRAM footprint estimate (weights + expert cache slab, and total including scratch slab + graph
-/// headroom) for both head-card placement (`head_on_main = true`) and non-head-card placement (`output.weight` copy).
-/// Accounts for zero-copy mapped Markov tables, contiguous slab packing, and the dynamic GPU LRU cache.
-bool dspark_vram_bytes(const Pack& pack, int draft_experts, int sessions, uint64_t avail_vram,
-                       uint64_t& weights_head, uint64_t& total_head,
-                       uint64_t& weights_other, uint64_t& total_other, std::string& err,
-                       uint64_t stage_full_expert_bytes = 0, int* resolved_cache_cap_out = nullptr);
-
 class DsparkDrafter {
 public:
     ~DsparkDrafter();
