@@ -296,8 +296,8 @@ bool PrefillImpl::chunk_batch(const BatchSegment* segs, const int* row0, int n_s
         for (int il = 0; il < n_ffn; ++il) {
             int sum = 0;
             for (int i = 0; i < n_segs; ++i)
-                sum += prefillp::batch_decoder_layer_keep(il, n_run, prune_yl, kWindow, segs[i].n_tokens, dump_empty,
-                                                          final_kv_only)
+                sum += prefillp::batch_decoder_layer_keep(il, n_run, prune_yl, kWindow, kWindowSlots, segs[i].n_tokens,
+                                                          dump_empty, final_kv_only)
                            .ffn_keep;
             layer_tokens[(size_t) il] = sum;
         }
@@ -371,7 +371,7 @@ bool PrefillImpl::chunk_batch(const BatchSegment* segs, const int* row0, int n_s
         bool skip_hc_a = false;
         for (int i = 0; i < n_segs; ++i) {
             const prefillp::DecoderLayerKeep dk = prefillp::batch_decoder_layer_keep(
-                il, n_run, prune_yl, kWindow, segs[i].n_tokens, dump_empty, final_kv_only);
+                il, n_run, prune_yl, kWindow, kWindowSlots, segs[i].n_tokens, dump_empty, final_kv_only);
             attn_keep[(size_t) i] = dk.attn_keep;
             attn_skip[(size_t) i] = segs[i].n_tokens - dk.attn_keep;
             ffn_keep[(size_t) i] = dk.ffn_keep;
@@ -569,9 +569,11 @@ bool PrefillImpl::chunk_batch(const BatchSegment* segs, const int* row0, int n_s
         }
         const float pass_ms = n_run > 1 ? rest_ms * (float) n_run / (float) (n_run - 1) : all_ms;
         char prune_note[64] = "";
-        if (pruned_attn_rows > 0 || pruned_ffn_rows > 0)
+        if (pruned_attn_rows > 0 || pruned_ffn_rows > 0) {
+            left_rows_ = true;
             std::snprintf(prune_note, sizeof prune_note, ", pruned %lld/%lld attn/ffn rows",
                           (long long) pruned_attn_rows, (long long) pruned_ffn_rows);
+        }
         basalt::log::info("basalt deepseek41",
                           "prefill batch of %d prompts (%d tokens%s): attention %.0f ms, ffn %.0f ms, engram %.0f ms "
                           "(wait %.0f, io %.0f, dequant %.0f, host %.0f), other %.0f ms; layers 1.. %.0f ms (%.0f ms per pass)\n",

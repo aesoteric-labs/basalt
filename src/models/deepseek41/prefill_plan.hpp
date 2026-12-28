@@ -565,27 +565,37 @@ inline bool final_layer_kv_only_eligible(int il, int n_layers, bool dump_empty, 
 }
 
 /// Computes how many trailing rows of a `n_tokens` segment must run attention and FFN at layer `il` in `prefill_batch`.
-/// Preserves exact compressed KV for `[0, n_tokens)` at `skip_layer` and exact sliding-window rings (`window` slots)
-/// plus drafter feature taps at `chunk_end` across all layers `0..n_layers-1`.
-inline DecoderLayerKeep batch_decoder_layer_keep(int il, int n_layers, int skip_layer, int window, int n_tokens,
-                                                 bool dump_empty, bool final_kv_only) {
+/// Preserves exact compressed KV for `[0, n_tokens)` at `skip_layer` and all `ring_slots` (`kWindowSlots` = 136,
+/// covering `window` plus the 8-token live-slot rewind slack) plus drafter feature taps at `chunk_end` across all
+/// layers `0..n_layers-1`.
+inline DecoderLayerKeep batch_decoder_layer_keep(int il, int n_layers, int skip_layer, int window, int ring_slots,
+                                                 int n_tokens, bool dump_empty, bool final_kv_only) {
     if (n_tokens <= 0) return {};
     const int n_ffn = n_layers - (dump_empty ? 1 : 0);
+    const int keep_base = std::max({1, window, ring_slots});
     if (il == n_layers - 1 && final_kv_only) {
-        return {std::min(n_tokens, std::max(1, window)), 0, true};
+        return {std::min(n_tokens, keep_base), 0, true};
     }
     if (!dump_empty || skip_layer <= 0 || il < skip_layer || window <= 0 || n_layers <= skip_layer) {
         return {n_tokens, il < n_ffn ? n_tokens : 0, il >= n_ffn};
     }
     const int64_t step = std::max(0, window - 1);
     const int64_t attn_need =
-        il == skip_layer ? (int64_t) n_tokens : (int64_t) window + (int64_t) (n_layers - 1 - il) * step;
-    const int64_t ffn_need = il >= n_ffn ? 0 : (int64_t) window + (int64_t) (n_layers - 2 - il) * step;
+        il == skip_layer ? (int64_t) n_tokens : (int64_t) keep_base + (int64_t) (n_layers - 1 - il) * step;
+    const int64_t ffn_need = il >= n_ffn ? 0 : (int64_t) keep_base + (int64_t) (n_layers - 2 - il) * step;
     return {
         (int) std::min<int64_t>(n_tokens, std::max<int64_t>(1, attn_need)),
         (int) std::min<int64_t>(n_tokens, std::max<int64_t>(0, ffn_need)),
         il >= n_ffn,
     };
+}
+
+/// Earliest safe resume/save position after `prefill_batch` pruned decoder / final-layer rows up to `stop`:
+/// preserves the full `ring_slots - window` (8-token) live-slot rewind slack while blocking rewinds whose
+/// `window`-token attention span reaches behind the `ring_slots` exact ring entries.
+inline int64_t batch_pruned_whole_from(int64_t stop, int window, int ring_slots) {
+    const int slack = std::max(0, ring_slots - window);
+    return whole_from(stop, slack);
 }
 
 /// Drives `n` tokens in chunks up to `cap` (splitting two-chunk tails evenly via `even_tail_chunk`), checking `stop`

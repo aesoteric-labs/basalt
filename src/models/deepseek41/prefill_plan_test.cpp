@@ -917,24 +917,31 @@ int main() {
         CHECK(!final_layer_kv_only_eligible(39, 40, true, false, true, false));
         CHECK(!final_layer_kv_only_eligible(39, 40, true, false, false, true));
         for (int il = 0; il < 20; ++il) {
-            const DecoderLayerKeep k = batch_decoder_layer_keep(il, 40, 20, 128, 4096, true, true);
+            const DecoderLayerKeep k = batch_decoder_layer_keep(il, 40, 20, 128, 136, 4096, true, true);
             CHECK(k.attn_keep == 4096 && k.ffn_keep == 4096 && !k.skip_attn_hc_mix);
         }
-        const DecoderLayerKeep k20 = batch_decoder_layer_keep(20, 40, 20, 128, 4096, true, true);
-        CHECK(k20.attn_keep == 4096 && k20.ffn_keep == 128 + 18 * 127 && !k20.skip_attn_hc_mix);
+        const DecoderLayerKeep k20 = batch_decoder_layer_keep(20, 40, 20, 128, 136, 4096, true, true);
+        CHECK(k20.attn_keep == 4096 && k20.ffn_keep == 136 + 18 * 127 && !k20.skip_attn_hc_mix);
         for (int il = 20; il < 39; ++il) {
-            const DecoderLayerKeep cur = batch_decoder_layer_keep(il, 40, 20, 128, 4096, true, true);
-            const DecoderLayerKeep nxt = batch_decoder_layer_keep(il + 1, 40, 20, 128, 4096, true, true);
-            CHECK(cur.ffn_keep == nxt.attn_keep && cur.attn_keep >= 128 && nxt.attn_keep >= 128);
+            const DecoderLayerKeep cur = batch_decoder_layer_keep(il, 40, 20, 128, 136, 4096, true, true);
+            const DecoderLayerKeep nxt = batch_decoder_layer_keep(il + 1, 40, 20, 128, 136, 4096, true, true);
+            CHECK(cur.ffn_keep == nxt.attn_keep && cur.attn_keep >= 136 && nxt.attn_keep >= 136);
         }
-        const DecoderLayerKeep k39 = batch_decoder_layer_keep(39, 40, 20, 128, 4096, true, true);
-        CHECK(k39.attn_keep == 128 && k39.ffn_keep == 0 && k39.skip_attn_hc_mix);
-        const DecoderLayerKeep k39_s = batch_decoder_layer_keep(39, 40, 20, 128, 48, true, true);
-        CHECK(k39_s.attn_keep == 48 && k39_s.ffn_keep == 0 && k39_s.skip_attn_hc_mix);
-        CHECK(batch_decoder_layer_keep(38, 40, -1, 128, 4096, true, true).ffn_keep == 4096);
-        CHECK(batch_decoder_layer_keep(39, 40, -1, 128, 4096, true, true).attn_keep == 128);
-        const DecoderLayerKeep k39_dump = batch_decoder_layer_keep(39, 40, 20, 128, 4096, false, false);
+        // Final layer keeps full kWindowSlots (136) so the 8-token live-slot rewind slack [stop-8, stop-2] is intact.
+        const DecoderLayerKeep k39 = batch_decoder_layer_keep(39, 40, 20, 128, 136, 4096, true, true);
+        CHECK(k39.attn_keep == 136 && k39.ffn_keep == 0 && k39.skip_attn_hc_mix);
+        const DecoderLayerKeep k39_s = batch_decoder_layer_keep(39, 40, 20, 128, 136, 136, true, true);
+        CHECK(k39_s.attn_keep == 136 && k39_s.ffn_keep == 0 && k39_s.skip_attn_hc_mix);
+        CHECK(batch_decoder_layer_keep(38, 40, -1, 128, 136, 4096, true, true).ffn_keep == 4096);
+        CHECK(batch_decoder_layer_keep(39, 40, -1, 128, 136, 4096, true, true).attn_keep == 136);
+        const DecoderLayerKeep k39_dump = batch_decoder_layer_keep(39, 40, 20, 128, 136, 4096, false, false);
         CHECK(k39_dump.attn_keep == 4096 && k39_dump.ffn_keep == 4096 && !k39_dump.skip_attn_hc_mix);
+        // batch_pruned_whole_from blocks rewinds into pruned ring ranges while permitting [stop-8, stop] and pos==0.
+        const int64_t bw = batch_pruned_whole_from(1024, 128, 136);
+        CHECK(bw == 1016 && bw - (128 - 1) >= 1024 - 136);
+        CHECK(may_resume(0, 1024, bw) && may_resume(1024, 1024, bw) && may_resume(1016, 1024, bw) &&
+              may_resume(1022, 1024, bw) && may_save(1016, bw) && may_save(1024, bw));
+        CHECK(!may_resume(1015, 1024, bw) && !may_resume(512, 1024, bw) && !may_save(1015, bw) && !may_save(512, bw));
     }
 
     if (g_fail) return 1;

@@ -316,6 +316,12 @@ batch_prefill_ready:
         for (const SegSlice& sl : wave) {
             Session* s = segs[(size_t) sl.seg_idx];
             s->kv_valid_ = (int64_t) s->hist_.size();
+            if (prefill_->left_rows() && sl.len > kWindowSlots) {
+                const model::PrefillRequest& r = reqs[sl.seg_idx];
+                const int64_t seg_whole =
+                    prefillp::batch_pruned_whole_from(r.pos + sl.off + sl.len, kWindow, kWindowSlots);
+                s->whole_from_ = std::max(s->whole_from_, seg_whole);
+            }
         }
         done_tokens += wave_tokens;
     }
