@@ -791,6 +791,8 @@ int main(int argc, char** argv) {
         float *d_nw = nullptr, *d_prep = nullptr;
         CUDA_OK(cudaMalloc(&d_nw, h_nw.size() * sizeof(float)));
         CUDA_OK(cudaMalloc(&d_prep, (size_t) 16 * kNEmbd * sizeof(float)));
+        CUDA_OK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_OK(cudaMemcpy(d_sh, h_sh.data(), h_sh.size() * sizeof(float), cudaMemcpyHostToDevice));
         CUDA_OK(cudaMemcpy(d_nw, h_nw.data(), h_nw.size() * sizeof(float), cudaMemcpyHostToDevice));
         double max_prep_err = 0.0;
         for (int R : {1, 4, 16}) {
