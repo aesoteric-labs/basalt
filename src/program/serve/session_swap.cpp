@@ -410,20 +410,27 @@ bool SessionRuntime::enc_command(const std::string& cmd) {
         std::istringstream in(cmd);
         std::string word;
         in >> word;
+        std::string enc_scope;
         std::vector<std::string> words;
         constexpr const char* usage = "expected: ENC <image> <out> ...";
         for (;;) {
             in >> std::ws;
             if (in.eof()) break;
+            const bool quoted_arg = in.peek() == '"';
             if (!(in >> std::quoted(word)) || word.empty()) { fail = usage; break; }
             const int next = in.peek();
             if (next != std::char_traits<char>::eof() && !std::isspace(static_cast<unsigned char>(next))) {
                 fail = usage;
                 break;
             }
+            if (retain && words.empty() && enc_scope.empty() && !quoted_arg && word.rfind("scope=", 0) == 0) {
+                enc_scope = word.substr(6);
+                if (enc_scope.size() > 256) { fail = "scope: length exceeds maximum"; break; }
+                continue;
+            }
             words.push_back(word);
         }
-        if (words.empty() || words.size() % 2 != 0) fail = usage;
+        if (fail.empty() && (words.empty() || words.size() % 2 != 0)) fail = usage;
         for (size_t i = 0; i + 1 < words.size() && fail.empty(); i += 2) {
             basalt::core::progress_beat();
             if (enc_cancelled()) { fail = "cancelled"; break; }
@@ -435,15 +442,33 @@ bool SessionRuntime::enc_command(const std::string& cmd) {
                 std::fclose(fi);
             }
             if (bytes.empty()) { fail = "cannot read the image " + words[i]; break; }
+            const auto te = Clock::now();
+            if (retain && !enc_scope.empty()) {
+                Block cached;
+                std::string cached_handle;
+                if (media_cache.get_encoded(enc_scope, bytes.data(), bytes.size(), cached_handle, cached) &&
+                    cached.rows && embeddings_finite(cached.rows->data(), cached.rows->size())) {
+                    std::FILE* fo = basalt::platform::open_file_utf8(words[i + 1], "wb");
+                    const int we = errno;
+                    const bool ok = fo && write_record(fo, *cached.rows, cached.n_rows, cached.grid);
+                    if (fo) std::fclose(fo);
+                    if (!ok) { fail = "cannot write " + words[i + 1] + (fo ? "" : " (errno " + std::to_string(we) + ")"); break; }
+                    replies.push_back("ENC OK " + std::to_string(cached.n_rows) + " " + std::to_string(cached.grid.nx) + " " +
+                                      std::to_string(cached.grid.ny) + " " + std::to_string(ms_since(te)) +
+                                      " media=" + cached_handle);
+                    last_work = te;
+                    continue;
+                }
+            }
             std::vector<float> rows;
             int rows_n = 0;
             basalt::model::ImageGrid grid;
             const bool active_batch = batch_on();
-            const auto te = Clock::now();
             borrow.begin(make_holds());
             const basalt::model::Result er = session().encode_image(bytes.data(), bytes.size(), rows, rows_n, grid);
             if (active_batch) borrow.end();
             if (!er.ok()) { fail = er.message; break; }
+            if (!embeddings_finite(rows.data(), rows.size())) { fail = "non-finite image embeddings"; break; }
             std::FILE* fo = basalt::platform::open_file_utf8(words[i + 1], "wb");
             const int we = errno;                           // the code from the failed open, before write_record/fclose touch it
             const bool ok = fo && write_record(fo, rows, rows_n, grid);
@@ -458,7 +483,9 @@ bool SessionRuntime::enc_command(const std::string& cmd) {
                 block.hash = fnv1a(dims, sizeof dims);
                 block.hash = fnv1a(rows.data(), rows.size() * sizeof(float), block.hash);
                 block.rows = std::make_shared<const std::vector<float>>(std::move(rows));
-                handle = media_cache.put(std::move(block));
+                handle = enc_scope.empty()
+                             ? media_cache.put(std::move(block))
+                             : media_cache.put_encoded(enc_scope, bytes.data(), bytes.size(), std::move(block));
             }
             replies.push_back("ENC OK " + std::to_string(rows_n) + " " + std::to_string(grid.nx) + " " + std::to_string(grid.ny) + " " +
                               std::to_string(ms_since(te)) + (handle.empty() ? "" : " media=" + handle));

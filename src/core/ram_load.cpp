@@ -156,6 +156,44 @@ const uint8_t* ram_pin_alias(const std::vector<uint64_t>& starts,
 }
 
 namespace {
+constexpr uint64_t kPrefaultMinBytes = 4ull << 20;
+
+void prefault_for_pin(const void* base, uint64_t bytes) {
+    if (base != nullptr && bytes >= kPrefaultMinBytes) (void) platform::populate_read(base, bytes);
+}
+
+void prefault_spans(const std::vector<uint8_t*>& spans, const std::vector<uint64_t>& bytes, size_t n) {
+    uint64_t total = 0;
+    size_t non_empty = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (spans[i] != nullptr && bytes[i] > 0) {
+            total += ram_padded(bytes[i]);
+            ++non_empty;
+        }
+    }
+    if (non_empty == 0 || total < kPrefaultMinBytes) return;
+    if (non_empty == 1) {
+        for (size_t i = 0; i < n; ++i)
+            if (spans[i] != nullptr && bytes[i] > 0) prefault_for_pin(spans[i], ram_padded(bytes[i]));
+        return;
+    }
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    const unsigned threads = (unsigned) std::min<size_t>({8, (size_t) hw, non_empty});
+    std::atomic<size_t> next{0};
+    std::vector<std::thread> pool;
+    pool.reserve(threads);
+    for (unsigned t = 0; t < threads; ++t) {
+        pool.emplace_back([&] {
+            for (;;) {
+                const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                if (i >= n) break;
+                if (spans[i] != nullptr && bytes[i] > 0) (void) platform::populate_read(spans[i], ram_padded(bytes[i]), 1);
+            }
+        });
+    }
+    for (std::thread& w : pool) w.join();
+}
+
 RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const std::vector<uint64_t>& bounds,
                         bool mapped, const uint8_t** device, uint64_t remaining = ~uint64_t(0)) {
     RamPin p;
@@ -171,6 +209,7 @@ RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const st
     const unsigned flags = cudaHostRegisterPortable | (mapped ? cudaHostRegisterMapped : 0u);
     const auto register_range = [&](uint64_t off, uint64_t n, const uint8_t*& alias) {
         void* at = (uint8_t*) base + off;
+        prefault_for_pin(at, n);
         const char* operation = "cudaHostRegister";
         cudaError_t e = cudaHostRegister(at, (size_t) n, flags);
         if (e == cudaSuccess && device) {
@@ -244,6 +283,7 @@ RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const s
         lock_rest(0);
         return p;
     }
+    prefault_for_pin(base, register_bytes);
     const cudaError_t e = cudaHostRegister(base, (size_t) register_bytes, flags);
     if (e == cudaSuccess) {
         if (device == nullptr) {
@@ -282,6 +322,7 @@ bool hold_ram(void* base, uint64_t bytes, std::string& note) {
         return lr.ok && lr.locked_bytes >= bytes;
     } else {
         // mapped: a card that gathers the table's rows itself reads this one registration (held_ram_device)
+        prefault_for_pin(base, bytes);
         const cudaError_t e = cudaHostRegister(base, (size_t) bytes, cudaHostRegisterMapped | cudaHostRegisterPortable);
         if (e == cudaSuccess) {
             note = "page-locked by the GPU driver";
@@ -597,6 +638,7 @@ std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std:
     const bool known = platform::kBoundHostRegistration ? host_pin_budget(budget, why) : platform::pin_budget(budget, why);
     std::vector<RamPin> pins(spans.size());
     uint64_t pinned = 0;
+    prefault_spans(spans, bytes, n);
     if constexpr (platform::kBoundHostRegistration) {
         {
             std::lock_guard<std::mutex> lk(g_host_vmm_mu);

@@ -4,6 +4,7 @@
 #include "basalt/platform/working_set.hpp"
 
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/mapped_file.hpp"
 
 #include "memory_test_fixture.hpp"
 
@@ -681,6 +682,60 @@ int memlock_limit_cases() {
     return fail;
 }
 #endif
+int populate_read_cases() {
+    using basalt::platform::MappedFile;
+    using basalt::platform::PopulateStatus;
+    int fail = 0;
+    // Null/zero inputs succeed immediately without touching memory.
+    fail |= basalt::platform::populate_read(nullptr, 0) != PopulateStatus::Populated;
+    fail |= basalt::platform::populate_read(nullptr, 4096) != PopulateStatus::Populated;
+
+    // Small anonymous allocation.
+    std::vector<uint8_t> small(65536, 0x5Au);
+    const PopulateStatus st_small = basalt::platform::populate_read(small.data(), small.size(), 1);
+    fail |= (st_small != PopulateStatus::Populated && st_small != PopulateStatus::Fallback &&
+             st_small != PopulateStatus::Unsupported);
+    fail |= small[0] != 0x5Au || small.back() != 0x5Au;
+
+    // Large mapped file (>= 16 MiB) exercises parallel multi-threaded MADV_POPULATE_READ and page alignment.
+    const std::string path = (std::filesystem::temp_directory_path() / "basalt_populate_read_test.bin").string();
+    constexpr uint64_t kLargeBytes = 20ull << 20;
+    {
+        std::vector<uint8_t> block(1ull << 20);
+        for (size_t i = 0; i < block.size(); ++i) block[i] = (uint8_t) ((i * 131u + 17u) & 0xFFu);
+        std::FILE* f = std::fopen(path.c_str(), "wb");
+        if (!f) return 1;
+        for (uint64_t done = 0; done < kLargeBytes; done += block.size()) {
+            if (std::fwrite(block.data(), 1, block.size(), f) != block.size()) {
+                std::fclose(f);
+                std::remove(path.c_str());
+                return 1;
+            }
+        }
+        std::fclose(f);
+    }
+    std::string err;
+    auto mf = MappedFile::open_ro(path, &err);
+    if (!mf) {
+        std::remove(path.c_str());
+        return 1;
+    }
+    const PopulateStatus st_par = basalt::platform::populate_read(mf->data() + 123, mf->size() - 123, 4);
+#if defined(__linux__) && defined(MADV_POPULATE_READ)
+    fail |= (st_par != PopulateStatus::Populated && st_par != PopulateStatus::Unsupported);
+#else
+    fail |= (st_par != PopulateStatus::Fallback && st_par != PopulateStatus::Unsupported);
+#endif
+    // Verify mapped bytes remain exact after parallel pre-faulting.
+    fail |= mf->data()[0] != (uint8_t) 17u;
+    fail |= mf->data()[(1ull << 20) + 7] != (uint8_t) ((7u * 131u + 17u) & 0xFFu);
+    mf->prefetch(0, mf->size());
+    mf.reset();
+    std::remove(path.c_str());
+    std::printf("populate_read: status=%d%s\n", (int) st_par, fail ? "   <-- WRONG" : "");
+    return fail;
+}
+
 }  // namespace memory_test
 
 using namespace memory_test;
@@ -692,7 +747,8 @@ int main() {
 #if !defined(_WIN32)
                     memlock_limit_cases() |
 #endif
-                    hugepages_hint_cases() | thp_defrag_cases() | thp_budget_cases() | collapse_cases();
+                    hugepages_hint_cases() | thp_defrag_cases() | thp_budget_cases() | collapse_cases() |
+                    populate_read_cases();
     bool reduced = false;
     const uint64_t bytes = lock_test_bytes(reduced);
     if (bytes == 0) {

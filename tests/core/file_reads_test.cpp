@@ -124,6 +124,23 @@ int main() {
     areads.start({});
     CHECK(areads.wait(err));
 
+    // parallel buffered path: passing a non-existent path forces fallback to fd_ buffered reads (>= 2 MiB across blobs)
+    {
+        FileReads buffered;
+        CHECK(buffered.open(std::string(BASALT_TEST_TMPDIR) + "/nonexistent_direct_fallback.bin", afd, err));
+        CHECK(!buffered.unbuffered());
+        constexpr size_t kNumBlobs = 6;
+        constexpr uint64_t kBlobLen = 512u << 10;   // 6 * 512 KiB = 3 MiB total
+        std::vector<std::vector<uint8_t>> bdst(kNumBlobs, std::vector<uint8_t>(kBlobLen));
+        std::vector<FileReads::Blob> bblobs;
+        for (size_t i = 0; i < kNumBlobs; ++i)
+            bblobs.push_back({(uint64_t) i * kBlobLen + 37, kBlobLen, bdst[i].data()});
+        buffered.start(bblobs);
+        CHECK(buffered.wait(err));
+        for (size_t i = 0; i < kNumBlobs; ++i)
+            CHECK(std::memcmp(bdst[i].data(), adata.data() + i * kBlobLen + 37, kBlobLen) == 0);
+    }
+
     basalt::platform::close_fd(afd);
     std::remove(apath.c_str());
     basalt::platform::close_fd(fd);

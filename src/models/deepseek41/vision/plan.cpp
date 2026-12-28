@@ -18,6 +18,7 @@ int block_tokens(int bh, int bw, int p, int r) {
 }
 
 float bf16_round(float v) {
+    if (!std::isfinite(v)) return 0.f;
     uint32_t u;
     std::memcpy(&u, &v, 4);
     u += 0x7fffu + ((u >> 16) & 1u);
@@ -104,6 +105,12 @@ void image_patches(const basalt::vision::Image& src, const VisionPlan& plan, std
                         dst[c * p * p + y * p + x] = bf16_round((v / 255.0f - 0.5f) / 0.5f);
                     }
         }
+}
+
+bool patches_finite(const std::vector<float>& rows) {
+    for (float v : rows)
+        if (!std::isfinite(v)) return false;
+    return true;
 }
 
 }  // namespace basalt::models::deepseek41

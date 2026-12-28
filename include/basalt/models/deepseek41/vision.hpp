@@ -35,6 +35,13 @@ VisionPlan plan_image(int w, int h, int merge, int min_pixels, int max_tokens = 
 /// [-1, 1] and rounded to bf16.
 void image_patches(const basalt::vision::Image& src, const VisionPlan& plan, std::vector<float>& rows);
 
+/// True when every value in `rows` is finite (no NaN or +/-Inf).
+bool patches_finite(const std::vector<float>& rows);
+
+/// Runs the tiled online-softmax multi-head vision attention (`H = 16`, `D = 64`, scale `1/8`) on device pointers
+/// `d_q`, `d_k`, `d_v`, `d_out` of shape `[n][1024]` fp32. Returns false on invalid arguments or launch error.
+bool vision_attention_tiled(const float* d_q, const float* d_k, const float* d_v, float* d_out, int n);
+
 /// The cuBLAS handle the encoders share. Creating it and running its first products takes host memory for good, so the
 /// model opens it at load, before the expert tier reads the free RAM; an encoder borrows it and never destroys it.
 class VisionBlas {

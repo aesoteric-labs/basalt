@@ -1,6 +1,7 @@
-// DeepSeek-V4.1 vision encoder on one CUDA device. Weights stay bf16 as stored; the residual stream, attention scores
-// and aligner output are fp32; the inputs of the products are bf16. Attention runs one head at a time as two products
-// around a row softmax. The graph follows llama.cpp's mtmd deepseek4v encoder (MIT).
+// DeepSeek-V4.1 vision encoder on one CUDA device. Weights stay bf16 as stored; the residual stream, attention
+// accumulation and aligner output are fp32; the inputs of the products are bf16. Attention runs as a single tiled
+// online-softmax kernel across all heads without materializing the O(N^2) score matrix. The graph follows llama.cpp's
+// mtmd deepseek4v encoder (MIT).
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
 
@@ -29,7 +30,7 @@ __global__ void k_rmsnorm(const float* x, const float* w, __nv_bfloat16* ob, flo
     __syncthreads();
     float t = 0.f;
     for (int i = 0; i < 8; ++i) t += red[i];
-    const float inv = rsqrtf(t / E + eps);
+    const float inv = (isfinite(t) && t >= 0.f) ? rsqrtf(t / E + eps) : 0.f;
     for (int i = threadIdx.x; i < E; i += 256) {
         const float v = r[i] * inv * w[i];
         if (ob) ob[(size_t) blockIdx.x * E + i] = __float2bfloat16(v);
@@ -61,30 +62,103 @@ __global__ void k_qkv(const float* g, const float* bias, float* q, float* k, flo
     }
 }
 
-__global__ void k_softmax(float* s, int n, float scale) {
-    __shared__ float red[8];
-    float* r = s + (size_t) blockIdx.x * n;
-    float m = -INFINITY;
-    for (int i = threadIdx.x; i < n; i += 256) m = fmaxf(m, r[i] * scale);
-    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = m;
-    __syncthreads();
-    m = red[0];
-    for (int i = 1; i < 8; ++i) m = fmaxf(m, red[i]);
-    __syncthreads();
-    float sum = 0.f;
-    for (int i = threadIdx.x; i < n; i += 256) {
-        const float e = __expf(r[i] * scale - m);
-        r[i] = e;
-        sum += e;
+constexpr int kAttnBQ = 4;
+constexpr int kAttnBKV = 32;
+constexpr int kAttnPad = D + 1;
+
+// Tiled online-softmax multi-head self-attention for head h over query rows [q_block * kAttnBQ, ...).
+// Each warp owns one query row (two D-elements per lane); K and V tiles are staged in shared memory so the O(N^2)
+// score matrix is never materialized in global memory.
+__device__ __forceinline__ void vision_flash_attn_stage(
+    const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
+    float* __restrict__ ao, int n, int q_block, int h) {
+    __shared__ float sK[kAttnBKV][kAttnPad];
+    __shared__ float sV[kAttnBKV][kAttnPad];
+    __shared__ float sP[kAttnBQ][kAttnBKV];
+
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int qi = q_block * kAttnBQ + warp;
+    const int head_off = h * D;
+
+    float q0 = 0.f, q1 = 0.f;
+    if (qi < n) {
+        const float* qr = q + (size_t) qi * E + head_off;
+        q0 = qr[lane];
+        q1 = qr[lane + 32];
     }
-    for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
-    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = sum;
-    __syncthreads();
-    float tot = 0.f;
-    for (int i = 0; i < 8; ++i) tot += red[i];
-    const float inv = 1.f / tot;
-    for (int i = threadIdx.x; i < n; i += 256) r[i] *= inv;
+
+    float acc0 = 0.f, acc1 = 0.f;
+    float m_i = -INFINITY;
+    float l_i = 0.f;
+    constexpr float kScale = 0.125f;   // 1 / sqrt(64)
+
+    for (int k0 = 0; k0 < n; k0 += kAttnBKV) {
+        const int tile = (k0 + kAttnBKV <= n) ? kAttnBKV : (n - k0);
+        for (int idx = tid; idx < tile * D; idx += kAttnBQ * 32) {
+            const int r = idx / D;
+            const int d = idx % D;
+            const size_t off = (size_t) (k0 + r) * E + head_off + d;
+            sK[r][d] = k[off];
+            sV[r][d] = v[off];
+        }
+        __syncthreads();
+
+        if (qi < n) {
+            for (int j = 0; j < tile; ++j) {
+                float dot = q0 * sK[j][lane] + q1 * sK[j][lane + 32];
+                #pragma unroll
+                for (int m = 16; m > 0; m >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, m);
+                if (lane == 0) {
+                    const float sc = dot * kScale;
+                    sP[warp][j] = isfinite(sc) ? sc : -INFINITY;
+                }
+            }
+            __syncwarp();
+
+            const float s_val = (lane < tile) ? sP[warp][lane] : -INFINITY;
+            float m_tile = s_val;
+            #pragma unroll
+            for (int m = 16; m > 0; m >>= 1) m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffffu, m_tile, m));
+
+            const float m_new = fmaxf(m_i, m_tile);
+            const bool valid_max = isfinite(m_new);
+            const float alpha = (valid_max && isfinite(m_i)) ? expf(m_i - m_new) : 0.f;
+            const float p_val = (valid_max && lane < tile && isfinite(s_val)) ? expf(s_val - m_new) : 0.f;
+            sP[warp][lane] = p_val;
+            __syncwarp();
+
+            float l_tile = p_val;
+            #pragma unroll
+            for (int m = 16; m > 0; m >>= 1) l_tile += __shfl_xor_sync(0xffffffffu, l_tile, m);
+
+            acc0 *= alpha;
+            acc1 *= alpha;
+            l_i = l_i * alpha + l_tile;
+            m_i = m_new;
+
+            for (int j = 0; j < tile; ++j) {
+                const float w = sP[warp][j];
+                acc0 = fmaf(w, sV[j][lane], acc0);
+                acc1 = fmaf(w, sV[j][lane + 32], acc1);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (qi < n) {
+        const float inv_l = (l_i > 0.f && isfinite(l_i)) ? (1.f / l_i) : 0.f;
+        float* out_r = ao + (size_t) qi * E + head_off;
+        out_r[lane] = acc0 * inv_l;
+        out_r[lane + 32] = acc1 * inv_l;
+    }
+}
+
+__global__ void __launch_bounds__(kAttnBQ * 32)
+k_flash_attn(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
+             float* __restrict__ ao, int n) {
+    vision_flash_attn_stage(q, k, v, ao, n, (int) blockIdx.x, (int) blockIdx.y);
 }
 
 __global__ void k_to_bf16(const float* a, __nv_bfloat16* b, size_t n) {
@@ -106,8 +180,13 @@ __global__ void k_bias_add(float* x, const float* bias, size_t n, int cols) {
 __global__ void k_swiglu(const float* gate, const float* up, __nv_bfloat16* y, size_t n) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
-        const float a = gate[i];
-        y[i] = __float2bfloat16(a / (1.f + __expf(-a)) * up[i]);
+        const float a = gate[i], u = up[i];
+        if (!isfinite(a) || !isfinite(u)) {
+            y[i] = __float2bfloat16(0.f);
+            return;
+        }
+        const float sig = a >= 0.f ? (1.f / (1.f + __expf(-a))) : (__expf(a) / (1.f + __expf(a)));
+        y[i] = __float2bfloat16(a * sig * u);
     }
 }
 
@@ -128,7 +207,7 @@ __global__ void k_gelu(const float* g, const float* bias, __nv_bfloat16* y, size
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         const float a = g[i] + bias[i % cols];
-        y[i] = __float2bfloat16(0.5f * a * (1.f + erff(a * 0.70710678118654752f)));
+        y[i] = __float2bfloat16(isfinite(a) ? (0.5f * a * (1.f + erff(a * 0.70710678118654752f))) : 0.f);
     }
 }
 
@@ -161,7 +240,7 @@ struct VisionEncoder::Impl {
     float *wpatch = nullptr, *bpatch = nullptr, *postw = nullptr, *b1 = nullptr, *b2 = nullptr, *start = nullptr, *endv = nullptr, *nl = nullptr;
     __nv_bfloat16 *w1 = nullptr, *w2 = nullptr;
     std::vector<void*> work;
-    float *d_rows = nullptr, *x = nullptr, *g = nullptr, *g2 = nullptr, *q = nullptr, *k = nullptr, *v = nullptr, *ao = nullptr, *S = nullptr,
+    float *d_rows = nullptr, *x = nullptr, *g = nullptr, *g2 = nullptr, *q = nullptr, *k = nullptr, *v = nullptr, *ao = nullptr,
           *y = nullptr, *aout = nullptr, *dout = nullptr;
     __nv_bfloat16 *act = nullptr, *mrg = nullptr, *h1 = nullptr;
     std::string err;
@@ -254,7 +333,7 @@ struct VisionEncoder::Impl {
     void drop_work() {
         for (void* p : work) cudaFree(p);
         work.clear();
-        d_rows = x = g = g2 = q = k = v = ao = S = y = aout = dout = nullptr;
+        d_rows = x = g = g2 = q = k = v = ao = y = aout = dout = nullptr;
         act = mrg = h1 = nullptr;
         cap = ng_cap = tok_cap = 0;
     }
@@ -267,7 +346,7 @@ struct VisionEncoder::Impl {
         drop_work();
         const size_t N = want;
         const bool ok = alloc(d_rows, N * kVisionPatchValues) && alloc(x, N * E) && alloc(g, N * QKV) && alloc(g2, N * F) &&
-                        alloc(q, N * E) && alloc(k, N * E) && alloc(v, N * E) && alloc(ao, N * E) && alloc(S, N * N) &&
+                        alloc(q, N * E) && alloc(k, N * E) && alloc(v, N * E) && alloc(ao, N * E) &&
                         alloc(y, N * E) && alloc(act, N * F) && alloc(aout, (size_t) want_ng * proj) &&
                         alloc(mrg, (size_t) want_ng * MERGED) && alloc(h1, (size_t) want_ng * proj) &&
                         alloc(dout, (size_t) want_tok * proj);
@@ -284,7 +363,7 @@ struct VisionEncoder::Impl {
     // The bytes ensure(n, ng, ntok) holds.
     size_t work_bytes(int n, int ng, int ntok) const {
         const size_t N = n;
-        return N * kVisionPatchValues * sizeof(float) + N * (6 * E + QKV + F + N) * sizeof(float) + N * F * sizeof(__nv_bfloat16) +
+        return N * kVisionPatchValues * sizeof(float) + N * (6 * E + QKV + F) * sizeof(float) + N * F * sizeof(__nv_bfloat16) +
                (size_t) ng * proj * sizeof(float) + (size_t) ng * (MERGED + proj) * sizeof(__nv_bfloat16) +
                (size_t) ntok * proj * sizeof(float);
     }
@@ -380,6 +459,13 @@ bool VisionEncoder::reserve(const VisionPlan& pl, std::string& err) {
 
 static int blocks(size_t n) { return (int) ((n + 255) / 256); }
 
+bool vision_attention_tiled(const float* d_q, const float* d_k, const float* d_v, float* d_out, int n) {
+    if (!d_q || !d_k || !d_v || !d_out || n <= 0) return false;
+    const dim3 grid((unsigned) ((n + kAttnBQ - 1) / kAttnBQ), (unsigned) H, 1u);
+    k_flash_attn<<<grid, kAttnBQ * 32>>>(d_q, d_k, d_v, d_out, n);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 bool VisionEncoder::encode(const std::vector<float>& rows, const VisionPlan& pl, std::vector<float>& out, std::string& err) {
     Impl& s = *impl_;
     const int n = pl.n_patches(), ng = pl.lw * pl.lh, ntok = pl.n_tokens();
@@ -387,26 +473,24 @@ bool VisionEncoder::encode(const std::vector<float>& rows, const VisionPlan& pl,
         err = "patch rows do not match the plan";
         return false;
     }
+    if (!patches_finite(rows)) {
+        err = "non-finite pixel values in vision input";
+        return false;
+    }
     if (!reserve(pl, err)) return false;
-    basalt::core::device_copy(s.d_rows, rows.data(), rows.size() * sizeof(float), cudaMemcpyHostToDevice);
+    if (basalt::core::device_copy(s.d_rows, rows.data(), rows.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = "failed to upload vision patch rows";
+        return false;
+    }
     // patch embedding (fp32 product) + bias
-    s.gemm(CUDA_R_32F, s.d_rows, kVisionPatchValues, s.wpatch, kVisionPatchValues, s.x, E, n, E, kVisionPatchValues);
+    bool ok = s.gemm(CUDA_R_32F, s.d_rows, kVisionPatchValues, s.wpatch, kVisionPatchValues, s.x, E, n, E, kVisionPatchValues);
     k_bias_add<<<blocks((size_t) n * E), 256>>>(s.x, s.bpatch, (size_t) n * E, E);
-    bool ok = true;
     for (int l = 0; l < s.layers && ok; ++l) {
         const Impl::Layer& Ly = s.L[l];
         k_rmsnorm<<<n, 256>>>(s.x, Ly.ln1, s.act, nullptr, s.eps);
         ok &= s.gemm(CUDA_R_16BF, s.act, E, Ly.wqkv, E, s.g, QKV, n, QKV, E);
         k_qkv<<<blocks((size_t) n * E), 256>>>(s.g, Ly.bqkv, s.q, s.k, s.v, n, pl.gx);
-        const float one = 1.f, zero = 0.f;
-        for (int h = 0; h < H && ok; ++h) {
-            // scores S[i][j] = q_i . k_j, row softmax, then out_i = sum_j S[i][j] v_j (column-major views of row-major data)
-            ok &= cublasGemmEx(s.blas, CUBLAS_OP_T, CUBLAS_OP_N, n, n, D, &one, s.k + h * D, CUDA_R_32F, E, s.q + h * D, CUDA_R_32F, E,
-                               &zero, s.S, CUDA_R_32F, n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS;
-            k_softmax<<<n, 256>>>(s.S, n, 1.0f / 8.0f);
-            ok &= cublasGemmEx(s.blas, CUBLAS_OP_N, CUBLAS_OP_N, D, n, n, &one, s.v + h * D, CUDA_R_32F, E, s.S, CUDA_R_32F, n, &zero,
-                               s.ao + h * D, CUDA_R_32F, E, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS;
-        }
+        ok &= vision_attention_tiled(s.q, s.k, s.v, s.ao, n);
         k_to_bf16<<<blocks((size_t) n * E), 256>>>(s.ao, s.act, (size_t) n * E);
         ok &= s.gemm(CUDA_R_16BF, s.act, E, Ly.wo, E, s.g, E, n, E, E);
         k_residual<<<blocks((size_t) n * E), 256>>>(s.x, s.g, Ly.bo, (size_t) n * E, E);
@@ -432,6 +516,11 @@ bool VisionEncoder::encode(const std::vector<float>& rows, const VisionPlan& pl,
     const cudaError_t ce = basalt::core::device_copy(out.data(), s.dout, out.size() * sizeof(float), cudaMemcpyDeviceToHost);
     if (!ok || ce != cudaSuccess) {
         err = ok ? std::string("encode failed: ") + cudaGetErrorString(ce) : "a product failed";
+        return false;
+    }
+    if (!patches_finite(out)) {
+        out.clear();
+        err = "non-finite vision encoder output";
         return false;
     }
     return true;

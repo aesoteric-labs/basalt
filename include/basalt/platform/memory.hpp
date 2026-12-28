@@ -405,4 +405,15 @@ void advise_willneed(const void* const* addrs, const uint64_t* sizes, size_t n);
 /// through a descriptor are therefore warmed as they are read, not ahead of it.
 void advise_willneed(int fd, uint64_t offset, uint64_t bytes);
 
+/// Outcome of `populate_read`:
+///   - `Populated`: page tables were synchronously populated for reading.
+///   - `Fallback`: fell back to asynchronous read-ahead / demand paging (e.g., Windows or transient OS refusal).
+///   - `Unsupported`: kernel or platform lacks `MADV_POPULATE_READ`; fell back to `advise_willneed`.
+enum class PopulateStatus { Populated, Fallback, Unsupported };
+
+/// Pre-faults page table entries for reading across `[p, p + bytes)`, using parallel worker threads for large ranges.
+/// On Linux 5.14+ (`MADV_POPULATE_READ`), synchronously populates page tables in page-aligned slices and falls back
+/// cleanly to `advise_willneed` on older kernels or non-Linux platforms. `max_threads == 0` picks a bounded default.
+PopulateStatus populate_read(const void* p, uint64_t bytes, unsigned max_threads = 0);
+
 }  // namespace basalt::platform

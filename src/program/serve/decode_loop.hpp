@@ -6,6 +6,7 @@
 
 #include "request.hpp"
 #include "logprobs.hpp"
+#include "loop_guard.hpp"
 #include "reply_rows.hpp"
 #include "basalt/core/trace.hpp"
 #include "basalt/core/window_clock.hpp"
@@ -42,6 +43,8 @@ Flow Request::decode_loop(B& b) {
     const std::vector<int64_t>& eos_ids = runtime_.o.eos_ids;
     std::vector<float> lp_rows;             // logprobs=K: the picks' rows (row_logprobs)
     std::vector<std::string> lp_fields;     // and each pick's P line fields, sent ahead of its T line
+    DegenerateLoopGuard loop_guard(req_think_close, req_think_close_seq, req_think_close_seq_n);
+    bool loop_detected = false;
     // the decode gap warnings (decode_gaps.hpp): the window record, and this slot's baselines it is judged against
     Clock::time_point prev_emit{};
     double idle0 = runtime_.gap_idle_ms;
@@ -196,7 +199,19 @@ Flow Request::decode_loop(B& b) {
                     },
                     [&](std::vector<float>& lg) {
                         lg.resize((size_t) runtime_.n_vocab);
-                        return b.copy_logits(miss, lg.data());
+                        if (!b.copy_logits(miss, lg.data())) return false;
+                        const LogitGuardResult gr = sanitize_logits(lg.data(), lg.size());
+                        if (gr.all_nonfinite) {
+                            runtime_.err = "non-finite logits during constrained draw";
+                            basalt::log::warn("basalt serve", "all logits non-finite during grammar redraw at pos %lld",
+                                              (long long) (p + miss));
+                            return false;
+                        }
+                        if (gr.nonfinite > 0) {
+                            basalt::log::warn("basalt serve", "sanitized %zu non-finite logits during grammar redraw at pos %lld",
+                                              gr.nonfinite, (long long) (p + miss));
+                        }
+                        return true;
                     },
                     gtok);
                 if (verdict == basalt::program::grammar::Redraw::failed) {
@@ -238,12 +253,44 @@ Flow Request::decode_loop(B& b) {
             for (int t = 0; t < T; ++t) {
                 if (req_ppl_score != 0) {
                     std::vector<float> lg((size_t) runtime_.n_vocab);
-                    if (!b.copy_logits(t, lg.data()) || !ppl->score(p + t, std::move(lg), runtime_.err)) {
+                    if (!b.copy_logits(t, lg.data())) {
+                        std::printf("ERR ppl: %s\n", runtime_.err.empty() ? "the head logits copy failed" : runtime_.err.c_str());
+                        return Flow::error;
+                    }
+                    const LogitGuardResult gr = sanitize_logits(lg.data(), lg.size());
+                    if (gr.all_nonfinite) {
+                        std::printf("ERR ppl: non-finite head logits\n");
+                        return Flow::next;
+                    }
+                    if (!ppl->score(p + t, std::move(lg), runtime_.err)) {
                         std::printf("ERR ppl: %s\n", runtime_.err.empty() ? "the head logits copy failed" : runtime_.err.c_str());
                         return Flow::error;
                     }
                 }
                 outv[(size_t) t] = ppl->token(p + t + 1);   // as if every draft were accepted: x, the MTP
+            }
+        }
+        if (ppl == nullptr && !grammar_dead && emit_a >= e0) {
+            for (int i = e0; i <= emit_a; ++i) {
+                if (outv[(size_t) i] < 0 || outv[(size_t) i] >= runtime_.n_vocab) {
+                    basalt::log::warn("basalt serve", "invalid token id %d outside vocabulary [0, %lld) at pos %lld",
+                                      (int) outv[(size_t) i], (long long) runtime_.n_vocab, (long long) (p + i));
+                    std::printf("ERR invalid token id from model logits\n");
+                    return Flow::next;
+                }
+            }
+            const ReplyRows pre_rr = reply_rows(outv.data(), e0, emit_a, produced_n, max_new, eos_ids, false);
+            if (pre_rr.emit > 0) {
+                const DegenerateLoopGuard::Match lm = loop_guard.check_window(outv.data() + e0, pre_rr.emit);
+                if (lm.cut >= 0) {
+                    emit_a = e0 + lm.cut;
+                    a = std::min(a, emit_a);
+                    loop_detected = true;
+                    basalt::log::warn("basalt serve",
+                                      "degenerate %s repetition loop detected (period=%u, tokens=%lld); stopping generation",
+                                      lm.in_think ? "thinking" : "answer", lm.period,
+                                      (long long) (produced_n + lm.cut + 1));
+                }
             }
         }
         bool hold = false;
@@ -260,7 +307,7 @@ Flow Request::decode_loop(B& b) {
         const ReplyRows rr = reply_rows(outv.data(), e0, emit_a, produced_n, max_new, eos_ids, ppl != nullptr);
         const int keep = grammar_dead ? std::max(e0 + 1, rr.keep) : rr.keep;
         // the draft launches first; the commit, the adaptive round and the output go in its shadow
-        const bool will_draft = !grammar_dead && !rr.ends && produced_n + rr.emit < max_new;
+        const bool will_draft = !grammar_dead && !loop_detected && !rr.ends && produced_n + rr.emit < max_new;
         if constexpr (kSpec) b.note_draft_probs(from_sfx, n_neural);
         b.stamp_before_commit();
         if (!hold && !b.commit(keep, runtime_.err, 2)) {
@@ -283,15 +330,19 @@ Flow Request::decode_loop(B& b) {
             if (!hold) tier.after_commit();
             Host::mark(-1);
             const basalt::core::trace::Scope es(basalt::core::trace::Site::emit, &emit_ms_w);
+            const int emitted_start = e0;
+            int emitted_count = 0;
             for (int i = e0; i <= emit_a && produced_n < max_new && !eos; ++i) {
                 if (req_logprobs >= 0 && ppl == nullptr) std::printf("P%s\n", lp_fields[(size_t) i].c_str());
                 std::printf("T %d\n", (int) outv[(size_t) i]);
                 basalt::core::progress_beat();
                 ++produced_n;
+                ++emitted_count;
                 b.on_token(outv[(size_t) i]);
                 eos = ppl == nullptr &&
                       std::find(eos_ids.begin(), eos_ids.end(), (int64_t) outv[(size_t) i]) != eos_ids.end();
             }
+            if (ppl == nullptr && emitted_count > 0) loop_guard.commit(outv.data() + emitted_start, emitted_count);
             std::fflush(stdout);
             emitted = Clock::now();
             Host::mark(Host::kEmit);
@@ -352,6 +403,7 @@ Flow Request::decode_loop(B& b) {
         b.mark_loop_end();
         if (eos) { finish = "stop"; break; }
         if (grammar_dead) { finish = "error"; break; }
+        if (loop_detected) { finish = "length"; break; }
         b.shed_low();
         if (runtime_.halted()) { finish = "cancel"; break; }
         x = outv[(size_t) keep - 1];

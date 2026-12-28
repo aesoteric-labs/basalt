@@ -66,7 +66,8 @@ Flow SessionRequest::prepare_image() {
                 handle.push_back((char) c);
             }
             if (!bad.empty()) break;
-            if (!rt_.media_cache.get(handle, b)) { bad = "media cache miss"; break; }
+            if (req_no_store || !rt_.media_cache.get(handle, req_scope, b)) { bad = "media cache miss"; break; }
+            if (!b.rows || !embeddings_finite(b.rows->data(), b.rows->size())) { bad = "non-finite image embeddings"; break; }
             hdr[1] = b.n_rows;
         } else {
             if (std::fread(hdr, sizeof(int32_t), 5, ef) != 5 || hdr[0] != kEmbeddingsMagic || hdr[1] < 1 || hdr[4] < 1 ||
@@ -84,6 +85,7 @@ Flow SessionRequest::prepare_image() {
             if (hdr[2] > 0 && hdr[3] > 0 && (int64_t) hdr[2] * hdr[3] == hdr[1]) b.grid = {hdr[2], hdr[3]};
             auto rows = std::make_shared<std::vector<float>>((size_t) hdr[1] * (size_t) hdr[4]);
             if (std::fread(rows->data(), sizeof(float), rows->size(), ef) != rows->size()) { bad = "short embeddings file"; break; }
+            if (!embeddings_finite(rows->data(), rows->size())) { bad = "non-finite image embeddings"; break; }
             const int64_t grid[3] = {hdr[1], hdr[2], hdr[3]};
             b.hash = fnv1a(grid, sizeof grid);
             b.hash = fnv1a(rows->data(), rows->size() * sizeof(float), b.hash);

@@ -6,7 +6,9 @@
 #include "basalt/platform/memory.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
+#include <vector>
 
 namespace basalt::core {
 namespace {
@@ -43,6 +45,7 @@ bool FileReads::open(const std::string& path, int fd, std::string& err, bool map
             err = "cannot allocate the file read buffers";
             return false;
         }
+        (void) platform::populate_read(stage_, kStage * kDepth);
     } else {
         basalt::log::warn("basalt", "file experts read through the file cache: %s", why.c_str());
     }
@@ -93,9 +96,35 @@ void FileReads::run() {
 }
 
 bool FileReads::read_buffered(const std::vector<Blob>& blobs) {
-    bool ok = true;
-    for (const Blob& b : blobs) ok = platform::pread_all(fd_, b.dst, b.bytes, b.off) && ok;
-    return ok;
+    uint64_t total_bytes = 0;
+    for (const Blob& b : blobs) {
+        total_bytes += b.bytes;
+        if (b.bytes > 0) platform::advise_willneed(fd_, b.off, b.bytes);
+    }
+    constexpr uint64_t kParallelBufferedMin = 2ull << 20;
+    if (blobs.size() <= 1 || total_bytes < kParallelBufferedMin) {
+        bool ok = true;
+        for (const Blob& b : blobs) ok = platform::pread_all(fd_, b.dst, b.bytes, b.off) && ok;
+        return ok;
+    }
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    const unsigned n_threads = (unsigned) std::min<size_t>({(size_t) kReaders, (size_t) hw, blobs.size()});
+    std::atomic<size_t> next{0};
+    std::atomic<bool> ok{true};
+    std::vector<std::thread> workers;
+    workers.reserve(n_threads);
+    for (unsigned t = 0; t < n_threads; ++t) {
+        workers.emplace_back([&] {
+            for (;;) {
+                const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+                if (i >= blobs.size()) break;
+                const Blob& b = blobs[i];
+                if (!platform::pread_all(fd_, b.dst, b.bytes, b.off)) ok.store(false, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (std::thread& w : workers) w.join();
+    return ok.load(std::memory_order_relaxed);
 }
 
 // Each blob in aligned pieces; a landed piece's wanted bytes are copied to their place and its buffer takes the next piece.

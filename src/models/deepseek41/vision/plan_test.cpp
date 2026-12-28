@@ -115,6 +115,13 @@ int main() {
         rows = {1.0f};
         image_patches(img, bad_pl, rows);
         check(rows.empty(), "inconsistent plan grid clears rows");
+
+        // 7. patches_finite rejects NaN and +/-Inf while accepting finite or empty rows.
+        check(patches_finite({}), "patches_finite accepts empty");
+        check(patches_finite({-1.0f, 0.0f, 1.0f}), "patches_finite accepts finite values");
+        check(!patches_finite({0.0f, std::nanf(""), 1.0f}), "patches_finite rejects NaN");
+        check(!patches_finite({0.0f, INFINITY, 1.0f}), "patches_finite rejects +Inf");
+        check(!patches_finite({0.0f, -INFINITY, 1.0f}), "patches_finite rejects -Inf");
     }
 
     if (g_fail == 0) std::printf("ds41_vision_plan_test: ok\n");

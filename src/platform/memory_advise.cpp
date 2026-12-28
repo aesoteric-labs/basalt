@@ -65,6 +65,13 @@ void advise_willneed(int fd, uint64_t offset, uint64_t bytes) {
     // view of the same file gets the prefetch from the overload above.
     (void) fd; (void) offset; (void) bytes;
 }
+
+PopulateStatus populate_read(const void* p, uint64_t bytes, unsigned max_threads) {
+    (void) max_threads;
+    if (p == nullptr || bytes == 0) return PopulateStatus::Populated;
+    advise_willneed(p, bytes);
+    return PopulateStatus::Fallback;
+}
 #else
 namespace {
 constexpr uint64_t kAdviseStep = 128ull << 10;
@@ -89,6 +96,94 @@ void advise_willneed(int fd, uint64_t offset, uint64_t bytes) {
     if (fd < 0 || !read_ahead_enabled()) return;
     for (uint64_t at = 0; at < bytes; at += kAdviseStep)
         (void) posix_fadvise(fd, (off_t) (offset + at), (off_t) std::min(kAdviseStep, bytes - at), POSIX_FADV_WILLNEED);
+}
+
+PopulateStatus populate_read(const void* p, uint64_t bytes, unsigned max_threads) {
+    if (p == nullptr || bytes == 0) return PopulateStatus::Populated;
+#if defined(MADV_POPULATE_READ)
+    static std::atomic<bool> populate_supported{true};
+    if (!populate_supported.load(std::memory_order_relaxed)) {
+        advise_willneed(p, bytes);
+        return PopulateStatus::Unsupported;
+    }
+    const long ps = sysconf(_SC_PAGE_SIZE);
+    const uintptr_t pg = ps > 0 ? (uintptr_t) ps : (uintptr_t) 4096;
+    const uintptr_t addr = (uintptr_t) p;
+    if (bytes > UINTPTR_MAX - addr) {
+        advise_willneed(p, bytes);
+        return PopulateStatus::Fallback;
+    }
+    const uintptr_t start = addr & ~(pg - 1);
+    const uintptr_t end = addr + (uintptr_t) bytes;
+    const uint64_t total = (uint64_t) (end - start);
+    if (total == 0) return PopulateStatus::Populated;
+
+    constexpr uint64_t kParallelMinBytes = 16ull << 20;
+    constexpr uint64_t kMinChunkBytes = 8ull << 20;
+    constexpr unsigned kDefaultMaxThreads = 8;
+
+    unsigned n_threads = 1;
+    if (total >= kParallelMinBytes && max_threads != 1) {
+        const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+        const unsigned cap = max_threads > 0 ? max_threads : kDefaultMaxThreads;
+        const uint64_t max_chunks = std::max<uint64_t>(1, total / kMinChunkBytes);
+        n_threads = (unsigned) std::min<uint64_t>({(uint64_t) cap, (uint64_t) hw, max_chunks});
+    }
+
+    std::atomic<bool> unsupported{false};
+    std::atomic<bool> failed{false};
+    std::atomic<int> first_err{0};
+
+    auto run_slice = [&](uintptr_t lo, uintptr_t hi) {
+        if (hi <= lo) return;
+        if (!populate_supported.load(std::memory_order_relaxed)) {
+            advise_willneed((const void*) lo, (uint64_t) (hi - lo));
+            unsupported.store(true, std::memory_order_relaxed);
+            return;
+        }
+        if (madvise((void*) lo, (size_t) (hi - lo), MADV_POPULATE_READ) == 0) return;
+        const int err = errno;
+        if (err == EINVAL || err == ENOSYS || err == EOPNOTSUPP) {
+            populate_supported.store(false, std::memory_order_relaxed);
+            unsupported.store(true, std::memory_order_relaxed);
+        } else {
+            int expected = 0;
+            first_err.compare_exchange_strong(expected, err, std::memory_order_relaxed);
+            failed.store(true, std::memory_order_relaxed);
+        }
+        advise_willneed((const void*) lo, (uint64_t) (hi - lo));
+    };
+
+    if (n_threads <= 1) {
+        run_slice(start, end);
+    } else {
+        const uint64_t raw_step = (total + n_threads - 1) / n_threads;
+        const uint64_t step = (raw_step + pg - 1) & ~(uint64_t) (pg - 1);
+        std::vector<std::thread> workers;
+        workers.reserve(n_threads);
+        for (unsigned t = 0; t < n_threads; ++t) {
+            const uint64_t off = (uint64_t) t * step;
+            if (off >= total) break;
+            const uintptr_t lo = start + (uintptr_t) off;
+            const uintptr_t hi = start + (uintptr_t) std::min(total, off + step);
+            workers.emplace_back([run_slice, lo, hi] { run_slice(lo, hi); });
+        }
+        for (std::thread& w : workers) w.join();
+    }
+
+    if (unsupported.load(std::memory_order_relaxed)) return PopulateStatus::Unsupported;
+    if (failed.load(std::memory_order_relaxed)) {
+        const int err = first_err.load(std::memory_order_relaxed);
+        basalt::log::warn("basalt memory", "MADV_POPULATE_READ failed for %llu MiB (%s); continuing with demand paging",
+                          (unsigned long long) (total >> 20), std::strerror(err));
+        return PopulateStatus::Fallback;
+    }
+    return PopulateStatus::Populated;
+#else
+    (void) max_threads;
+    advise_willneed(p, bytes);
+    return PopulateStatus::Unsupported;
+#endif
 }
 #endif
 
