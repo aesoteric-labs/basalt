@@ -112,6 +112,7 @@ inline std::vector<int> window_of(const std::vector<int>& hist, int hist_len, in
     return std::vector<int>(row + (hist_len - h), row + hist_len);
 }
 
+float host_philox_uniform(uint64_t seed, uint64_t counter);
 int reference_pick(const std::vector<float>& l, const basalt::kernels::SamplerParams& p, bool temp_first);
 int reference_cut(const std::vector<float>& l, const basalt::kernels::SamplerParams& p, bool temp_first);
 int sampled_reference(const std::vector<float>& l, const std::vector<int>& hist,

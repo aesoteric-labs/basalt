@@ -600,8 +600,10 @@ int mirror_pick_unsorted(const float* l, int nv, const std::vector<int>& window,
     const double thr = (double) host_philox_uniform(p.seed, p.counter + (uint64_t) row) * total;
     int wb = -1;
     for (int b = 0; b < n_blocks; ++b) {
-        if (blast[(size_t) b] >= 0) wb = b;
-        if (thr < pre[(size_t) b] + w[(size_t) b]) { wb = b; break; }
+        if (w[(size_t) b] > 0.0) {
+            wb = b;
+            if (thr < pre[(size_t) b] + w[(size_t) b]) break;
+        }
     }
     if (wb < 0) return glast >= 0 ? glast : 0;
     const int blo = wb * kBlk;
@@ -619,10 +621,12 @@ int mirror_pick_unsorted(const float* l, int nv, const std::vector<int>& window,
     int win_tid = -1;
     double win_cum = cum;
     for (int tid = 0; tid < kThr; ++tid) {
-        if (tsum[tid] > 0.0) { win_tid = tid; win_cum = cum; }
-        const double next = cum + tsum[tid];
-        if (thr < next) { win_tid = tid; win_cum = cum; break; }
-        cum = next;
+        if (tsum[tid] > 0.0) {
+            win_tid = tid;
+            win_cum = cum;
+            if (thr < cum + tsum[tid]) break;
+        }
+        cum += tsum[tid];
     }
     int pick = blast[(size_t) wb] >= 0 ? blast[(size_t) wb] : 0;
     if (win_tid >= 0) {

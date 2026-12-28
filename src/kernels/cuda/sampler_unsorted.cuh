@@ -272,7 +272,7 @@ __device__ void unsorted_pick_row_dev(const float* __restrict__ logits, int n_vo
                             if (qi[k] == v) { dup = true; break; }
                         if (dup) continue;
                         const float sv = unsorted_eval_one(l, n_vocab, hrow, hlen, v, p);
-                        if (sv > ninf && sv >= sh_thresh) {
+                        if (sv > ninf && sv >= sh_thresh && qp[j] > 0.0f) {
                             const double pv = exp((double) (sv * inv_t) - (double) smx) / total;
                             const double ov = fmin(pv, (double) qp[j]);
                             sh_w[v / kUnsortedBlockSpan] -= ov;
@@ -286,14 +286,22 @@ __device__ void unsorted_pick_row_dev(const float* __restrict__ logits, int n_vo
                     }
                     if (rtot > 0.0) {
                         const double rthr = (double) philox_uniform(p.seed, row_counter(p, t)) * rtot;
-                        int wb = n_blocks - 1;
+                        int wb = -1;
                         for (int b = 0; b < n_blocks; ++b) {
-                            if (rthr < sh_pre[b] + sh_w[b]) { wb = b; break; }
+                            if (sh_w[b] > 0.0) {
+                                wb = b;
+                                if (rthr < sh_pre[b] + sh_w[b]) break;
+                            }
                         }
-                        sh_win_b = wb;
-                        sh_target = rthr;
-                        sh_base_cum = sh_pre[wb];
-                        sh_residual = 1;
+                        if (wb < 0) {
+                            out[t] = glast >= 0 ? glast : 0;
+                            sh_done_early = 1;
+                        } else {
+                            sh_win_b = wb;
+                            sh_target = rthr;
+                            sh_base_cum = sh_pre[wb];
+                            sh_residual = 1;
+                        }
                     } else {
                         // p == q up to rounding: fall back to plain draw.
                         for (int b = 0; b < n_blocks; ++b) sh_w[b] = sh_blk[b].sum > 0.0 && sh_blk[b].max_v > ninf
@@ -303,21 +311,31 @@ __device__ void unsorted_pick_row_dev(const float* __restrict__ logits, int n_vo
                         double acc = 0.0;
                         for (int b = 0; b < n_blocks; ++b) { sh_pre[b] = acc; acc += sh_w[b]; }
                         const double thr = (double) philox_uniform(p.seed, row_counter(p, t)) * total;
-                        int wb = n_blocks - 1;
+                        int wb = -1;
                         for (int b = 0; b < n_blocks; ++b) {
-                            if (thr < sh_pre[b] + sh_w[b]) { wb = b; break; }
+                            if (sh_w[b] > 0.0) {
+                                wb = b;
+                                if (thr < sh_pre[b] + sh_w[b]) break;
+                            }
                         }
-                        sh_win_b = wb;
-                        sh_target = thr;
-                        sh_base_cum = sh_pre[wb];
+                        if (wb < 0) {
+                            out[t] = glast >= 0 ? glast : 0;
+                            sh_done_early = 1;
+                        } else {
+                            sh_win_b = wb;
+                            sh_target = thr;
+                            sh_base_cum = sh_pre[wb];
+                        }
                     }
                 }
             } else {
                 const double thr = (double) philox_uniform(p.seed, row_counter(p, t)) * total;
                 int wb = -1;
                 for (int b = 0; b < n_blocks; ++b) {
-                    if (sh_blk[b].last_id >= 0) wb = b;
-                    if (thr < sh_pre[b] + sh_w[b]) { wb = b; break; }
+                    if (sh_w[b] > 0.0) {
+                        wb = b;
+                        if (thr < sh_pre[b] + sh_w[b]) break;
+                    }
                 }
                 if (wb < 0) {
                     out[t] = glast >= 0 ? glast : 0;
@@ -361,7 +379,7 @@ __device__ void unsorted_pick_row_dev(const float* __restrict__ logits, int n_vo
                 const int v = blo + base + j;
                 double qv = 0.0;
                 for (int q = 0; q < qn; ++q)
-                    if (qi[q] == v) { qv = (double) qp[q]; break; }
+                    if (qi[q] == v) { qv = qp[q] > 0.0f ? (double) qp[q] : 0.0; break; }
                 w = fmax(w - qv, 0.0);
             }
             ts += w;
@@ -379,14 +397,9 @@ __device__ void unsorted_pick_row_dev(const float* __restrict__ logits, int n_vo
             if (sh_tsum[i] > 0.0) {
                 win_tid = i;
                 win_cum = cum;
+                if (target < cum + sh_tsum[i]) break;
             }
-            const double next = cum + sh_tsum[i];
-            if (target < next) {
-                win_tid = i;
-                win_cum = cum;
-                break;
-            }
-            cum = next;
+            cum += sh_tsum[i];
         }
         int pick = sh_blk[wb].last_id >= 0 ? sh_blk[wb].last_id : 0;
         if (win_tid >= 0) {
@@ -401,7 +414,7 @@ __device__ void unsorted_pick_row_dev(const float* __restrict__ logits, int n_vo
                         const int v = blo + wbase + j;
                         double qv = 0.0;
                         for (int q = 0; q < qn; ++q)
-                            if (qi[q] == v) { qv = (double) qp[q]; break; }
+                            if (qi[q] == v) { qv = qp[q] > 0.0f ? (double) qp[q] : 0.0; break; }
                         w = fmax(w - qv, 0.0);
                         if (!(w > 0.0)) continue;
                     }
