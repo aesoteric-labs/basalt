@@ -44,9 +44,9 @@ constexpr int kTopkThreads = 1024;
 constexpr int kTopkMax = 2048;
 
 __device__ __forceinline__ uint32_t order_key(float f) {
-    if (f == 0.f) f = 0.f;  // -0 and +0 tie
-    const uint32_t u = __float_as_uint(f);
-    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+    uint32_t u = __float_as_uint(f);
+    if ((u & 0x7fffffffu) == 0u) u = 0u;  // canonicalize -0.0f and +0.0f to tie at 0x80000000u
+    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
 }
 
 // Exclusive scan of a 0/1 flag over the block; `total` is the block sum. wsum >= 32 ints.

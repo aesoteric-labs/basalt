@@ -290,19 +290,22 @@ size_t indexer_decode_workspace_bytes(int max_comp, CacheFormat fmt, bool level2
     const int block_size = 8;
     const int n_blk = (max_comp + block_size - 1) / block_size;
     const int l2_ld = std::min(n_blk, kMaxCandBlocks) * block_size;
-    const int l2_rows = std::min(cap_rows, 16);
-    const int l2_u_cap = std::max(1, std::min(n_blk, l2_rows * kMaxCandBlocks));
-    const size_t l2_bytes = align256_sz((size_t) l2_rows * (size_t) l2_ld * sizeof(float)) +
-                            l2_union_seg_bytes(l2_u_cap) + 256u;
+    const int l2_rows = std::min(cap_rows, 24);
+    const size_t l2_u_cap = std::max<size_t>(
+        1u, std::min((size_t) std::max(1, l2_rows / 2) * (size_t) n_blk, (size_t) l2_rows * (size_t) kMaxCandBlocks));
+    const size_t l2_union = l2_union_seg_bytes((int) l2_u_cap) + (size_t) std::max(1, l2_rows / 2) * 512u;
+    const size_t l2_bytes =
+        sizeof(DevIdxPlan) + align256_sz((size_t) l2_rows * (size_t) l2_ld * sizeof(float)) + l2_union + 256u;
     if (level2_only) return l2_bytes;
     const size_t one_row = align256_sz((size_t) max_comp * sizeof(float)) +
                            align256_sz((size_t) n_blk * sizeof(float)) + sel_stride(max_comp);
     constexpr size_t kFp8Budget = 16ull << 20;
-    const size_t avail = kFp8Budget > 256u ? (kFp8Budget - 256u) : 0u;
-    const int fit = std::clamp((int) (avail / std::max<size_t>(one_row, 1u)), 1, std::min(cap_rows, kMaxT));
-    const size_t full_bytes = align256_sz((size_t) fit * (size_t) max_comp * sizeof(float)) +
+    const size_t overhead = sizeof(DevIdxPlan) + 256u;
+    const size_t avail = kFp8Budget > overhead ? (kFp8Budget - overhead) : 0u;
+    const int fit = std::clamp((int) (avail / std::max<size_t>(one_row, 1u)), 1, std::min(cap_rows, 32));
+    const size_t full_bytes = overhead + align256_sz((size_t) fit * (size_t) max_comp * sizeof(float)) +
                               align256_sz((size_t) fit * (size_t) n_blk * sizeof(float)) +
-                              (size_t) fit * sel_stride(max_comp) + 256u;
+                              (size_t) fit * sel_stride(max_comp);
     return std::max(full_bytes, l2_bytes);
 }
 
@@ -330,6 +333,16 @@ void indexer_select(const IndexerArgs& a, const float* qr, const float* x, const
 void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int n_tokens, void* workspace, void* stream) {
     if (n_tokens < 1 || n_tokens > kMaxT || a.n_comp < 1) throw std::invalid_argument("indexer_rank: bad args");
     cudaStream_t s = as_stream(stream);
+    if (host_dense_eligible(a.mode, a.n_comp, a.block_size, a.cand_blocks)) {
+        const int mode_i = a.mode == IndexMode::Full ? 0 : (a.mode == IndexMode::Level1 ? 1 : 2);
+        const int score_ld =
+            a.mode == IndexMode::Level2 ? std::min(a.n_comp, std::min(a.cand_blocks, kMaxCandBlocks) * a.block_size)
+                                        : a.n_comp;
+        kernels::launch_pdl(dense_bypass_single_kernel, dim3(n_tokens), dim3(kDenseThreads), 0, s, mode_i, a.n_comp,
+                            score_ld, pos, a.ratio, a.block_size, a.out_ids, a.out_n, a.cand_ids, a.cand_n);
+        check_launch("dense_bypass_single");
+        return;
+    }
     const IdxWs w = carve(workspace, a.n_comp);
     gemv_bf16(a.w_q, qr, n_tokens, 1280, kIdxHeads * kIdxDim, w.iq, stream);
     kernels::launch_pdl(idx_rope_round_kernel, dim3(n_tokens, kIdxHeads), dim3(kIdxDim), 0, s, w.iq, pos, a.rope_freq,
@@ -360,6 +373,9 @@ void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int
         } else if (n_tokens == 5) {
             const dim3 g(std::max(1, std::min(n_tiles, 3 * sms)), 1);
             launch_idx_score_tc<5>(g, s, w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);
+        } else if (n_tokens == 6) {
+            const dim3 g(std::max(1, std::min(n_tiles, 3 * sms)), 1);
+            launch_idx_score_tc<6>(g, s, w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);
         } else {
             const dim3 g(std::max(1, std::min(n_tiles, 2 * sms)), 1);
             launch_idx_score_tc<8>(g, s, w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);
@@ -431,6 +447,30 @@ void indexer_rank_batch(const IndexerBatchArgs& a, const float* qr, const int32_
     }
     if (row_cursor != a.n_rows) throw std::invalid_argument("indexer_rank_batch: seg_nr sum != n_rows");
     cudaStream_t s = as_stream(stream);
+
+    // Dense-step bypass for segments whose active context <= kTopK (every visible/candidate row is kept).
+    DenseBatchDesc dense_desc{};
+    bool seg_dense[kMaxRows] = {};
+    bool any_dense = false, any_sparse = false;
+    for (int i = 0; i < a.n_segs; ++i) {
+        seg_dense[i] = host_dense_eligible(a.mode, a.seg_n_comp[i], a.block_size, a.cand_blocks);
+        any_dense = any_dense || seg_dense[i];
+        any_sparse = any_sparse || !seg_dense[i];
+        for (int t = 0; t < a.seg_nr[i]; ++t) {
+            const int r = a.seg_row0[i] + t;
+            dense_desc.row_n_comp[r] = a.seg_n_comp[i];
+            dense_desc.row_dense[r] = seg_dense[i] ? 1 : 0;
+        }
+    }
+    if (any_dense) {
+        const int mode_i = a.mode == IndexMode::Full ? 0 : (a.mode == IndexMode::Level1 ? 1 : 2);
+        kernels::launch_pdl(dense_bypass_batch_kernel, dim3(a.n_rows), dim3(kDenseThreads), 0, s, mode_i,
+                            std::min(a.cand_blocks, kMaxCandBlocks), qpos, a.ratio, a.block_size, a.out_ids, a.out_n,
+                            a.cand_ids, a.cand_n, dense_desc);
+        check_launch("dense_bypass_batch");
+        if (!any_sparse) return;
+    }
+
     gemv_bf16(a.w_q, qr, a.n_rows, 1280, kIdxHeads * kIdxDim, iq_buf, stream);
     kernels::launch_pdl(idx_rope_round_kernel, dim3(a.n_rows, kIdxHeads), dim3(kIdxDim), 0, s, iq_buf, qpos,
                         a.rope_freq, a.format == CacheFormat::Fp8);
@@ -446,6 +486,7 @@ void indexer_rank_batch(const IndexerBatchArgs& a, const float* qr, const int32_
 
     if (a.format == CacheFormat::Fp16) {
         for (int i = 0; i < a.n_segs; ++i) {
+            if (seg_dense[i]) continue;
             const int r0 = a.seg_row0[i];
             const int nr = a.seg_nr[i];
             const int n_comp = a.seg_n_comp[i];
@@ -483,6 +524,7 @@ void indexer_rank_batch(const IndexerBatchArgs& a, const float* qr, const int32_
         const int cand_cap = std::min(a.cand_blocks, kMaxCandBlocks);
         int s0 = 0, sub_off = 0;
         while (s0 < a.n_segs) {
+            if (seg_dense[s0]) { ++s0; sub_off = 0; continue; }
             L2BatchDesc desc{};
             size_t score_floats = 0;
             size_t union_bytes = 0;
@@ -491,6 +533,7 @@ void indexer_rank_batch(const IndexerBatchArgs& a, const float* qr, const int32_
             int max_nr = 0;
             int max_u_rows = 0;
             while (s0 < a.n_segs && g_segs < kMaxRows) {
+                if (seg_dense[s0]) { ++s0; sub_off = 0; continue; }
                 const int n_comp = a.seg_n_comp[s0];
                 const int rem = a.seg_nr[s0] - sub_off;
                 const int n_blk = (n_comp + a.block_size - 1) / a.block_size;
@@ -560,6 +603,10 @@ void indexer_rank_batch(const IndexerBatchArgs& a, const float* qr, const int32_
                     const dim3 g(std::max(1, std::min(n_tiles, std::max(1, (3 * sms) / g_segs))), g_segs);
                     launch_idx_score_l2_shared_batch_tc<5>(g, s, iq_buf, iw_buf, qpos, a.ratio, a.block_size, w_scale,
                                                            union_base, scores_base, desc);
+                } else if (max_nr == 6) {
+                    const dim3 g(std::max(1, std::min(n_tiles, std::max(1, (3 * sms) / g_segs))), g_segs);
+                    launch_idx_score_l2_shared_batch_tc<6>(g, s, iq_buf, iw_buf, qpos, a.ratio, a.block_size, w_scale,
+                                                           union_base, scores_base, desc);
                 } else {
                     const dim3 g(std::max(1, std::min(n_tiles, std::max(1, (2 * sms) / g_segs))), g_segs);
                     launch_idx_score_l2_shared_batch_tc<8>(g, s, iq_buf, iw_buf, qpos, a.ratio, a.block_size, w_scale,
@@ -575,10 +622,11 @@ void indexer_rank_batch(const IndexerBatchArgs& a, const float* qr, const int32_
         return;
     }
 
-    // Fp8 Full / Level1: pack as many segments (or sub-segments when ws_cap < one segment) as fit in `ws_cap`.
+    // Fp8 Full / Level1: pack as many contiguous sparse segments as fit in `ws_cap`.
     const size_t sel_per_row = sel_stride(0);
     int s0 = 0, sub_off = 0;
     while (s0 < a.n_segs) {
+        if (seg_dense[s0]) { ++s0; sub_off = 0; continue; }
         SegScoreDesc desc{};
         SelBatchDesc sel_scores{}, sel_blocks{};
         size_t score_floats = 0;
@@ -590,6 +638,7 @@ void indexer_rank_batch(const IndexerBatchArgs& a, const float* qr, const int32_
         int max_n_blk = 0;
         const int r_start = a.seg_row0[s0] + sub_off;
         while (s0 < a.n_segs && g_segs < kMaxRows) {
+            if (seg_dense[s0]) break;
             const int n_comp = a.seg_n_comp[s0];
             const int rem = a.seg_nr[s0] - sub_off;
             const int n_blk = (n_comp + a.block_size - 1) / a.block_size;
@@ -663,6 +712,9 @@ void indexer_rank_batch(const IndexerBatchArgs& a, const float* qr, const int32_
         } else if (max_nr == 5) {
             const dim3 g(std::max(1, std::min(n_tiles, std::max(1, (3 * sms) / g_segs))), g_segs);
             launch_idx_score_seg_batch_tc<5>(g, s, iq_buf, iw_buf, qpos, a.ratio, w_scale, scores_base, desc);
+        } else if (max_nr == 6) {
+            const dim3 g(std::max(1, std::min(n_tiles, std::max(1, (3 * sms) / g_segs))), g_segs);
+            launch_idx_score_seg_batch_tc<6>(g, s, iq_buf, iw_buf, qpos, a.ratio, w_scale, scores_base, desc);
         } else {
             const dim3 g(std::max(1, std::min(n_tiles, std::max(1, (2 * sms) / g_segs))), g_segs);
             launch_idx_score_seg_batch_tc<8>(g, s, iq_buf, iw_buf, qpos, a.ratio, w_scale, scores_base, desc);
@@ -685,31 +737,6 @@ void indexer_rank_batch(const IndexerBatchArgs& a, const float* qr, const int32_
     }
 }
 
-namespace {
-void select_top_per_row(const float* scores, int n, int K, int32_t* out, int out_ld, int32_t* out_n,
-                        const int32_t* pos, int ratio, int block_size, SelState* st, int n_tok, cudaStream_t s) {
-    if (n <= kSelOneBlock) {
-        kernels::launch_pdl(topk_per_row_kernel, dim3(n_tok), dim3(kTopkThreads), 0, s, scores, n, K, out, out_ld,
-                            out_n, pos, ratio, block_size);
-        return;
-    }
-    const size_t stride = sel_stride(n);
-    const int n4 = (n + 3) >> 2;
-    const int grid_h = std::max(1, std::min((n4 + kSelHistThreads - 1) / kSelHistThreads, kSelBlocks));
-    const int grid_c = std::max(1, std::min((n4 + kSelThreads - 1) / kSelThreads, kSelBlocks));
-    kernels::launch_pdl(select_begin_kernel, dim3(1, n_tok), dim3(kTopkThreads), 0, s, scores, n, K, out, out_ld, out_n,
-                        pos, ratio, block_size, st, stride);
-    kernels::launch_pdl(select_hist12_kernel, dim3(grid_h, n_tok), dim3(kSelHistThreads), 0, s, scores, n, pos, ratio,
-                        block_size, st, stride);
-    kernels::launch_pdl(select_collect1_kernel, dim3(grid_c, n_tok), dim3(kSelThreads), 0, s, scores, n, K, pos, ratio,
-                        block_size, st, stride);
-    kernels::launch_pdl(select_collect2_kernel, dim3(grid_c, n_tok), dim3(kSelThreads), 0, s, scores, n, pos, ratio,
-                        block_size, st, stride);
-    kernels::launch_pdl(select_final_kernel, dim3(1, n_tok), dim3(kTopkThreads), 0, s, scores, n, out, out_ld, out_n,
-                        pos, ratio, block_size, st, stride);
-}
-}  // namespace
-
 void indexer_rank_batch_dev(const IndexerBatchDevArgs& a, const float* qr, const int32_t* qpos, float* iq_buf,
                             const float* iw_buf, void* workspace, size_t workspace_bytes, void* stream) {
     if (a.n_rows < 1 || a.n_rows > kMaxRows || a.max_n_comp < 1 || a.format != CacheFormat::Fp8 || !a.seg_comp_ik ||
@@ -719,91 +746,7 @@ void indexer_rank_batch_dev(const IndexerBatchDevArgs& a, const float* qr, const
     if ((a.mode == IndexMode::Level1 || a.mode == IndexMode::Level2) && (!a.cand_ids || !a.cand_n)) {
         throw std::invalid_argument("indexer_rank_batch_dev: missing candidate buffers");
     }
-    cudaStream_t s = as_stream(stream);
-    gemv_bf16(a.w_q, qr, a.n_rows, 1280, kIdxHeads * kIdxDim, iq_buf, stream);
-    kernels::launch_pdl(idx_rope_round_kernel, dim3(a.n_rows, kIdxHeads), dim3(kIdxDim), 0, s, iq_buf, qpos,
-                        a.rope_freq, true);
-    check_launch("idx_rope_round_batch_dev");
-
-    const float w_scale = 1.0f / sqrtf((float) (kIdxHeads * kIdxDim));
-    const int sms = device_sms();
-    uint8_t* ws_raw = static_cast<uint8_t*>(workspace);
-    const uintptr_t ws_base_addr = reinterpret_cast<uintptr_t>(ws_raw);
-    const size_t align_pad = (256u - (ws_base_addr & 255u)) & 255u;
-    uint8_t* ws_aligned = ws_raw + align_pad;
-    const size_t ws_cap = workspace_bytes > align_pad ? (workspace_bytes - align_pad) : 0u;
-
-    if (a.mode == IndexMode::Level2) {
-        const int cand_cap = std::min(a.cand_blocks, kMaxCandBlocks);
-        const int score_ld = std::min(a.max_n_comp, cand_cap * a.block_size);
-        const size_t per_row = (size_t) score_ld * sizeof(float);
-        const int tile_rows = per_row > 0 ? std::min(a.n_rows, (int) (ws_cap / per_row)) : 0;
-        if (tile_rows < 1) throw std::invalid_argument("indexer_rank_batch_dev: workspace too small for Level2");
-        float* scores_base = reinterpret_cast<float*>(ws_aligned);
-        for (int r0 = 0; r0 < a.n_rows; r0 += tile_rows) {
-            const int nr = std::min(tile_rows, a.n_rows - r0);
-            const int n_tiles = (score_ld + kTcRows - 1) / kTcRows;
-            const int gx = std::max(1, std::min(n_tiles, std::max(kL2Blocks, (6 * sms) / nr)));
-            kernels::launch_pdl(idx_score_l2_tc_dev_kernel, dim3(gx, nr), dim3(kL2Threads), kL2Smem, s, iq_buf, iw_buf,
-                                qpos, a.seg_comp_ik, a.row_seg, r0, a.max_n_comp, score_ld, a.ratio, a.block_size,
-                                a.cand_ids, a.cand_n, w_scale, scores_base);
-            check_launch("idx_score_l2_tc_dev");
-            kernels::launch_pdl(topk_l2_dev_kernel, dim3(nr), dim3(kTopkThreads), 0, s, scores_base, a.max_n_comp,
-                                score_ld, kTopK, a.out_ids, kTopK, a.out_n, qpos, r0, a.ratio, a.block_size, a.cand_ids,
-                                a.cand_n);
-            check_launch("topk_l2_dev");
-        }
-    } else {
-        const int n_blk_max = (a.max_n_comp + a.block_size - 1) / a.block_size;
-        const size_t sel_per_row = sel_stride(a.max_n_comp);
-        auto bytes_for = [&](int nr) {
-            const size_t sb = align256_sz((size_t) nr * (size_t) a.max_n_comp * sizeof(float));
-            const size_t bb =
-                a.mode == IndexMode::Level1 ? align256_sz((size_t) nr * (size_t) n_blk_max * sizeof(float)) : 0u;
-            return sb + bb + (size_t) nr * sel_per_row;
-        };
-        int tile_rows = 0;
-        for (int nr = 1; nr <= a.n_rows; ++nr) {
-            if (bytes_for(nr) <= ws_cap) tile_rows = nr;
-            else break;
-        }
-        if (tile_rows < 1) throw std::invalid_argument("indexer_rank_batch_dev: workspace too small");
-        for (int r0 = 0; r0 < a.n_rows; r0 += tile_rows) {
-            const int nr = std::min(tile_rows, a.n_rows - r0);
-            float* scores_base = reinterpret_cast<float*>(ws_aligned);
-            const size_t scores_bytes = align256_sz((size_t) nr * (size_t) a.max_n_comp * sizeof(float));
-            float* bscore_base = reinterpret_cast<float*>(ws_aligned + scores_bytes);
-            const size_t bscore_bytes =
-                a.mode == IndexMode::Level1 ? align256_sz((size_t) nr * (size_t) n_blk_max * sizeof(float)) : 0u;
-            SelState* sel_base = reinterpret_cast<SelState*>(ws_aligned + scores_bytes + bscore_bytes);
-
-            const int n_tiles = (a.max_n_comp + kTcRows - 1) / kTcRows;
-            const int gx = std::max(1, std::min(n_tiles, std::max(1, (6 * sms) / nr)));
-            kernels::launch_pdl(idx_score_l2_tc_dev_kernel, dim3(gx, nr), dim3(kL2Threads), kL2Smem, s, iq_buf, iw_buf,
-                                qpos, a.seg_comp_ik, a.row_seg, r0, a.max_n_comp, a.max_n_comp, a.ratio, a.block_size,
-                                (const int32_t*) nullptr, (const int32_t*) nullptr, w_scale, scores_base);
-            check_launch("idx_score_full_dev");
-            if (a.mode == IndexMode::Level1) {
-                const int max_bx = std::max(1, (2 * sms + nr - 1) / nr);
-                dim3 gb(std::max(1, std::min((n_blk_max + 127) / 128, max_bx)), nr);
-                kernels::launch_pdl(block_max_dev_kernel, gb, dim3(128), 0, s, scores_base, qpos + r0, a.max_n_comp,
-                                    n_blk_max, a.ratio, a.block_size, bscore_base);
-                select_top_per_row(bscore_base, n_blk_max, std::min(a.cand_blocks, kMaxCandBlocks),
-                                   a.cand_ids + (size_t) r0 * kMaxCandBlocks, kMaxCandBlocks, a.cand_n + r0, qpos + r0,
-                                   a.ratio, a.block_size, sel_base, nr, s);
-                check_launch("cand_blocks_dev");
-            }
-            select_top_per_row(scores_base, a.max_n_comp, kTopK, a.out_ids + (size_t) r0 * kTopK, kTopK, a.out_n + r0,
-                               qpos + r0, a.ratio, 0, sel_base, nr, s);
-            check_launch("idx_topk_dev");
-        }
-    }
-
-    if (a.seg_dfly_sel && a.row_local) {
-        kernels::launch_pdl(copy_dfly_sel_dev_kernel, dim3(a.n_rows), dim3(256), 0, s, a.out_ids, a.row_seg,
-                            a.row_local, a.seg_dfly_sel);
-        check_launch("copy_dfly_sel_dev");
-    }
+    run_indexer_rank_batch_dev(a, qr, qpos, iq_buf, iw_buf, workspace, workspace_bytes, as_stream(stream));
 }
 
 // ---- batched prompt entry points ------------------------------------------------------------------------------
@@ -885,6 +828,17 @@ void indexer_select_batch(const IndexerArgs& a, const float* qr, const float* x,
                           void* workspace, void* stream) {
     if (n_tokens < 1 || n_tokens > 65535 || a.n_comp < 1) throw std::invalid_argument("indexer_select_batch: bad args");
     cudaStream_t s = as_stream(stream);
+    if (host_dense_eligible(a.mode, a.n_comp, a.block_size, a.cand_blocks)) {
+        const int mode_i = a.mode == IndexMode::Full ? 0 : (a.mode == IndexMode::Level1 ? 1 : 2);
+        const int score_ld =
+            a.mode == IndexMode::Level2 ? std::min(a.n_comp, std::min(a.cand_blocks, kMaxCandBlocks) * a.block_size)
+                                        : a.n_comp;
+        dense_bypass_prefill_kernel<<<n_tokens, kDenseThreads, 0, s>>>(mode_i, a.n_comp, score_ld, pos, a.ratio,
+                                                                       a.block_size, a.out_ids, a.out_n, a.cand_ids,
+                                                                       a.cand_n);
+        check_launch("dense_bypass_prefill");
+        return;
+    }
     const IdxWs w = carve_batch(workspace, n_tokens, a.n_comp);
     gemm_bf16(a.w_q, qr, n_tokens, 1280, kIdxHeads * kIdxDim, w.iq, stream);
     idx_rope_round_kernel<<<dim3(n_tokens, kIdxHeads), kIdxDim, 0, s>>>(w.iq, pos, a.rope_freq, a.format == CacheFormat::Fp8);

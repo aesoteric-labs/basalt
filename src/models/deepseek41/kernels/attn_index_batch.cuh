@@ -371,6 +371,9 @@ void run_level2_tc(const IndexerArgs& a, const float* iq, const float* iw, const
         } else if (n_tokens == 5) {
             const dim3 g(std::max(1, std::min(n_tiles, 3 * sms)), 1);
             launch_idx_score_l2_shared_batch_tc<5>(g, s, iq, iw, pos, a.ratio, a.block_size, w_scale, uws, scores, desc);
+        } else if (n_tokens == 6) {
+            const dim3 g(std::max(1, std::min(n_tiles, 3 * sms)), 1);
+            launch_idx_score_l2_shared_batch_tc<6>(g, s, iq, iw, pos, a.ratio, a.block_size, w_scale, uws, scores, desc);
         } else {
             const dim3 g(std::max(1, std::min(n_tiles, 2 * sms)), 1);
             launch_idx_score_l2_shared_batch_tc<8>(g, s, iq, iw, pos, a.ratio, a.block_size, w_scale, uws, scores, desc);
@@ -391,6 +394,16 @@ void run_level2_tc(const IndexerArgs& a, const float* iq, const float* iw, const
     kernels::launch_pdl(topk_l2_kernel, dim3(n_tokens), dim3(kTopkThreads), 0, s, scores, a.n_comp, kTopK, a.out_ids,
                         kTopK, a.out_n, pos, a.ratio, a.block_size, a.cand_ids, a.cand_n);
     check_launch("idx_topk_l2");
+}
+
+// Host-side dense-step eligibility check: when `n_comp <= kTopK` (and for Level1 all visible blocks fit in
+// cand_blocks; for Level2 even padded block count <= kTopK), every visible/candidate row is kept without scoring.
+bool host_dense_eligible(IndexMode mode, int n_comp, int block_size, int cand_blocks) {
+    if (n_comp > kTopK) return false;
+    const int n_blk = (n_comp + block_size - 1) / block_size;
+    if (mode == IndexMode::Level1) return n_blk <= std::min(cand_blocks, kMaxCandBlocks);
+    if (mode == IndexMode::Level2) return n_blk * block_size <= kTopK;
+    return true;
 }
 
 

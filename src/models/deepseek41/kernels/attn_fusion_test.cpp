@@ -6,7 +6,10 @@
 // - Scratch sizing invariants for in-place Q8_1 reuse of oa_scratch and xq_scratch across R = 1..64
 // - Q-RoPE float4 index mapping onto dims 448..511 and pairs 0..31.
 #include "basalt/models/deepseek41/attn.hpp"
+#include "basalt/models/deepseek41/attn_index.hpp"
 
+#include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -166,6 +169,91 @@ void test_scratch_and_qrope_mapping() {
     for (int p = 0; p < kAttnRopeDim / 2; ++p) check(pair_seen[(size_t) p] == 1, "every q_rope pair covered once");
 }
 
+// Host mirror of attn_index_topk.cuh::order_key (integer-bit canonicalization of -0.0f and +0.0f).
+uint32_t order_key_cpu(float f) {
+    uint32_t u = f32_bits(f);
+    if ((u & 0x7fffffffu) == 0u) u = 0u;
+    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+}
+
+void test_order_key_signed_zero() {
+    auto from_bits = [](uint32_t u) {
+        float f = 0.f;
+        std::memcpy(&f, &u, sizeof(f));
+        return f;
+    };
+    const float neg_inf = -INFINITY;
+    const float neg_max = -FLT_MAX;
+    const float neg_one = -1.0f;
+    const float neg_min = from_bits(0x80000001u);  // -FLT_TRUE_MIN
+    const float neg_zero = from_bits(0x80000000u);
+    const float pos_zero = from_bits(0x00000000u);
+    const float pos_min = from_bits(0x00000001u);  // +FLT_TRUE_MIN
+    const float pos_one = 1.0f;
+    const float pos_max = FLT_MAX;
+    const float pos_inf = INFINITY;
+
+    check(order_key_cpu(neg_zero) == 0x80000000u, "order_key(-0.0f) == 0x80000000u");
+    check(order_key_cpu(pos_zero) == 0x80000000u, "order_key(+0.0f) == 0x80000000u");
+    check(order_key_cpu(neg_zero) == order_key_cpu(pos_zero), "-0.0f and +0.0f produce identical radix keys");
+    const float ordered[] = {neg_inf, neg_max, neg_one, neg_min, neg_zero, pos_min, pos_one, pos_max, pos_inf};
+    for (size_t i = 0; i + 1 < std::size(ordered); ++i) {
+        check(order_key_cpu(ordered[i]) < order_key_cpu(ordered[i + 1]), "order_key strictly monotone across boundaries");
+    }
+
+    std::mt19937 rng(12345);
+    std::uniform_real_distribution<float> dist(-1000.f, 1000.f);
+    for (int i = 0; i < 10000; ++i) {
+        const float a = (i % 97 == 0) ? neg_zero : (i % 97 == 1 ? pos_zero : dist(rng));
+        const float b = (i % 89 == 0) ? pos_zero : (i % 89 == 1 ? neg_zero : dist(rng));
+        const uint32_t ka = order_key_cpu(a), kb = order_key_cpu(b);
+        if (a < b) check(ka < kb, "order_key preserves <");
+        else if (a > b) check(ka > kb, "order_key preserves >");
+        else check(ka == kb, "order_key preserves == (including signed zeros)");
+    }
+}
+
+void test_dense_bypass_and_grouping_invariants() {
+    auto dense_ok = [](IndexMode m, int nv, int bs, int cand_blocks, int cn, int n_blk) {
+        const int cand_cap = std::min(cand_blocks, kMaxCandBlocks);
+        if (m == IndexMode::Full) return nv <= kTopK;
+        if (m == IndexMode::Level1) return nv <= kTopK && ((nv + bs - 1) / bs) <= cand_cap;
+        const bool all_blks = cn >= n_blk;
+        return all_blks ? (nv <= kTopK) : (cn * bs <= kTopK);
+    };
+    check(dense_ok(IndexMode::Full, 0, 8, 2048, 0, 100), "Full dense at nv=0");
+    check(dense_ok(IndexMode::Full, 512, 8, 2048, 0, 100), "Full dense at nv=512");
+    check(!dense_ok(IndexMode::Full, 513, 8, 2048, 0, 100), "Full sparse at nv=513");
+    check(dense_ok(IndexMode::Level1, 512, 8, 64, 0, 100), "Level1 dense at nv=512, cand=64");
+    check(!dense_ok(IndexMode::Level1, 512, 8, 63, 0, 100), "Level1 not dense when n_eff_blk > cand_blocks");
+    check(dense_ok(IndexMode::Level2, 512, 8, 2048, 64, 8192), "Level2 dense when cn*bs <= kTopK even if cn < n_blk");
+    check(!dense_ok(IndexMode::Level2, 600, 8, 2048, 65, 8192), "Level2 sparse when cn*bs > kTopK");
+
+    // Verify contiguous flat-tile partition covers every (group, tile) exactly once across heterogeneous workloads.
+    for (int num_ctas : {1, 4, 17, 168, 512}) {
+        const std::vector<int> tiles = {0, 1, 3, 256, 7, 1024, 64};
+        std::vector<int> off(tiles.size() + 1, 0);
+        for (size_t i = 0; i < tiles.size(); ++i) off[i + 1] = off[i] + tiles[i];
+        const int total = off.back();
+        std::vector<int> hits((size_t) total, 0);
+        for (int b = 0; b < num_ctas; ++b) {
+            const int lo = (int) (((int64_t) b * total) / num_ctas);
+            const int hi = (int) (((int64_t) (b + 1) * total) / num_ctas);
+            int g = 0;
+            while (g < (int) tiles.size() && off[(size_t) g + 1] <= lo) ++g;
+            int cur = lo;
+            while (cur < hi && g < (int) tiles.size()) {
+                if (off[(size_t) g + 1] <= cur) { ++g; continue; }
+                const int end = std::min(hi, off[(size_t) g + 1]);
+                for (int t = cur; t < end; ++t) ++hits[(size_t) t];
+                cur = end;
+                ++g;
+            }
+        }
+        for (int t = 0; t < total; ++t) check(hits[(size_t) t] == 1, "flat tile visited exactly once");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -173,6 +261,8 @@ int main() {
     test_butterfly_trees();
     test_mma_epilogue_bijection();
     test_scratch_and_qrope_mapping();
+    test_order_key_signed_zero();
+    test_dense_bypass_and_grouping_invariants();
     if (g_fail) {
         std::printf("ds41_attn_fusion_test: FAILED (%d)\n", g_fail);
         return 1;

@@ -897,6 +897,8 @@ void test_l2_edge_cases(Verdict& v) {
 
 }  // namespace
 
+#include "attn_index_parity_w10c.hpp"
+
 int main(int argc, char** argv) {
     Verdict v;
     for (CacheFormat f : {CacheFormat::Fp8, CacheFormat::Fp16}) {
@@ -911,6 +913,9 @@ int main(int argc, char** argv) {
     g_fmt = CacheFormat::Fp8;
     test_l2_edge_cases(v);
     test_top_rows(v);
+    test_radix_signed_zero(v);
+    test_dense_step_bypass(v);
+    test_indexer_batch_dev_grouped(v);
     bench();
     bench_top_rows();
     (void) argc; (void) argv;

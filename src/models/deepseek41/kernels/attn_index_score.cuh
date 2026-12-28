@@ -452,10 +452,10 @@ __device__ __forceinline__ void score_tile64_mxfp4(const QueryMxfp4& q, const ui
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
 template <int kTok>
-__global__ void __launch_bounds__(kTok * 64, kTok == 2 ? 4 : kTok == 4 ? 3 : kTok == 5 ? 2 : 1)
+__global__ void __launch_bounds__(kTok * 64, kTok == 2 ? 4 : kTok == 4 ? 3 : kTok <= 6 ? 2 : 1)
 #else
 template <int kTok>
-__global__ void __launch_bounds__(kTok * 64, kTok == 2 ? 6 : kTok == 4 ? 4 : kTok == 5 ? 3 : 2)
+__global__ void __launch_bounds__(kTok * 64, kTok == 2 ? 6 : kTok == 4 ? 4 : kTok <= 6 ? 3 : 2)
 #endif
 idx_score_tc_kernel(const float* iq, const float* iw,
                     const int32_t* pos, int n_tokens,

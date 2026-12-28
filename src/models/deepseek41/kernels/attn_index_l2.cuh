@@ -344,7 +344,7 @@ template <int kTok>
 __global__ void __launch_bounds__(kTok * 64, kTok == 2 ? 4 : kTok == 4 ? 3 : kTok == 5 ? 2 : 1)
 #else
 template <int kTok>
-__global__ void __launch_bounds__(kTok * 64, kTok == 2 ? 6 : kTok == 4 ? 4 : kTok == 5 ? 3 : 2)
+__global__ void __launch_bounds__(kTok * 64, kTok == 2 ? 6 : kTok == 4 ? 4 : kTok <= 6 ? 3 : 2)
 #endif
 idx_score_l2_shared_batch_tc_kernel(const float* iq, const float* iw, const int32_t* qpos,
                                     int ratio, int block_size, float w_scale,
@@ -591,7 +591,7 @@ template <int kTok>
 __global__ void __launch_bounds__(kTok * 64, kTok == 2 ? 4 : kTok == 4 ? 3 : kTok == 5 ? 2 : 1)
 #else
 template <int kTok>
-__global__ void __launch_bounds__(kTok * 64, kTok == 2 ? 6 : kTok == 4 ? 4 : kTok == 5 ? 3 : 2)
+__global__ void __launch_bounds__(kTok * 64, kTok == 2 ? 6 : kTok == 4 ? 4 : kTok <= 6 ? 3 : 2)
 #endif
 idx_score_seg_batch_tc_kernel(const float* iq, const float* iw, const int32_t* qpos,
                               int ratio, float w_scale, float* __restrict__ scores, SegScoreDesc desc) {

@@ -183,9 +183,12 @@ __global__ void __launch_bounds__(kL2Threads, 6)
 #endif
 idx_score_l2_tc_dev_kernel(const float* iq, const float* iw, const int32_t* qpos, const void* const* seg_comp_ik,
                            const uint8_t* row_seg, int r0, int n_comp, int score_ld, int ratio, int block_size,
-                           const int32_t* cand_ids, const int32_t* cand_n, float w_scale, float* __restrict__ scores) {
+                           const int32_t* cand_ids, const int32_t* cand_n, float w_scale, const uint8_t* row_dense,
+                           float* __restrict__ scores) {
     kernels::pdl_wait();
     kernels::pdl_launch_dependents();
+    const int t = r0 + (int) blockIdx.y;
+    if (row_dense && row_dense[t]) return;
     extern __shared__ __align__(128) unsigned char l2_smem[];
     uint32_t* Bs = reinterpret_cast<uint32_t*>(l2_smem);
     float* part = reinterpret_cast<float*>(Bs + (size_t) kBsStages * kTcRows * kIdxRowWords);
@@ -197,7 +200,6 @@ idx_score_l2_tc_dev_kernel(const float* iq, const float* iw, const int32_t* qpos
     const int group = lane >> 2;
     const int half = warp & 1;
     const int n_half = warp >> 1;
-    const int t = r0 + (int) blockIdx.y;
 
     const int nv = min(n_comp, (qpos[t] + 1) / ratio);
     const int n_blk = (n_comp + block_size - 1) / block_size;
@@ -274,11 +276,12 @@ idx_score_l2_tc_dev_kernel(const float* iq, const float* iw, const int32_t* qpos
 __global__ void __launch_bounds__(kTopkThreads)
 topk_l2_dev_kernel(const float* scores, int n_comp, int score_ld, int K, int32_t* __restrict__ out, int out_ld,
                    int32_t* __restrict__ out_n, const int32_t* qpos, int r0, int ratio, int block_size,
-                   const int32_t* cand_ids, const int32_t* cand_n) {
+                   const int32_t* cand_ids, const int32_t* cand_n, const uint8_t* row_dense) {
     kernels::pdl_wait();
     kernels::pdl_launch_dependents();
     const int loc = (int) blockIdx.x;
     const int t = r0 + loc;
+    if (row_dense && row_dense[t]) return;
     const int nv = min(n_comp, (qpos[t] + 1) / ratio);
     const int n_blk = (n_comp + block_size - 1) / block_size;
     const int cn = cand_n[t];
@@ -291,10 +294,11 @@ topk_l2_dev_kernel(const float* scores, int n_comp, int score_ld, int K, int32_t
 
 // Per-row Level-1 block maximum over row tile [0, gridDim.y) with independent per-row positions.
 __global__ void block_max_dev_kernel(const float* scores, const int32_t* pos, int n_comp, int n_blk, int ratio,
-                                     int block_size, float* __restrict__ bscore) {
+                                     int block_size, const uint8_t* row_dense, int r0, float* __restrict__ bscore) {
     kernels::pdl_wait();
     kernels::pdl_launch_dependents();
     const int t = (int) blockIdx.y;
+    if (row_dense && row_dense[r0 + t]) return;
     const int nv = min(n_comp, (pos[t] + 1) / ratio);
     const int n_eff_blk = (nv + block_size - 1) / block_size;
     const int newest_blk = nv > 0 ? (nv - 1) / block_size : -1;
@@ -313,10 +317,12 @@ __global__ void block_max_dev_kernel(const float* scores, const int32_t* pos, in
 // never read uninitialized tail scores.
 __global__ void __launch_bounds__(kTopkThreads)
 topk_per_row_kernel(const float* scores, int n, int K, int32_t* __restrict__ out, int out_ld,
-                    int32_t* __restrict__ out_n, const int32_t* pos, int ratio, int block_size) {
+                    int32_t* __restrict__ out_n, const int32_t* pos, int ratio, int block_size,
+                    const uint8_t* row_dense, int r0) {
     kernels::pdl_wait();
     kernels::pdl_launch_dependents();
     const int t = (int) blockIdx.x;
+    if (row_dense && row_dense[r0 + t]) return;
     const int rows = sel_rows(n, pos + t, ratio, block_size);
     topk_block(scores + (size_t) t * n, rows, K, out + (size_t) t * out_ld, out_ld, out_n + t);
 }
@@ -336,3 +342,5 @@ __global__ void copy_dfly_sel_dev_kernel(const int32_t* out_ids, const uint8_t* 
 
 }  // namespace
 }  // namespace basalt::models::deepseek41
+
+#include "attn_index_dev_group.cuh"
