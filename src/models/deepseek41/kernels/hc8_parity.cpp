@@ -210,6 +210,8 @@ int main() {
         bool sinks_exact = true;
         bool wsum_exact = true;
         bool pre_q8_exact = true;
+        cudaStream_t st4b = nullptr;
+        check(cudaStreamCreateWithFlags(&st4b, cudaStreamNonBlocking), "hc8 4b stream");
         float* h_stage = nullptr;
         float* d_stage = nullptr;
         check(cudaHostAlloc((void**) &h_stage, (size_t) 16 * D * sizeof(float),
@@ -227,13 +229,14 @@ int main() {
             Dev<float> copy_fus((size_t) T * D);
             Dev<uint8_t> q8_ref((size_t) T * q8_row), q8_fus((size_t) T * q8_row);
             hc_post_pre_rms_norm(df.p, dx.p, dc.p, kHcCoef, d_nw.p, T, D, 1e-20f, xo_ref.p, cur_ref.p, nrm_ref.p,
-                                 nullptr);
-            basalt::kernels::native_quantize_q8_1(nrm_ref.p, q8_ref.p, D, T, nullptr);
-            check(cudaDeviceSynchronize(), "hc8 q8 ref sync");
+                                 st4b);
+            basalt::kernels::native_quantize_q8_1(nrm_ref.p, q8_ref.p, D, T, st4b);
+            check(cudaStreamSynchronize(st4b), "hc8 q8 ref sync");
             std::fill(h_stage, h_stage + (size_t) T * D, -7.f);
             HcNormSinks sinks{q8_fus.p, copy_fus.p, d_stage};
             hc_post_pre_rms_norm_fused(df.p, dx.p, dc.p, kHcCoef, d_nw.p, T, D, 1e-20f, xo_fus.p, cur_fus.p, nrm_fus.p,
-                                       sinks, HcPostDevWsum{}, nullptr);
+                                       sinks, HcPostDevWsum{}, st4b);
+            check(cudaStreamSynchronize(st4b), "hc8 fused sinks sync");
             const auto nr0 = nrm_ref.down(), nr1 = nrm_fus.down(), cp1 = copy_fus.down();
             const auto q0 = q8_ref.down(), q1 = q8_fus.down();
             const auto x0 = xo_ref.down(), x1 = xo_fus.down();
@@ -268,15 +271,15 @@ int main() {
             Dev<float> nrm_ws_ref((size_t) T * D), nrm_ws_got((size_t) T * D), nrm_miss_got((size_t) T * D);
             Dev<uint8_t> q8_ws_ref((size_t) T * q8_row), q8_ws_got((size_t) T * q8_row);
             hc_post_pre_rms_norm(df_ws.p, dx.p, dc.p, kHcCoef, d_nw.p, T, D, 1e-20f, xo_ref.p, cur_ref.p, nrm_ws_ref.p,
-                                 nullptr);
-            basalt::kernels::native_quantize_q8_1(nrm_ws_ref.p, q8_ws_ref.p, D, T, nullptr);
-            check(cudaDeviceSynchronize(), "hc8 ws q8 ref sync");
+                                 st4b);
+            basalt::kernels::native_quantize_q8_1(nrm_ws_ref.p, q8_ws_ref.p, D, T, st4b);
             HcPostDevWsum ws0{dex.p, dw.p, dids.p, dmiss0.p, dsh.p, K};
             hc_post_pre_rms_norm_fused(df.p, dx.p, dc.p, kHcCoef, d_nw.p, T, D, 1e-20f, xo_fus.p, cur_fus.p,
-                                       nrm_ws_got.p, HcNormSinks{q8_ws_got.p, nullptr, nullptr}, ws0, nullptr);
+                                       nrm_ws_got.p, HcNormSinks{q8_ws_got.p, nullptr, nullptr}, ws0, st4b);
             HcPostDevWsum ws1{dex.p, dw.p, dids.p, dmiss1.p, dsh.p, K};
             hc_post_pre_rms_norm_fused(df.p, dx.p, dc.p, kHcCoef, d_nw.p, T, D, 1e-20f, nullptr, nullptr,
-                                       nrm_miss_got.p, HcNormSinks{}, ws1, nullptr);
+                                       nrm_miss_got.p, HcNormSinks{}, ws1, st4b);
+            check(cudaStreamSynchronize(st4b), "hc8 ws sync");
             const auto wn0 = nrm_ws_ref.down(), wn1 = nrm_ws_got.down(), mn1 = nrm_miss_got.down();
             const auto wq0 = q8_ws_ref.down(), wq1 = q8_ws_got.down();
             if (std::memcmp(wn0.data(), wn1.data(), wn0.size() * 4) != 0 ||
@@ -288,14 +291,13 @@ int main() {
             Dev<float> rn_ref((size_t) T * D), rn_got((size_t) T * D), hp_ref((size_t) T * D), hp_got((size_t) T * D);
             Dev<uint8_t> rq_ref((size_t) T * q8_row), rq_got((size_t) T * q8_row), hq_ref((size_t) T * q8_row),
                 hq_got((size_t) T * q8_row);
-            rms_norm_rows(df.p, d_nw.p, T, D, 1e-20f, rn_ref.p, nullptr);
-            basalt::kernels::native_quantize_q8_1(rn_ref.p, rq_ref.p, D, T, nullptr);
-            check(cudaDeviceSynchronize(), "rn q8 ref");
-            rms_norm_rows_q8(df.p, d_nw.p, T, D, 1e-20f, rn_got.p, rq_got.p, nullptr);
-            hc_pre_rms_norm(dx.p, dc.p, kHcCoef, d_nw.p, T, D, 1e-20f, cur_ref.p, hp_ref.p, nullptr);
-            basalt::kernels::native_quantize_q8_1(hp_ref.p, hq_ref.p, D, T, nullptr);
-            check(cudaDeviceSynchronize(), "hp q8 ref");
-            hc_pre_rms_norm_q8(dx.p, dc.p, kHcCoef, d_nw.p, T, D, 1e-20f, cur_fus.p, hp_got.p, hq_got.p, nullptr);
+            rms_norm_rows(df.p, d_nw.p, T, D, 1e-20f, rn_ref.p, st4b);
+            basalt::kernels::native_quantize_q8_1(rn_ref.p, rq_ref.p, D, T, st4b);
+            rms_norm_rows_q8(df.p, d_nw.p, T, D, 1e-20f, rn_got.p, rq_got.p, st4b);
+            hc_pre_rms_norm(dx.p, dc.p, kHcCoef, d_nw.p, T, D, 1e-20f, cur_ref.p, hp_ref.p, st4b);
+            basalt::kernels::native_quantize_q8_1(hp_ref.p, hq_ref.p, D, T, st4b);
+            hc_pre_rms_norm_q8(dx.p, dc.p, kHcCoef, d_nw.p, T, D, 1e-20f, cur_fus.p, hp_got.p, hq_got.p, st4b);
+            check(cudaStreamSynchronize(st4b), "hc8 pre/rms q8 sync");
             const auto r0v = rn_ref.down(), r1v = rn_got.down();
             const auto rq0 = rq_ref.down(), rq1 = rq_got.down();
             const auto h0v = hp_ref.down(), h1v = hp_got.down();
@@ -308,6 +310,7 @@ int main() {
             }
         }
         cudaFreeHost(h_stage);
+        cudaStreamDestroy(st4b);
         std::printf("hc_post_pre_rms_norm_fused sinks (Q8_1+copy+host): %s | deferred wsum: %s | pre/rms q8: %s\n",
                     sinks_exact ? "bitwise" : "DIFFERS", wsum_exact ? "bitwise" : "DIFFERS",
                     pre_q8_exact ? "bitwise" : "DIFFERS");
