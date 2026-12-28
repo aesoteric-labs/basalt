@@ -347,4 +347,62 @@ inline DsparkVramBreakdown dspark_compute_vram_breakdown(const DsparkVramBudgetI
     return out;
 }
 
+/// Static DSpark pack geometry extracted once from the GGUF header so split planners can evaluate per-candidate
+/// stage residency and VRAM budgets in O(1) without re-reading the pack.
+struct DsparkPackSizes {
+    uint64_t dense_weight_slab_bytes = 0;
+    uint64_t markov_total_bytes = 0;
+    uint64_t expert_mat_bytes = 0;
+    uint64_t head_copy_bytes = 0;
+    uint64_t scratch_slab_lru_bytes = 0;
+    uint64_t scratch_slab_full_bytes = 0;
+    uint64_t graph_overhead_bytes = 64ull << 20;
+    uint64_t mxfp4_pad_bytes = 16;
+    int n_stages = 3;
+    int n_experts = 128;
+
+    uint64_t full_expert_bytes() const {
+        if (expert_mat_bytes == 0 || n_stages <= 0 || n_experts <= 0) return 0;
+        return (uint64_t) n_stages * 3ull *
+               DsparkSlabBuilder::align_up((uint64_t) n_experts * expert_mat_bytes + mxfp4_pad_bytes);
+    }
+};
+
+struct DsparkStageSizing {
+    int cache_cap = 0;
+    bool markov_in_vram = false;
+    uint64_t weights_bytes = 0;
+    uint64_t total_bytes = 0;
+};
+
+/// Evaluates DSpark's exact resolved GPU expert cache capacity, Markov residency, and VRAM footprint for a
+/// specific candidate drafter stage (`avail_vram`, `stage_full_expert_bytes`, `head_on_main`).
+inline DsparkStageSizing dspark_vram_for_stage(const DsparkPackSizes& sz, int draft_experts, uint64_t avail_vram,
+                                               uint64_t stage_full_expert_bytes, bool head_on_main) {
+    DsparkStageSizing out;
+    if (sz.n_experts <= 0 || sz.dense_weight_slab_bytes == 0) return out;
+    const uint64_t full_exp = sz.full_expert_bytes();
+    out.cache_cap =
+        dspark_resolve_cache_cap(draft_experts, avail_vram, sz.n_experts, stage_full_expert_bytes, full_exp);
+    out.markov_in_vram = dspark_keep_markov_in_vram(out.cache_cap, sz.n_experts, avail_vram, stage_full_expert_bytes,
+                                                    full_exp, sz.markov_total_bytes);
+    DsparkVramBudgetInput in;
+    in.dense_weight_slab_bytes = sz.dense_weight_slab_bytes;
+    in.markov_total_bytes = sz.markov_total_bytes;
+    in.expert_mat_bytes = sz.expert_mat_bytes;
+    in.mxfp4_pad_bytes = sz.mxfp4_pad_bytes;
+    in.head_copy_bytes = sz.head_copy_bytes;
+    in.scratch_slab_bytes = out.cache_cap < sz.n_experts ? sz.scratch_slab_lru_bytes : sz.scratch_slab_full_bytes;
+    in.graph_overhead_bytes = sz.graph_overhead_bytes;
+    in.n_stages = sz.n_stages;
+    in.n_experts = sz.n_experts;
+    in.cache_cap = out.cache_cap;
+    in.markov_mapped = !out.markov_in_vram;
+    in.head_on_main = head_on_main;
+    const DsparkVramBreakdown b = dspark_compute_vram_breakdown(in);
+    out.weights_bytes = b.vram_weights_bytes;
+    out.total_bytes = b.vram_total_bytes;
+    return out;
+}
+
 }  // namespace basalt::models::deepseek41

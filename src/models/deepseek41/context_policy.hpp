@@ -133,11 +133,14 @@ inline double dspark_stage_layer_weight(int cache_cap, int n_experts = 128) {
 }
 
 /// Optional per-stage compute balance parameters for `snap_split_cuts`:
-/// - `extra_layers[k]`: non-layer work on stage `k` expressed in main-layer equivalents (e.g. head + drafter).
+/// - `extra_layers[k]`: static non-layer work on stage `k` expressed in main-layer equivalents (e.g. head + drafter).
+/// - `card_extra_layers(k, lo, hi)`: optional per-candidate override computing stage `k`'s exact extra work from its
+///   own layer range `[lo, hi)` (e.g. stage-aware DSpark residency), eliminating planner-vs-runtime feedback loops.
 /// - `bw[k]`: relative memory bandwidth of stage `k` (all positive to weight by bandwidth, else treated as equal).
 struct SplitStageBalance {
     double extra_layers[kMaxSplitCards] = {};
     double bw[kMaxSplitCards] = {};
+    std::function<double(int card, int lo, int hi)> card_extra_layers;
     bool active = false;
 };
 
@@ -158,7 +161,8 @@ inline double split_cut_stage_loads(int n_layers, int nc, const std::vector<int>
     for (int k = 0; k < nc; ++k) {
         const int lo = first[(size_t) k];
         const int hi = k + 1 < nc ? first[(size_t) k + 1] : n_layers;
-        const double work = (double) std::max(0, hi - lo) + bal.extra_layers[k];
+        const double extra = bal.card_extra_layers ? bal.card_extra_layers(k, lo, hi) : bal.extra_layers[k];
+        const double work = (double) std::max(0, hi - lo) + extra;
         const double rel_bw = use_bw ? (bal.bw[k] / mean_bw) : 1.0;
         const double load = work / rel_bw;
         if (out_loads) out_loads[k] = load;

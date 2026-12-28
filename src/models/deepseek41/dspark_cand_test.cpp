@@ -539,6 +539,36 @@ void test_auto_cache_and_vram_accounting() {
     // Explicit --draft-experts 8 overrides stage auto-cache.
     CHECK(dspark_resolve_cache_cap(8, 43 * GiB, 128, 55 * GiB, kDsparkFullExp) == 8);
     CHECK(dspark_resolve_cache_cap(-1, 43 * GiB, 128, 55 * GiB, kDsparkFullExp) == 128);
+
+    // Boundary & single-GPU / dedicated-GPU conservative invariants:
+    // - stage_full_exp == 0 (single-GPU compact pack or dedicated non-compute --drafter-device) stays on dspark_auto_cache.
+    CHECK(dspark_auto_cache_for_stage(84 * GiB, 0, kDsparkFullExp) == 10);
+    CHECK(dspark_auto_cache_for_stage(43 * GiB, 0, kDsparkFullExp) == 8);
+    CHECK(!dspark_keep_markov_in_vram(128, 128, 84 * GiB, 0, kDsparkFullExp, kMarkov));
+    // - dspark_full_exp == 0 and n_experts == 0 boundaries.
+    CHECK(dspark_auto_cache_for_stage(43 * GiB, 55 * GiB, 0) == 8);
+    CHECK(dspark_auto_cache_for_stage(43 * GiB, 55 * GiB, kDsparkFullExp, 0) == 0);
+    CHECK(!dspark_keep_markov_in_vram(0, 0, 180 * GiB, 55 * GiB, kDsparkFullExp, kMarkov));
+    // - >= 128 GiB abundant VRAM keeps Markov in VRAM even when stage_full_exp == 0.
+    CHECK(dspark_keep_markov_in_vram(128, 128, 128 * GiB, 0, kDsparkFullExp, kMarkov));
+    // - Forced --draft-experts 0 (cap == 128) on tight VRAM keeps Markov mapped when surplus does not cover it.
+    CHECK(dspark_resolve_cache_cap(0, 32 * GiB, 128, 55 * GiB, kDsparkFullExp) == 128);
+    CHECK(!dspark_keep_markov_in_vram(128, 128, 32 * GiB, 55 * GiB, kDsparkFullExp, kMarkov));
+
+    // O(1) dspark_vram_for_stage helper matches dspark_compute_vram_breakdown for head and non-head cards.
+    DsparkPackSizes psz{};
+    psz.dense_weight_slab_bytes = 420ull * MiB;
+    psz.markov_total_bytes = kMarkov;
+    psz.expert_mat_bytes = kExpMat;
+    psz.head_copy_bytes = 600ull * MiB;
+    psz.scratch_slab_lru_bytes = 40ull * MiB;
+    psz.scratch_slab_full_bytes = 38ull * MiB;
+    const DsparkStageSizing h_full = dspark_vram_for_stage(psz, -1, 43 * GiB, 55 * GiB, true);
+    const DsparkStageSizing o_full = dspark_vram_for_stage(psz, -1, 43 * GiB, 55 * GiB, false);
+    const DsparkStageSizing h_tight = dspark_vram_for_stage(psz, -1, 28 * GiB, 55 * GiB, true);
+    CHECK(h_full.cache_cap == 128 && h_full.markov_in_vram && o_full.cache_cap == 128 && o_full.markov_in_vram);
+    CHECK(o_full.total_bytes >= h_full.total_bytes + 600ull * MiB);
+    CHECK(h_tight.cache_cap == 8 && !h_tight.markov_in_vram && h_tight.total_bytes < h_full.total_bytes);
 }
 
 void test_vocab_prefix_2_of_32() {

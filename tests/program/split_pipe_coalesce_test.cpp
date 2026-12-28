@@ -308,17 +308,42 @@ void test_async_m1_draft_end_coalesces_c5() {
     for (int sz : mdl.stage0_batch_sizes)
         if (sz == 2) ++m2_count;
     CHECK(m2_count >= 16);
+    // decode_busy_s excludes drafting symmetrically for both m=1 (async draft_end) and m>=2 (sync draft_batch),
+    // while gap_work_ms includes drafting for both -> gap_work_ms must exceed decode_busy_s by the drafting work.
     CHECK(rt.decode_busy_s * 1000.0 <= rt.gap_work_ms + 1e-3);
+    CHECK(rt.gap_work_ms - rt.decode_busy_s * 1000.0 >= 40.0);
     CHECK(mdl.stage_overlap_violations.load() == 0);
     CHECK(mdl.slot_overlap_violations.load() == 0);
     CHECK(mdl.handoff_parity_violations.load() == 0);
     CHECK(mdl.stage_order_violations.load() == 0);
+
+    // Paired m=1-only check (C=3, S=3): async draft_end must NOT inflate decode_busy_s relative to sync draft_batch.
+    auto run_c3_busy = [](bool async_m1) {
+        SharedPipeModel m3;
+        m3.n_stages = 3;
+        m3.draft_stage = 2;
+        m3.async_m1_draft = async_m1;
+        m3.stage_delay_us = [](int, int) { return 800; };
+        m3.draft_delay_us = [](int) { return 2400; };
+        basalt::program::CommonOptions o3{};
+        basalt::core::ModelFile mf3{};
+        std::string e3;
+        int64_t nv3 = 32000;
+        std::optional<basalt::program::grammar::PackVocab> pv3{};
+        TestSplitRuntime r3(m3, 3, o3, mf3, e3, nv3, pv3);
+        for (int b = 0; b < 3; ++b) r3.activate_slot(b, 36, 700 + b * 1000);
+        CHECK(run_to_completion(r3));
+        CHECK(r3.gap_work_ms - r3.decode_busy_s * 1000.0 >= 30.0);
+        return r3.decode_busy_s * 1000.0;
+    };
+    const double busy_async = run_c3_busy(true);
+    const double busy_sync = run_c3_busy(false);
+    // Async m=1 decode_busy_s must exclude the 2.4 ms draft_end just like sync m=1 excludes draft_batch.
+    CHECK(busy_async < busy_sync * 1.6 + 15.0);
 }
 
-// 6. Measured round-trip work (`rt_ewma`) avoids overestimating cycle latency when stages are asymmetric:
-//    When Stage 0=12ms, Stage 1=13ms, Stage 2+draft=30ms (rt(1)=55ms) and m=2 takes (17, 18, 42 -> rt(2)=77ms),
-//    exact cycle cost for C=4 K=3 (2,1,1) is max(42+30+30, 77)=102ms < K=4 (1,1,1,1) 120ms, whereas the naive
-//    3*42=126ms bound falsely rejected (2,1,1).
+// 6. Measured round-trip work (`rt_ewma`) avoids overestimating cycle latency when stages are asymmetric,
+//    while preserving symmetric-stage behavior and anchor-scaled rt_estimate before m=2 is observed.
 void test_asymmetric_stage_rt_cost_unlocks_coalesce() {
     SplitPipeStageCost asym{};
     asym.observe(1, 30.0, 55.0);
@@ -328,6 +353,22 @@ void test_asymmetric_stage_rt_cost_unlocks_coalesce() {
     CHECK(split_pipeline_ring_groups_count(4, 3, asym) == 3);
     CHECK(split_pipeline_ring_groups_count(5, 3, asym) == 3);
     CHECK(split_pipeline_ring_groups_count(6, 3, asym) == 3);
+
+    // Symmetric stages with rt_ewma (3x stage time): C=4 still picks K=4 (120 ms < 126 ms).
+    SplitPipeStageCost sym{};
+    sym.observe(1, 30.0, 90.0);
+    sym.observe(2, 42.0, 126.0);
+    CHECK(split_pipe_ring_cycle_cost(4, 3, 3, sym) > 125.0);
+    CHECK(split_pipe_ring_cycle_cost(4, 3, 4, sym) < 121.0);
+    CHECK(split_pipeline_ring_groups_count(4, 3, sym) == 4);
+
+    // Anchor-scaled rt_estimate when rt_seen[1] > 0 && rt_seen[2] == 0: scales by prior_scale(2)/prior_scale(1) = 1.5.
+    SplitPipeStageCost anchor_only{};
+    anchor_only.observe(1, 30.0, 55.0);
+    CHECK(anchor_only.rt_seen[1] == 1 && anchor_only.rt_seen[2] == 0);
+    const double rt2 = anchor_only.rt_estimate(2, 3);
+    CHECK(rt2 > 82.0 && rt2 < 83.0);   // 55.0 * 1.5 = 82.5 >= estimate(2) (45.0)
+    CHECK(rt2 >= anchor_only.estimate(2));
 
     // Without rt observations (2-arg observe), falls back to n_stages * estimate(hi) (backward-compatible).
     SplitPipeStageCost no_rt{};

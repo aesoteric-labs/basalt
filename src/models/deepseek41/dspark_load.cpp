@@ -182,20 +182,15 @@ uint64_t dspark_feature_bytes(const Pack& pack) {
     }
 }
 
-bool dspark_vram_bytes(const Pack& pack, int draft_experts, int sessions, uint64_t avail_vram,
-                       uint64_t& weights_head, uint64_t& total_head,
-                       uint64_t& weights_other, uint64_t& total_other, std::string& err,
-                       uint64_t stage_full_expert_bytes, int* resolved_cache_cap_out) {
-    weights_head = total_head = weights_other = total_other = 0;
-    if (resolved_cache_cap_out) *resolved_cache_cap_out = 0;
+bool dspark_pack_sizes(const Pack& pack, int sessions, DsparkPackSizes& out, std::string& err) {
+    out = DsparkPackSizes{};
     if (pack.dspark.empty() || pack.dspark.bytes == 0) return true;
     try {
         const GgufFile g(pack.dspark.path, pack.dspark.offset, pack.dspark.bytes);
         const MetaValue* tl = g.get("dflash.target_layers");
         const size_t n_targets = tl ? tl->items.size() : 5;
         DsparkSlabBuilder dense_wb;
-        uint64_t markov_bytes = 0;
-        uint64_t exp_mat_bytes = 0;
+        uint64_t markov_bytes = 0, exp_mat_bytes = 0;
         for (const TensorInfo& t : g.tensors()) {
             uint64_t b = (uint64_t) dspark_tensor_bytes(t);
             if (is_hc_fn_f32(t.name, (int) t.type, b)) b = hc8_matrix_bytes(t.elements());
@@ -211,50 +206,46 @@ bool dspark_vram_bytes(const Pack& pack, int draft_experts, int sessions, uint64
         }
         dense_wb.reserve(kRopePairs * sizeof(float));
         dense_wb.reserve((size_t) 4 * (kT - 1) * kN * sizeof(float));
-
         const int n_win = std::max(sessions, 1);
         const int batch_cap = std::clamp(n_win, 1, kDsparkMaxBatchSlots);
         const int mws_rows = std::min(batch_cap * kT, 20);
-        const uint64_t dspark_full_exp =
-            exp_mat_bytes > 0
-                ? (uint64_t) kStages * 3ull *
-                      DsparkSlabBuilder::align_up((uint64_t) kExperts * exp_mat_bytes + (uint64_t) kMxfp4Pad)
-                : 0;
-        const int cap = dspark_resolve_cache_cap(draft_experts, avail_vram, kExperts, stage_full_expert_bytes,
-                                                 dspark_full_exp);
-        if (resolved_cache_cap_out) *resolved_cache_cap_out = cap;
-        const bool lru = cap < kExperts;
-        const ScratchOffsets so =
-            plan_scratch_slab(batch_cap, mws_rows, (size_t) n_win, (size_t) pack.geo.n_vocab, n_targets, lru);
-
         const TensorRef* ow = pack.find("output.weight");
-        DsparkVramBudgetInput in;
-        in.dense_weight_slab_bytes = dense_wb.offset;
-        in.markov_total_bytes = markov_bytes;
-        in.expert_mat_bytes = exp_mat_bytes;
-        in.mxfp4_pad_bytes = kMxfp4Pad;
-        in.head_copy_bytes = ow ? ow->bytes : 0;
-        in.scratch_slab_bytes = so.total_bytes;
-        in.graph_overhead_bytes = kDsparkGraphOverheadBytes;
-        in.n_stages = kStages;
-        in.n_experts = kExperts;
-        in.cache_cap = cap;
-        in.markov_mapped = !dspark_keep_markov_in_vram(cap, kExperts, avail_vram, stage_full_expert_bytes,
-                                                       dspark_full_exp, markov_bytes);
-
-        in.head_on_main = true;
-        const DsparkVramBreakdown bh = dspark_compute_vram_breakdown(in);
-        weights_head = bh.vram_weights_bytes;
-        total_head = bh.vram_total_bytes;
-
-        in.head_on_main = false;
-        const DsparkVramBreakdown bo = dspark_compute_vram_breakdown(in);
-        weights_other = bo.vram_weights_bytes;
-        total_other = bo.vram_total_bytes;
+        out.dense_weight_slab_bytes = dense_wb.offset;
+        out.markov_total_bytes = markov_bytes;
+        out.expert_mat_bytes = exp_mat_bytes;
+        out.head_copy_bytes = ow ? ow->bytes : 0;
+        out.scratch_slab_lru_bytes =
+            plan_scratch_slab(batch_cap, mws_rows, (size_t) n_win, (size_t) pack.geo.n_vocab, n_targets, true)
+                .total_bytes;
+        out.scratch_slab_full_bytes =
+            plan_scratch_slab(batch_cap, mws_rows, (size_t) n_win, (size_t) pack.geo.n_vocab, n_targets, false)
+                .total_bytes;
+        out.graph_overhead_bytes = kDsparkGraphOverheadBytes;
+        out.mxfp4_pad_bytes = kMxfp4Pad;
+        out.n_stages = kStages;
+        out.n_experts = kExperts;
     } catch (const std::exception& e) {
         err = std::string("the drafter's section: ") + e.what();
         return false;
     }
+    return true;
+}
+
+bool dspark_vram_bytes(const Pack& pack, int draft_experts, int sessions, uint64_t avail_vram,
+                       uint64_t& weights_head, uint64_t& total_head,
+                       uint64_t& weights_other, uint64_t& total_other, std::string& err,
+                       uint64_t stage_full_expert_bytes, int* resolved_cache_cap_out) {
+    weights_head = total_head = weights_other = total_other = 0;
+    if (resolved_cache_cap_out) *resolved_cache_cap_out = 0;
+    DsparkPackSizes sz;
+    if (!dspark_pack_sizes(pack, sessions, sz, err) || sz.dense_weight_slab_bytes == 0) return err.empty();
+    const DsparkStageSizing h = dspark_vram_for_stage(sz, draft_experts, avail_vram, stage_full_expert_bytes, true);
+    const DsparkStageSizing o = dspark_vram_for_stage(sz, draft_experts, avail_vram, stage_full_expert_bytes, false);
+    weights_head = h.weights_bytes;
+    total_head = h.total_bytes;
+    weights_other = o.weights_bytes;
+    total_other = o.total_bytes;
+    if (resolved_cache_cap_out) *resolved_cache_cap_out = h.cache_cap;
     return true;
 }
 
@@ -454,12 +445,20 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
     const uint64_t reserve_b = main.tiers().vram_reserve_mib > 0 ? ((uint64_t) main.tiers().vram_reserve_mib << 20) : 0;
     const uint64_t avail_vram = (uint64_t) free_vram > reserve_b ? ((uint64_t) free_vram - reserve_b) : 0;
     uint64_t stage_full_exp = 0;
-    const Geometry& mg = main.geo();
-    for (int c = 0; c < main.cards(); ++c) {
-        if (main.card_device(c) != dev) continue;
-        const int lo = main.split_at(c), hi = main.split_end(c);
-        for (int l = lo; l < hi && (size_t) l < main.pack().experts.size(); ++l)
-            stage_full_exp += main.pack().experts[(size_t) l].total_bytes(mg.n_expert);
+    // Single-GPU runs (main.cards() <= 1), --diag-gpu-same (multiple split stages on one device), and dedicated
+    // non-compute --drafter-device GPUs (no matching compute card; may also act as a shared peer expert store)
+    // intentionally keep stage_full_exp == 0 so they stay on conservative dspark_auto_cache().
+    if (main.cards() > 1) {
+        int matched = 0;
+        const Geometry& mg = main.geo();
+        for (int c = 0; c < main.cards(); ++c) {
+            if (main.card_device(c) != dev) continue;
+            ++matched;
+            const int lo = main.split_at(c), hi = main.split_end(c);
+            for (int l = lo; l < hi && (size_t) l < main.pack().experts.size(); ++l)
+                stage_full_exp += main.pack().experts[(size_t) l].total_bytes(mg.n_expert);
+        }
+        if (matched > 1) stage_full_exp = 0;
     }
     const uint64_t dspark_full_exp =
         (uint64_t) kStages * 3ull * DsparkSlabBuilder::align_up((uint64_t) kExperts * exp_mat_bytes + kMxfp4Pad);

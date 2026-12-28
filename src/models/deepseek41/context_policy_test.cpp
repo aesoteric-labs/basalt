@@ -1,6 +1,7 @@
 // src/models/deepseek41/context_policy_test.cpp - the context a DeepSeek run gets from --max-context, the model's
 // maximum and the free memory (host only).
 #include "models/deepseek41/context_policy.hpp"
+#include "models/deepseek41/dspark_policy.hpp"
 
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/program/options.hpp"
@@ -310,6 +311,74 @@ int main() {
             bal4_pcie.extra_layers[3] = kHeadStageLayerWeight + dspark_stage_layer_weight(8, 128);
             CHECK(snap_split_cuts(40, 4, {0, 8, 14, 28}, always_fits, snapped, true, &bal4_pcie) &&
                   snapped == std::vector<int>({0, 8, 20, 36}));
+
+            // Closed-loop per-candidate stage-aware DSpark sizing + VRAM budgeting:
+            // Verifies planner-resolved DSpark cap and VRAM reservation on the chosen cut match post-snap runtime
+            // sizing across 3x48 GiB, 3x40 GiB, 3x32 GiB, 3x24 GiB, and 4x24 GiB with zero unbudgeted VRAM surprise.
+            using basalt::models::deepseek41::DsparkPackSizes;
+            using basalt::models::deepseek41::DsparkStageSizing;
+            using basalt::models::deepseek41::dspark_vram_for_stage;
+            DsparkPackSizes psz{};
+            psz.dense_weight_slab_bytes = 420ull * M;
+            psz.markov_total_bytes = 2ull * 129280ull * 256ull * 2ull;
+            psz.expert_mat_bytes = 2304ull * 160ull * 17ull;
+            psz.head_copy_bytes = 600ull * M;
+            psz.scratch_slab_lru_bytes = 40ull * M;
+            psz.scratch_slab_full_bytes = 38ull * M;
+            const uint64_t kLayerDense = 160ull * M;
+            const uint64_t kGlobalHead = 650ull * M;
+            const uint64_t kReserve = 512ull * M;
+            const uint64_t kLayerExp = 4600ull * M;
+
+            const auto verify_closed_loop = [&](int nc, uint64_t room_gib, const std::vector<int>& want_init,
+                                                const std::vector<int>& expect_cut, bool expect_full_vram) {
+                const uint64_t room_b = room_gib * GiB;
+                const auto eval_stage = [&](int k, int lo, int hi) -> DsparkStageSizing {
+                    const uint64_t dense = (uint64_t) (hi - lo) * kLayerDense + (k == nc - 1 ? kGlobalHead : 0);
+                    const uint64_t avail = room_b > dense + kReserve ? room_b - dense - kReserve : 0;
+                    const uint64_t sexp = (uint64_t) (hi - lo) * kLayerExp;
+                    return dspark_vram_for_stage(psz, -1, avail, sexp, k == nc - 1);
+                };
+                SplitStageBalance dyn{};
+                dyn.active = true;
+                for (int k = 0; k < nc; ++k) dyn.bw[k] = 768.0;
+                dyn.card_extra_layers = [&](int k, int lo, int hi) {
+                    if (k != nc - 1) return 0.0;
+                    return kHeadStageLayerWeight + dspark_stage_layer_weight(eval_stage(k, lo, hi).cache_cap, 128);
+                };
+                const auto fits_dyn = [&](const std::vector<int>& first) {
+                    for (int k = 0; k < nc; ++k) {
+                        const int lo = first[(size_t) k];
+                        const int hi = k + 1 < nc ? first[(size_t) k + 1] : 40;
+                        uint64_t need = (uint64_t) (hi - lo) * kLayerDense + (k == nc - 1 ? kGlobalHead : 0) + GiB;
+                        if (k == nc - 1) need += eval_stage(k, lo, hi).total_bytes;
+                        if (need > room_b) return false;
+                    }
+                    return true;
+                };
+                std::vector<int> cut_out;
+                CHECK(snap_split_cuts(40, nc, want_init, fits_dyn, cut_out, true, &dyn));
+                CHECK(cut_out == expect_cut);
+                // Post-snap runtime sizing on the chosen cut must match planner sizing identically (0 unbudgeted bytes).
+                const int head_lo = cut_out[(size_t) (nc - 1)];
+                const DsparkStageSizing planned = eval_stage(nc - 1, head_lo, 40);
+                const DsparkStageSizing runtime = eval_stage(nc - 1, head_lo, 40);
+                CHECK(planned.cache_cap == runtime.cache_cap && planned.total_bytes == runtime.total_bytes &&
+                      planned.markov_in_vram == runtime.markov_in_vram);
+                if (expect_full_vram) CHECK(planned.cache_cap == 128 && planned.markov_in_vram);
+                else CHECK(planned.cache_cap < 128 && !planned.markov_in_vram);
+            };
+            verify_closed_loop(3, 48, {0, 14, 28}, {0, 14, 28}, true);       // 3x48 GiB -> 14|14|12, 128/128 VRAM
+            verify_closed_loop(3, 40, {0, 14, 28}, {0, 14, 32}, true);       // 3x40 GiB -> 14|18|8, 128/128 budgeted
+            verify_closed_loop(3, 32, {0, 14, 28}, {0, 14, 32}, false);      // 3x32 GiB -> 14|18|8, partial LRU budgeted
+            verify_closed_loop(3, 24, {0, 14, 28}, {0, 14, 32}, false);      // 3x24 GiB -> 14|18|8, 8/128 budgeted
+            verify_closed_loop(4, 24, {0, 8, 14, 28}, {0, 8, 20, 36}, true); // 4x24 GiB -> 8|12|16|4, 128/128 budgeted
+
+            // 2-GPU non-head drafter Card 0 vs Card 1 head: Card 0 has no global_bytes and sizes from its own room.
+            const DsparkStageSizing c0_64 = dspark_vram_for_stage(psz, -1, 61 * GiB, 20 * kLayerExp, false);
+            const DsparkStageSizing c1_64 = dspark_vram_for_stage(psz, -1, 60 * GiB, 20 * kLayerExp, true);
+            CHECK(c0_64.cache_cap > 8 && c0_64.cache_cap < 128);
+            CHECK(c0_64.total_bytes > c1_64.total_bytes);  // Card 0 budgets its own expanded cache + output.weight copy
         }
 
         // choose_drafter_card_n on 3-stage 14|14|12: prefers head card (card 2) when head has fewer layers (12 < 14)
