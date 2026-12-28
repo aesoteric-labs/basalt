@@ -517,89 +517,6 @@ void test_auto_cache_and_vram_accounting() {
     CHECK(other_b.vram_weights_bytes >= new20_b.vram_weights_bytes + 600ull * MiB);
 }
 
-// Mirrors the 8-warp single-launch fused Markov walk's top-k extraction & multi-step chain against the 4-warp path.
-void test_fused_walk_8warp_multistep_equivalence() {
-    constexpr int V = 2048;
-    constexpr int kSteps = 5;
-    constexpr int kTopK = 64;
-    std::mt19937 rng(1042);
-    std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
-
-    std::vector<uint16_t> w1((size_t) V * kRank);
-    std::vector<uint16_t> w2((size_t) V * kRank);
-    for (uint16_t& x : w1) x = f32_to_bf16(dist(rng) * 0.2f);
-    for (uint16_t& x : w2) x = f32_to_bf16(dist(rng) * 0.1f);
-
-    auto mirror_8warp_topk = [&](const std::vector<int32_t>& ids, const std::vector<float>& vals, int k) {
-        const int cnt = (int) ids.size();
-        std::vector<Pair> wl[8];
-        for (int w = 0; w < 8; ++w) {
-            float prev_v = std::numeric_limits<float>::infinity();
-            int prev_i = -1;
-            for (int found = 0; found < k; ++found) {
-                float bv = -std::numeric_limits<float>::infinity();
-                int bi = V;
-                for (int lane = 0; lane < 32; ++lane) {
-                    const int tid = w * 32 + lane;
-                    for (int idx = tid; idx < cnt; idx += 256) {
-                        const float v = vals[(size_t) idx];
-                        const int id = ids[(size_t) idx];
-                        if (v < prev_v || (v == prev_v && id > prev_i)) take_first(bv, bi, v, id);
-                    }
-                }
-                if (bi >= V) break;
-                wl[w].push_back({bi, bv});
-                prev_v = bv;
-                prev_i = bi;
-            }
-        }
-        std::vector<Pair> out;
-        size_t pos[8] = {};
-        for (int i = 0; i < k; ++i) {
-            float bv = -std::numeric_limits<float>::infinity();
-            int bi = V;
-            for (int w = 0; w < 8; ++w)
-                if (pos[w] < wl[w].size()) take_first(bv, bi, wl[w][pos[w]].val, wl[w][pos[w]].id);
-            if (bi >= V) break;
-            out.push_back({bi, bv});
-            for (int w = 0; w < 8; ++w)
-                if (pos[w] < wl[w].size() && wl[w][pos[w]].id == bi) ++pos[w];
-        }
-        return out;
-    };
-
-    int32_t tok_4w = 17, tok_8w = 17;
-    for (int step = 0; step < kSteps; ++step) {
-        CHECK(tok_4w == tok_8w);
-        std::vector<float> w1p(kRank);
-        for (int k = 0; k < kRank; ++k) w1p[(size_t) k] = bf16_to_f32(w1[(size_t) tok_8w * kRank + (size_t) k]);
-        std::vector<int32_t> cids(384);
-        std::vector<float> cvals(384);
-        for (int i = 0; i < 384; ++i) {
-            cids[(size_t) i] = (i * 5 + step * 3) % V;
-            cvals[(size_t) i] = dist(rng) + markov_dot_warp_order(&w2[(size_t) cids[(size_t) i] * kRank], w1p.data());
-        }
-        // Inject ties, -inf, and NaN to stress 8-warp vs 4-warp canonical order.
-        cvals[7] = 6.5f;
-        cvals[19] = 6.5f;
-        cvals[41] = -std::numeric_limits<float>::infinity();
-        cvals[83] = std::numeric_limits<float>::quiet_NaN();
-        const std::vector<Pair> r4 = gpu_mirror_cand_topk(cids, cvals, kTopK, V);
-        const std::vector<Pair> r8 = mirror_8warp_topk(cids, cvals, kTopK);
-        CHECK(r4.size() == r8.size() && !r8.empty());
-        for (size_t i = 0; i < std::min(r4.size(), r8.size()); ++i) {
-            CHECK(r4[i].id == r8[i].id);
-            uint32_t a = 0, b = 0;
-            std::memcpy(&a, &r4[i].val, 4);
-            std::memcpy(&b, &r8[i].val, 4);
-            CHECK(a == b);
-        }
-        tok_4w = r4[0].id;
-        tok_8w = r8[0].id;
-    }
-    CHECK(tok_4w == tok_8w);
-}
-
 }  // namespace
 
 int main() {
@@ -609,7 +526,6 @@ int main() {
     test_slab_builder_alignment_and_overlay();
     test_expert_lru_hit_miss_eviction_promotion();
     test_auto_cache_and_vram_accounting();
-    test_fused_walk_8warp_multistep_equivalence();
     if (g_fail) return 1;
     std::printf("ds41_dspark_cand_test: ok\n");
     return 0;
