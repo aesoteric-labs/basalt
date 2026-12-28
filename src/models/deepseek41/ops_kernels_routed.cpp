@@ -101,8 +101,10 @@ bool KernelOps::routed_shared_window_impl(int il, int T, const float* w, float* 
         for (int i = 0; i < nu; ++i)
             gpu_hit[i] = (uniq[i] >= 0 && uniq[i] < g_.n_expert && tier_->published_dev_ptr(tl, uniq[i]) != 0ull);
     }
+    int first_row[core::ExpertTier::kMaxK];
+    for (int u = 0; u < nu; ++u) first_row[u] = start[u] < start[u + 1] ? tok[start[u]] : 0;
     core::ExpertTier::Lookup lk;
-    if (!tier_->lookup(tl, uniq, nu, lk, err)) return false;
+    if (!tier_->lookup(tl, uniq, nu, lk, err, first_row)) return false;
     int n_fetched = tier_->fetch_rows(tl, lk, start, /*pipeline_waves=*/true, /*multi_chunk=*/true);
     // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
     // experts it fetched over its own link are planned beside the ones it holds

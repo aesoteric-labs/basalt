@@ -120,16 +120,43 @@ public:
         ready_ = true;
     }
 
-    /// O(1): move an occupied slot `s` to the tail (most recent) of its score bucket.
-    void touch(int32_t s, uint16_t look_val = 0) {
-        if (!ready_ || s < 0 || (size_t) s >= slot_count_) return;
+    /// O(1) amortized: place occupied slot `s` into its score bucket in strict ascending `(stamp, slot)` order.
+    /// Keeps `head_` as the exact minimum `(look_score, stamp, slot)` even when `looks_` changes without bumping
+    /// `stamp_` (deferred speculative commits), when an in-flight `claim()` lands in `apply()`, or when multiple
+    /// resident hits share the same `tick_`.
+    void touch(int32_t s, uint16_t look_val, int layer, int n_expert,
+               const std::vector<int32_t>& owner, const std::vector<uint64_t>& stamp) {
+        if (!ready_ || s < 0 || (size_t) s >= slot_count_ || layer < 0 || layer >= n_layers_) return;
         const int base_bkt = slot_base_bkt_[(size_t) s];
         if (base_bkt < 0) return;
+        const int32_t o = owner[(size_t) s];
+        if (o < 0) {
+            mark_empty(s);
+            return;
+        }
         const int sub = use_looks_ ? std::min<int>((int) look_val, kMaxLook) : 0;
         const int b = base_bkt + sub;
-        if (slot_bkt_[(size_t) s] == b && tail_[(size_t) b] == s) return;
+        const size_t ebase = (size_t) layer * (size_t) n_expert;
+        auto slot_stamp = [&](int32_t x) -> uint64_t {
+            const int32_t ox = owner[(size_t) x];
+            return ox >= 0 ? stamp[ebase + (size_t) ox] : 0;
+        };
+        auto comes_before = [](int32_t a, uint64_t sa, int32_t x, uint64_t sx) -> bool {
+            return sa != sx ? sa < sx : a < x;
+        };
+        const uint64_t st = stamp[ebase + (size_t) o];
+        if (slot_bkt_[(size_t) s] == b) {
+            const int32_t p = prev_[(size_t) s];
+            const int32_t n = next_[(size_t) s];
+            if ((p < 0 || comes_before(p, slot_stamp(p), s, st)) &&
+                (n < 0 || comes_before(s, st, n, slot_stamp(n)))) {
+                return;
+            }
+        }
         unlink(s);
-        push_back(s, b);
+        int32_t cur = tail_[(size_t) b];
+        while (cur >= 0 && comes_before(s, st, cur, slot_stamp(cur))) cur = prev_[(size_t) cur];
+        insert_after(s, cur, b);
     }
 
     /// O(1): move slot `s` into its free (empty) bucket.
@@ -281,6 +308,25 @@ private:
         if (t >= 0) next_[(size_t) t] = s;
         else head_[(size_t) b] = s;
         tail_[(size_t) b] = s;
+        slot_bkt_[(size_t) s] = b;
+    }
+
+    void insert_after(int32_t s, int32_t after, int b) {
+        if (after < 0) {
+            const int32_t h = head_[(size_t) b];
+            prev_[(size_t) s] = -1;
+            next_[(size_t) s] = h;
+            if (h >= 0) prev_[(size_t) h] = s;
+            else tail_[(size_t) b] = s;
+            head_[(size_t) b] = s;
+        } else {
+            const int32_t nxt = next_[(size_t) after];
+            prev_[(size_t) s] = after;
+            next_[(size_t) s] = nxt;
+            next_[(size_t) after] = s;
+            if (nxt >= 0) prev_[(size_t) nxt] = s;
+            else tail_[(size_t) b] = s;
+        }
         slot_bkt_[(size_t) s] = b;
     }
 

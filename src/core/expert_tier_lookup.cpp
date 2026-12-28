@@ -37,7 +37,7 @@ void ExpertTier::apply(const Pending& p) {
     busy_[(size_t) p.slot] = 0;
     inflight_[in] = 0;
     free_events_.push_back(p.event);
-    if (!vlru_dirty_) vlru_.touch(p.slot, looks_.empty() ? 0 : looks_[in]);
+    if (!vlru_dirty_) vlru_.touch(p.slot, looks_.empty() ? 0 : looks_[in], p.layer, n_expert_, owner_, stamp_);
     if (p.out >= 0) {   // the home that left has its RAM place, and the one that came gives its own up
         const size_t out_idx = (size_t) p.layer * n_expert_ + p.out;
         const int32_t in_place = ram_idx_[in];
@@ -210,7 +210,7 @@ void ExpertTier::decay_use() {
     vlru_dirty_ = true;
 }
 
-bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
+bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err, const int* first_row) {
     land(layer, ids, k);
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
     const uint64_t now = ++tick_;
@@ -235,9 +235,9 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         }
         const size_t idx = (size_t) layer * n_expert_ + e;
         stamp_[idx] = now;
-        const bool defer_heat = spec_heat_.active() && s_.top_k > 0;
+        const bool defer_heat = spec_heat_.active() && (first_row != nullptr || s_.top_k > 0);
         if (defer_heat) {
-            spec_heat_.record(layer, e, i / s_.top_k);
+            spec_heat_.record(layer, e, first_row ? first_row[i] : (i / s_.top_k));
         } else {
             map_.note(layer, e);
             if (!profile_looks_.empty()) ++profile_looks_[idx];
@@ -248,7 +248,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         if (s >= 0) {
             lk.dev[i] = slot_ptr(s);
             lk.host[i] = nullptr;
-            if (!vlru_dirty_) vlru_.touch(s, looks_.empty() ? 0 : looks_[idx]);
+            if (!vlru_dirty_) vlru_.touch(s, looks_.empty() ? 0 : looks_[idx], layer, n_expert_, owner_, stamp_);
             add_counter(hits_, 1);
         } else if (!peers_.empty() && (lk.peer[i] = peer_for(layer)->slot_ptr(layer, e))) {
             lk.dev[i] = nullptr;
@@ -384,7 +384,7 @@ void ExpertTier::note_dev_all_hits(int layer, const int32_t* ids, int n_entries)
             if (!profile_looks_.empty()) ++profile_looks_[idx];
             if (!looks_.empty()) core::policy::count_look(looks_[idx]);
         }
-        if (!vlru_dirty_ && res_[idx] >= 0) vlru_.touch(res_[idx], looks_.empty() ? 0 : looks_[idx]);
+        if (!vlru_dirty_ && res_[idx] >= 0) vlru_.touch(res_[idx], looks_.empty() ? 0 : looks_[idx], layer, n_expert_, owner_, stamp_);
         add_counter(hits_, 1);
     }
 }
@@ -686,7 +686,7 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     busy_[(size_t) slot] = 1;
     inflight_[in] = 1;
     stamp_[in] = tick_;
-    if (!vlru_dirty_) vlru_.touch(slot, looks_.empty() ? 0 : looks_[in]);
+    if (!vlru_dirty_) vlru_.touch(slot, looks_.empty() ? 0 : looks_[in], layer, n_expert_, owner_, stamp_);
     uint8_t* dst = const_cast<uint8_t*>(slot_ptr(slot));
     const auto pieces = [&](uint8_t* to, const uint8_t* from, uint64_t len, cudaMemcpyKind kind) {
         const uint64_t piece = whole ? len : core::policy::kPieceBytes;

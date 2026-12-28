@@ -339,15 +339,6 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
         err = "FileExpertSource: exchange allocation size overflow";
         return false;
     }
-    const char* rotate_env = std::getenv("BASALT_EXCHANGE_ROTATE");
-    const bool rotate_explicit = rotate_env && std::strcmp(rotate_env, "1") == 0;
-    const bool rotate_disabled = rotate_env && std::strcmp(rotate_env, "0") == 0;
-    bool uniform_layer_sizes = true;
-    for (const uint64_t b : layer_blob_bytes_)
-        if (b != 0 && b != blob) { uniform_layer_sizes = false; break; }
-    // Uniform-size packs work identically with 1-arg exchange_buffer(q) and enable rotation by default;
-    // multi-size packs require callers to pass layer to exchange_buffer(q, layer) and opt in with BASALT_EXCHANGE_ROTATE=1.
-    const bool rotate_want = !rotate_disabled && (uniform_layer_sizes || rotate_explicit);
     bounce = std::max<int64_t>(0, std::min(bounce, n));
     const uint64_t rotate_total =
         detail::ExchangeStorage::exchange_bytes_needed(layer_blob_bytes_, (size_t) n, (size_t) bounce);
@@ -357,7 +348,7 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
         complement_ready_ && complement_pinned_ && complement_pin_limit_ >= complement_bytes_ &&
         complement_slice_at_.empty() && complement_host_ != nullptr && complement_device_ != nullptr &&
         complement_bytes_ > 0 && top_arena_ == nullptr && homes_.empty() && expert_bytes_.empty();
-    const bool try_rotate = rotate_want && fully_mapped_complement && rotate_total != 0 &&
+    const bool try_rotate = fully_mapped_complement && rotate_total != 0 &&
                             rotate_total <= std::numeric_limits<size_t>::max() && rotate_total <= pinned_budget;
     if (!try_rotate && copy_total > platform::ram_budget(nullptr, false)) {
         err = "the exchange buffers need " + std::to_string(copy_total >> 20) + " MiB of RAM, which is not available";

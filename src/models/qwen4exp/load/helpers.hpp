@@ -73,7 +73,8 @@ bool resident_stage_swaps(basalt::core::FileExpertSource& src, const std::vector
         if (q >= src.exchange_capacity()) continue;
         const int32_t slot = host_res[(size_t) s.layer * (size_t) n_expert + (size_t) s.out];
         if (slot < 0) continue;
-        if (!copy_back(s.layer, s.out, slot, src.exchange_buffer(q))) return false;
+        uint8_t* const dst = src.exchange_buffer(q, s.layer);
+        if (!dst || !copy_back(s.layer, s.out, slot, dst)) return false;
         staged.push_back({s.layer, s.in, s.out, q});
         kept.push_back(s);
     }

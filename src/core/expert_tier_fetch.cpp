@@ -114,13 +114,6 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     fetch_queue_pos_ = 0;
     fetch_queue_recent_span_ = 0;
     fetch_had_prefetch_ = false;
-    if (spec_heat_.active() && start != nullptr && s_.top_k > 0) {
-        for (int i = 0; i < lk.k; ++i) {
-            if (lk.dropped[i]) continue;
-            const int cnt = start[i + 1] - start[i];
-            if (cnt > 0) spec_heat_.refine_by_count(layer, lk.experts[i], cnt, i >= s_.top_k ? 1 : 0);
-        }
-    }
     // with the RAM tier caching the file the bus stays with the reads and the promotions
     if (s_.diag_tier_frozen || reads_.is_open()) {
         clear_prefetch();

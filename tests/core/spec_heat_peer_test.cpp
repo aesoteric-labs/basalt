@@ -41,19 +41,18 @@ void test_spec_heat_deferral() {
     require(committed == (std::vector<std::pair<int, int>>{{0, 10}, {0, 11}, {1, 6}}),
             "only row 0 experts committed; rejected draft rows dropped cleanly");
 
-    // 3. Partial acceptance (3 of 6 rows) with refine_by_count + set_exact_row.
+    // 3. Partial acceptance (3 of 6 rows) with set_exact_row.
     log.begin(200, 6);
     log.record(0, 1, 0);
-    log.record(0, 2, 4);   // initial conservative bound row 4
+    log.record(0, 2, 4);          // initial conservative bound row 4
     log.set_exact_row(0, 2, 2);   // exact CPU tok[] says row 2 -> accepted when accepted=3!
-    log.record(0, 3, 5);
-    log.refine_by_count(0, 3, /*row_count=*/4, /*min_possible_row=*/1);   // 6 - 4 = 2 -> must appear in [0, 3)!
-    log.record(0, 4, 3);   // row 3 -> rejected when accepted=3
+    log.record(0, 3, 2);
+    log.record(0, 4, 3);          // row 3 -> rejected when accepted=3
     committed.clear();
     const int acc2 = log.commit(203, [&](int l, int e) { committed.emplace_back(l, e); });
     require(acc2 == 3, "accepted 3 rows");
     require(committed == (std::vector<std::pair<int, int>>{{0, 1}, {0, 2}, {0, 3}}),
-            "exact row and pigeonhole refinement commit accepted experts and drop row >= 3");
+            "exact row commits accepted experts and drops row >= 3");
 
     // 4. Full acceptance (all 4 of 4 rows, next_pos clamped when > pos0 + n_rows).
     log.begin(300, 4);
@@ -77,6 +76,62 @@ void test_spec_heat_deferral() {
     require(!log.active() && log.commit(504, [&](int l, int e) { committed.emplace_back(l, e); }) == 0 &&
                 committed.empty(),
             "discard drops pending speculative picks");
+}
+
+// Regression: deduplicated uniq[] with heavy expert sharing across speculative rows 0..5.
+// Without exact first_row[], i / top_k misattributes experts from rejected draft rows 2..5 into row 1!
+void test_dedup_uniq_shared_experts() {
+    using basalt::core::SpecHeatLog;
+    constexpr int T = 6, K = 8;
+    // Rows 0..5 share 6 hot experts {10..15}, adding 2 distinct experts per row:
+    //   row 0: 10..15, 16, 17
+    //   row 1: 10..15, 18, 19
+    //   row 2: 10..15, 20, 21   (uniq indices 10, 11 -> naive i / 8 == 1, WRONG!)
+    //   row 3: 10..15, 22, 23   (uniq indices 12, 13 -> naive i / 8 == 1, WRONG!)
+    //   row 4: 10..15, 24, 25   (uniq indices 14, 15 -> naive i / 8 == 1, WRONG!)
+    //   row 5: 10..15, 26, 27   (uniq indices 16, 17 -> naive i / 8 == 2, WRONG!)
+    int32_t layer_ids[T * K];
+    for (int t = 0; t < T; ++t) {
+        for (int k = 0; k < 6; ++k) layer_ids[t * K + k] = 10 + k;
+        layer_ids[t * K + 6] = 16 + 2 * t;
+        layer_ids[t * K + 7] = 17 + 2 * t;
+    }
+    // Mirror ops_kernels_routed.cpp deduplication + first_row[] extraction.
+    std::vector<int32_t> uniq;
+    std::vector<int> first_row;
+    for (int r = 0; r < T * K; ++r) {
+        const int32_t e = layer_ids[r];
+        size_t u = 0;
+        while (u < uniq.size() && uniq[u] != e) ++u;
+        if (u == uniq.size()) {
+            uniq.push_back(e);
+            first_row.push_back(r / K);
+        }
+    }
+    require(uniq.size() == 18, "18 distinct experts across 6 rows");
+
+    // Case A: accepted = 1 (only row 0 accepted; rows 1..5 rejected).
+    SpecHeatLog log;
+    log.begin(1000, T);
+    for (size_t i = 0; i < uniq.size(); ++i) log.record(0, uniq[i], first_row[i]);
+    std::vector<int> got;
+    const int acc1 = log.commit(1001, [&](int l, int e) {
+        require(l == 0, "layer 0");
+        got.push_back(e);
+    });
+    require(acc1 == 1 && got == (std::vector<int>{10, 11, 12, 13, 14, 15, 16, 17}),
+            "accepted=1 must commit strictly row 0 experts");
+
+    // Case B: accepted = 2 (rows 0..1 accepted; rejected draft rows 2..5 must NOT leak into row 1!).
+    log.begin(2000, T);
+    for (size_t i = 0; i < uniq.size(); ++i) log.record(0, uniq[i], first_row[i]);
+    got.clear();
+    const int acc2 = log.commit(2002, [&](int l, int e) {
+        require(l == 0, "layer 0");
+        got.push_back(e);
+    });
+    require(acc2 == 2 && got == (std::vector<int>{10, 11, 12, 13, 14, 15, 16, 17, 18, 19}),
+            "accepted=2 must commit strictly rows 0..1 and reject rows 2..5 despite deduplication");
 }
 
 void test_peer_disjoint_guard() {
@@ -130,6 +185,7 @@ void test_prompt_heat_seeding() {
 int main() {
     try {
         test_spec_heat_deferral();
+        test_dedup_uniq_shared_experts();
         test_peer_disjoint_guard();
         test_prompt_heat_seeding();
         std::puts("spec_heat_peer_test: PASS");

@@ -69,20 +69,6 @@ public:
         }
     }
 
-    /// Tightens an existing `(layer, expert)` entry's upper bound on its first row using its row count across `n_rows_`.
-    /// By pigeonhole, an expert appearing in `row_count` of `n_rows_` rows must first appear at or before `n_rows_ - row_count`.
-    void refine_by_count(int layer, int expert, int row_count, int min_possible_row) {
-        if (!active() || layer < 0 || expert < 0 || layer != layer_active_ || row_count <= 0) return;
-        const int upper = std::max(min_possible_row, n_rows_ - row_count);
-        const uint8_t r = (uint8_t) std::clamp(upper, 0, std::min(n_rows_ - 1, 255));
-        for (size_t i = layer_start_; i < entries_.size(); ++i) {
-            if (entries_[i].expert == (uint16_t) expert) {
-                if (r < entries_[i].min_row) entries_[i].min_row = r;
-                return;
-            }
-        }
-    }
-
     int accepted_rows(int64_t next_pos) const {
         if (!active()) return 0;
         return (int) std::clamp<int64_t>(next_pos - pos0_, 0, (int64_t) n_rows_);

@@ -160,14 +160,23 @@ void run_fuzz(bool use_looks, uint32_t seed) {
         const int l = (int) (rng() % n_layers);
         const size_t ebase = (size_t) l * n_expert;
         const int op = (int) (rng() % 10);
-        if (op < 4) {
-            // Simulate a lookup hit touching an expert (distinct tick per lookup).
+        if (op < 3) {
+            // Simulate a multi-hit lookup sharing the exact same tick (in arbitrary order).
             ++tick;
+            const int k = 1 + (int) (rng() % 4);
+            for (int j = 0; j < k; ++j) {
+                const int e = (int) (rng() % n_expert);
+                stamp[ebase + (size_t) e] = tick;
+                if (use_looks) basalt::core::policy::count_look(looks[ebase + (size_t) e]);
+                const int32_t s = res[ebase + (size_t) e];
+                if (s >= 0) vlru.touch(s, use_looks ? looks[ebase + (size_t) e] : 0, l, n_expert, owner, stamp);
+            }
+        } else if (op == 3 && use_looks) {
+            // Simulate deferred commit_spec_window: looks_ increments without bumping stamp_.
             const int e = (int) (rng() % n_expert);
-            stamp[ebase + (size_t) e] = tick;
-            if (use_looks) basalt::core::policy::count_look(looks[ebase + (size_t) e]);
+            basalt::core::policy::count_look(looks[ebase + (size_t) e]);
             const int32_t s = res[ebase + (size_t) e];
-            if (s >= 0) vlru.touch(s, use_looks ? looks[ebase + (size_t) e] : 0);
+            if (s >= 0) vlru.touch(s, looks[ebase + (size_t) e], l, n_expert, owner, stamp);
         } else if (op == 4) {
             // Toggle busy on a random slot.
             const size_t s = rng() % total_slots;
@@ -220,7 +229,7 @@ void run_fuzz(bool use_looks, uint32_t seed) {
                         owner[(size_t) got] = e;
                         res[ebase + (size_t) e] = got;
                         stamp[ebase + (size_t) e] = ++tick;
-                        vlru.touch(got, use_looks ? looks[ebase + (size_t) e] : 0);
+                        vlru.touch(got, use_looks ? looks[ebase + (size_t) e] : 0, l, n_expert, owner, stamp);
                         break;
                     }
                 }
@@ -250,13 +259,121 @@ void run_fuzz(bool use_looks, uint32_t seed) {
     }
 }
 
+// Regression (a): commit_spec_window() increments looks_ without bumping stamp_ under recent_span > 0.
+void test_commit_spec_window_recent_span() {
+    constexpr int n_layers = 1, n_expert = 8;
+    const std::vector<int64_t> base_lo = {0, 4}, base_live = {4}, ext_live = {0};
+    const std::vector<uint64_t> slot_caps(4, 1024), exp_bytes(n_expert, 1024);
+    std::vector<int32_t> owner = {0, 1, 2, 3};
+    std::vector<uint8_t> busy(4, 0);
+    // Slot 0 (e=0): old stamp=10, looks=1 (will be promoted to looks=2 by commit_spec_window without bumping stamp!).
+    // Slot 1 (e=1): recent stamp=95, looks=2 (already in bucket 2 with recent_span boost +2 -> look_score=4).
+    // Slot 2 (e=2): recent stamp=96, looks=3.
+    // Slot 3 (e=3): recent stamp=97, looks=3.
+    std::vector<uint64_t> stamp = {10, 95, 96, 97, 0, 0, 0, 0};
+    std::vector<uint16_t> looks = {1, 2, 3, 3, 0, 0, 0, 0};
+    const uint64_t tick = 100;
+    const uint64_t recent_span = 10;
+
+    basalt::core::VictimLru vlru;
+    vlru.rebuild(n_layers, n_expert, 4, /*use_looks=*/true, base_lo, base_live, 4, 0, ext_live, owner, stamp, looks,
+                 [&](int, int32_t s) { return slot_caps[(size_t) s]; });
+
+    // commit_spec_window() increments looks[0] from 1 -> 2 without touching stamp[0] (still 10).
+    // Slot 0 MUST be placed ahead of slot 1 (stamp=95) in bucket 2 so it beats slot 1 under recent_span=10!
+    basalt::core::policy::count_look(looks[0]);
+    vlru.touch(0, looks[0], 0, n_expert, owner, stamp);
+
+    uint64_t got_best = 0, ref_best = 0;
+    const int32_t got = vlru.oldest_slot(0, n_expert, true, false, false, got_best, 1024, 0, recent_span, tick, busy,
+                                         owner, stamp, looks, [&](int, int e) { return exp_bytes[(size_t) e]; });
+    const int32_t ref = linear_oldest_slot(0, n_expert, true, false, false, true, ref_best, 1024, 0, recent_span, tick,
+                                           base_lo, base_live, 4, 0, ext_live, busy, owner, stamp, looks, slot_caps,
+                                           exp_bytes);
+    require(got == 0 && got == ref && got_best == 10 && got_best == ref_best,
+            "commit_spec_window recent_span regression: expected slot 0 (stamp 10), got slot " + std::to_string(got));
+}
+
+// Regression (b): apply() after claim() when newer slots were touched in between (both unchanged and changed looks_).
+void test_apply_after_claim() {
+    constexpr int n_layers = 1, n_expert = 8;
+    const std::vector<int64_t> base_lo = {0, 3}, base_live = {3}, ext_live = {0};
+    const std::vector<uint64_t> slot_caps(3, 1024), exp_bytes(n_expert, 1024);
+    std::vector<int32_t> owner = {0, 1, 2};
+    std::vector<uint8_t> busy = {0, 0, 0};
+    std::vector<uint64_t> stamp = {5, 6, 7, 0, 0, 0, 0, 0};
+    std::vector<uint16_t> looks = {1, 1, 1, 1, 0, 0, 0, 0};
+
+    basalt::core::VictimLru vlru;
+    vlru.rebuild(n_layers, n_expert, 3, /*use_looks=*/true, base_lo, base_live, 3, 0, ext_live, owner, stamp, looks,
+                 [&](int, int32_t s) { return slot_caps[(size_t) s]; });
+
+    // At tick=10, claim() puts expert 3 into slot 0 (busy=1, stamp=10, looks=1).
+    owner[0] = 3;
+    busy[0] = 1;
+    stamp[3] = 10;
+    vlru.touch(0, looks[3], 0, n_expert, owner, stamp);
+
+    // At ticks 20 and 21, slots 1 and 2 are hit in the same bucket (looks=1 -> 2, wait keep pure-LRU / same bucket).
+    stamp[1] = 20;
+    vlru.touch(1, looks[1], 0, n_expert, owner, stamp);
+    stamp[2] = 21;
+    vlru.touch(2, looks[2], 0, n_expert, owner, stamp);
+
+    // At tick=25, apply() completes slot 0 (busy=0, stamp[3] is STILL 10!).
+    busy[0] = 0;
+    vlru.touch(0, looks[3], 0, n_expert, owner, stamp);
+
+    uint64_t got_best = 0, ref_best = 0;
+    const int32_t got = vlru.oldest_slot(0, n_expert, true, false, false, got_best, 1024, 0, 8, 25, busy, owner, stamp,
+                                         looks, [&](int, int e) { return exp_bytes[(size_t) e]; });
+    const int32_t ref = linear_oldest_slot(0, n_expert, true, false, false, true, ref_best, 1024, 0, 8, 25, base_lo,
+                                           base_live, 3, 0, ext_live, busy, owner, stamp, looks, slot_caps, exp_bytes);
+    require(got == 0 && got == ref && got_best == 10 && got_best == ref_best,
+            "apply_after_claim regression: slot 0 (claim stamp 10) must stay oldest, got slot " + std::to_string(got));
+}
+
+// Regression (c): multiple hits sharing the exact same tick_ touched in reverse slot order must break ties by min slot.
+void test_same_tick_multi_hit_tiebreak() {
+    constexpr int n_layers = 1, n_expert = 8;
+    const std::vector<int64_t> base_lo = {0, 4}, base_live = {4}, ext_live = {0};
+    const std::vector<uint64_t> slot_caps(4, 1024), exp_bytes(n_expert, 1024);
+    std::vector<int32_t> owner = {0, 1, 2, 3};
+    std::vector<uint8_t> busy(4, 0);
+    std::vector<uint64_t> stamp = {1, 1, 1, 1, 0, 0, 0, 0};
+    std::vector<uint16_t> looks = {1, 1, 1, 1, 0, 0, 0, 0};
+
+    basalt::core::VictimLru vlru;
+    vlru.rebuild(n_layers, n_expert, 4, /*use_looks=*/true, base_lo, base_live, 4, 0, ext_live, owner, stamp, looks,
+                 [&](int, int32_t s) { return slot_caps[(size_t) s]; });
+
+    // All 4 slots are hit in ONE lookup (now = 50), touched in scrambled order: 3, 1, 2, 0.
+    const uint64_t now = 50;
+    for (int32_t s : {3, 1, 2, 0}) {
+        stamp[(size_t) owner[(size_t) s]] = now;
+        basalt::core::policy::count_look(looks[(size_t) owner[(size_t) s]]);
+        vlru.touch(s, looks[(size_t) owner[(size_t) s]], 0, n_expert, owner, stamp);
+    }
+
+    uint64_t got_best = 0, ref_best = 0;
+    const int32_t got = vlru.oldest_slot(0, n_expert, true, false, false, got_best, 1024, 0, 0, 51, busy, owner, stamp,
+                                         looks, [&](int, int e) { return exp_bytes[(size_t) e]; });
+    const int32_t ref = linear_oldest_slot(0, n_expert, true, false, false, true, ref_best, 1024, 0, 0, 51, base_lo,
+                                           base_live, 4, 0, ext_live, busy, owner, stamp, looks, slot_caps, exp_bytes);
+    require(got == 0 && got == ref && got_best == now && got_best == ref_best,
+            "same_tick tiebreak regression: expected slot 0, got slot " + std::to_string(got));
+}
+
 }  // namespace
 
 int main() {
     try {
+        test_commit_spec_window_recent_span();
+        test_apply_after_claim();
+        test_same_tick_multi_hit_tiebreak();
         run_fuzz(/*use_looks=*/false, 42);
         run_fuzz(/*use_looks=*/true, 1337);
-        std::puts("victim_lru_test: PASS (30000 randomized parity checks across pure-LRU and frequency+recent_span)");
+        std::puts("victim_lru_test: PASS (regressions + 30000 randomized parity checks across pure-LRU and frequency+recent_span)");
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());
         return 1;

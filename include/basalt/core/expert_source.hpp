@@ -358,7 +358,7 @@ public:
     /// Whether `(layer, expert)` sits in the region added after the load (the RAM top-up) rather than the loaded copy.
     bool resident_in_top_up(int64_t layer, int64_t expert) const;
     /// Host room for `n` evicted blobs (page-locked when possible).  Idempotent for the same or a smaller `n`.
-    /// When eligible and `BASALT_EXCHANGE_ROTATE` is not `0`, activates zero-memcpy multi-class `ExchangeStorage` rotation.
+    /// When eligible (fully mapped complement within the pinned RAM budget), activates zero-memcpy multi-class `ExchangeStorage` rotation.
     bool reserve_exchanges(int64_t n, std::string& err, int64_t bounce = 0);
     int64_t exchange_capacity() const { return xstage_cap_; }
     uint8_t* exchange_buffer(int64_t q, int64_t layer = -1) const;

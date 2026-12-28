@@ -583,7 +583,7 @@ void ExpertTier::commit_spec_window(int64_t next_pos) {
         if (!profile_looks_.empty()) ++profile_looks_[idx];
         if (!looks_.empty()) {
             core::policy::count_look(looks_[idx]);
-            if (!vlru_dirty_ && res_[idx] >= 0) vlru_.touch(res_[idx], looks_[idx]);
+            if (!vlru_dirty_ && res_[idx] >= 0) vlru_.touch(res_[idx], looks_[idx], layer, n_expert_, owner_, stamp_);
         }
     });
     if (accepted > 0) {
