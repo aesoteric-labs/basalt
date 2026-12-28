@@ -550,7 +550,7 @@ void ExpertTier::reap_and_publish_dev_ptab(cudaStream_t stream) {
         ptab_ev_recorded_ = (cudaEventRecord(ptab_ev_, stream) == cudaSuccess);
     }
     // Recompute per-layer all-on-main mask from the exact published snapshot.
-    const bool bulk_clean = !tier_failed_ && bulk_pending_.empty() && !ext_zero_pending_;
+    const bool bulk_clean = !tier_failed_ && bulk_pending_.empty() && d2d_pending_.empty() && !ext_zero_pending_;
     for (int l = 0; l < n_layers_; ++l) {
         bool all = bulk_clean;
         if (all) {

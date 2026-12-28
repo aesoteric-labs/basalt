@@ -184,7 +184,7 @@ int64_t ExpertTier::live_base() const {
 
 void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
     const int64_t nb = base_slots();
-    std::vector<int32_t> held;
+    std::vector<int32_t> held, before_e;
     std::vector<uint8_t> hot((size_t) n_expert_);
     for (int l = 0; l < n_layers_; ++l) {
         const size_t base = (size_t) l * n_expert_;
@@ -200,9 +200,25 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
             const uint64_t sa = stamp_[base + ea], sb = stamp_[base + eb];
             return sa != sb ? sa > sb : ea < eb;
         });
+        std::fill(hot.begin(), hot.end(), 0);
+        before_e.clear();
+        before_e.reserve(held.size());
+        for (int32_t s : held) before_e.push_back(owner_[(size_t) s]);
+        auto move_slot = [&](int32_t src, int32_t dst) {
+            const int e = owner_[(size_t) src];
+            if (owner_[(size_t) dst] >= 0) res_[base + owner_[(size_t) dst]] = -1;
+            if (const cudaError_t ce = cudaMemcpyAsync(const_cast<uint8_t*>(slot_ptr(dst)), slot_ptr(src),
+                                                       blob_bytes_at(l, e), cudaMemcpyDeviceToDevice, copy_stream_);
+                ce != cudaSuccess) {
+                basalt::log::error(s_.area.c_str(), "tier keep copy: %s", cudaGetErrorString(ce));
+                mark_tier_failed();
+            }
+            owner_[(size_t) dst] = e;
+            res_[base + e] = dst;
+            owner_[(size_t) src] = -1;
+        };
         if (base_cap_.empty()) {
             const size_t nh = std::min<size_t>(held.size(), (size_t) kept);
-            std::fill(hot.begin(), hot.end(), 0);
             for (size_t i = 0; i < nh; ++i) hot[(size_t) owner_[(size_t) held[i]]] = 1;
             // the hot ones outside the kept slots move into kept slots that hold none of them
             int64_t d = lo;
@@ -210,13 +226,7 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
                 const int32_t src = held[i];
                 if (src >= lo && src < lo + kept) continue;
                 while (owner_[(size_t) d] >= 0 && hot[(size_t) owner_[(size_t) d]]) ++d;
-                const int e = owner_[(size_t) src];
-                if (owner_[(size_t) d] >= 0) res_[base + owner_[(size_t) d]] = -1;
-                cudaMemcpyAsync(const_cast<uint8_t*>(slot_ptr((int32_t) d)), slot_ptr(src), blob_bytes_at(l, e),
-                                cudaMemcpyDeviceToDevice, copy_stream_);
-                owner_[(size_t) d] = e;
-                res_[base + e] = (int32_t) d;
-                owner_[(size_t) src] = -1;
+                move_slot(src, (int32_t) d);
                 ++d;
             }
         } else if (kept > 0) {
@@ -235,7 +245,6 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
                     avail.insert(avail.begin() + (ptrdiff_t) pos, 1);
                 }
             }
-            std::fill(hot.begin(), hot.end(), 0);
             std::vector<int32_t> outside_hot;
             for (int32_t src : held) {
                 const int e = owner_[(size_t) src];
@@ -260,15 +269,6 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
             auto is_free_kept = [&](int64_t s) {
                 const int32_t o = owner_[(size_t) s];
                 return o < 0 || !hot[(size_t) o];
-            };
-            auto move_slot = [&](int32_t src, int32_t dst) {
-                const int e = owner_[(size_t) src];
-                if (owner_[(size_t) dst] >= 0) res_[base + owner_[(size_t) dst]] = -1;
-                cudaMemcpyAsync(const_cast<uint8_t*>(slot_ptr(dst)), slot_ptr(src), blob_bytes_at(l, e),
-                                cudaMemcpyDeviceToDevice, copy_stream_);
-                owner_[(size_t) dst] = e;
-                res_[base + e] = dst;
-                owner_[(size_t) src] = -1;
             };
             std::vector<int64_t> parent((size_t) kept), q;
             q.reserve((size_t) kept);
@@ -322,9 +322,12 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
                 }
             }
         }
-        // the rest past the kept slots leave the card
-        recall(l, lo + kept, live_n(l) - kept);
-        if (ext_per_layer_) recall(l, nb + ext_lo(l), ext_live_n(l));
+        // Record every expert not retained in the kept prefix (both displaced kept-prefix owners and dropped tails).
+        if (recall_.empty()) recall_.resize((size_t) n_layers_);
+        std::vector<int32_t>& r = recall_[(size_t) l];
+        for (int32_t e : before_e)
+            if (e >= 0 && !hot[(size_t) e] && std::find(r.begin(), r.end(), e) == r.end()) r.push_back(e);
+        std::stable_sort(r.begin(), r.end(), [&](int32_t a, int32_t b) { return stamp_[base + a] > stamp_[base + b]; });
         auto drop = [&](int64_t s) {
             const int32_t o = owner_[(size_t) s];
             if (o >= 0 && res_[base + o] == (int32_t) s) res_[base + o] = -1;
@@ -729,7 +732,7 @@ void ExpertTier::grow_start(const float* hist) {
                 }
                 if (h) restore_enqueue(true, h);
                 else if (recalled()) restore_enqueue(true);
-                if (tail_zeroed && bulk_pending_.empty() &&
+                if (tail_zeroed && bulk_pending_.empty() && d2d_pending_.empty() &&
                     cudaStreamSynchronize(copy_stream_) != cudaSuccess)
                     bulk_submit_failed_ = true;
             }

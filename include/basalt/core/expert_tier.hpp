@@ -581,6 +581,7 @@ private:
     bool restore(bool ranked_too, const float* hist = nullptr);
     void restore_enqueue(bool ranked_too, const float* hist = nullptr);
     bool bulk_place(int layer, int e);
+    bool place_with_reloc(int layer, int e, bool allow_base);
     void flush_bulk();
     bool base_ready();
     bool finish_bulk();
@@ -709,7 +710,14 @@ private:
         int expert = 0;
         int32_t slot = -1;
     };
+    struct D2dPending {
+        int layer = 0;
+        int expert = 0;
+        int32_t src_slot = -1;
+        int32_t dst_slot = -1;
+    };
     std::vector<BulkPending> bulk_pending_; ///< whole-expert bulk copies queued on copy_stream_ by restore/seed_copies
+    std::vector<D2dPending> d2d_pending_;   ///< D2D slot relocations queued on copy_stream_ during mixed-size restore
     std::vector<void*> bulk_dsts_;          ///< staged destinations for batched H2D submission via copy_blobs_h2d
     std::vector<const void*> bulk_srcs_;    ///< staged host sources for batched H2D submission
     std::vector<size_t> bulk_sizes_;        ///< staged byte sizes for batched H2D submission

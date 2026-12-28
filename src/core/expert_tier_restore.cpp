@@ -66,6 +66,94 @@ bool ExpertTier::bulk_place(int layer, int e) {
     return !bulk_submit_failed_;
 }
 
+bool ExpertTier::place_with_reloc(int layer, int e, bool allow_base) {
+    if (bulk_place(layer, e)) return true;
+    if ((base_cap_.empty() && ext_cap_.empty()) || bulk_submit_failed_ || !pinned(layer, e)) return false;
+    const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) e;
+    if (res_[idx] >= 0 || inflight_[idx] != 0) return false;
+    const uint64_t need = blob_bytes_at(layer, e);
+    const int64_t nb = base_slots();
+    std::vector<int32_t> slots;
+    if (allow_base) {
+        const int64_t lo = base_lo_[(size_t) layer], n = live_n(layer);
+        for (int64_t s = lo; s < lo + n; ++s)
+            if (!busy_[(size_t) s]) slots.push_back((int32_t) s);
+    }
+    if (ext_per_layer_ > 0) {
+        const int64_t xlo = nb + ext_lo(layer);
+        for (int64_t s = xlo; s < xlo + ext_live_n(layer); ++s)
+            if (!busy_[(size_t) s]) slots.push_back((int32_t) s);
+    }
+    bool any_empty = false;
+    for (int32_t s : slots)
+        if (owner_[(size_t) s] < 0) { any_empty = true; break; }
+    if (!any_empty) return false;
+    // Order by capacity ascending so BFS picks the tightest-fitting empty sink first (Hall's theorem on 1D capacities).
+    std::sort(slots.begin(), slots.end(), [&](int32_t a, int32_t b) {
+        const uint64_t ca = slot_cap(layer, a), cb = slot_cap(layer, b);
+        return ca != cb ? ca < cb : a < b;
+    });
+    const size_t ns = slots.size();
+    std::vector<int> parent(ns, -2);
+    std::vector<size_t> q;
+    q.reserve(ns);
+    for (size_t i = 0; i < ns; ++i) {
+        if (owner_[(size_t) slots[i]] >= 0 && slot_cap(layer, slots[i]) >= need) {
+            parent[i] = -1;
+            q.push_back(i);
+        }
+    }
+    int sink = -1;
+    for (size_t head = 0; head < q.size() && sink < 0; ++head) {
+        const size_t u = q[head];
+        const int32_t eu = owner_[(size_t) slots[u]];
+        const uint64_t sz_u = blob_bytes_at(layer, eu);
+        for (size_t v = 0; v < ns; ++v) {
+            if (parent[v] != -2 || slot_cap(layer, slots[v]) < sz_u) continue;
+            parent[v] = (int) u;
+            if (owner_[(size_t) slots[v]] < 0) {
+                sink = (int) v;
+                break;
+            }
+            q.push_back(v);
+        }
+    }
+    if (sink < 0) return false;
+    int cur = sink;
+    while (parent[(size_t) cur] >= 0) {
+        const int prev = parent[(size_t) cur];
+        const int32_t ps = slots[(size_t) prev], cs = slots[(size_t) cur];
+        const int32_t eu = owner_[(size_t) ps];
+        const uint64_t sz_u = blob_bytes_at(layer, eu);
+        if (const cudaError_t ce = cudaMemcpyAsync(const_cast<uint8_t*>(slot_ptr(cs)), slot_ptr(ps), (size_t) sz_u,
+                                                   cudaMemcpyDeviceToDevice, copy_stream_);
+            ce != cudaSuccess) {
+            basalt::log::error(s_.area.c_str(), "tier relocate copy: %s", cudaGetErrorString(ce));
+            bulk_submit_failed_ = true;
+            return false;
+        }
+        owner_[(size_t) cs] = eu;
+        owner_[(size_t) ps] = -1;
+        busy_[(size_t) cs] = 1;
+        busy_[(size_t) ps] = 1;
+        d2d_pending_.push_back({layer, eu, ps, cs});
+        cur = prev;
+    }
+    const int32_t dst_slot = slots[(size_t) cur];
+    ++tick_;
+    bulk_pending_.push_back({layer, e, dst_slot});
+    owner_[(size_t) dst_slot] = e;
+    busy_[(size_t) dst_slot] = 1;
+    inflight_[idx] = 1;
+    stamp_[idx] = tick_;
+    bulk_dsts_.push_back(const_cast<uint8_t*>(slot_ptr(dst_slot)));
+    bulk_srcs_.push_back(blob_of(layer, e));
+    bulk_sizes_.push_back((size_t) need);
+    constexpr size_t kBatchCap = 256;
+    if (bulk_dsts_.size() >= kBatchCap) flush_bulk();
+    return !bulk_submit_failed_;
+}
+
 bool ExpertTier::base_ready() {
     if (base_zero_pending_) {
         if (const cudaError_t ce = cudaDeviceSynchronize(); ce != cudaSuccess) {
@@ -80,7 +168,7 @@ bool ExpertTier::base_ready() {
 bool ExpertTier::finish_bulk() {
     flush_bulk();
     const bool base_ok = base_ready();
-    if (bulk_pending_.empty() && !ext_zero_pending_) {
+    if (bulk_pending_.empty() && d2d_pending_.empty() && !ext_zero_pending_) {
         const bool ok = base_ok && !bulk_submit_failed_;
         bulk_submit_failed_ = false;
         return ok;
@@ -90,6 +178,12 @@ bool ExpertTier::finish_bulk() {
         basalt::log::error(s_.area.c_str(), "tier restore sync: %s", cudaGetErrorString(ce));
     const bool ok = base_ok && !bulk_submit_failed_ && ce == cudaSuccess;
     if (ok) {
+        for (const D2dPending& d : d2d_pending_) {
+            const size_t idx = (size_t) d.layer * (size_t) n_expert_ + (size_t) d.expert;
+            res_[idx] = d.dst_slot;
+            busy_[(size_t) d.dst_slot] = 0;
+            sync_home_snap(d.layer, d.expert);
+        }
         for (const BulkPending& b : bulk_pending_) {
             const size_t idx = (size_t) b.layer * (size_t) n_expert_ + (size_t) b.expert;
             res_[idx] = b.slot;
@@ -100,20 +194,35 @@ bool ExpertTier::finish_bulk() {
     } else {
         // A submitted copy need not have landed. Keep the host source and recall entry, and retire the reservation.
         const int64_t nb = base_slots();
+        auto zero_slot = [&](int layer, int32_t s) {
+            if (!ext_zero_pending_ || s < nb) {
+                if (const cudaError_t zero = cudaMemsetAsync(const_cast<uint8_t*>(slot_ptr(s)), 0,
+                        (size_t) slot_cap(layer, s), copy_stream_); zero != cudaSuccess) {
+                    basalt::log::error(s_.area.c_str(), "tier restore rollback zero: %s", cudaGetErrorString(zero));
+                    mark_tier_failed();
+                }
+            }
+        };
+        for (const D2dPending& d : d2d_pending_) {
+            const size_t idx = (size_t) d.layer * (size_t) n_expert_ + (size_t) d.expert;
+            if (res_[idx] == d.src_slot) res_[idx] = -1;
+            if (recall_.empty()) recall_.resize((size_t) n_layers_);
+            auto& r = recall_[(size_t) d.layer];
+            if (std::find(r.begin(), r.end(), d.expert) == r.end()) r.push_back(d.expert);
+            if (owner_[(size_t) d.dst_slot] == d.expert) owner_[(size_t) d.dst_slot] = -1;
+            busy_[(size_t) d.dst_slot] = 0;
+            busy_[(size_t) d.src_slot] = 0;
+            sync_home_snap(d.layer, d.expert);
+            zero_slot(d.layer, d.dst_slot);
+        }
         for (const BulkPending& b : bulk_pending_) {
             const size_t idx = (size_t) b.layer * (size_t) n_expert_ + (size_t) b.expert;
             recall(b.layer, b.slot, 1);
             owner_[(size_t) b.slot] = -1;
             busy_[(size_t) b.slot] = 0;
             inflight_[idx] = 0;
-            // Empty slots within an arena retained after a failed copy must again contain finite zero padding.
-            if (!ext_zero_pending_ || b.slot < nb) {
-                if (const cudaError_t zero = cudaMemsetAsync(const_cast<uint8_t*>(slot_ptr(b.slot)), 0,
-                        (size_t) slot_cap(b.layer, b.slot), copy_stream_); zero != cudaSuccess) {
-                    basalt::log::error(s_.area.c_str(), "tier restore rollback zero: %s", cudaGetErrorString(zero));
-                    mark_tier_failed();
-                }
-            }
+            sync_home_snap(b.layer, b.expert);
+            zero_slot(b.layer, b.slot);
         }
         if (const cudaError_t drain = cudaStreamSynchronize(copy_stream_); drain != cudaSuccess) {
             basalt::log::error(s_.area.c_str(), "tier restore rollback sync: %s", cudaGetErrorString(drain));
@@ -129,6 +238,7 @@ bool ExpertTier::finish_bulk() {
             busy_.resize((size_t) nb);
         }
     }
+    d2d_pending_.clear();
     bulk_pending_.clear();
     bulk_dsts_.clear();
     bulk_srcs_.clear();
@@ -156,9 +266,11 @@ void ExpertTier::restore_enqueue(bool ranked_too, const float* hist) {
             const size_t idx = (size_t) l * (size_t) n_expert_ + (size_t) e;
             return held(l, e) || inflight_[idx] != 0;
         };
+        const bool mixed = !base_cap_.empty() || !ext_cap_.empty();
+        const bool allow_base = homes_.main == 0;
         const auto place = [&](int e) {
             if (!pinned(l, e) || placed_or_held(e)) return false;
-            if (!bulk_place(l, e)) return false;
+            if (!(mixed ? place_with_reloc(l, e, allow_base) : bulk_place(l, e))) return false;
             --empty;
             return true;
         };
@@ -173,20 +285,65 @@ void ExpertTier::restore_enqueue(bool ranked_too, const float* hist) {
             std::stable_sort(hist_order.begin(), hist_order.end(), [&](int32_t a, int32_t b) {
                 return hrow[(size_t) a] > hrow[(size_t) b];
             });
+            if (mixed && (int64_t) hist_order.size() > empty) hist_order.resize((size_t) empty);
+            if (mixed) {
+                std::stable_sort(hist_order.begin(), hist_order.end(), [&](int32_t a, int32_t b) {
+                    return blob_bytes_at(l, a) > blob_bytes_at(l, b);
+                });
+            }
             for (int32_t e : hist_order) {
                 if (empty <= 0 || bulk_submit_failed_) break;
                 (void) place(e);
             }
         }
         std::vector<int32_t>& r = recall_[(size_t) l];
-        std::vector<int32_t> keep_rem;
-        for (int32_t e : r) {
-            if (!pinned(l, e) || placed_or_held(e)) continue;
-            if (empty <= 0 || bulk_submit_failed_ || !place(e)) keep_rem.push_back(e);
+        if (!mixed) {
+            std::vector<int32_t> keep_rem;
+            for (int32_t e : r) {
+                if (!pinned(l, e) || placed_or_held(e)) continue;
+                if (empty <= 0 || bulk_submit_failed_ || !place(e)) keep_rem.push_back(e);
+            }
+            r = std::move(keep_rem);
+            for (int k = 0; ranked_too && k < n_expert_ && empty > 0 && !bulk_submit_failed_; ++k)
+                (void) place(ranked(l, k));
+        } else {
+            // Multi-class slots: sort missing candidates largest-first and relocate smaller resident copies via BFS
+            // augmenting paths (copy slots only; main-homed slots are never touched) so oversized kept slots never
+            // strand larger experts on CPU.
+            std::vector<int32_t> rec_cands, keep_rem;
+            for (int32_t e : r) {
+                if (!pinned(l, e) || placed_or_held(e)) continue;
+                if ((int64_t) rec_cands.size() < empty) rec_cands.push_back(e);
+                else keep_rem.push_back(e);
+            }
+            std::stable_sort(rec_cands.begin(), rec_cands.end(), [&](int32_t a, int32_t b) {
+                return blob_bytes_at(l, a) > blob_bytes_at(l, b);
+            });
+            for (int32_t e : rec_cands) {
+                if (empty > 0 && !bulk_submit_failed_ && place(e)) continue;
+                keep_rem.push_back(e);
+            }
+            const size_t base = (size_t) l * (size_t) n_expert_;
+            std::stable_sort(keep_rem.begin(), keep_rem.end(), [&](int32_t a, int32_t b) {
+                return stamp_[base + a] > stamp_[base + b];
+            });
+            r = std::move(keep_rem);
+            if (ranked_too && empty > 0 && !bulk_submit_failed_) {
+                std::vector<int32_t> rk_cands;
+                rk_cands.reserve((size_t) std::min<int64_t>(empty, n_expert_));
+                for (int k = 0; k < n_expert_ && (int64_t) rk_cands.size() < empty; ++k) {
+                    const int e = ranked(l, k);
+                    if (pinned(l, e) && !placed_or_held(e)) rk_cands.push_back(e);
+                }
+                std::stable_sort(rk_cands.begin(), rk_cands.end(), [&](int32_t a, int32_t b) {
+                    return blob_bytes_at(l, a) > blob_bytes_at(l, b);
+                });
+                for (int32_t e : rk_cands)
+                    if (empty > 0 && !bulk_submit_failed_) (void) place(e);
+                for (int k = 0; k < n_expert_ && empty > 0 && !bulk_submit_failed_; ++k)
+                    (void) place(ranked(l, k));
+            }
         }
-        r = std::move(keep_rem);
-        for (int k = 0; ranked_too && k < n_expert_ && empty > 0 && !bulk_submit_failed_; ++k)
-            (void) place(ranked(l, k));
     }
     flush_bulk();
 }
