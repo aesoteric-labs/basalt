@@ -776,6 +776,118 @@ void unit_tests() {
         check(ks == 12 && d.last_match() >= (int) quote.size() && got_sfx == "505 epsilon ",
               "reverse-trie + multi-col fields: suffix propose() works seamlessly on the same history");
     }
+    {   // node-table saturation: saturating max_cap_ internal nodes must never corrupt existing node .end invariants
+        // or return bogus suffix matches/continuations on either propose() or propose_after().
+        SuffixDrafter d(3, 32, 128);   // max_cap_ = 256
+        std::vector<int32_t> hist;
+        // Build a complete binary reverse-trie under one root trigram {10, 11, 12}: 2-way splits live inline in
+        // Node::{first,second}, so nodes_ saturates max_cap_ (256) cleanly before table_ fills.
+        // Use a single shared separator {99} so non-target trigrams stay compact too.
+        // 1. Seed 32 deep binary leaves under {10, 11, 12} well before saturation.
+        //    The shared {77, 78} prefix creates a compressed internal node at depth 5 (`common = 4 < 5` hits
+        //    `common < depth && !(child & kLeaf)` directly once saturated), followed by 2-way splits at depths 5..9.
+        for (int mask = 0; mask < 32; ++mask) {
+            int32_t seq[13];
+            seq[0] = 99;
+            seq[1] = 0;
+            for (int b = 0; b < 5; ++b) seq[2 + b] = (mask >> (4 - b)) & 1;
+            seq[7] = 77;
+            seq[8] = 78;
+            seq[9] = 10;
+            seq[10] = 11;
+            seq[11] = 12;
+            seq[12] = 1000 + mask;
+            hist.insert(hist.end(), std::begin(seq), std::end(seq));
+            d.append(seq, std::size(seq));
+        }
+        // 2. Saturate the remaining internal node slots to max_cap_ (256) using an independent root {20, 21, 22}.
+        for (int mask = 0; mask < 256 && d.trie_nodes() < 256; ++mask) {
+            int32_t pad[12];
+            for (int b = 0; b < 8; ++b) pad[b] = (mask >> (7 - b)) & 1;
+            pad[8] = 20;
+            pad[9] = 21;
+            pad[10] = 22;
+            pad[11] = 30;
+            hist.insert(hist.end(), std::begin(pad), std::end(pad));
+            d.append(pad, std::size(pad));
+        }
+        check(d.trie_nodes() == 256, "reverse-trie saturation: internal node pool reached max_cap_ (256)");
+
+        // 3. Hammer the depth-5 compressed internal node under {10, 11, 12} past saturation with prefixes ending
+        //    in {2, 78, 10, 11, 12}, hitting `common == 4 < depth == 5 && !(child & kLeaf)` on every iteration.
+        std::mt19937 rng(9911);
+        auto verify_proposal = [](const std::vector<int32_t>& seq, int match_len, const int32_t* prop, int k) {
+            if (k == 0) return match_len == 0;
+            if (match_len < 3) return false;
+            const size_t cur = seq.size() - 1;
+            for (size_t p = cur; p-- > 0;) {
+                if ((int) p + 1 < match_len) continue;
+                bool ok = true;
+                for (int i = 0; i < match_len; ++i) {
+                    if (seq[p - (size_t) i] != seq[cur - (size_t) i]) { ok = false; break; }
+                }
+                if (!ok) continue;
+                bool cont = true;
+                for (int j = 0; j < k; ++j) {
+                    if (p + 1 + (size_t) j > cur || seq[p + 1 + (size_t) j] != prop[j]) { cont = false; break; }
+                }
+                if (cont) return true;
+            }
+            return false;
+        };
+
+        bool sat_exact = true;
+        for (int step = 0; step < 64 && sat_exact; ++step) {
+            int32_t split[12];
+            split[0] = 2;
+            split[1] = 2;
+            split[2] = 2;
+            for (int b = 0; b < 4; ++b) split[3 + b] = (step >> (3 - b)) & 1;
+            split[7] = 2;    // mismatches 77 at common == 4 < depth == 5 on the internal node
+            split[8] = 78;
+            split[9] = 10;
+            split[10] = 11;
+            split[11] = 12;
+            hist.insert(hist.end(), std::begin(split), std::end(split));
+            d.append(split, std::size(split));
+            int32_t out[8] = {};
+            const int k = d.propose(8, out);
+            sat_exact = sat_exact && verify_proposal(hist, d.last_match(), out, k);
+            const int32_t brk = 7777 + step;
+            hist.push_back(brk);
+            d.append(brk);
+        }
+        // 4. Every pre-saturation leaf under {10, 11, 12} must still be reachable and return its exact continuation.
+        bool pre_sat_intact = true;
+        for (int mask = 0; mask < 32 && sat_exact; ++mask) {
+            int32_t q[11];
+            q[0] = 0;
+            for (int b = 0; b < 5; ++b) q[1 + b] = (mask >> (4 - b)) & 1;
+            q[6] = 77;
+            q[7] = 78;
+            q[8] = 10;
+            q[9] = 11;
+            q[10] = 12;
+            std::vector<int32_t> comb = hist;
+            comb.insert(comb.end(), std::begin(q), std::end(q));
+            int32_t out[8] = {};
+            int mlen = 0;
+            const int k = d.propose_after(q, std::size(q), 8, out, &mlen);
+            sat_exact = sat_exact && verify_proposal(comb, mlen, out, k);
+            pre_sat_intact = pre_sat_intact && k >= 1 && mlen >= 11 && out[0] == 1000 + mask;
+        }
+        // 5. Random post-saturation stream checking propose() at every step.
+        for (int t = 0; t < 200 && sat_exact; ++t) {
+            const int32_t tok = (int32_t) (rng() % 6);
+            hist.push_back(tok);
+            d.append(tok);
+            int32_t out[8] = {};
+            const int k = d.propose(8, out);
+            sat_exact = sat_exact && verify_proposal(hist, d.last_match(), out, k);
+        }
+        check(sat_exact, "reverse-trie saturation: every post-saturation proposal is 100% exact");
+        check(pre_sat_intact, "reverse-trie saturation: pre-saturation internal node subtrees remain intact");
+    }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }
 }  // namespace

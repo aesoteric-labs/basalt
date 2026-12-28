@@ -273,11 +273,19 @@ uint32_t EntropyGovernor::observe(const EntropySignal& sig) {
     calm_streak = 0;
     last_regime = EntropyRegime::Neutral;
     const float mid_entropy = 0.5f * (policy.stretch_entropy_bits + policy.throttle_entropy_bits);
+    const uint8_t cooldown = std::max<uint8_t>(1, policy.neutral_cooldown);
     if (current_k > baseline_k && ema_entropy >= mid_entropy) {
         neutral_streak = sat_inc_u8(neutral_streak);
-        if (neutral_streak >= std::max<uint8_t>(1, policy.neutral_cooldown)) {
+        if (neutral_streak >= cooldown) {
             neutral_streak = 0;
             --current_k;
+        }
+    } else if (current_k < baseline_k && ema_entropy < policy.throttle_entropy_bits) {
+        neutral_streak = sat_inc_u8(neutral_streak);
+        if (neutral_streak >= cooldown) {
+            neutral_streak = 0;
+            ++current_k;
+            if (current_k >= baseline_k) in_recovery = false;
         }
     } else {
         neutral_streak = 0;
@@ -512,10 +520,6 @@ void DraftPolicy::observe_chances(const float* chance, int t, int accepted) {
         c_n_[b] = kChanceDecay * c_n_[b] + 1.0;
         cp_ok_[p][b] = kChanceDecay * cp_ok_[p][b] + hit;
         cp_n_[p][b] = kChanceDecay * cp_n_[p][b] + 1.0;
-    }
-    if (tested > 0) {
-        const double p0 = std::min((double) std::clamp(chance[0], 0.0f, 1.0f), chance_rate(chance[0]));
-        entropy_gov_.observe(EntropySignal::from_confidence((float) p0));
     }
 }
 

@@ -132,8 +132,6 @@ void SuffixDrafter::extend(uint32_t pos) {
                     Node{common, pos, Branch{hist_[old - common], child}, Branch{hist_[pos - common], kLeaf | pos}});
             } else if (child & kLeaf) {
                 *link = kLeaf | pos;
-            } else {
-                nodes_[child].end = pos;
             }
             return;
         }

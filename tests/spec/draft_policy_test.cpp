@@ -470,6 +470,31 @@ int run_draft_policy_test() {
         for (int i = 0; i < 20; ++i) p.observe_entropy(calm);
         check(p.governed_max_t() == 8 && p.window(sure, 7) == 8,
               "draft policy entropy: sustained calm stretches back to max_t");
+
+        // Neutral recovery: after a fork drops current_k below baseline_k, sustained Neutral steps recover
+        // current_k back up to baseline_k (without stretching above baseline_k or getting stuck at min_k=1).
+        const float neut_p[4] = {0.72f, 0.18f, 0.06f, 0.04f};
+        const EntropySignal neut = EntropySignal::from_top_probs(neut_p, 4);
+        EntropyGovernor g_rec = EntropyGovernor::init(1, 6, 4);
+        check(g_rec.observe(EntropySignal::from_top_probs(fork_p, 4)) == 1 && g_rec.is_throttled(),
+              "entropy gov: neutral recovery starts from fork-throttled min_k=1");
+        for (int i = 0; i < 20; ++i) g_rec.observe(neut);
+        check(g_rec.current_k == 4 && !g_rec.is_throttled(),
+              "entropy gov: sustained neutral steps recover current_k back to baseline_k");
+
+        // Shared DraftPolicy isolation: observe_chances() must NEVER activate entropy_gov_ or lock sibling
+        // concurrent slots to min_k=1 when one slot encounters low-confidence drafts.
+        DraftPolicy shared(6, 0.03, true, 0.0);
+        const float low_ch[5] = {0.45f, 0.40f, 0.35f, 0.30f, 0.25f};
+        const float hi_ch[5] = {0.95f, 0.94f, 0.93f, 0.92f, 0.91f};
+        for (int i = 0; i < 60; ++i) {
+            shared.observe_cost(1 + (i % 6), 12.0 + 0.8 * (i % 6));
+            shared.observe_chances(low_ch, 6, 0);
+            shared.observe_chances(hi_ch, 6, 5);
+        }
+        check(!shared.entropy_governor().has_observed && shared.governed_max_t() == 6 &&
+                  shared.window(hi_ch, 5) == 6 && shared.window(low_ch, 5) <= 2,
+              "draft policy shared: observe_chances does not poison concurrent slots via entropy_gov_");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
