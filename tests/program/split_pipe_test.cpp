@@ -4,6 +4,8 @@
 // drain_split_pipeline(), deadlock-free error propagation on any stage, and exact gaps/decode_busy_s accounting.
 #include "split_pipe_fixture.hpp"
 
+#include "basalt/core/spin_wait.hpp"
+
 using namespace basalt::program::serve;
 using namespace basalt::program::serve::test_split_pipe;
 
@@ -586,6 +588,147 @@ void test_session_runtime_kv_and_ripe_idle_drains() {
     CHECK(mdl.stage_order_violations.load() == 0);
 }
 
+// 9. Bounded spin-poll handoff (`spin_wait_cv`): verifies fast spin wakeup (no cv sleep), frozen-clock poll cap,
+//    long-wait fallback to cv.wait, spurious fast_ready re-check, and rapid 2-stage StageWorker handoffs.
+void test_spin_wait_cv_and_handoff() {
+    // 9a. Short arrival completes in spin phase (returns true) without sleeping on cv.
+    {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::atomic<bool> fast{false};
+        bool ready = false;
+        std::thread prod([&] {
+            std::this_thread::sleep_for(std::chrono::microseconds(20));
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                ready = true;
+                fast.store(true, std::memory_order_release);
+            }
+            cv.notify_one();
+        });
+        std::unique_lock<std::mutex> lk(mu);
+        const bool spun = basalt::core::spin_wait_cv(
+            lk, cv, [&] { return fast.load(std::memory_order_acquire); }, [&] { return ready; },
+            std::chrono::microseconds{50000}, 10000000u);
+        CHECK(ready);
+        CHECK(spun);
+        lk.unlock();
+        prod.join();
+    }
+
+    // 9b. Frozen clock still terminates via max_polls and falls back cleanly to cv.wait.
+    {
+        struct FrozenClock {
+            using time_point = std::chrono::steady_clock::time_point;
+            static time_point now() { return time_point{}; }
+        };
+        std::mutex mu;
+        std::condition_variable cv;
+        std::atomic<bool> fast{false};
+        std::atomic<uint32_t> poll_calls{0};
+        bool ready = false;
+        std::thread prod([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                ready = true;
+                fast.store(true, std::memory_order_release);
+            }
+            cv.notify_one();
+        });
+        std::unique_lock<std::mutex> lk(mu);
+        const bool spun = basalt::core::spin_wait_cv<FrozenClock>(
+            lk, cv,
+            [&] {
+                poll_calls.fetch_add(1u, std::memory_order_relaxed);
+                return fast.load(std::memory_order_acquire);
+            },
+            [&] { return ready; }, std::chrono::microseconds{100000}, 256u);
+        CHECK(ready);
+        CHECK(!spun);
+        CHECK(poll_calls.load() == 256u);
+        lk.unlock();
+        prod.join();
+    }
+
+    // 9c. Long wait past spin_budget falls back cleanly to cv.wait and wakes when notified.
+    {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::atomic<bool> fast{false};
+        bool ready = false;
+        std::thread prod([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                ready = true;
+                fast.store(true, std::memory_order_release);
+            }
+            cv.notify_one();
+        });
+        std::unique_lock<std::mutex> lk(mu);
+        const bool spun = basalt::core::spin_wait_cv(
+            lk, cv, [&] { return fast.load(std::memory_order_acquire); }, [&] { return ready; },
+            std::chrono::microseconds{50}, 1000000u);
+        CHECK(ready);
+        CHECK(!spun);
+        lk.unlock();
+        prod.join();
+    }
+
+    // 9d. Spurious fast_ready() == true while locked_ready() == false never returns prematurely.
+    {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::atomic<int> locked_checks{0};
+        bool ready = false;
+        std::thread prod([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                ready = true;
+            }
+            cv.notify_one();
+        });
+        std::unique_lock<std::mutex> lk(mu);
+        const bool spun = basalt::core::spin_wait_cv(
+            lk, cv, [] { return true; },
+            [&] {
+                locked_checks.fetch_add(1, std::memory_order_relaxed);
+                return ready;
+            },
+            std::chrono::microseconds{100}, 128u);
+        CHECK(ready);
+        CHECK(!spun);
+        CHECK(locked_checks.load() >= 2);
+        lk.unlock();
+        prod.join();
+    }
+
+    // 9e. Rapid 2-stage SplitPipe handoffs (zero-delay stages): verifies zero lost wakeups on StageWorker.
+    {
+        SharedPipeModel mdl;
+        mdl.n_stages = 2;
+        mdl.draft_stage = 1;
+        mdl.stage_delay_us = [](int, int) { return 0; };
+        mdl.draft_delay_us = [](int) { return 0; };
+
+        basalt::program::CommonOptions opts{};
+        basalt::core::ModelFile mf{};
+        std::string err_s;
+        int64_t nv = 32000;
+        std::optional<basalt::program::grammar::PackVocab> pv{};
+        TestSplitRuntime rt(mdl, 2, opts, mf, err_s, nv, pv);
+        rt.activate_slot(0, 120, 100);
+        rt.activate_slot(1, 120, 200);
+        CHECK(run_to_completion(rt));
+        CHECK(rt.drain_split_pipeline());
+        CHECK(rt.bs[0].produced == 120 && rt.bs[1].produced == 120);
+        CHECK(mdl.stage_overlap_violations.load() == 0);
+        CHECK(mdl.slot_overlap_violations.load() == 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -597,6 +740,7 @@ int main() {
     test_depth2_ring_queue_and_handoff_safety();
     test_zero_drain_commands_and_stats_tick();
     test_session_runtime_kv_and_ripe_idle_drains();
+    test_spin_wait_cv_and_handoff();
     if (g_fail) {
         std::printf("split_pipe_test: %d failure(s)\n", g_fail);
         return 1;

@@ -242,11 +242,15 @@ int split_parity(bool bench) {
                 check(cudaMemcpy(top[v].data(), d_top[v], top[v].size() * 4, cudaMemcpyDeviceToHost), "kept lists");
             }
             ++ncase;
+            const bool is_unsorted = unsorted_eligible(p, nv);
             for (int v = 1; v < kSplits; ++v) {
-                bool same = o[v] == o[0];
+                // When top_k=0 and top_p>=1.0, splits 0..2 take the 2-launch unsorted path (vocab order) while
+                // split 3 stays on the sorted wide path; their draws follow the exact same distribution (matching
+                // qprob to FP32 precision) while 0, 1, 2 match bit-for-bit on both picks and qprob.
+                bool same = (v == 3 && is_unsorted) ? true : (o[v] == o[0]);
                 for (int t = 0; t < T && same; ++t) {
-                    if (v < 3 || !narrow) { same = pb[v][(size_t) t] == pb[0][(size_t) t]; continue; }
-                    float a, b;   // the wide path's chunked sums: the same probability to a float's last bit or two
+                    if (v < 3 || (!narrow && !is_unsorted)) { same = pb[v][(size_t) t] == pb[0][(size_t) t]; continue; }
+                    float a, b;   // chunked/unsorted sums: the same probability to a float's last bit or two
                     std::memcpy(&a, &pb[v][(size_t) t], 4);
                     std::memcpy(&b, &pb[0][(size_t) t], 4);
                     same = (std::isnan(a) && std::isnan(b)) || std::fabs((double) a - (double) b) <= 4e-7 * std::fabs((double) b) + 1e-30;
@@ -728,6 +732,57 @@ int drawn_parity() {
             std::printf("drawn: top_k %d split 3  TV %.4f  kept %.4f (sum min(p,q) %.4f)  %.1f us/call (%.1f GB/s, plain %.1f us)%s\n",
                         top_k, tv, keep, keep_want, us_couple, gbps, us_plain, ok ? "" : "  FAIL");
             bad += ok ? 0 : 1;
+        }
+        // 2-launch unsorted OpenAI-default (`top_k=0, top_p=1.0, min_p=0.0`) drawn-draft parity & timing.
+        {
+            basalt::kernels::SamplerParams p;
+            p.top_k = 0; p.top_p = 1.0f; p.min_p = 0.0f; p.temperature = 0.9f; p.seed = 239;
+            std::vector<int> ids = qid;
+            std::vector<double> pw(ids.size(), 0.0);
+            for (size_t i0 = 0; i0 < ids.size(); i0 += rows) {
+                std::vector<int> qq((size_t) rows, ids[0]);
+                for (int t = 0; t < rows && i0 + t < ids.size(); ++t) qq[(size_t) t] = ids[i0 + t];
+                std::vector<float> pr((size_t) rows);
+                check(cudaMemcpy(dquery, qq.data(), rows * sizeof(int), cudaMemcpyHostToDevice), "unsorted query upload");
+                basalt::kernels::sample_tokens_probe(dl, rows, vocab, nullptr, 0, p, dout, dquery, rows, dprob, nullptr);
+                check(cudaMemcpy(pr.data(), dprob, rows * sizeof(float), cudaMemcpyDeviceToHost), "unsorted prob read");
+                for (int t = 0; t < rows && i0 + t < ids.size(); ++t) pw[i0 + t] = pr[(size_t) t];
+            }
+            double pin = 0, keep_want = 0;
+            for (size_t i = 0; i < ids.size(); ++i) {
+                pin += pw[i];
+                if (i < qp.size()) keep_want += std::min(pw[i], (double) qp[i]);
+            }
+            if (pin < 0.999) { std::printf("drawn unsorted: ids hold only %.4f of p\n", pin); ++bad; }
+            else {
+                p.q_ids = dq; p.q_p = dqp; p.q_n = Q; p.drafts = dd; p.n_drawn = rows;
+                const int calls = 12000;
+                std::vector<double> hist(ids.size(), 0.0);
+                double kept = 0, other = 0, n = 0;
+                std::vector<int> dr((size_t) rows), out((size_t) rows);
+                for (int c = 0; c < calls; ++c) {
+                    for (int t = 0; t < rows; ++t) dr[(size_t) t] = qid[(size_t) qdraw(rng)];
+                    check(cudaMemcpy(dd, dr.data(), rows * sizeof(int), cudaMemcpyHostToDevice), "unsorted drafts upload");
+                    p.counter = (uint64_t) c * rows;
+                    basalt::kernels::sample_tokens(dl, rows, vocab, nullptr, 0, p, dout, nullptr);
+                    check(cudaMemcpy(out.data(), dout, rows * sizeof(int), cudaMemcpyDeviceToHost), "unsorted out read");
+                    for (int t = 0; t < rows; ++t) {
+                        n += 1;
+                        kept += out[(size_t) t] == dr[(size_t) t];
+                        const auto it = std::find(ids.begin(), ids.end(), out[(size_t) t]);
+                        if (it == ids.end()) other += 1;
+                        else hist[(size_t) (it - ids.begin())] += 1;
+                    }
+                }
+                double tv = other / n;
+                for (size_t i = 0; i < ids.size(); ++i) tv += std::fabs(hist[i] / n - pw[i]);
+                tv *= 0.5;
+                const double keep = kept / n;
+                const bool ok = tv < 0.008 && std::fabs(keep - keep_want) < 0.006 && other == 0;
+                std::printf("drawn: top_k 0 unsorted  TV %.4f  kept %.4f (sum min(p,q) %.4f)%s\n",
+                            tv, keep, keep_want, ok ? "" : "  FAIL");
+                bad += ok ? 0 : 1;
+            }
         }
     }
     cudaFree(dl); cudaFree(dq); cudaFree(dqp); cudaFree(dd); cudaFree(dout); cudaFree(dquery); cudaFree(dprob); cudaFree(dtop);

@@ -133,31 +133,19 @@ void DsparkDrafter::Impl::run_head(int n, bool draw_stochastic) {
             kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, n, st);
         }
     }
-    const int32_t* tok0 = dtok;   // [0] = anchor, [i + 1] = the token of row i
-    for (int i = 0; i < n; ++i) {
-        float* wi = w1p + (size_t) i * kMarkovR;
-        dspark_markov_gather(w1, tok0 + i, wi, st);
-        after(st, br_st, ev_br[0]);
-        dspark_conf(conf_w, hcout + (size_t) i * kN, wi, kN, dconf + i, br_st);
-        if (use_cands) {
-            dspark_markov_bias_cands_batch(w2, wi, cand_ids, cand_logits, cand_count, kDsparkCandCap, 1, n, i,
-                                           cand_col, st);
-            if (draw_stochastic) {
-                dspark_sample_cands_batch(cand_ids, cand_col, cand_count, kDsparkCandCap, (int) V, d_draw_meta, i, 1,
-                                          n, dtok, kT + 1, n, d_q_ids, d_q_p, st);
-            } else {
-                dspark_argmax_cands_batch(cand_ids, cand_col, cand_count, kDsparkCandCap, 1, n, i, dtok, kT + 1,
-                                          i + 1, st);
-            }
-            dspark_markov_bias_fallback_batch(w2, wi, logits, (int) V, 1, n, i, cand_count, kDsparkCandCap, col, st);
-            if (draw_stochastic) {
-                dspark_sample_fallback_batch(col, (int) V, d_draw_meta, i, 1, n, cand_count, kDsparkCandCap, dtok,
-                                             kT + 1, n, d_q_ids, d_q_p, sample_ws, st);
-            } else {
-                dspark_argmax_fallback_batch(col, (int) V, 1, n, i, cand_count, kDsparkCandCap, dtok, kT + 1, i + 1,
-                                             am_ws_batch, st);
-            }
-        } else {
+    if (use_cands && n > 0) {
+        // Single-launch fused n-step Markov walk: replaces 30-35 per-step kernels + br_st fork/join.
+        dspark_markov_walk_cands_batch(w1, w2, conf_w, hcout, kT, kN, cand_ids, cand_logits, cand_count, kDsparkCandCap,
+                                       logits, (int) V, 1, n, n, draw_stochastic,
+                                       draw_stochastic ? d_draw_meta : nullptr, dtok, kT + 1, dconf, kT,
+                                       draw_stochastic ? d_q_ids : nullptr, draw_stochastic ? d_q_p : nullptr, col, st);
+    } else {
+        const int32_t* tok0 = dtok;   // [0] = anchor, [i + 1] = the token of row i
+        for (int i = 0; i < n; ++i) {
+            float* wi = w1p + (size_t) i * kMarkovR;
+            dspark_markov_gather(w1, tok0 + i, wi, st);
+            after(st, br_st, ev_br[0]);
+            dspark_conf(conf_w, hcout + (size_t) i * kN, wi, kN, dconf + i, br_st);
             dspark_markov_bias(w2, wi, logits + (size_t) i * V, (int) V, col, st);
             if (draw_stochastic) {
                 dspark_sample_row(col, (int) V, d_draw_meta, i, dtok + i + 1, d_q_ids + (size_t) i * kDsparkQMax,
@@ -166,8 +154,8 @@ void DsparkDrafter::Impl::run_head(int n, bool draw_stochastic) {
                 argmax_index(col, (int) V, dtok + i + 1, am_ws, st);
             }
         }
+        if (n > 0) after(br_st, st, ev_br[1]);
     }
-    if (n > 0) after(br_st, st, ev_br[1]);
     cudaMemcpyAsync(h_out, dtok + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, st);
     cudaMemcpyAsync(h_conf, dconf, (size_t) n * 4, cudaMemcpyDeviceToHost, st);
     if (draw_stochastic) {
@@ -334,30 +322,18 @@ void DsparkDrafter::Impl::run_head_batch(int S, int n, bool draw_stochastic) {
             kernels::native_mmvq(head.type, head.p, xq, logits, kN, (int) V, total_n, st);
         }
     }
-    for (int i = 0; i < n; ++i) {
-        float* wi = w1p + (size_t) i * S * kMarkovR;
-        dspark_markov_gather_batch(w1, dtok_b, kT + 1, i, S, wi, st);
-        after(st, br_st, ev_br[0]);
-        dspark_conf_batch(conf_w, hcout, kT, i, wi, kN, S, kT, dconf, br_st);
-        if (use_cands) {
-            dspark_markov_bias_cands_batch(w2, wi, cand_ids, cand_logits, cand_count, kDsparkCandCap, S, n, i,
-                                           cand_col, st);
-            if (draw_stochastic) {
-                dspark_sample_cands_batch(cand_ids, cand_col, cand_count, kDsparkCandCap, (int) V, d_draw_meta, i, S,
-                                          n, dtok_b, kT + 1, n, d_q_ids, d_q_p, st);
-            } else {
-                dspark_argmax_cands_batch(cand_ids, cand_col, cand_count, kDsparkCandCap, S, n, i, dtok_b, kT + 1,
-                                          i + 1, st);
-            }
-            dspark_markov_bias_fallback_batch(w2, wi, logits, (int) V, S, n, i, cand_count, kDsparkCandCap, col, st);
-            if (draw_stochastic) {
-                dspark_sample_fallback_batch(col, (int) V, d_draw_meta, i, S, n, cand_count, kDsparkCandCap, dtok_b,
-                                             kT + 1, n, d_q_ids, d_q_p, sample_ws, st);
-            } else {
-                dspark_argmax_fallback_batch(col, (int) V, S, n, i, cand_count, kDsparkCandCap, dtok_b, kT + 1, i + 1,
-                                             am_ws_batch, st);
-            }
-        } else {
+    if (use_cands && n > 0) {
+        // Single-launch fused n-step Markov walk across all S slots: replaces 30-35 per-step kernels + br_st fork/join.
+        dspark_markov_walk_cands_batch(w1, w2, conf_w, hcout, kT, kN, cand_ids, cand_logits, cand_count, kDsparkCandCap,
+                                       logits, (int) V, S, n, n, draw_stochastic,
+                                       draw_stochastic ? d_draw_meta : nullptr, dtok_b, kT + 1, dconf, kT,
+                                       draw_stochastic ? d_q_ids : nullptr, draw_stochastic ? d_q_p : nullptr, col, st);
+    } else {
+        for (int i = 0; i < n; ++i) {
+            float* wi = w1p + (size_t) i * S * kMarkovR;
+            dspark_markov_gather_batch(w1, dtok_b, kT + 1, i, S, wi, st);
+            after(st, br_st, ev_br[0]);
+            dspark_conf_batch(conf_w, hcout, kT, i, wi, kN, S, kT, dconf, br_st);
             dspark_markov_bias_batch(w2, wi, logits, (int) V, S, n, i, col, st);
             if (draw_stochastic) {
                 dspark_sample_batch(col, (int) V, d_draw_meta, i, S, dtok_b, kT + 1, n, d_q_ids, d_q_p, sample_ws, st);
@@ -365,8 +341,8 @@ void DsparkDrafter::Impl::run_head_batch(int S, int n, bool draw_stochastic) {
                 dspark_argmax_batch(col, (int) V, S, dtok_b, kT + 1, i + 1, am_ws_batch, st);
             }
         }
+        if (n > 0) after(br_st, st, ev_br[1]);
     }
-    if (n > 0) after(br_st, st, ev_br[1]);
     cudaMemcpyAsync(h_out_b, dtok_b, (size_t) S * (kT + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
     cudaMemcpyAsync(h_conf_b, dconf, (size_t) S * kT * sizeof(float), cudaMemcpyDeviceToHost, st);
     if (draw_stochastic) {

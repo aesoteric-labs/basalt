@@ -520,6 +520,169 @@ void test_vhead_cand_emission_parity(std::mt19937& rng, cudaStream_t st) {
     cudaFree(d_ws6k);
 }
 
+// Verifies single-launch fused n-step Markov walk (`dspark_markov_walk_cands_batch`) bit-for-bit against the
+// unfused per-step launch sequence across solo (S=1), batch (S=4), greedy, stochastic/mixed, mixed overflow/empty
+// steps, confidence projections, and CUDA Graph capture + replay.
+void test_fused_markov_walk_parity(std::mt19937& rng, cudaStream_t st) {
+    constexpr int V = 16384;
+    constexpr int kHidden = 5120;
+    constexpr int kS = 4;
+    constexpr int kN = 5;
+    constexpr int kTokStride = kN + 1;
+    constexpr int kCap = kDsparkCandCap;
+
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<uint16_t> h_w1((size_t) V * kRank);
+    std::vector<uint16_t> h_w2((size_t) V * kRank);
+    for (uint16_t& x : h_w1) x = f32_to_bf16(nd(rng) * 0.25f);
+    for (uint16_t& x : h_w2) x = f32_to_bf16(nd(rng) * 0.1f);
+    std::vector<float> h_conf_w((size_t) (kHidden + kRank));
+    for (float& x : h_conf_w) x = nd(rng) * 0.02f;
+    std::vector<float> h_hcout((size_t) kS * kN * kHidden);
+    for (float& x : h_hcout) x = nd(rng) * 0.5f;
+    std::vector<float> h_logits((size_t) kS * kN * V);
+    for (float& x : h_logits) x = nd(rng) * 2.0f;
+
+    // Candidate counts mix normal (128, 384), exact cap (4096), forced overflow (> 4096), and empty (0) across steps.
+    std::vector<int32_t> h_cids((size_t) kS * kN * kCap, 0);
+    std::vector<float> h_clogs((size_t) kS * kN * kCap, 0.0f);
+    std::vector<uint32_t> h_ccnt((size_t) kS * kN, 0u);
+    const uint32_t cnt_pat[kS][kN] = {
+        {128u, 256u, (uint32_t) kCap, 64u, 384u},
+        {300u, (uint32_t) kCap + 17u, 192u, 0u, 512u},
+        {(uint32_t) kCap, 96u, 0u, 256u, (uint32_t) kCap + 5u},
+        {0u, 160u, 128u, 320u, 96u},
+    };
+    for (int s = 0; s < kS; ++s) {
+        for (int step_i = 0; step_i < kN; ++step_i) {
+            const int col_idx = s * kN + step_i;
+            const uint32_t cnt = cnt_pat[s][step_i];
+            h_ccnt[(size_t) col_idx] = cnt;
+            const int stored = (int) std::min<uint32_t>(cnt, (uint32_t) kCap);
+            std::vector<int32_t> chosen;
+            chosen.reserve((size_t) stored);
+            std::unordered_set<int32_t> used;
+            while ((int) chosen.size() < stored) {
+                const int32_t v = (int32_t) (rng() % (uint32_t) V);
+                if (used.insert(v).second) chosen.push_back(v);
+            }
+            for (int k = 0; k < stored; ++k) {
+                h_cids[(size_t) col_idx * kCap + (size_t) k] = chosen[(size_t) k];
+                h_clogs[(size_t) col_idx * kCap + (size_t) k] =
+                    h_logits[(size_t) col_idx * V + (size_t) chosen[(size_t) k]];
+            }
+        }
+    }
+
+    std::vector<DsparkDrawMeta> h_meta(kS);
+    h_meta[0] = DsparkDrawMeta{100, 12345ull, 32, 1, 0.8f, 0.9f, 0.05f};
+    h_meta[1] = DsparkDrawMeta{200, 67890ull, 1, 1, 0.0f, 1.0f, 0.0f};   // greedy slot inside stochastic batch
+    h_meta[2] = DsparkDrawMeta{300, 11111ull, 64, 2, 0.7f, 0.95f, 0.02f};
+    h_meta[3] = DsparkDrawMeta{400, 22222ull, 16, 1, 1.1f, 0.85f, 0.0f};
+
+    Dev<uint16_t> d_w1(h_w1), d_w2(h_w2);
+    Dev<float> d_conf_w(h_conf_w), d_hcout(h_hcout), d_logits(h_logits);
+    Dev<int32_t> d_cids(h_cids);
+    Dev<float> d_clogs(h_clogs);
+    Dev<uint32_t> d_ccnt(h_ccnt);
+    Dev<DsparkDrawMeta> d_meta(h_meta);
+
+    Dev<float> d_w1p((size_t) kS * kRank);
+    Dev<float> d_cand_col((size_t) kS * kCap);
+    Dev<float> d_col_ref((size_t) kS * V), d_col_fused((size_t) kS * V);
+    Dev<int32_t> d_tok_ref((size_t) kS * kTokStride), d_tok_fused((size_t) kS * kTokStride);
+    Dev<float> d_conf_ref((size_t) kS * kN), d_conf_fused((size_t) kS * kN);
+    Dev<int32_t> d_qids_ref((size_t) kS * kN * kDsparkQMax), d_qids_fused((size_t) kS * kN * kDsparkQMax);
+    Dev<float> d_qp_ref((size_t) kS * kN * kDsparkQMax), d_qp_fused((size_t) kS * kN * kDsparkQMax);
+
+    void *am_ws = nullptr, *samp_ws = nullptr;
+    check(cudaMalloc(&am_ws, dspark_argmax_batch_workspace_bytes(kS)), "walk am_ws");
+    check(cudaMalloc(&samp_ws, (size_t) kS * dspark_sample_workspace_bytes()), "walk samp_ws");
+    check(cudaMemset(am_ws, 0, dspark_argmax_batch_workspace_bytes(kS)), "walk am_ws zero");
+
+    for (bool stochastic : {false, true}) {
+        for (int S : {1, kS}) {
+            std::vector<int32_t> init_tok((size_t) kS * kTokStride, -1);
+            for (int s = 0; s < S; ++s) init_tok[(size_t) s * kTokStride] = 42 + s * 113;
+            check(cudaMemcpy(d_tok_ref.p, init_tok.data(), init_tok.size() * 4, cudaMemcpyHostToDevice), "init ref");
+            check(cudaMemcpy(d_tok_fused.p, init_tok.data(), init_tok.size() * 4, cudaMemcpyHostToDevice), "init fused");
+            check(cudaMemset(d_conf_ref.p, 0, d_conf_ref.n * 4), "zero conf ref");
+            check(cudaMemset(d_conf_fused.p, 0, d_conf_fused.n * 4), "zero conf fused");
+
+            // Reference: original multi-launch per-step loop.
+            for (int i = 0; i < kN; ++i) {
+                dspark_markov_gather_batch(d_w1.p, d_tok_ref.p, kTokStride, i, S, d_w1p.p, st);
+                dspark_conf_batch(d_conf_w.p, d_hcout.p, kN, i, d_w1p.p, kHidden, S, kN, d_conf_ref.p, st);
+                dspark_markov_bias_cands_batch(d_w2.p, d_w1p.p, d_cids.p, d_clogs.p, d_ccnt.p, kCap, S, kN, i,
+                                               d_cand_col.p, st);
+                if (stochastic) {
+                    dspark_sample_cands_batch(d_cids.p, d_cand_col.p, d_ccnt.p, kCap, V, d_meta.p, i, S, kN,
+                                              d_tok_ref.p, kTokStride, kN, d_qids_ref.p, d_qp_ref.p, st);
+                } else {
+                    dspark_argmax_cands_batch(d_cids.p, d_cand_col.p, d_ccnt.p, kCap, S, kN, i, d_tok_ref.p, kTokStride,
+                                              i + 1, st);
+                }
+                dspark_markov_bias_fallback_batch(d_w2.p, d_w1p.p, d_logits.p, V, S, kN, i, d_ccnt.p, kCap,
+                                                  d_col_ref.p, st);
+                if (stochastic) {
+                    dspark_sample_fallback_batch(d_col_ref.p, V, d_meta.p, i, S, kN, d_ccnt.p, kCap, d_tok_ref.p,
+                                                 kTokStride, kN, d_qids_ref.p, d_qp_ref.p, samp_ws, st);
+                } else {
+                    dspark_argmax_fallback_batch(d_col_ref.p, V, S, kN, i, d_ccnt.p, kCap, d_tok_ref.p, kTokStride,
+                                                 i + 1, am_ws, st);
+                }
+            }
+
+            // Single-launch fused walk captured inside a CUDA Graph and replayed.
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            check(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "walk begin capture");
+            dspark_markov_walk_cands_batch(d_w1.p, d_w2.p, d_conf_w.p, d_hcout.p, kN, kHidden, d_cids.p, d_clogs.p,
+                                           d_ccnt.p, kCap, d_logits.p, V, S, kN, kN, stochastic,
+                                           stochastic ? d_meta.p : nullptr, d_tok_fused.p, kTokStride, d_conf_fused.p,
+                                           kN, stochastic ? d_qids_fused.p : nullptr,
+                                           stochastic ? d_qp_fused.p : nullptr, d_col_fused.p, st);
+            check(cudaStreamEndCapture(st, &graph), "walk end capture");
+            check(cudaGraphInstantiate(&exec, graph, 0), "walk instantiate");
+            check(cudaGraphLaunch(exec, st), "walk replay 1");
+            check(cudaStreamSynchronize(st), "walk sync");
+            cudaGraphExecDestroy(exec);
+            cudaGraphDestroy(graph);
+
+            const std::vector<int32_t> tr = d_tok_ref.down(), tf = d_tok_fused.down();
+            const std::vector<float> cr = d_conf_ref.down(), cf = d_conf_fused.down();
+            for (int s = 0; s < S; ++s) {
+                for (int i = 0; i < kN; ++i) {
+                    CHECK(tr[(size_t) s * kTokStride + i + 1] == tf[(size_t) s * kTokStride + i + 1]);
+                    uint32_t ca = 0, cb = 0;
+                    std::memcpy(&ca, &cr[(size_t) s * kN + i], 4);
+                    std::memcpy(&cb, &cf[(size_t) s * kN + i], 4);
+                    CHECK(ca == cb);
+                }
+            }
+            if (stochastic) {
+                const std::vector<int32_t> qr = d_qids_ref.down(), qf = d_qids_fused.down();
+                const std::vector<float> pr = d_qp_ref.down(), pf = d_qp_fused.down();
+                for (int s = 0; s < S; ++s) {
+                    for (int i = 0; i < kN; ++i) {
+                        const size_t q0 = ((size_t) s * kN + i) * kDsparkQMax;
+                        for (int q = 0; q < kDsparkQMax; ++q) {
+                            CHECK(qr[q0 + q] == qf[q0 + q]);
+                            uint32_t pa = 0, pb = 0;
+                            std::memcpy(&pa, &pr[q0 + q], 4);
+                            std::memcpy(&pb, &pf[q0 + q], 4);
+                            CHECK(pa == pb);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::printf("fused_markov_walk_parity: greedy+stochastic solo+batch+graph+overflow ok\n");
+    cudaFree(am_ws);
+    cudaFree(samp_ws);
+}
+
 }  // namespace
 
 int main() {
@@ -533,6 +696,7 @@ int main() {
     std::mt19937 rng(2026);
     test_cand_markov_and_sample_parity(rng, st);
     test_vhead_cand_emission_parity(rng, st);
+    test_fused_markov_walk_parity(rng, st);
     check(cudaStreamDestroy(st), "cudaStreamDestroy");
     if (g_fail) return 1;
     std::printf("ds41_dspark_cand_parity: ok\n");

@@ -507,7 +507,136 @@ int wide_reference(const std::vector<float>& l, const std::vector<int>& hist, co
                    int row) {
     const int nv = (int) l.size();
     const int k = (p.top_k > 0 && p.top_k < nv) ? p.top_k : nv;
+    if (unsorted_eligible(p, nv)) return mirror_pick_unsorted(l.data(), nv, hist, p, row);
     return mirror_pick_wide(mirror_sorted(l.data(), nv, hist, p), k, p, row);
+}
+
+// Host mirror of the 2-launch unsorted sampler (`sampler_unsorted.cuh`): 4,096-logit blocks, 256 contiguous
+// 16-element chunks per block, FP64 block sums and single-block scan in vocab-ID order.
+int mirror_pick_unsorted(const float* l, int nv, const std::vector<int>& window, const basalt::kernels::SamplerParams& p,
+                         int row) {
+    constexpr int kBlk = 4096;
+    constexpr int kThr = 256;
+    constexpr int kPer = 16;
+    const float ninf = -std::numeric_limits<float>::infinity();
+    std::vector<int> cnt((size_t) nv, 0);
+    for (int h : window)
+        if (h >= 0 && h < nv) ++cnt[(size_t) h];
+    std::vector<float> s((size_t) nv, ninf);
+    for (int v = 0; v < nv; ++v) {
+        float x = l[v];
+        const int c = cnt[(size_t) v];
+        if (c > 0) {
+            if (x <= 0.0f) x *= p.penalty_repeat; else x /= p.penalty_repeat;
+            x -= (float) c * p.penalty_freq + (c > 0 ? 1.0f : 0.0f) * p.penalty_present;
+        }
+        s[(size_t) v] = (x > ninf) ? x : ninf;
+    }
+    const int n_blocks = (nv + kBlk - 1) / kBlk;
+    const float inv_t = p.temperature > 0.0f ? 1.0f / p.temperature : 0.0f;
+    std::vector<float> bmax((size_t) n_blocks, ninf);
+    std::vector<int> blast((size_t) n_blocks, -1);
+    std::vector<double> bsum((size_t) n_blocks, 0.0);
+    float gmax = ninf;
+    int glast = -1;
+    for (int b = 0; b < n_blocks; ++b) {
+        const int blo = b * kBlk, bhi = std::min(nv, blo + kBlk);
+        for (int v = blo; v < bhi; ++v) {
+            if (s[(size_t) v] > ninf) {
+                if (s[(size_t) v] > bmax[(size_t) b]) bmax[(size_t) b] = s[(size_t) v];
+                if (v > blast[(size_t) b]) blast[(size_t) b] = v;
+            }
+        }
+        if (bmax[(size_t) b] > gmax) gmax = bmax[(size_t) b];
+    }
+    if (!(gmax > ninf)) return 0;
+    const float thresh = p.min_p > 0.0f ? (gmax + std::log(p.min_p)) : ninf;
+    const float smx = gmax * inv_t;
+    std::vector<double> w((size_t) n_blocks, 0.0), pre((size_t) n_blocks, 0.0);
+    double total = 0.0;
+    for (int b = 0; b < n_blocks; ++b) {
+        const int blo = b * kBlk;
+        if (p.min_p > 0.0f) {
+            int slast = -1;
+            double tot_b = 0.0;
+            for (int tid = 0; tid < kThr; ++tid) {
+                double ts = 0.0;
+                for (int j = 0; j < kPer; ++j) {
+                    const int v = blo + tid * kPer + j;
+                    if (v < nv && s[(size_t) v] > ninf && s[(size_t) v] >= thresh) {
+                        ts += std::exp((double) (s[(size_t) v] * inv_t) - (double) smx);
+                        if (v > slast) slast = v;
+                    }
+                }
+                tot_b += ts;
+            }
+            blast[(size_t) b] = slast;
+            bsum[(size_t) b] = slast >= 0 ? tot_b : 0.0;
+            w[(size_t) b] = (bmax[(size_t) b] > ninf && bsum[(size_t) b] > 0.0) ? bsum[(size_t) b] : 0.0;
+        } else {
+            double tot_b = 0.0;
+            if (bmax[(size_t) b] > ninf) {
+                const float bsmx = bmax[(size_t) b] * inv_t;
+                for (int tid = 0; tid < kThr; ++tid) {
+                    double ts = 0.0;
+                    for (int j = 0; j < kPer; ++j) {
+                        const int v = blo + tid * kPer + j;
+                        if (v < nv && s[(size_t) v] > ninf)
+                            ts += std::exp((double) (s[(size_t) v] * inv_t) - (double) bsmx);
+                    }
+                    tot_b += ts;
+                }
+            }
+            bsum[(size_t) b] = tot_b;
+            w[(size_t) b] = (bmax[(size_t) b] > ninf && tot_b > 0.0)
+                                ? tot_b * std::exp((double) (bmax[(size_t) b] * inv_t) - (double) smx)
+                                : 0.0;
+        }
+        if (blast[(size_t) b] > glast) glast = blast[(size_t) b];
+        pre[(size_t) b] = total;
+        total += w[(size_t) b];
+    }
+    if (!(total > 0.0) || !std::isfinite(total)) return glast >= 0 ? glast : 0;
+    const double thr = (double) host_philox_uniform(p.seed, p.counter + (uint64_t) row) * total;
+    int wb = -1;
+    for (int b = 0; b < n_blocks; ++b) {
+        if (blast[(size_t) b] >= 0) wb = b;
+        if (thr < pre[(size_t) b] + w[(size_t) b]) { wb = b; break; }
+    }
+    if (wb < 0) return glast >= 0 ? glast : 0;
+    const int blo = wb * kBlk;
+    double tsum[kThr] = {};
+    for (int tid = 0; tid < kThr; ++tid) {
+        double ts = 0.0;
+        for (int j = 0; j < kPer; ++j) {
+            const int v = blo + tid * kPer + j;
+            if (v < nv && s[(size_t) v] > ninf && s[(size_t) v] >= thresh)
+                ts += std::exp((double) (s[(size_t) v] * inv_t) - (double) smx);
+        }
+        tsum[tid] = ts;
+    }
+    double cum = pre[(size_t) wb];
+    int win_tid = -1;
+    double win_cum = cum;
+    for (int tid = 0; tid < kThr; ++tid) {
+        if (tsum[tid] > 0.0) { win_tid = tid; win_cum = cum; }
+        const double next = cum + tsum[tid];
+        if (thr < next) { win_tid = tid; win_cum = cum; break; }
+        cum = next;
+    }
+    int pick = blast[(size_t) wb] >= 0 ? blast[(size_t) wb] : 0;
+    if (win_tid >= 0) {
+        double c = win_cum;
+        for (int j = 0; j < kPer; ++j) {
+            const int v = blo + win_tid * kPer + j;
+            if (v < nv && s[(size_t) v] > ninf && s[(size_t) v] >= thresh) {
+                pick = v;
+                c += std::exp((double) (s[(size_t) v] * inv_t) - (double) smx);
+                if (thr < c) break;
+            }
+        }
+    }
+    return pick;
 }
 
 // the path the engine takes for a list of k: the top_k kernels up to 64, the wide path past it

@@ -195,4 +195,18 @@ void dspark_sample_fallback_batch(const float* col_batch, int n_vocab, const Dsp
                                   int32_t* dtok_batch, int tok_stride, int q_rows_per_slot, int32_t* q_ids_batch,
                                   float* q_p_batch, void* workspace, void* stream);
 
+/// Single-launch fused `n_steps` DSpark Markov walk over compact exact-rescored verify-head candidates:
+/// executes w1 gather, confidence projection, candidate-scoped Markov bias, and greedy argmax or stochastic
+/// sampling across all `n_steps` in one CUDA-graph-capturable launch (with transparent in-kernel full-vocab
+/// overflow fallback when any `(slot, step)` has `cand_count == 0` or `> cand_cap`).
+/// Bitwise equivalent to the unfused per-step sequence (`gather` + `conf` + `bias_cands`/`fallback` + `argmax`/`sample`).
+void dspark_markov_walk_cands_batch(const uint16_t* w1, const uint16_t* w2, const float* conf_w,
+                                    const float* hcout, int h_rows_per_slot, int n_hidden,
+                                    const int32_t* cand_ids, const float* cand_logits, const uint32_t* cand_count,
+                                    int cand_cap, const float* logits, int n_vocab, int n_slots,
+                                    int slot_logit_rows, int n_steps, bool draw_stochastic,
+                                    const DsparkDrawMeta* meta_batch, int32_t* dtok_batch, int tok_stride,
+                                    float* dconf_batch, int conf_stride, int32_t* q_ids_batch, float* q_p_batch,
+                                    float* col_fallback, void* stream);
+
 }  // namespace basalt::models::deepseek41

@@ -1,6 +1,7 @@
 // src/program/serve/split_pipe.cpp - multi-card SplitPipe worker pool, async N-stage ring-queue, and telemetry.
 #include "split_pipe.hpp"
 
+#include "basalt/core/spin_wait.hpp"
 #include "basalt/core/trace.hpp"
 #include "basalt/core/window_clock.hpp"
 
@@ -69,15 +70,19 @@ bool job_has_decoding(const SplitPipeJob& job) {
 void Runtime::SplitPipe::StageWorker::ensure() {
     if (th.joinable()) return;
     stop = false;
+    sync_wake_locked();
     th = std::thread([this] {
         for (;;) {
             SplitPipeJob* j = nullptr;
             int st = 0;
             {
                 std::unique_lock<std::mutex> lk(mu);
-                cv.wait(lk, [this] { return pending || stop; });
+                basalt::core::spin_wait_cv(
+                    lk, cv, [this] { return (wake_state.load(std::memory_order_acquire) & 5u) != 0u; },
+                    [this] { return pending || stop; });
                 if (stop && !pending) return;
                 pending = false;
+                sync_wake_locked();
                 j = job;
                 st = stage;
             }
@@ -85,6 +90,7 @@ void Runtime::SplitPipe::StageWorker::ensure() {
             {
                 std::lock_guard<std::mutex> lk(mu);
                 done = true;
+                sync_wake_locked();
             }
             cv.notify_one();
         }
@@ -99,6 +105,7 @@ void Runtime::SplitPipe::StageWorker::launch(int st, SplitPipeJob* j) {
         job = j;
         done = false;
         pending = true;
+        sync_wake_locked();
     }
     cv.notify_one();
 }
@@ -106,9 +113,11 @@ void Runtime::SplitPipe::StageWorker::launch(int st, SplitPipeJob* j) {
 void Runtime::SplitPipe::StageWorker::wait() {
     std::unique_lock<std::mutex> lk(mu);
     if (!job) return;
-    cv.wait(lk, [this] { return done; });
+    basalt::core::spin_wait_cv(
+        lk, cv, [this] { return (wake_state.load(std::memory_order_acquire) & 2u) != 0u; }, [this] { return done; });
     job = nullptr;
     done = false;
+    sync_wake_locked();
 }
 
 void Runtime::SplitPipe::StageWorker::shutdown() {
@@ -116,9 +125,20 @@ void Runtime::SplitPipe::StageWorker::shutdown() {
     {
         std::lock_guard<std::mutex> lk(mu);
         stop = true;
+        sync_wake_locked();
     }
     cv.notify_one();
     th.join();
+}
+
+void Runtime::SplitPipe::sync_ring_atomics_locked() {
+    for (int s = 0; s < kMaxStages; ++s) {
+        ring_q_sz_[s].store((uint32_t) ring_q_[s].size(), std::memory_order_release);
+        ring_active_flag_[s].store(ring_active_[s] != nullptr ? 1u : 0u, std::memory_order_release);
+        ring_pause_flag_[s].store(ring_pause_[s] ? 1u : 0u, std::memory_order_release);
+    }
+    const uint8_t ctrl = (ring_stop_ ? 1u : 0u) | (ring_err_ ? 2u : 0u);
+    ring_ctrl_.store(ctrl, std::memory_order_release);
 }
 
 bool Runtime::SplitPipe::has_ring_work_locked() const {
@@ -194,14 +214,24 @@ void Runtime::SplitPipe::ring_worker_loop(int s) {
         SplitPipeJob* j = nullptr;
         {
             std::unique_lock<std::mutex> lk(ring_mu_);
-            ring_cv_.wait(lk, [&] {
-                if (ring_stop_) return true;
-                if (ring_err_ || ring_pause_[s]) return false;
-                return !ring_q_[s].empty() && ring_q_[s + 1].size() < kRingQueueDepth;
-            });
+            basalt::core::spin_wait_cv(
+                lk, ring_cv_,
+                [this, s] {
+                    const uint8_t ctrl = ring_ctrl_.load(std::memory_order_acquire);
+                    if (ctrl & 1u) return true;
+                    if ((ctrl & 2u) || ring_pause_flag_[s].load(std::memory_order_acquire) != 0u) return false;
+                    return ring_q_sz_[s].load(std::memory_order_acquire) > 0u &&
+                           ring_q_sz_[s + 1].load(std::memory_order_acquire) < kRingQueueDepth;
+                },
+                [this, s] {
+                    if (ring_stop_) return true;
+                    if (ring_err_ || ring_pause_[s]) return false;
+                    return !ring_q_[s].empty() && ring_q_[s + 1].size() < kRingQueueDepth;
+                });
             if (ring_stop_) return;
             ring_active_[s] = std::move(ring_q_[s].front());
             ring_q_[s].pop_front();
+            sync_ring_atomics_locked();
             j = ring_active_[s].get();
             ring_cv_.notify_all();
         }
@@ -216,6 +246,7 @@ void Runtime::SplitPipe::ring_worker_loop(int s) {
             } else if (!ring_err_ && !ring_stop_) {
                 ring_q_[s + 1].push_back(std::move(done_job));
             }
+            sync_ring_atomics_locked();
         }
         ring_cv_.notify_all();
     }
@@ -225,12 +256,16 @@ void Runtime::SplitPipe::ensure_ring_workers() {
     if (n_stages < 3) return;
     if (ring_started_stages_ == n_stages) return;
     shutdown_ring();
-    ring_stop_ = false;
-    ring_err_ = false;
-    ring_err_msg_.clear();
-    for (int s = 0; s < kMaxStages; ++s) {
-        ring_pause_[s] = false;
-        ring_offload_ms_[s] = 0.0;
+    {
+        std::lock_guard<std::mutex> lk(ring_mu_);
+        ring_stop_ = false;
+        ring_err_ = false;
+        ring_err_msg_.clear();
+        for (int s = 0; s < kMaxStages; ++s) {
+            ring_pause_[s] = false;
+            ring_offload_ms_[s] = 0.0;
+        }
+        sync_ring_atomics_locked();
     }
     for (int s = 0; s < n_stages - 1; ++s) {
         ring_th_[s] = std::thread([this, s] { ring_worker_loop(s); });
@@ -245,6 +280,7 @@ void Runtime::SplitPipe::enqueue_ring_jobs(std::vector<std::unique_ptr<SplitPipe
         if (ring_err_ || ring_stop_) return;
         for (auto& j : jobs)
             if (j) ring_q_[0].push_back(std::move(j));
+        sync_ring_atomics_locked();
     }
     ring_cv_.notify_all();
 }
@@ -255,14 +291,25 @@ bool Runtime::SplitPipe::pop_final_stage(std::unique_ptr<SplitPipeJob>& out) {
     bool err = false;
     {
         std::unique_lock<std::mutex> lk(ring_mu_);
-        ring_cv_.wait(lk, [&] {
-            return ring_err_ || !ring_q_[last].empty() || !has_ring_work_locked();
-        });
+        basalt::core::spin_wait_cv(
+            lk, ring_cv_,
+            [this, last] {
+                if ((ring_ctrl_.load(std::memory_order_acquire) & 2u) != 0u) return true;
+                if (ring_q_sz_[last].load(std::memory_order_acquire) > 0u) return true;
+                for (int s = 0; s < last; ++s) {
+                    if (ring_q_sz_[s].load(std::memory_order_acquire) > 0u ||
+                        ring_active_flag_[s].load(std::memory_order_acquire) != 0u)
+                        return false;
+                }
+                return true;
+            },
+            [this, last] { return ring_err_ || !ring_q_[last].empty() || !has_ring_work_locked(); });
         if (ring_err_) {
             err = true;
         } else if (!ring_q_[last].empty()) {
             out = std::move(ring_q_[last].front());
             ring_q_[last].pop_front();
+            sync_ring_atomics_locked();
         }
     }
     if (err) {
@@ -287,7 +334,10 @@ void Runtime::SplitPipe::pause_stage(int s) {
     if (s < 0 || s >= n_stages - 1) return;
     std::unique_lock<std::mutex> lk(ring_mu_);
     ring_pause_[s] = true;
-    ring_cv_.wait(lk, [&] { return ring_active_[s] == nullptr; });
+    sync_ring_atomics_locked();
+    basalt::core::spin_wait_cv(
+        lk, ring_cv_, [this, s] { return ring_active_flag_[s].load(std::memory_order_acquire) == 0u; },
+        [this, s] { return ring_active_[s] == nullptr; });
 }
 
 void Runtime::SplitPipe::resume_stage(int s) {
@@ -295,6 +345,7 @@ void Runtime::SplitPipe::resume_stage(int s) {
     {
         std::lock_guard<std::mutex> lk(ring_mu_);
         ring_pause_[s] = false;
+        sync_ring_atomics_locked();
     }
     ring_cv_.notify_all();
 }
@@ -303,11 +354,19 @@ void Runtime::SplitPipe::pause_all_workers() {
     if (n_stages < 3) return;
     std::unique_lock<std::mutex> lk(ring_mu_);
     for (int s = 0; s < n_stages - 1; ++s) ring_pause_[s] = true;
-    ring_cv_.wait(lk, [&] {
-        for (int s = 0; s < n_stages - 1; ++s)
-            if (ring_active_[s] != nullptr) return false;
-        return true;
-    });
+    sync_ring_atomics_locked();
+    basalt::core::spin_wait_cv(
+        lk, ring_cv_,
+        [this] {
+            for (int s = 0; s < n_stages - 1; ++s)
+                if (ring_active_flag_[s].load(std::memory_order_acquire) != 0u) return false;
+            return true;
+        },
+        [this] {
+            for (int s = 0; s < n_stages - 1; ++s)
+                if (ring_active_[s] != nullptr) return false;
+            return true;
+        });
 }
 
 void Runtime::SplitPipe::resume_all_workers() {
@@ -315,6 +374,7 @@ void Runtime::SplitPipe::resume_all_workers() {
     {
         std::lock_guard<std::mutex> lk(ring_mu_);
         for (int s = 0; s < n_stages - 1; ++s) ring_pause_[s] = false;
+        sync_ring_atomics_locked();
     }
     ring_cv_.notify_all();
 }
@@ -325,6 +385,7 @@ void Runtime::SplitPipe::abort_ring(bool print_err) {
         std::unique_lock<std::mutex> lk(ring_mu_);
         ring_err_ = true;
         for (int s = 0; s < kMaxStages; ++s) ring_q_[s].clear();
+        sync_ring_atomics_locked();
         ring_cv_.notify_all();
         ring_cv_.wait(lk, [&] {
             for (int s = 0; s < n_stages - 1; ++s)
@@ -341,6 +402,7 @@ void Runtime::SplitPipe::abort_ring(bool print_err) {
         ring_err_ = false;
         ring_lookups_open_ = false;
         pending_coalesce.clear();
+        sync_ring_atomics_locked();
     }
     ring_cv_.notify_all();
     if (print_err && !msg.empty()) std::printf("ERR %s\n", msg.c_str());
@@ -351,6 +413,7 @@ void Runtime::SplitPipe::shutdown_ring() {
         std::lock_guard<std::mutex> lk(ring_mu_);
         ring_stop_ = true;
         for (int s = 0; s < kMaxStages; ++s) ring_q_[s].clear();
+        sync_ring_atomics_locked();
     }
     ring_cv_.notify_all();
     for (int s = 0; s < kMaxStages; ++s) {
@@ -368,6 +431,7 @@ void Runtime::SplitPipe::shutdown_ring() {
     ring_started_stages_ = 0;
     ring_lookups_open_ = false;
     pending_coalesce.clear();
+    sync_ring_atomics_locked();
 }
 
 void Runtime::SplitPipeDeleter::operator()(SplitPipe* p) const { delete p; }

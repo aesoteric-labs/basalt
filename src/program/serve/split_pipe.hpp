@@ -9,6 +9,7 @@
 #include "basalt/model/batch_driver.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -68,8 +69,16 @@ struct Runtime::SplitPipe {
         bool stop = false;
         bool pending = false;
         bool done = false;
+        // Lock-free wake bitmask mirrored under `mu` for bounded spin-poll handoff:
+        // bit 0 = pending, bit 1 = done, bit 2 = stop.
+        std::atomic<uint32_t> wake_state{0};
         int stage = 0;
         SplitPipeJob* job = nullptr;
+
+        void sync_wake_locked() {
+            const uint32_t bits = (pending ? 1u : 0u) | (done ? 2u : 0u) | (stop ? 4u : 0u);
+            wake_state.store(bits, std::memory_order_release);
+        }
 
         void ensure();
         void launch(int st, SplitPipeJob* j);
@@ -103,6 +112,12 @@ struct Runtime::SplitPipe {
     double ring_offload_ms_[kMaxStages] = {};
     bool ring_stop_ = false;
     bool ring_err_ = false;
+    // Lock-free mirrors of ring queue/active/pause/control state updated under `ring_mu_`
+    // so stage workers and pop_final_stage can spin-poll without mutex contention.
+    std::atomic<uint32_t> ring_q_sz_[kMaxStages]{};
+    std::atomic<uint8_t> ring_active_flag_[kMaxStages]{};
+    std::atomic<uint8_t> ring_pause_flag_[kMaxStages]{};
+    std::atomic<uint8_t> ring_ctrl_{0};   // bit 0 = ring_stop_, bit 1 = ring_err_
     std::string ring_err_msg_;
     int ring_started_stages_ = 0;
     bool ring_lookups_open_ = false;
@@ -164,6 +179,7 @@ struct Runtime::SplitPipe {
     }
 
 private:
+    void sync_ring_atomics_locked();
     bool has_ring_work_locked() const;
     void ring_worker_loop(int s);
 };

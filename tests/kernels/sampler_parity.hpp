@@ -64,6 +64,12 @@ struct SelList {
 
 inline int sampled_k(int top_k, int nv) { return (top_k > 0 && top_k < nv) ? top_k : nv; }
 
+inline bool unsorted_eligible(const basalt::kernels::SamplerParams& p, int nv) {
+    const int k = sampled_k(p.top_k, nv);
+    return k == nv && k > 64 && p.top_p >= 1.0f && p.min_p >= 0.0f && p.min_p <= 1.0f &&
+           p.top_ids == nullptr && p.n_top == 0 && nv <= 262144;
+}
+
 // Rows uploaded once and sampled under many parameter sets: `sample` returns the picks of one launch on `stream`
 // (nullptr: the legacy stream), -1 prefilled as in `run`.
 struct DeviceRows {
@@ -117,6 +123,8 @@ SelList mirror_select(const float* l, int nv, const std::vector<int>& window, co
                       int k);
 int mirror_pick(const SelList& sel, int k, const basalt::kernels::SamplerParams& p, int row);
 SelList mirror_sorted(const float* l, int nv, const std::vector<int>& window, const basalt::kernels::SamplerParams& p);
+int mirror_pick_unsorted(const float* l, int nv, const std::vector<int>& window, const basalt::kernels::SamplerParams& p,
+                         int row);
 int mirror_pick_any(const SelList& sel, int k, const basalt::kernels::SamplerParams& p, int row);
 double mirror_prob_any(const SelList& sel, int k, const basalt::kernels::SamplerParams& p, int q);
 int probe_parity();
