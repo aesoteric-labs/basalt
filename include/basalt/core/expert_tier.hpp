@@ -26,7 +26,9 @@
 #include "basalt/prefill/peer_share.hpp"
 #include "basalt/platform/mapped_file.hpp"
 #include "basalt/core/file_reads.hpp"
+#include "basalt/core/spec_heat_log.hpp"
 #include "basalt/core/tier_policy.hpp"
+#include "basalt/core/victim_lru.hpp"
 
 #include <cuda_runtime.h>
 
@@ -191,6 +193,26 @@ public:
         bool scratch[kMaxK] = {};          ///< `dev` points into temporary fetch_scratch_ (not a permanent VRAM slot)
         bool reading[kMaxK] = {};          ///<  is a RAM place a file read is filling (await_reads)
         bool dropped[kMaxK] = {};          ///< id -1: --route-tail-skip dropped the entry; nothing computes it
+
+        /// Disjointness guard: ensures `dev[i]`, `peer[i]`, `dropped[i]`, and `fetch_queued[i]` are mutually exclusive.
+        /// Returns the number of invariant violations repaired (0 in healthy operation).
+        int enforce_peer_disjoint() {
+            int fixed = 0;
+            for (int i = 0; i < k; ++i) {
+                if (dropped[i]) {
+                    if (dev[i] || peer[i] || host[i] || fetched[i] || fetch_queued[i]) ++fixed;
+                    dev[i] = peer[i] = host[i] = nullptr;
+                    fetched[i] = fetch_queued[i] = scratch[i] = false;
+                } else if (dev[i] && peer[i]) {
+                    peer[i] = nullptr;
+                    ++fixed;
+                } else if (peer[i] && (fetch_queued[i] || scratch[i])) {
+                    fetch_queued[i] = scratch[i] = false;
+                    ++fixed;
+                }
+            }
+            return fixed;
+        }
     };
 
     /// The window rows that use one looked-up expert: row i of token tok[i] is `row[i]` of the output rows.
@@ -263,6 +285,17 @@ public:
     /// dynamic slots with strictly hotter pinned RAM experts (queued asynchronously on `copy_stream_` when
     /// `async_swaps` is true), and seeds `looks_` up to `kLookCap / 2` for prompt-hot experts. No-op when frozen.
     void warm_from_hist(const float* hist, int64_t len, bool async_swaps = false);
+    /// Seeds heat (`looks_`, `uses_`, `stamp_`, and `profile_looks_`) monotonically from a prefill routing histogram
+    /// without moving VRAM slots. No-op when frozen.
+    void seed_heat_from_hist(const float* hist, int64_t len);
+    /// Defers heat (`looks_`) and persistent profile (`profile_looks_`) updates during a speculative verify window
+    /// `[pos0, pos0 + n_rows)` until `commit_spec_window(next_pos)` commits strictly the accepted prefix `[0, next_pos - pos0)`.
+    void begin_spec_window(int64_t pos0, int n_rows);
+    void commit_spec_window(int64_t next_pos);
+    void discard_spec_window();
+    bool spec_window_active() const { return spec_heat_.active(); }
+    uint64_t rotated_swaps() const { return rotated_swaps_; }
+    uint64_t avoided_swap_bytes() const { return avoided_swap_bytes_; }
     /// Whether lend() can give up part of the base or extension arena (ExpertTierSpec::lend_segment, copies, a segmented arena).
     bool partial_lend() const { return !live_.empty() || ext_partial_lend(); }
     /// Leaves `bytes` device bytes free above the floor by giving up the fewest slots: the ones beside the base arena,
@@ -600,6 +633,11 @@ private:
     /// Pointer and byte capacity of pinned RAM place `place` in `layer`.
     uint8_t* ram_place_ptr(int layer, int32_t place) const;
     uint64_t ram_place_cap(int layer, int32_t place) const;
+    bool has_ram_spare(int layer) const { return !ram_spares_.empty() && !ram_spares_[(size_t) layer].empty(); }
+    uint64_t max_ram_spare_cap(int layer) const;
+    int32_t take_ram_spare(int layer, uint64_t out_bytes, uint64_t prefer_max_cap);
+    void return_ram_spare(int layer, int32_t place);
+    void ensure_vlru() const;
     /// v8: the CPU share of a per-expert layer, in jobs grouped by their format (the uniform path above stays untouched).
     /// `start` null: one entry per expert, token 0, output row i; else entries [start[i], start[i + 1)).
     void cpu_start_grouped(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
@@ -806,7 +844,14 @@ private:
     std::vector<uint64_t> ram_compact_span_;///< [layer] exact byte span of compact-packed RAM experts in this layer
     std::vector<std::vector<uint64_t>> ram_place_off_; ///< [layer][place] byte offset in ram_[layer] when ram_compact_[layer]
     std::vector<std::vector<uint64_t>> ram_place_cap_; ///< [layer][place] byte capacity of each compact RAM place
-    bool ram_compact_spare_ = false;        ///< true when compact v8 RAM layers include one max-blob swap spare for home swaps
+    bool ram_compact_spare_ = false;        ///< true when compact v8 RAM layers include swap spare(s) for home swaps
+    bool ram_compact_spares_per_class_ = false;   ///< true when compact v8 RAM layers allocate one spare per distinct size class
+    std::vector<std::vector<int32_t>> ram_spares_;   ///< [layer] free pinned RAM spare place indices for zero-memcpy rotation
+    mutable VictimLru vlru_;                ///< O(1) bucketed LRU index over live base + ext slots
+    mutable bool vlru_dirty_ = true;        ///< rebuild vlru_ lazily after structural or bulk-decay changes
+    SpecHeatLog spec_heat_;                 ///< deferred speculative window heat/profile picks
+    uint64_t rotated_swaps_ = 0;            ///< zero-memcpy home swaps completed by pointer/place rotation
+    uint64_t avoided_swap_bytes_ = 0;       ///< host memcpy payload bytes avoided by per-class spare rotation
     core::policy::Homes homes_;
     std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
     int cover_ = 0;                         ///< experts per layer in the RAM tier

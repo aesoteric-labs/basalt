@@ -54,6 +54,8 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
             if (split_ && (split_pipe_busy_mask_ & (1u << c))) continue;
             ToCard there(*this, c);
             op_[(size_t) c]->commit_window(pos, stream_);
+            std::string te;
+            if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(te)) tc->commit_spec_window(pos);
             op_[(size_t) c]->end_window();
         }
         prepare_row0(anchor, pos);
@@ -83,6 +85,8 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
         if (split_ && (split_pipe_busy_mask_ & (1u << c))) continue;
         ToCard there(*this, c);
         op_[(size_t) c]->commit_window(pos, stream_);
+        std::string te;
+        if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(te)) tc->commit_spec_window(pos);
         op_[(size_t) c]->end_window();   // what is still queued runs while it drafts
     }
     prepare_row0(anchor, pos);
@@ -166,6 +170,8 @@ model::Result Session::draft_batch(ModelSession* const* peers, const int32_t* an
             if (s->split_ && (s->split_pipe_busy_mask_ & (1u << c))) continue;
             ToCard there(*s, c);
             s->op_[(size_t) c]->commit_window(pos[i], s->stream_);
+            std::string te;
+            if (core::ExpertTier* tc = s->op_[(size_t) c]->expert_tier(te)) tc->commit_spec_window(pos[i]);
             s->op_[(size_t) c]->end_window();
         }
         s->prepare_row0(anchors[i], pos[i]);

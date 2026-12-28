@@ -36,6 +36,7 @@ void ExpertTier::shrink() {
     ext_live_.clear();
     ext_per_layer_ = 0;
     refresh_home_snap();
+    vlru_dirty_ = true;
 }
 
 void ExpertTier::lend_all() {
@@ -61,6 +62,7 @@ void ExpertTier::lend_all() {
     cache_.close();
     close_fetch_scratch();
     refresh_home_snap();
+    vlru_dirty_ = true;
 }
 
 bool ExpertTier::reopen_base(int64_t n, std::string& err) {
@@ -77,6 +79,7 @@ bool ExpertTier::reopen_base(int64_t n, std::string& err) {
     lent_per_layer_ = 0;
     owner_.assign((size_t) base_slots(), -1);
     busy_.assign((size_t) base_slots(), 0);
+    vlru_dirty_ = true;
     return true;
 }
 
@@ -161,6 +164,7 @@ bool ExpertTier::open_base(int64_t per_layer, std::string& err) {
     }
     base_zero_pending_ = true;
     if (seg) count_live();
+    vlru_dirty_ = true;
     return true;
 }
 
@@ -173,6 +177,7 @@ void ExpertTier::count_live() {
         while (k < base_n(l) && phys_[(size_t) (base_lo_[(size_t) l] + k)] < mapped) ++k;
         live_[(size_t) l] = k;
     }
+    vlru_dirty_ = true;
 }
 
 int64_t ExpertTier::live_base() const {
@@ -341,6 +346,7 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
         mark_tier_failed();
     }
     refresh_home_snap();
+    vlru_dirty_ = true;
 }
 
 bool ExpertTier::lend(uint64_t bytes) {
@@ -812,6 +818,7 @@ void ExpertTier::grow_start(const float* hist) {
     ext_cap_ = any_tiered ? std::move(caps) : std::vector<uint64_t>{};
     owner_.resize((size_t) slot_total(), -1);
     busy_.resize((size_t) slot_total(), 0);
+    vlru_dirty_ = true;
     basalt::log::info(s_.area.c_str(), "VRAM expert tier %lld of %d experts per layer (%lld beside the prompt workspaces)",
                  (long long) (per_layer_ + n), n_expert_, (long long) per_layer_);
     const float* const h = s_.diag_tier_frozen ? nullptr : hist;

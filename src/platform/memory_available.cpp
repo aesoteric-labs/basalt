@@ -2,6 +2,7 @@
 // This file: the memory the host can give (the cgroup and /proc readers), the RAM budget, the memory watchdog and the
 // RAM guard.
 #include "memory_internal.hpp"
+#include "basalt/core/cgroup_mount.hpp"
 
 namespace basalt::platform {
 
@@ -247,7 +248,11 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
             if (path == mroot) break;
         }
     } else if (v2) {
-        for (auto path = visible_group(root, v2_path); path.string().rfind(root.string(), 0) == 0;
+        basalt::core::CgroupV2Resolved resolved;
+        const std::filesystem::path mountinfo = std::filesystem::path(self_cgroup).parent_path() / "mountinfo";
+        if (!basalt::core::resolve_cgroup_v2_mount(root, "/" + v2_path, mountinfo, resolved)) return false;
+        const std::filesystem::path walk_root = resolved.walk_root;
+        for (auto path = resolved.path; basalt::core::is_within_cgroup_root(path, walk_root);
              path = path.parent_path()) {
             std::ifstream limit_file(path / "memory.max"), current_file(path / "memory.current");
             std::string limit;
@@ -269,7 +274,7 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
                     m.cgroup_free = std::min(m.cgroup_free, raw_room);
                 } catch (...) { return false; }
             }
-            if (path == root) break;
+            if (path == walk_root || path.parent_path() == path) break;
         }
     }
     m.available = bytes;

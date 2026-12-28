@@ -32,6 +32,7 @@ void ExpertTier::count_ext_live() {
         while (k < ext_per_layer_ && ext_phys_[(size_t) (ext_lo(l) + k)] < mapped) ++k;
         ext_live_[(size_t) l] = k;
     }
+    vlru_dirty_ = true;
 }
 
 void ExpertTier::keep_hottest_ext(const std::vector<int64_t>& keep_ext) {
@@ -169,6 +170,7 @@ void ExpertTier::keep_hottest_ext(const std::vector<int64_t>& keep_ext) {
         mark_tier_failed();
     }
     refresh_home_snap();
+    vlru_dirty_ = true;
 }
 
 }  // namespace basalt::core

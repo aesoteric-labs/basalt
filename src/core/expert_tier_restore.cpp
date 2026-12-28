@@ -245,6 +245,7 @@ bool ExpertTier::finish_bulk() {
     bulk_sizes_.clear();
     bulk_submit_failed_ = false;
     ext_zero_pending_ = false;
+    vlru_dirty_ = true;
     return ok;
 }
 
@@ -530,16 +531,125 @@ void ExpertTier::warm_from_hist(const float* hist, int64_t len, bool async_swaps
         }
     }
 
-    // Seed lookup counts up to [1, kLookCap / 2] (and pre-warm `uses_` for top prompt-hot experts when admit_uses > 1)
-    // so decode admission protects prompt-hot experts from one-hit eviction while letting decode-hot experts climb.
-    if (!looks_.empty() || !uses_.empty()) {
-        for (int l = 0; l < n_layers_; ++l) {
-            const size_t base = (size_t) l * (size_t) n_expert_;
+    vlru_dirty_ = true;
+    seed_heat_from_hist(hist, len);
+}
+
+void ExpertTier::seed_heat_from_hist(const float* hist, int64_t len) {
+    if (s_.diag_tier_frozen || !hist || n_layers_ <= 0 || n_expert_ <= 0) return;
+    if (len < (int64_t) n_layers_ * (int64_t) n_expert_) return;
+    std::vector<int32_t> order;
+    order.reserve((size_t) n_expert_);
+    for (int l = 0; l < n_layers_; ++l) {
+        const size_t base = (size_t) l * (size_t) n_expert_;
+        const float* const hrow = hist + base;
+        if (!looks_.empty() || !uses_.empty()) {
             core::policy::seed_prefill_counts(
-                s_.diag_tier_frozen, n_expert_, hist + base, looks_.empty() ? nullptr : looks_.data() + base,
+                s_.diag_tier_frozen, n_expert_, hrow, looks_.empty() ? nullptr : looks_.data() + base,
                 uses_.empty() ? nullptr : uses_.data() + base, s_.admit_uses);
         }
+        // Warm LRU stamps in ascending histogram order so prompt-hot resident experts beat prompt-cold ones
+        // under both pure-LRU and frequency+LRU policies, and feed prompt mass into persistent profile learning.
+        order.clear();
+        for (int e = 0; e < n_expert_; ++e) {
+            const float h = hrow[(size_t) e];
+            if (!std::isfinite(h) || h <= 0.0f) continue;
+            order.push_back(e);
+            if (!profile_looks_.empty())
+                profile_looks_[base + (size_t) e] += (uint64_t) std::max<long long>(1ll, std::llround((double) h));
+        }
+        std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+            return hrow[(size_t) a] < hrow[(size_t) b];
+        });
+        for (int32_t e : order) stamp_[base + (size_t) e] = ++tick_;
     }
+    vlru_dirty_ = true;
+}
+
+void ExpertTier::begin_spec_window(int64_t pos0, int n_rows) {
+    if (n_rows <= 1) {
+        spec_heat_.discard();
+        return;
+    }
+    spec_heat_.begin(pos0, n_rows);
+}
+
+void ExpertTier::commit_spec_window(int64_t next_pos) {
+    if (!spec_heat_.active()) return;
+    const int accepted = spec_heat_.commit(next_pos, [this](int layer, int e) {
+        if (layer < 0 || layer >= n_layers_ || e < 0 || e >= n_expert_) return;
+        const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) e;
+        map_.note(layer, e);
+        if (!profile_looks_.empty()) ++profile_looks_[idx];
+        if (!looks_.empty()) {
+            core::policy::count_look(looks_[idx]);
+            if (!vlru_dirty_ && res_[idx] >= 0) vlru_.touch(res_[idx], looks_[idx]);
+        }
+    });
+    if (accepted > 0) {
+        if (!uses_.empty() && core::policy::use_half_life(token_, (uint64_t) accepted))
+            for (uint16_t& u : uses_) u >>= 1;
+        if (!looks_.empty() && core::policy::crosses(token_, (uint64_t) accepted, (uint64_t) s_.victim_half_life)) {
+            for (uint16_t& u : looks_) u >>= 1;
+            vlru_dirty_ = true;
+        }
+        token_ += (uint64_t) accepted;
+    }
+}
+
+void ExpertTier::discard_spec_window() { spec_heat_.discard(); }
+
+uint64_t ExpertTier::max_ram_spare_cap(int layer) const {
+    if (ram_spares_.empty()) return 0;
+    uint64_t best = 0;
+    for (int32_t sp : ram_spares_[(size_t) layer]) best = std::max(best, ram_place_cap(layer, sp));
+    return best;
+}
+
+int32_t ExpertTier::take_ram_spare(int layer, uint64_t out_bytes, uint64_t prefer_max_cap) {
+    if (ram_spares_.empty()) return -1;
+    auto& pool = ram_spares_[(size_t) layer];
+    size_t best_pref = pool.size(), best_any = pool.size();
+    uint64_t pref_cap = ~uint64_t{0}, any_cap = ~uint64_t{0};
+    for (size_t i = 0; i < pool.size(); ++i) {
+        const uint64_t cap = ram_place_cap(layer, pool[i]);
+        if (cap < out_bytes) continue;
+        if (cap <= prefer_max_cap && cap < pref_cap) {
+            best_pref = i;
+            pref_cap = cap;
+        }
+        if (cap < any_cap) {
+            best_any = i;
+            any_cap = cap;
+        }
+    }
+    const size_t pick = best_pref < pool.size() ? best_pref : best_any;
+    if (pick >= pool.size()) return -1;
+    const int32_t sp = pool[pick];
+    pool[pick] = pool.back();
+    pool.pop_back();
+    spare_[(size_t) layer] = pool.empty() ? -1 : pool.back();
+    return sp;
+}
+
+void ExpertTier::return_ram_spare(int layer, int32_t place) {
+    if (place < 0 || ram_spares_.empty()) return;
+    auto& pool = ram_spares_[(size_t) layer];
+    pool.push_back(place);
+    spare_[(size_t) layer] = place;
+}
+
+void ExpertTier::ensure_vlru() const {
+    if (!vlru_dirty_ && vlru_.ready() && vlru_.slot_count() == owner_.size()) return;
+    std::vector<int64_t> base_live((size_t) n_layers_, 0), ext_live((size_t) n_layers_, 0);
+    for (int l = 0; l < n_layers_; ++l) {
+        base_live[(size_t) l] = live_n(l);
+        ext_live[(size_t) l] = ext_per_layer_ > 0 ? ext_live_n(l) : 0;
+    }
+    vlru_.rebuild(n_layers_, n_expert_, owner_.size(), !looks_.empty(), base_lo_, base_live, base_slots(),
+                  ext_per_layer_, ext_live, owner_, stamp_, looks_,
+                  [this](int l, int32_t s) { return slot_cap(l, s); });
+    vlru_dirty_ = false;
 }
 
 }  // namespace basalt::core

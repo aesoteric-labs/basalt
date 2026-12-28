@@ -394,6 +394,8 @@ void FileExpertSource::close() {
     xstage_pinned_ = false;
     xstage_cap_ = 0;
     xstage_blob_ = 0;
+    xstage_buf_size_.clear();
+    exchange_storage_.clear();
     override_.clear();
     staged_.clear();
     exchanges_ = 0;
@@ -496,8 +498,15 @@ bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, in
         const int64_t l = pairs[i].first, e = pairs[i].second;
         if (l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_) continue;
         // an expert held in RAM is not read from the file
-        if (complement_ready_ && complement_offsets_[(size_t) l * (size_t) n_expert_ + (size_t) e] != kNoComplement)
-            continue;
+        if (complement_ready_) {
+            const size_t idx = (size_t) l * (size_t) n_expert_ + (size_t) e;
+            if (exchange_storage_.active() ? exchange_storage_.resident(idx).host != nullptr
+                                           : complement_offsets_[idx] != kNoComplement)
+                continue;
+            if (exchange_storage_.active() && complement_offsets_[idx] != kNoComplement &&
+                complement_offsets_[idx] >= homes_start())
+                continue;
+        }
         if (const uint8_t* b = mapped_blob(l, e)) basalt::platform::advise_willneed(b, blob_bytes_at(l, e));
     }
     return true;
@@ -519,8 +528,11 @@ bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     const uint64_t bytes = blob_bytes_at(layer, expert);
     if (complement_ready_) {
-        const uint8_t* held = complement_offsets_[index] != kNoComplement
-                                  ? host_at(complement_offsets_[index], bytes) : nullptr;
+        const uint8_t* held = nullptr;
+        if (exchange_storage_.active()) held = exchange_storage_.resident(index).host;
+        if (held == nullptr && complement_offsets_[index] != kNoComplement &&
+            (!exchange_storage_.active() || complement_offsets_[index] >= homes_start()))
+            held = host_at(complement_offsets_[index], bytes);
         if (held == nullptr && !override_.empty()) held = override_[index];
         if (held != nullptr) {
             std::memcpy(dst, held, (size_t) bytes);
@@ -539,9 +551,14 @@ bool FileExpertSource::file_extent(int64_t layer, int64_t expert, int& fd, uint6
     const uint8_t* b = mapped_blob(layer, expert);
     if (b == nullptr || fd_ < 0) return false;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
-    // a blob held in RAM (the complement, or a staged exchange) is not read from the file
-    if (complement_ready_ && (complement_offsets_[index] != kNoComplement || (!override_.empty() && override_[index] != nullptr)))
-        return false;
+    // a blob held in RAM (the complement, rotated buffer, or a staged exchange) is not read from the file
+    if (complement_ready_) {
+        if (exchange_storage_.active() && exchange_storage_.resident(index).host != nullptr) return false;
+        if ((!exchange_storage_.active() || complement_offsets_[index] >= homes_start()) &&
+            complement_offsets_[index] != kNoComplement)
+            return false;
+        if (!override_.empty() && override_[index] != nullptr) return false;
+    }
     fd = fd_;
     offset = file_off_ + (uint64_t) (b - base_);
     return true;
@@ -591,8 +608,10 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
     const uint8_t* result = nullptr;
     bool from_files = true;
     if (complement_ready_) {
-        result = complement_offsets_[index] != kNoComplement
-                     ? host_at(complement_offsets_[index], bytes) : nullptr;
+        if (exchange_storage_.active()) result = exchange_storage_.resident(index).host;
+        if (result == nullptr && complement_offsets_[index] != kNoComplement &&
+            (!exchange_storage_.active() || complement_offsets_[index] >= homes_start()))
+            result = host_at(complement_offsets_[index], bytes);
         if (result != nullptr) {
             ram_reads_.fetch_add(1, std::memory_order_relaxed);
             from_files = false;
@@ -614,6 +633,12 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
 const uint8_t* FileExpertSource::resident_blob(int64_t layer, int64_t expert) const {
     if (!complement_ready_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return nullptr;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (exchange_storage_.active()) {
+        if (const uint8_t* p = exchange_storage_.resident(index).host) return p;
+        if (complement_offsets_[index] != kNoComplement && complement_offsets_[index] >= homes_start())
+            return host_at(complement_offsets_[index], blob_bytes_at(layer, expert));
+        return !override_.empty() ? override_[index] : nullptr;
+    }
     if (complement_offsets_[index] != kNoComplement)
         return host_at(complement_offsets_[index], blob_bytes_at(layer, expert));
     return !override_.empty() ? override_[index] : nullptr;
@@ -665,7 +690,14 @@ void FileExpertSource::advise_cpu(int64_t layer, const int32_t* ids, int64_t n) 
 bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
     if (!complement_ready_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
-    if (index >= complement_offsets_.size() || complement_offsets_[index] == kNoComplement) return false;
+    if (exchange_storage_.active()) {
+        if (exchange_storage_.resident(index).host != nullptr) return true;
+        if (index >= complement_offsets_.size() || complement_offsets_[index] == kNoComplement ||
+            complement_offsets_[index] < homes_start())
+            return false;
+    } else if (index >= complement_offsets_.size() || complement_offsets_[index] == kNoComplement) {
+        return false;
+    }
     const uint64_t bytes = blob_bytes_at(layer, expert);
     if (complement_offsets_[index] >= homes_start()) {
         const int r = detail::home_region_find(homes_, complement_offsets_[index], bytes);
@@ -681,6 +713,9 @@ bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
 const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) const {
     if (!pinned(layer, expert)) return nullptr;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (exchange_storage_.active()) {
+        if (const uint8_t* dev = exchange_storage_.resident(index).device) return dev;
+    }
     const uint64_t off = complement_offsets_[index];
     if (off < complement_bytes_ && complement_device_ == nullptr) return nullptr;
     if (off >= homes_start()) {

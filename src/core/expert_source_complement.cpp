@@ -654,6 +654,10 @@ void FileExpertSource::unregister_complement() {
 }
 
 bool FileExpertSource::unpin_complement(std::string& err) {
+    if (exchange_storage_.active()) {
+        err = "exchange buffer rotation keeps the expert RAM mapped";
+        return false;
+    }
     if (complement_allocation_.allocation_pinned()) {
         err = "host VMM keeps the expert RAM pinned";
         return false;

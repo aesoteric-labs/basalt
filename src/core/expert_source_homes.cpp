@@ -211,7 +211,8 @@ uint64_t FileExpertSource::homes_bytes() const {
 uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>& rank,
                                   const std::function<bool(int32_t, int32_t)>& skip, bool pin, int64_t& count) {
     count = 0;
-    if (!complement_ready_ || top_arena_ != nullptr || !override_.empty() || !staged_.empty()) return 0;
+    if (!complement_ready_ || top_arena_ != nullptr || !override_.empty() || !staged_.empty() || exchange_storage_.active())
+        return 0;
     basalt::platform::HostMemory hm;
     const uint64_t avail = basalt::platform::host_available_memory(hm) ? (pin ? hm.pinnable : hm.available) : 0;
     if (avail == 0) return 0;
@@ -303,19 +304,28 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
 bool FileExpertSource::has_resident(int64_t layer, int64_t expert) const {
     if (!complement_ready_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (exchange_storage_.active()) {
+        if (exchange_storage_.resident(index).host != nullptr) return true;
+        return index < complement_offsets_.size() && complement_offsets_[index] != kNoComplement &&
+               complement_offsets_[index] >= homes_start();
+    }
     return index < complement_offsets_.size() && complement_offsets_[index] != kNoComplement;
 }
 
 bool FileExpertSource::resident_in_top_up(int64_t layer, int64_t expert) const {
-    if (!has_resident(layer, expert)) return false;
+    if (exchange_storage_.active() || !has_resident(layer, expert)) return false;
     const uint64_t off = complement_offsets_[(size_t) layer * (size_t) n_expert_ + (size_t) expert];
     return off >= complement_bytes_ && off < homes_start();
 }
 
-bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err) {
+bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bounce) {
     err.clear();
     if (n <= xstage_cap_) return true;
     if (!staged_.empty()) { err = "FileExpertSource: exchange buffers are in use"; return false; }
+    if (exchange_storage_.active()) {
+        err = "FileExpertSource: reserve maximum exchange capacity before enabling rotation";
+        return false;
+    }
     uint64_t blob = 0;
     for (const uint64_t b : layer_blob_bytes_) blob = std::max(blob, b);
     if (blob == 0 || n <= 0) { err = "FileExpertSource: no expert geometry for the exchange buffers"; return false; }
@@ -325,24 +335,92 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err) {
         xstage_ = nullptr;
         xstage_cap_ = 0;
     }
-    const size_t total = (size_t) n * (size_t) blob;
-    if (total > platform::ram_budget(nullptr, false)) {
-        err = "the exchange buffers need " + std::to_string(total >> 20) + " MiB of RAM, which is not available";
+    if ((uint64_t) n > std::numeric_limits<size_t>::max() / blob) {
+        err = "FileExpertSource: exchange allocation size overflow";
         return false;
     }
-    void* p = nullptr;   // page-locked when the pinnable RAM has room, else ordinary memory
-    if (total <= platform::ram_budget() && cudaHostAlloc(&p, total, cudaHostAllocDefault) == cudaSuccess &&
+    const char* rotate_env = std::getenv("BASALT_EXCHANGE_ROTATE");
+    const bool rotate_explicit = rotate_env && std::strcmp(rotate_env, "1") == 0;
+    const bool rotate_disabled = rotate_env && std::strcmp(rotate_env, "0") == 0;
+    bool uniform_layer_sizes = true;
+    for (const uint64_t b : layer_blob_bytes_)
+        if (b != 0 && b != blob) { uniform_layer_sizes = false; break; }
+    // Uniform-size packs work identically with 1-arg exchange_buffer(q) and enable rotation by default;
+    // multi-size packs require callers to pass layer to exchange_buffer(q, layer) and opt in with BASALT_EXCHANGE_ROTATE=1.
+    const bool rotate_want = !rotate_disabled && (uniform_layer_sizes || rotate_explicit);
+    bounce = std::max<int64_t>(0, std::min(bounce, n));
+    const uint64_t rotate_total =
+        detail::ExchangeStorage::exchange_bytes_needed(layer_blob_bytes_, (size_t) n, (size_t) bounce);
+    const uint64_t copy_total = (uint64_t) n * blob;
+    const uint64_t pinned_budget = platform::ram_budget();
+    const bool fully_mapped_complement =
+        complement_ready_ && complement_pinned_ && complement_pin_limit_ >= complement_bytes_ &&
+        complement_slice_at_.empty() && complement_host_ != nullptr && complement_device_ != nullptr &&
+        complement_bytes_ > 0 && top_arena_ == nullptr && homes_.empty() && expert_bytes_.empty();
+    const bool try_rotate = rotate_want && fully_mapped_complement && rotate_total != 0 &&
+                            rotate_total <= std::numeric_limits<size_t>::max() && rotate_total <= pinned_budget;
+    if (!try_rotate && copy_total > platform::ram_budget(nullptr, false)) {
+        err = "the exchange buffers need " + std::to_string(copy_total >> 20) + " MiB of RAM, which is not available";
+        return false;
+    }
+    void* p = nullptr;
+    size_t alloc_total = (size_t) copy_total;
+    bool rotated_alloc = false;
+    if (try_rotate &&
+        cudaHostAlloc(&p, (size_t) rotate_total, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
         p != nullptr) {
         xstage_pinned_ = true;
+        alloc_total = (size_t) rotate_total;
+        rotated_alloc = true;
     } else {
         (void) cudaGetLastError();
-        p = std::malloc(total);
-        xstage_pinned_ = false;
-        if (p == nullptr) { err = "FileExpertSource: cannot allocate the exchange buffers"; return false; }
+        if (copy_total > platform::ram_budget(nullptr, false)) {
+            err = "the exchange buffers need " + std::to_string(copy_total >> 20) + " MiB of RAM, which is not available";
+            return false;
+        }
+        if (copy_total <= pinned_budget && cudaHostAlloc(&p, (size_t) copy_total, cudaHostAllocDefault) == cudaSuccess &&
+            p != nullptr) {
+            xstage_pinned_ = true;
+        } else {
+            (void) cudaGetLastError();
+            p = std::malloc((size_t) copy_total);
+            xstage_pinned_ = false;
+            if (p == nullptr) { err = "FileExpertSource: cannot allocate the exchange buffers"; return false; }
+        }
     }
     xstage_ = (uint8_t*) p;
     xstage_cap_ = n;
     xstage_blob_ = blob;
+    xstage_buf_size_.assign((size_t) n, 0);
+    if (rotated_alloc) {
+        std::string reason;
+        void* device = nullptr;
+        if (cudaHostGetDevicePointer(&device, p, 0) == cudaSuccess && device != nullptr) {
+            try {
+                std::vector<uint64_t> sizes(complement_offsets_.size(), 0);
+                for (size_t i = 0; i < sizes.size(); ++i) {
+                    const size_t layer = n_expert_ > 0 ? i / (size_t) n_expert_ : 0;
+                    sizes[i] = layer < layer_blob_bytes_.size() ? layer_blob_bytes_[layer] : 0;
+                }
+                if (exchange_storage_.initialize_sized(complement_offsets_, sizes,
+                                                       const_cast<uint8_t*>(complement_host_), complement_device_,
+                                                       complement_bytes_, xstage_, (const uint8_t*) device,
+                                                       (uint64_t) alloc_total, (size_t) n, (size_t) bounce, reason)) {
+                    basalt::log::info("basalt",
+                                      "FileExpertSource: exchange buffer rotation enabled: %lld buffers in %zu block "
+                                      "sizes (largest %llu bytes, %.2f GiB page-locked); no host commit memcpy",
+                                      (long long) n, exchange_storage_.block_sizes(), (unsigned long long) blob,
+                                      (double) alloc_total / 1073741824.0);
+                }
+            } catch (const std::bad_alloc&) { reason = "buffer metadata allocation failed"; }
+        } else {
+            (void) cudaGetLastError();
+            reason = "exchange buffers could not be mapped";
+        }
+        if (!exchange_storage_.active() && !reason.empty())
+            basalt::log::info("basalt", "FileExpertSource: exchange rotation unavailable; retaining copy path: %s",
+                              reason.c_str());
+    }
     return true;
 }
 
@@ -420,29 +498,54 @@ void FileExpertSource::spare_return(int64_t layer, uint64_t off) {
     spare_free_.emplace_back(off, cap);
 }
 
-uint8_t* FileExpertSource::exchange_buffer(int64_t q) const {
+uint8_t* FileExpertSource::exchange_buffer(int64_t q, int64_t layer) const {
     if (xstage_ == nullptr || q < 0 || q >= xstage_cap_) return nullptr;
+    if (exchange_storage_.active()) {
+        const size_t bytes = (layer >= 0 && layer < n_layers_) ? (size_t) layer_blob_bytes_[(size_t) layer] : 0;
+        uint8_t* p = bytes > 0 ? exchange_storage_.spare((size_t) q, bytes).host : exchange_storage_.spare((size_t) q).host;
+        if (p != nullptr && (size_t) q < xstage_buf_size_.size())
+            xstage_buf_size_[(size_t) q] = bytes > 0 ? bytes : xstage_blob_;
+        return p;
+    }
     return xstage_ + (size_t) q * (size_t) xstage_blob_;
 }
 
 bool FileExpertSource::stage_exchange(int64_t layer, int64_t in, int64_t out, int64_t q) {
-    if (!has_resident(layer, in) || has_resident(layer, out) || exchange_buffer(q) == nullptr) return false;
+    if (out < 0 || out >= n_expert_ || !has_resident(layer, in) || has_resident(layer, out)) return false;
     const size_t i_in = (size_t) layer * (size_t) n_expert_ + (size_t) in;
     const size_t i_out = (size_t) layer * (size_t) n_expert_ + (size_t) out;
     const uint64_t out_bytes = blob_bytes_at(layer, out);
-    uint64_t in_cap = blob_bytes_at(layer, in);
-    if (auto it = spare_cap_.find(complement_offsets_[i_in]); it != spare_cap_.end()) in_cap = it->second;
-    if (out_bytes > in_cap) return false;
+    uint8_t* buf = nullptr;
+    if (exchange_storage_.active()) {
+        if (q < 0 || q >= xstage_cap_ || exchange_storage_.resident(i_in).host == nullptr ||
+            blob_bytes_at(layer, in) != out_bytes)
+            return false;
+        if (exchange_storage_.block_sizes() > 1 &&
+            ((size_t) q >= xstage_buf_size_.size() || xstage_buf_size_[(size_t) q] != out_bytes))
+            return false;
+        buf = exchange_storage_.spare((size_t) q, (size_t) out_bytes).host;
+        if (buf == nullptr) return false;
+    } else {
+        buf = exchange_buffer(q, layer);
+        if (buf == nullptr) return false;
+        uint64_t in_cap = blob_bytes_at(layer, in);
+        if (auto it = spare_cap_.find(complement_offsets_[i_in]); it != spare_cap_.end()) in_cap = it->second;
+        if (out_bytes > in_cap) return false;
+    }
     if (override_.empty()) override_.assign((size_t) blobs_, nullptr);
     if (override_[i_out] != nullptr) return false;
     for (const Exchange& x : staged_)
         if (x.in == i_in || x.q == q) return false;
-    override_[i_out] = exchange_buffer(q);
+    override_[i_out] = buf;
     staged_.push_back({i_in, i_out, q, out_bytes});
     return true;
 }
 
 bool FileExpertSource::copy_exchanges(uint64_t max_bytes) {
+    if (exchange_storage_.active()) {
+        xcopied_ = true;
+        return true;
+    }
     uint64_t base = 0;
     const uint64_t end = xcopy_at_ + max_bytes;
     for (const Exchange& x : staged_) {
@@ -463,12 +566,24 @@ int64_t FileExpertSource::commit_exchanges() {
     int64_t n = 0;
     const bool copied = xcopied_;
     xcopied_ = false;
-    if (!copied && xcopy_at_ > 0) copy_exchanges(~0ull >> 1);   // the rest of a partial copy (the same bytes)
+    if (!exchange_storage_.active() && !copied && xcopy_at_ > 0)
+        copy_exchanges(~0ull >> 1);   // the rest of a partial copy (the same bytes)
     const bool done = xcopied_ || copied;
     xcopied_ = false;
     xcopy_at_ = 0;
     for (const Exchange& x : staged_) {
         const uint8_t* src = override_[x.out];
+        if (exchange_storage_.active()) {
+            if (!exchange_storage_.commit(x.in, x.out, (size_t) x.q, src, (size_t) x.bytes)) {
+                basalt::log::error("basalt",
+                                   "FileExpertSource: invalid exchange rotation commit; refusing corrupt residency");
+                std::abort();
+            }
+            ++n;
+            if ((size_t) x.q < xstage_buf_size_.size()) xstage_buf_size_[(size_t) x.q] = 0;
+            override_[x.out] = nullptr;
+            continue;
+        }
         const uint64_t at = complement_offsets_[x.in];
         const uint8_t* dst = at != kNoComplement ? host_at(at, x.bytes) : nullptr;
         if (src != nullptr && dst != nullptr) {

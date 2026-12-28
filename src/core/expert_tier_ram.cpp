@@ -28,6 +28,8 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     ram_.assign((size_t) n_layers_, nullptr);
     ram_idx_.assign((size_t) n_layers_ * n_expert_, -1);
     spare_.assign((size_t) n_layers_, -1);
+    ram_spares_.assign((size_t) n_layers_, {});
+    vlru_dirty_ = true;
     last_miss_.assign((size_t) n_layers_ * n_expert_, 0);
     std::vector<int32_t> device_home;   // [layer * n_expert + e] the slot of a home on either card, or -1
     if (homes_.main > 0 || homes_.peer > 0) device_home.assign((size_t) n_layers_ * n_expert_, -1);
@@ -125,7 +127,15 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             // so base_ VRAM homes can swap dynamically with RAM homes without expanding to uniform stride.
             if (has_per_expert(l) && homes_.file == 0) {
                 ram_compact_[(size_t) l] = 1;
-                const size_t n_places = (size_t) cover_ + (ram_compact_spare_ ? 1u : 0u);
+                std::vector<uint64_t> spare_caps;
+                if (ram_compact_spares_per_class_) {
+                    for (int e = 0; e < n_expert_; ++e) spare_caps.push_back(blob_bytes_at(l, e));
+                    std::sort(spare_caps.begin(), spare_caps.end());
+                    spare_caps.erase(std::unique(spare_caps.begin(), spare_caps.end()), spare_caps.end());
+                } else if (ram_compact_spare_) {
+                    spare_caps.push_back(s_.layers[(size_t) l].blob_bytes);
+                }
+                const size_t n_places = (size_t) cover_ + spare_caps.size();
                 auto& offs = ram_place_off_[(size_t) l];
                 auto& caps = ram_place_cap_[(size_t) l];
                 offs.assign(n_places, 0);
@@ -140,18 +150,18 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                         off += sz;
                     }
                 }
-                if (ram_compact_spare_) {
-                    const uint64_t spare_cap = s_.layers[(size_t) l].blob_bytes;
-                    offs[(size_t) cover_] = off;
-                    caps[(size_t) cover_] = spare_cap;
-                    off += spare_cap;
-                    spare_[(size_t) l] = cover_;
-                } else {
-                    spare_[(size_t) l] = -1;
+                for (size_t k = 0; k < spare_caps.size(); ++k) {
+                    const int32_t sp = (int32_t) ((size_t) cover_ + k);
+                    offs[(size_t) sp] = off;
+                    caps[(size_t) sp] = spare_caps[k];
+                    off += spare_caps[k];
+                    ram_spares_[(size_t) l].push_back(sp);
                 }
+                spare_[(size_t) l] = ram_spares_[(size_t) l].empty() ? -1 : ram_spares_[(size_t) l].back();
                 ram_compact_span_[(size_t) l] = off;
             } else {
                 spare_[(size_t) l] = cover_;   // one more RAM place per layer takes the experts on the move
+                ram_spares_[(size_t) l].push_back(cover_);
             }
         }
     }

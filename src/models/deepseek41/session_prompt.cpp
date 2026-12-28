@@ -744,7 +744,8 @@ void Session::close_prompt_path(bool reset_prompt, bool warm_for_decode, bool re
     core::ExpertTier* t = ops_->expert_tier(e);
     if (!t) return;
     std::array<std::vector<float>, kMaxSplitCards> hists;
-    if (warm_for_decode && prefill_) {
+    const bool keep_hist_seed = !warm_for_decode && !reset_prompt && !short_prompt_;
+    if ((warm_for_decode || keep_hist_seed) && prefill_) {
         for (int c = 0; c < nc_; ++c) {
             const std::vector<float>& rh = prefill_->route_hist(c);
             const size_t want = (size_t) m_.tier_layers(c) * (size_t) g_.n_expert;
@@ -792,6 +793,8 @@ void Session::close_prompt_path(bool reset_prompt, bool warm_for_decode, bool re
         tc->grow_finish();
         if (warm_for_decode && !hists[(size_t) c].empty())
             tc->warm_from_hist(hists[(size_t) c].data(), (int64_t) hists[(size_t) c].size(), /*async_swaps=*/true);
+        else if (keep_hist_seed && !hists[(size_t) c].empty())
+            tc->seed_heat_from_hist(hists[(size_t) c].data(), (int64_t) hists[(size_t) c].size());
     }
 }
 

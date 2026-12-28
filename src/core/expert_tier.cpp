@@ -465,17 +465,39 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     const bool use_compact_est = any_per_expert && homes_.ram > 0 && homes_.file == 0;
     const uint64_t compact_base_bytes =
         (homes_.main + homes_.peer) > 0 ? cold_ram_bytes(homes_.main + homes_.peer) : compact_ram_total;
-    // When main-card homes coexist with compact v8 RAM (zero file spill), allocate one max-blob swap spare per
-    // layer if host RAM fits it, enabling dynamic home swaps across all base_ VRAM slots without expanding RAM to uniform stride.
+    // When main-card homes coexist with compact v8 RAM (zero file spill), prefer one swap spare per distinct size
+    // class per layer (zero-memcpy rotation across all classes) if host RAM fits; else fall back to one max-blob spare.
     ram_compact_spare_ = false;
+    ram_compact_spares_per_class_ = false;
+    uint64_t compact_spare_est = 0;
     if (use_compact_est && homes_.main > 0) {
-        const uint64_t with_spare = compact_base_bytes + one_each_ram;
+        uint64_t per_class_spare_bytes = 0;
+        std::vector<uint64_t> cls;
+        for (int l = 0; l < n_layers_; ++l) {
+            if (!has_per_expert(l)) {
+                per_class_spare_bytes += s_.layers[(size_t) l].blob_bytes;
+                continue;
+            }
+            cls.clear();
+            for (int e = 0; e < n_expert_; ++e) cls.push_back(blob_bytes_at(l, e));
+            std::sort(cls.begin(), cls.end());
+            cls.erase(std::unique(cls.begin(), cls.end()), cls.end());
+            for (uint64_t b : cls) per_class_spare_bytes += b;
+        }
         const uint64_t ram_room = core::ram_tier_room(ram_avail_for(avail, main_homes), tier_reserve, true);
-        if (ram_room >= with_spare && (s_.resident_budget == 0 || s_.resident_budget >= with_spare))
+        const uint64_t with_class_spares = compact_base_bytes + per_class_spare_bytes;
+        const uint64_t with_one_spare = compact_base_bytes + one_each_ram;
+        if (ram_room >= with_class_spares && (s_.resident_budget == 0 || s_.resident_budget >= with_class_spares)) {
             ram_compact_spare_ = true;
+            ram_compact_spares_per_class_ = true;
+            compact_spare_est = per_class_spare_bytes;
+        } else if (ram_room >= with_one_spare && (s_.resident_budget == 0 || s_.resident_budget >= with_one_spare)) {
+            ram_compact_spare_ = true;
+            compact_spare_est = one_each_ram;
+        }
     }
     const uint64_t est_ram_bytes =
-        use_compact_est ? (compact_base_bytes + (ram_compact_spare_ ? one_each_ram : 0))
+        use_compact_est ? (compact_base_bytes + compact_spare_est)
                         : (uint64_t) (homes_.ram + 1) * one_each_ram;
     const uint64_t ram_floor = tier_reserve + (homes_.ram > 0 ? core::pin_tracking_bytes(est_ram_bytes) : 0);
     // What the tiers' plans add up to against the free RAM the machine showed: a split's tiers plan one after another

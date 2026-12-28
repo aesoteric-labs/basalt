@@ -269,6 +269,10 @@ bool Session::step(const int32_t* tokens, int T, int64_t pos, bool want_out, int
         // Early reads and their deferred projection may have started before the failing operation.
         for (int c = 0; c < nc_; ++c) {
             ToCard there(*this, c);
+            std::string te;
+            if (op_[(size_t) c]) {
+                if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(te)) tc->discard_spec_window();
+            }
             (void) cudaStreamSynchronize(stream_);
             (void) cudaStreamSynchronize(mix_st_);
             (void) cudaStreamSynchronize(eng_st_);
@@ -295,6 +299,8 @@ void Session::sync_rewind(int64_t pos, int64_t min_keep) {
         ToCard there(*this, c);
         if (!op_[(size_t) c]) continue;
         op_[(size_t) c]->commit_window(pos, stream_);
+        std::string te;
+        if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(te)) tc->commit_spec_window(pos);
         if (pos == 0) op_[(size_t) c]->trim_positions(keep);
     }
     if (pos == 0 && drafter_) drafter_->reset(dwin_);
@@ -338,8 +344,14 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     }
     {
         std::string se;
-        for (int c = 0; c < nc_; ++c)
+        for (int c = 0; c < nc_; ++c) {
             if (!op_[(size_t) c]->stage_token(pos, T, stream_on(c), se)) return fail(se);
+            std::string te;
+            if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(te)) {
+                tc->commit_spec_window(pos);
+                if (T > 1 && next != nullptr) tc->begin_spec_window(pos, T);
+            }
+        }
     }
     for (int c = 0; c < nc_; ++c) {
         if (core::ExpertTier* lt = (c == card_ ? lossy_ : cs_[(size_t) c].lossy)) lt->publish_held(stream_on(c));

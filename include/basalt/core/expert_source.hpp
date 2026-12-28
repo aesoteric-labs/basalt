@@ -15,6 +15,7 @@
 //      apply the weight twice, which is invisible in a single layer and compounds over the model.
 #pragma once
 
+#include "basalt/core/exchange_storage.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/hit_hook.hpp"
 #include "basalt/core/model_file.hpp"
@@ -357,9 +358,13 @@ public:
     /// Whether `(layer, expert)` sits in the region added after the load (the RAM top-up) rather than the loaded copy.
     bool resident_in_top_up(int64_t layer, int64_t expert) const;
     /// Host room for `n` evicted blobs (page-locked when possible).  Idempotent for the same or a smaller `n`.
-    bool reserve_exchanges(int64_t n, std::string& err);
+    /// When eligible and `BASALT_EXCHANGE_ROTATE` is not `0`, activates zero-memcpy multi-class `ExchangeStorage` rotation.
+    bool reserve_exchanges(int64_t n, std::string& err, int64_t bounce = 0);
     int64_t exchange_capacity() const { return xstage_cap_; }
-    uint8_t* exchange_buffer(int64_t q) const;
+    uint8_t* exchange_buffer(int64_t q, int64_t layer = -1) const;
+    bool exchange_rotation() const { return exchange_storage_.active(); }
+    uint64_t rotated_exchanges() const { return exchange_storage_.exchanges(); }
+    uint64_t avoided_exchange_copy_bytes() const { return exchange_storage_.avoided_bytes(); }
     /// Requires `has_resident(layer, in)`, `!has_resident(layer, out)` and `exchange_buffer(q)` holding out's blob.
     bool stage_exchange(int64_t layer, int64_t in, int64_t out, int64_t q);
     /// After the GPU copies of every staged swap have landed.  Returns how many exchanges were applied.
@@ -539,6 +544,8 @@ private:
     bool xstage_pinned_ = false;
     int64_t xstage_cap_ = 0;
     uint64_t xstage_blob_ = 0;
+    mutable std::vector<uint64_t> xstage_buf_size_;   ///< byte class handed out by exchange_buffer(q, layer)
+    detail::ExchangeStorage exchange_storage_;   ///< authoritative when active; original arenas still own memory
     int64_t exchanges_ = 0;
     int64_t spares_want_ = 0;
     std::vector<std::pair<uint64_t, uint64_t>> spare_free_;   // (offset, capacity bytes) of free places

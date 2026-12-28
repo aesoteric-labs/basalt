@@ -114,6 +114,13 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     fetch_queue_pos_ = 0;
     fetch_queue_recent_span_ = 0;
     fetch_had_prefetch_ = false;
+    if (spec_heat_.active() && start != nullptr && s_.top_k > 0) {
+        for (int i = 0; i < lk.k; ++i) {
+            if (lk.dropped[i]) continue;
+            const int cnt = start[i + 1] - start[i];
+            if (cnt > 0) spec_heat_.refine_by_count(layer, lk.experts[i], cnt, i >= s_.top_k ? 1 : 0);
+        }
+    }
     // with the RAM tier caching the file the bus stays with the reads and the promotions
     if (s_.diag_tier_frozen || reads_.is_open()) {
         clear_prefetch();
@@ -393,6 +400,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                     owner_[(size_t) it.slot] = -1;
                     busy_[(size_t) it.slot] = 0;
                     inflight_[base + (size_t) it.expert] = 0;
+                    vlru_dirty_ = true;
                     if (const cudaError_t zero = cudaMemsetAsync(const_cast<uint8_t*>(slot_ptr(it.slot)), 0,
                             (size_t) slot_cap(layer, it.slot), fetch_stream_); zero != cudaSuccess) {
                         basalt::log::error(s_.area.c_str(), "tier fetch rollback zero: %s", cudaGetErrorString(zero));
@@ -423,6 +431,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                     owner_[(size_t) it.slot] = -1;
                     busy_[(size_t) it.slot] = 0;
                     inflight_[base + (size_t) it.expert] = 0;
+                    vlru_dirty_ = true;
                     lk.dev[it.lk_idx] = nullptr;
                     lk.host[it.lk_idx] = it.orig_host;
                     lk.fetched[it.lk_idx] = false;
@@ -466,6 +475,8 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         fetch_peer_ = far_started > 0 ? pc : nullptr;
         fetch_active_.store(true, std::memory_order_release);   // finish_cpu weighs the fetch event(s) against the CPU share
     }
+    if (const int fixed = lk.enforce_peer_disjoint(); fixed > 0)
+        basalt::log::warn(s_.area.c_str(), "tier fetch layer %d repaired %d peer-disjoint violation(s)", layer, fixed);
     return started;
 }
 
@@ -575,6 +586,7 @@ int ExpertTier::fetch_next_chunk(int layer, Lookup& lk, bool pipeline_waves, std
                 owner_[(size_t) it.slot] = -1;
                 busy_[(size_t) it.slot] = 0;
                 inflight_[base + (size_t) it.expert] = 0;
+                vlru_dirty_ = true;
                 if (const cudaError_t zero = cudaMemsetAsync(const_cast<uint8_t*>(slot_ptr(it.slot)), 0,
                         (size_t) slot_cap(layer, it.slot), fetch_stream_); zero != cudaSuccess) {
                     basalt::log::error(s_.area.c_str(), "tier fetch chunk rollback zero: %s", cudaGetErrorString(zero));
@@ -664,7 +676,7 @@ void ExpertTier::promote(int layer, const Lookup& lk) {
         (fetch_had_prefetch_ && fetch_queue_layer_ == layer && peers_.empty()) ? 8ull * (uint64_t) n_layers_ : 0;
     for (int i = 0; i < lk.k; ++i) {
         const bool from_scratch = lk.scratch[i];
-        if ((!from_scratch && (lk.dev[i] || lk.fetched[i])) || lk.dropped[i] || !pinned(layer, lk.experts[i])) continue;   // pinned sources only
+        if ((!from_scratch && (lk.dev[i] || lk.peer[i] || lk.fetched[i])) || lk.dropped[i] || !pinned(layer, lk.experts[i])) continue;   // pinned sources only
         const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) lk.experts[i];
         if (inflight_[idx] != 0) continue;
         // with the RAM tier caching the file, the experts the CPU keeps computing; else a repeat miss
@@ -673,10 +685,10 @@ void ExpertTier::promote(int layer, const Lookup& lk) {
             uint64_t best = 0;
             const uint64_t need = blob_bytes_at(layer, lk.experts[i]);
             uint64_t max_out_bytes = 0;
-            if (homes_.main > 0 && compact_layer && spare_[(size_t) layer] >= 0) {
+            if (homes_.main > 0 && compact_layer && has_ram_spare(layer)) {
                 const int32_t in_place = ram_idx_[idx];
                 if (in_place >= 0)
-                    max_out_bytes = std::min(ram_place_cap(layer, in_place), ram_place_cap(layer, spare_[(size_t) layer]));
+                    max_out_bytes = std::min(ram_place_cap(layer, in_place), max_ram_spare_cap(layer));
             }
             const int32_t vs = oldest_slot(layer, /*homes_too=*/true, best, need, max_out_bytes);
             if (vs < 0 || best == tick_) {
