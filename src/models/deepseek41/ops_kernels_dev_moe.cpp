@@ -59,7 +59,65 @@ void KernelOps::ensure_stage_doorbell() {
     preload_ds41_ops_miss_kernels();
     kernels::wait_word_preload();
     kernels::exl3_preload_v8_kernels(g_.n_embd, g_.n_ff_exp);
+    ensure_la2_scratch();
     c.stage_db_ready = true;
+}
+
+void KernelOps::ensure_la2_scratch() {
+    if (!sc_ || !tier_ || sc_->la2_ready || sc_->nl_card <= 0) return;
+    if (!tier_->has_ram_experts() || !tier_->peers().empty() || tier_->frozen()) return;
+    core::OnDevice here(dev_);
+    CardScratch& c = *sc_;
+    constexpr unsigned kMapped = cudaHostAllocPortable | cudaHostAllocMapped;
+    const int R = m_.batch_rows();
+    if (R <= 0 || g_.n_embd <= 0 || g_.n_expert <= 0 || g_.n_used <= 0) return;
+    const size_t x_bytes = (size_t) R * (size_t) g_.n_embd * sizeof(float);
+    const size_t rl_bytes = (size_t) R * (size_t) g_.n_expert * sizeof(float);
+    const size_t rw_bytes = (size_t) R * (size_t) g_.n_used * sizeof(float);
+    const size_t ids_bytes = (size_t) R * (size_t) g_.n_used * sizeof(int32_t);
+    const size_t cnt_bytes = (size_t) ((R + 7) / 8 + 1) * sizeof(uint32_t);
+    const size_t h_ids_bytes = (size_t) c.nl_card * (size_t) kDevPredMaxMisses * sizeof(int32_t);
+    const size_t h_st_bytes = (size_t) c.nl_card * (size_t) kDevStatusStride * sizeof(uint64_t);
+    const bool ok = c.alloc((void**) &c.d_la2_x, x_bytes) &&
+                    c.alloc((void**) &c.d_la2_rlogits, rl_bytes) &&
+                    c.alloc((void**) &c.d_la2_rw, rw_bytes) &&
+                    c.alloc((void**) &c.d_la2_ids, ids_bytes) &&
+                    c.alloc((void**) &c.d_la2_router_cnt, cnt_bytes) &&
+                    c.host((void**) &c.h_la2_ids, h_ids_bytes, kMapped) &&
+                    cudaHostGetDevicePointer((void**) &c.d_la2_ids_host, c.h_la2_ids, 0) == cudaSuccess &&
+                    c.host((void**) &c.h_la2_status, h_st_bytes, kMapped) &&
+                    cudaHostGetDevicePointer((void**) &c.d_la2_status, c.h_la2_status, 0) == cudaSuccess;
+    if (!ok) {
+        (void) cudaGetLastError();
+        return;
+    }
+    std::memset(c.h_la2_ids, 0, h_ids_bytes);
+    std::memset(c.h_la2_status, 0, h_st_bytes);
+    c.la2_ready = true;
+}
+
+void KernelOps::try_fire_la2_target(int target_il, uint32_t gen, uint64_t& fired_mask) {
+    if (!sc_ || !tier_ || !sc_->la2_ready) return;
+    const int tli = target_il - sc_->il_lo;
+    if (tli < 0 || tli >= sc_->nl_card || tli >= 64) return;
+    const uint64_t bit = 1ull << tli;
+    if ((fired_mask & bit) != 0ull) return;
+    const int ttl = target_il - tier_lo_;
+    if (!tier_->prefetch_eligible(ttl)) {
+        fired_mask |= bit;
+        return;
+    }
+    if (!dev_moe_use_lookahead2(tier_->bus_ms_per_mib(), tier_->max_blob_bytes(), sc_->la2_overlap_ms)) return;
+    const volatile uint64_t* slot = sc_->h_la2_status + (size_t) tli * (size_t) kDevStatusStride;
+    const uint64_t word = *slot;
+    if (dev_moe_status_gen(word) != gen) return;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    fired_mask |= bit;
+    const int n_pred = (int) dev_moe_status_misses(word);
+    if (n_pred > 0) {
+        (void) tier_->prefetch_predicted(ttl, sc_->h_la2_ids + (size_t) tli * (size_t) kDevPredMaxMisses, n_pred,
+                                         /*far_lookahead=*/true);
+    }
 }
 
 void KernelOps::harvest_dev_moe_hits() {
@@ -95,6 +153,7 @@ void KernelOps::prepare_dev_moe_window(void* stream) {
     // Stage doorbell is initialized eagerly in ensure_tier() during single-threaded model load so concurrent
     // SplitPipe stages never invoke cudaHostAlloc / cudaMalloc while another card spins in ds41_dev_moe_miss_wait.
     harvest_dev_moe_hits();
+    tier_->clear_prefetch();
     tier_->reap_and_publish_dev_ptab((cudaStream_t) stream);
     sc_->dev_moe_gen = dev_moe_next_gen(sc_->dev_moe_gen);
     sc_->dev_all_main_gen = sc_->dev_moe_gen;
@@ -200,6 +259,58 @@ bool KernelOps::enqueue_dev_moe_graph_impl(int il, int T, const float* x, const 
     }
     // 2. Shared expert runs immediately inside the graph while the host wakes up from the status word.
     if (!shared_impl(il, T, x, sh_out, stream, err, x_q8_ready)) return false;
+    // 2b. 2-layer folded lookahead (`il -> il + 2`): fork idle attention branch br_[1] after shared_impl so
+    //     `(x + sh_out) * inv_rms * ffn_norm[il + 2]` + router[il + 2] + pred_filter[il + 2] overlap
+    //     exl3_expert_grouped_v8_dev on stream_ with zero critical-path cost and 100% graph compatibility.
+    const int la2_target_il = il + kDevLookaheadFarDepth;
+    const int la2_target_tl = la2_target_il - tier_lo_;
+    const int la2_target_li = la2_target_il - sc_->il_lo;
+    const DevTensor* la2_fn = nullptr;
+    const DevTensor* la2_rg = nullptr;
+    const DevTensor* la2_rb = nullptr;
+    const uint64_t* la2_ptab = nullptr;
+    bool do_la2 = false;
+    if (sc_->la2_ready && dev_moe_lookahead2_eligible(
+                              il, sc_->il_lo, sc_->nl_card, g_.n_embd, g_.n_expert, g_.n_used, T, m_.batch_rows(),
+                              sc_->la2_ready, tier_->dev_ptab_ready(), tier_->has_ram_experts(),
+                              !tier_->peers().empty(), tier_->frozen(), tier_->layer_all_on_main(la2_target_tl))) {
+        la2_fn = m_.tensor(la2_target_il, "ffn_norm.weight");
+        la2_rg = m_.tensor(la2_target_il, "ffn_gate_inp.weight");
+        la2_rb = m_.tensor(la2_target_il, "exp_probs_b.bias");
+        la2_ptab = tier_->dev_ptab(la2_target_tl);
+        do_la2 = la2_fn != nullptr && la2_rg != nullptr && la2_ptab != nullptr;
+    }
+    if (do_la2) {
+        if (!after((cudaStream_t) stream, br_[1], br_ev_[1])) {
+            err = "deepseek41: dev_moe 2-layer lookahead branch failed";
+            return false;
+        }
+        kernels::PdlScope pdl_off(false);
+        launch_ds41_folded_lookahead_prep(x, sh_out, (const float*) la2_fn->ptr, T, g_.n_embd, g_.rms_eps,
+                                          kDevLookaheadSharedScale, sc_->d_la2_x, br_[1]);
+        kernels::RouterArgs la_ra{};
+        la_ra.n_expert = g_.n_expert;
+        la_ra.n_embd = g_.n_embd;
+        la_ra.k = g_.n_used;
+        la_ra.weight_scale = g_.weight_scale;
+        la_ra.fuse_cnt = sc_->d_la2_router_cnt;
+        if (tier_->route_lossy()) {
+            la_ra.held = tier_->held_tabs(la2_target_tl);
+            la_ra.prior = tier_->route_prior();
+        }
+        const float* la_bias = la2_rb ? (const float*) la2_rb->ptr : nullptr;
+        if (la2_rg->type == 30)
+            kernels::router_bf16(sc_->d_la2_x, (const uint16_t*) la2_rg->ptr, la_bias, T, la_ra, sc_->d_la2_rlogits,
+                                 sc_->d_la2_ids, sc_->d_la2_rw, br_[1]);
+        else
+            kernels::router(sc_->d_la2_x, (const float*) la2_rg->ptr, la_bias, T, la_ra, sc_->d_la2_rlogits,
+                            sc_->d_la2_ids, sc_->d_la2_rw, br_[1]);
+        launch_ds41_pred_filter(sc_->d_la2_ids, n_entries, la2_ptab, g_.n_expert,
+                                sc_->d_la2_ids_host + (size_t) la2_target_li * (size_t) kDevPredMaxMisses,
+                                kDevPredMaxMisses, sc_->d_dev_gen,
+                                sc_->d_la2_status + (size_t) la2_target_li * (size_t) kDevStatusStride, br_[1],
+                                sc_->d_la2_rw);
+    }
     // 3. All VRAM-resident STQ PAIR1 hits run inside the graph via exl3_expert_grouped_v8_dev (skip_in=true since
     //    exl3_dev_moe_plan_and_in already wrote xa into ex_scr_).
     const int32_t* d_max_rows_guard =
@@ -213,6 +324,13 @@ bool KernelOps::enqueue_dev_moe_graph_impl(int il, int T, const float* x, const 
     if (do_l2pf) {
         if (!after(br_[0], (cudaStream_t) stream, br_ev_[4])) {
             err = "deepseek41: dev_moe L2 prefetch join failed";
+            return false;
+        }
+        kernels::pdl_state().plain = 1;
+    }
+    if (do_la2) {
+        if (!after(br_[1], (cudaStream_t) stream, br_ev_[5])) {
+            err = "deepseek41: dev_moe 2-layer lookahead join failed";
             return false;
         }
         kernels::pdl_state().plain = 1;
@@ -288,12 +406,14 @@ bool KernelOps::serve_dev_moe_stage(int il_lo, int il_hi, int T, const float* w,
 
     // Submit the launched stage graph immediately so the GPU begins layer il_lo right away.
     (void) cudaStreamQuery(st);
+    uint64_t la2_fired_mask = 0ull;
 
     for (int il = il_lo; il < il_hi; ++il) {
         const int tl = il - tier_lo_;
         const int li = il - sc_->il_lo;
         // Zero-sync fast path when 100% of this layer's experts are resident on this card.
         if (tier_->layer_all_on_main(tl) && li >= 0 && li < 64) {
+            try_fire_la2_target(il + 1, gen, la2_fired_mask);
             sc_->dev_all_main_mask |= (1ull << li);
             sc_->ids_read = true;
             continue;
@@ -305,6 +425,19 @@ bool KernelOps::serve_dev_moe_stage(int il_lo, int il_hi, int T, const float* w,
         const volatile uint64_t* pred_slot =
             want_pred ? (pred->h_status + (size_t) pli * (size_t) kDevStatusStride) : nullptr;
         bool pred_fired = !want_pred;
+        bool pred_ts_valid = false;
+        auto pred_ts = std::chrono::steady_clock::now();
+        // 2-layer folded lookahead produced by layer `il - 1` targeting `il + 1` (or `il - 2` targeting `il`).
+        const bool use_la2 =
+            sc_->la2_ready && dev_moe_use_lookahead2(tier_->bus_ms_per_mib(), tier_->max_blob_bytes(), sc_->la2_overlap_ms);
+        const int la2_next_il = (il + 1 < il_hi) ? (il + 1) : -1;
+        const int la2_next_li = la2_next_il >= 0 ? (la2_next_il - sc_->il_lo) : -1;
+        const int la2_next_tl = la2_next_il >= 0 ? (la2_next_il - tier_lo_) : -1;
+        bool la2_next_done = !use_la2 || la2_next_li < 0 || la2_next_li >= 64 ||
+                             (la2_fired_mask & (1ull << la2_next_li)) != 0ull || !tier_->prefetch_eligible(la2_next_tl);
+        const volatile uint64_t* la2_next_slot =
+            la2_next_done ? nullptr : (sc_->h_la2_status + (size_t) la2_next_li * (size_t) kDevStatusStride);
+        if (use_la2) try_fire_la2_target(il, gen, la2_fired_mask);
         uint64_t word = 0;
         bool ready = false;
         bool timed_out = false;
@@ -316,6 +449,8 @@ bool KernelOps::serve_dev_moe_stage(int il_lo, int il_hi, int T, const float* w,
         while (!ready) {
             bool do_pred_now = false;
             int n_pred_now = 0;
+            bool do_la2_now = false;
+            int n_la2_now = 0;
             {
                 core::window_sync::HostSpin spin;
                 for (;;) {
@@ -330,9 +465,24 @@ bool KernelOps::serve_dev_moe_stage(int il_lo, int il_hi, int T, const float* w,
                         if (dev_moe_status_gen(pword) == pred->gen) {
                             std::atomic_thread_fence(std::memory_order_acquire);
                             pred_fired = true;
+                            pred_ts = std::chrono::steady_clock::now();
+                            pred_ts_valid = true;
                             n_pred_now = (int) dev_moe_status_misses(pword);
                             if (n_pred_now > 0) {
                                 do_pred_now = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!la2_next_done) {
+                        const uint64_t lword = *la2_next_slot;
+                        if (dev_moe_status_gen(lword) == gen) {
+                            std::atomic_thread_fence(std::memory_order_acquire);
+                            la2_next_done = true;
+                            la2_fired_mask |= (1ull << la2_next_li);
+                            n_la2_now = (int) dev_moe_status_misses(lword);
+                            if (n_la2_now > 0) {
+                                do_la2_now = true;
                                 break;
                             }
                         }
@@ -368,7 +518,19 @@ bool KernelOps::serve_dev_moe_stage(int il_lo, int il_hi, int T, const float* w,
                     tl, pred->h_ids + (size_t) pli * (size_t) kDevPredMaxMisses, n_pred_now);
                 continue;
             }
+            if (do_la2_now) {
+                (void) tier_->prefetch_predicted(
+                    la2_next_tl, sc_->h_la2_ids + (size_t) la2_next_li * (size_t) kDevPredMaxMisses, n_la2_now,
+                    /*far_lookahead=*/true);
+                continue;
+            }
             if (!ready) break;
+        }
+        if (ready && pred_ts_valid) {
+            const double dt_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pred_ts).count();
+            if (dt_ms > 0.0 && dt_ms < 50.0)
+                sc_->la2_overlap_ms = sc_->la2_overlap_ms <= 0.0 ? dt_ms : (0.75 * sc_->la2_overlap_ms + 0.25 * dt_ms);
         }
         if (!ready) {
             const unsigned long long ac = kernels::wait_abort_code();
@@ -393,7 +555,8 @@ bool KernelOps::serve_dev_moe_stage(int il_lo, int il_hi, int T, const float* w,
             // All-hit layer: GPU already ran exl3_expert_grouped_v8_dev + ds41_wsum_dev_all_hits and moved straight
             // to layer il + 1 without blocking. Update exact LRU/hit accounting; promotions pump once after the stage.
             tier_->note_dev_all_hits(tl, layer_ids, n_entries);
-            tier_->clear_prefetch();
+            tier_->clear_prefetch_layer(tl);
+            try_fire_la2_target(il + kDevLookaheadFarDepth, gen, la2_fired_mask);
             sc_->ids_read = true;
             continue;
         }
@@ -409,6 +572,7 @@ bool KernelOps::serve_dev_moe_stage(int il_lo, int il_hi, int T, const float* w,
         handoff.gen = gen;
         if (!routed_shared_window_impl(il, T, w, out, shared_out, stream, /*dev_hits_done=*/true, &handoff, err))
             return false;
+        try_fire_la2_target(il + kDevLookaheadFarDepth, gen, la2_fired_mask);
     }
 
     if (const unsigned long long ac = kernels::wait_abort_code(); ac != 0) {
@@ -480,7 +644,9 @@ bool KernelOps::finish_dev_moe_layer(int il, int T, const float* w, float* out, 
         // Every routed expert was a VRAM hit (or dropped by route_tail_skip): GPU graph already ran
         // exl3_expert_grouped_v8_dev and ds41_wsum_dev_all_hits. Update exact LRU/hits accounting and move on!
         tier_->note_dev_all_hits(tl, h_ids_, n_entries);
-        tier_->clear_prefetch();
+        tier_->clear_prefetch_layer(tl);
+        uint64_t la2_once = 0ull;
+        try_fire_la2_target(il + kDevLookaheadFarDepth, gen, la2_once);
         if (!sc_->all_layers_dev_stq) {
             for (int r = 0; r < n_entries; ++r) h_ids_[r] = kIdPending;
         } else {
@@ -502,7 +668,11 @@ bool KernelOps::finish_dev_moe_layer(int il, int T, const float* w, float* out, 
     }
     // Miss fallback: GPU graph already computed all hits with published_dev_ptr(tl, e) != 0 into ex_rows_.
     // Host handles ONLY misses (PCIe fetch / peer / CPU / newly-landed VRAM) + weighted_sum_window.
-    return routed_shared_window_impl(il, T, w, out, shared_out, stream, /*dev_hits_done=*/true, nullptr, err);
+    if (!routed_shared_window_impl(il, T, w, out, shared_out, stream, /*dev_hits_done=*/true, nullptr, err))
+        return false;
+    uint64_t la2_once = 0ull;
+    try_fire_la2_target(il + kDevLookaheadFarDepth, gen, la2_once);
+    return true;
 }
 
 }  // namespace basalt::models::deepseek41

@@ -365,10 +365,15 @@ bool ExpertTier::all_on_main() const {
 
 void ExpertTier::note_dev_all_hits(int layer, const int32_t* ids, int n_entries) {
     if (layer < 0 || layer >= n_layers_ || !ids || n_entries <= 0) return;
-    if (prefetch_layer_ == layer && prefetch_count_ > 0) {
-        prefetch_ctrl_.observe(prefetch_count_, 0);
-        clear_prefetch();
+    for (auto& p : prefetch_) {
+        if (p.layer == layer && p.count > 0) {
+            prefetch_ctrl_.observe(p.count, 0);
+            p.layer = -1;
+            p.count = 0;
+            p.used_bytes = 0;
+        }
     }
+    clear_prefetch_layer(layer);
     const uint64_t now = ++tick_;
     const size_t base = (size_t) layer * (size_t) n_expert_;
     const bool defer_heat = spec_heat_.active() && s_.top_k > 0;

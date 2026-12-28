@@ -2,6 +2,8 @@
 // DeepSeek-V4.1 device-side routed STQ MoE inside CUDA graphs. Free of CUDA so CPU unit tests cover every edge case.
 #pragma once
 
+#include "basalt/kernels/cpu/native_expert.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -16,6 +18,10 @@ inline constexpr int kDevDoorbellStride = 16;   ///< uint32_t stride per card-lo
 inline constexpr int kDevPredMaxMisses = 64;    ///< max unique predicted off-card expert IDs published per layer
 inline constexpr int kDevStageMaxSpans = 8;     ///< max whole-stage CUDA graph spans cached per card bucket
 inline constexpr int kDevMoeStagePumpMaxPieces = 32; ///< max 1 MiB background promotion pieces pumped at stage/window end
+inline constexpr int kDevLookaheadFarDepth = 2; ///< 2-layer folded lookahead jump (`il -> il + 2`)
+inline constexpr float kDevLookaheadSharedScale = 1.0f; ///< shared-expert residual fold scale for lookahead input
+inline constexpr double kDevLookaheadDefaultBusMsPerMib = 0.025; ///< fallback PCIe ms/MiB before first measured fetch
+inline constexpr double kDevLookaheadOverlapRatio = 0.75; ///< fire `il -> il + 2` when miss transfer exceeds ratio * 1-layer window
 
 /// Paced L2 bulk prefetch policy for router-picked STQ PAIR1 experts on sm_100 / sm_120 (Blackwell):
 /// streams the gate/up prefix of up to `kDevMoeL2PrefetchMaxGroups` resident experts in 32 KiB pieces paced so
@@ -260,6 +266,60 @@ inline void dev_moe_filter_pred_misses(const int32_t* pred_ids, int n_entries, c
     }
     out_written = n_out;
     out_total = total;
+}
+
+/// True when layer `il` can capture/run 2-layer folded lookahead targeting `il + kDevLookaheadFarDepth` (`il + 2`).
+inline constexpr bool dev_moe_lookahead2_eligible(int il, int il_lo, int nl_card, int n_embd, int n_expert, int n_used,
+                                                  int n_rows, int batch_rows, bool la2_ready, bool ptab_ready,
+                                                  bool has_ram_experts, bool has_peers, bool frozen,
+                                                  bool target_all_on_main) noexcept {
+    if (il < il_lo || il + kDevLookaheadFarDepth >= il_lo + nl_card || target_all_on_main) return false;
+    return dev_moe_pred_eligible(n_embd, n_expert, n_used, n_rows, batch_rows, la2_ready, ptab_ready, has_ram_experts,
+                                 has_peers, frozen);
+}
+
+/// True when the 1-layer attention/shared-FFN overlap window is too short to hide PCIe miss transfer latency,
+/// so 2-layer folded lookahead (`il -> il + 2`) should prefetch into the standby scratch bank.
+inline bool dev_moe_use_lookahead2(double bus_ms_per_mib, uint64_t max_blob_bytes, double overlap_window_ms,
+                                   int expected_misses = 1) noexcept {
+    if (max_blob_bytes == 0ull || expected_misses <= 0) return false;
+    if (overlap_window_ms <= 0.0) return true;
+    const double rate = bus_ms_per_mib > 0.0 ? bus_ms_per_mib : kDevLookaheadDefaultBusMsPerMib;
+    const double blob_mib = static_cast<double>(max_blob_bytes) / (1024.0 * 1024.0);
+    const double pcie_ms = rate * blob_mib * static_cast<double>(expected_misses);
+    return pcie_ms > overlap_window_ms * kDevLookaheadOverlapRatio;
+}
+
+/// Pure CPU reference for `ds41_folded_lookahead_prep_stage`: forms `v = x + shared_scale * sh_out`, applies
+/// RMSNorm (`eps`) and multiplies by optional `norm_w` (`ffn_norm[il + 2]`) so downstream router runs in one pass.
+inline void dev_moe_folded_lookahead_prep_ref(const float* x, const float* sh_out, const float* norm_w, int n_tokens,
+                                              int n_embd, float eps, float shared_scale, float* out) noexcept {
+    if (!x || !out || n_tokens <= 0 || n_embd <= 0) return;
+    const bool use_sh = sh_out != nullptr && shared_scale != 0.0f;
+    for (int t = 0; t < n_tokens; ++t) {
+        const float* xt = x + static_cast<size_t>(t) * static_cast<size_t>(n_embd);
+        const float* st = use_sh ? (sh_out + static_cast<size_t>(t) * static_cast<size_t>(n_embd)) : nullptr;
+        float* ot = out + static_cast<size_t>(t) * static_cast<size_t>(n_embd);
+        double ss = 0.0;
+        for (int i = 0; i < n_embd; ++i) {
+            const float v = st ? (xt[i] + shared_scale * st[i]) : xt[i];
+            ss += static_cast<double>(v) * static_cast<double>(v);
+        }
+        const float inv = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(n_embd)) + eps);
+        for (int i = 0; i < n_embd; ++i) {
+            const float v = st ? (xt[i] + shared_scale * st[i]) : xt[i];
+            ot[i] = v * inv * (norm_w ? norm_w[i] : 1.0f);
+        }
+    }
+}
+
+/// Byte split of an expert blob for progressive `[gate+up+tail]` / `[down]` PCIe miss overlap.
+using DevMoeProgressiveSplit = kernels::cpu::ProgressiveBlobSplit;
+
+/// Shared progressive split planner delegating to `kernels::cpu::plan_progressive_blob_split`.
+inline constexpr DevMoeProgressiveSplit dev_moe_plan_progressive_split(uint64_t total_bytes, uint64_t down_off,
+                                                                       uint64_t tail_bytes) noexcept {
+    return kernels::cpu::plan_progressive_blob_split(total_bytes, down_off, tail_bytes);
 }
 
 }  // namespace basalt::models::deepseek41

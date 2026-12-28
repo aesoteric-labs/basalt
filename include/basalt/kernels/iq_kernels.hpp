@@ -108,7 +108,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 void native_expert_grouped_clamped(const NativeExpertLayout& L, float swiglu_limit, const unsigned long long* grp_ptr,
                                    const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
                                    const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
-                                   void* scratch, float* out, void* stream, int64_t grid_groups = 0);
+                                   void* scratch, float* out, void* stream, int64_t grid_groups = 0,
+                                   void* down_ready_event = nullptr);
 /// A dense gated MLP with the limited SwiGLU (a shared expert): `blob` (device) is [gate rows | up rows | down rows] as a
 /// native expert's, `n_tok` (<= cap_tok) q8_1 rows go through it, row t of `out` (n_embd floats) is token t's output.
 /// `scratch`: gated_mlp_scratch_bytes(cap_tok, n_ff), caller-owned (nothing is allocated, so it can be captured).

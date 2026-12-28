@@ -443,7 +443,7 @@ template<Act ACT>
 void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                   const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                   int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
-                  int64_t grid_groups, [[maybe_unused]] float limit) {
+                  int64_t grid_groups, [[maybe_unused]] float limit, void* down_ready_event = nullptr) {
     constexpr bool CLAMP = ACT == Act::Clamp;
     if (cap_groups <= 0 || cap_entries <= 0) return;
     if (exl3_family(L.gu_type)) {   // the EXL3 types have their own kernels and no clamp or softcap
@@ -544,19 +544,21 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     check("native_expert_grouped/swiglu");
     }
     if (g_exp_phase == 1) return;
+    if (down_ready_event != nullptr) cudaStreamWaitEvent(s, (cudaEvent_t) down_ready_event, 0);
+    const bool down_chain = chain && down_ready_event == nullptr;
     const int d_rows = (!g_old_kernels && L.n_ff == 640) ? (kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
     const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);
 #if BASALT_CUDA_CC >= 90
     // The streamed NVFP4 down kernel uses a different reduction order. Mixed experts keep the per-entry order.
     if (sm90 && !v1 && !g_old_kernels && L.d_type == GGML_TYPE_NVFP4 && L.gu_type == L.d_type &&
         cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 32 == 0) {
-        down_stream<40>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits
+        down_stream<40>(cap_entries, s, down_chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits
     } else if (sm90 && !v1 && !g_old_kernels && L.d_type == 46 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 16 == 0) {
-        down_stream<46>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits
+        down_stream<46>(cap_entries, s, down_chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits
     } else
 #endif
     switch (L.d_type) {
-#define DOWN_CASE(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, chain, mxfp4_cpasync); break;
+#define DOWN_CASE(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, down_chain, mxfp4_cpasync); break;
         D_FMTS(DOWN_CASE)
 #undef DOWN_CASE
         default: basalt::log::error("basalt", "native_expert_grouped: down type %d", L.d_type); std::exit(1);
@@ -596,14 +598,15 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 void native_expert_grouped_clamped(const NativeExpertLayout& L, float swiglu_limit, const unsigned long long* grp_ptr,
                                    const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
                                    const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
-                                   void* scratch, float* out, void* stream, int64_t grid_groups) {
+                                   void* scratch, float* out, void* stream, int64_t grid_groups,
+                                   void* down_ready_event) {
     if (exl3_family(L.gu_type)) {
         exl3_expert_grouped(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
-                            (const float*) x_q8_1, scratch, out, stream, grid_groups, swiglu_limit);
+                            (const float*) x_q8_1, scratch, out, stream, grid_groups, swiglu_limit, down_ready_event);
         return;
     }
     grouped_impl<Act::Clamp>(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, x_q8_1, scratch,
-                             out, stream, grid_groups, swiglu_limit);
+                             out, stream, grid_groups, swiglu_limit, down_ready_event);
 }
 
 namespace {

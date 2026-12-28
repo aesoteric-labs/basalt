@@ -105,7 +105,7 @@ bool KernelOps::routed_shared_window_impl(int il, int T, const float* w, float* 
     for (int u = 0; u < nu; ++u) first_row[u] = start[u] < start[u + 1] ? tok[start[u]] : 0;
     core::ExpertTier::Lookup lk;
     if (!tier_->lookup(tl, uniq, nu, lk, err, first_row)) return false;
-    int n_fetched = tier_->fetch_rows(tl, lk, start, /*pipeline_waves=*/true, /*multi_chunk=*/true);
+    int n_fetched = tier_->fetch_rows(tl, lk, start, /*pipeline_waves=*/true, /*multi_chunk=*/true, /*progressive=*/true);
     // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
     // experts it fetched over its own link are planned beside the ones it holds
     core::JoinWord jw;
@@ -184,14 +184,16 @@ bool KernelOps::routed_shared_window_impl(int il, int T, const float* w, float* 
 
     // the GPU's share: the experts the VRAM tier holds; the fetched ones in a second plan, once their copies landed
     const auto gpu_share_L = [&](const kernels::NativeExpertLayout& lay, const WindowPlan& pl, void* dev_plan, int ng,
-                                 int ne) {
+                                 int ne, void* down_ready_ev = nullptr) {
         put_words(&pl, dev_plan, (int) (sizeof(WindowPlan) / 4), gpu_stream);
         WindowPlan* dp = (WindowPlan*) dev_plan;
         kernels::native_expert_grouped_clamped(lay, g_.clamp_exp[(size_t) il], dp->ptr, dp->start, dp->ng, dp->dst,
-                                               dp->tok, ng, ne, act_buf, ex_scr_, ex_rows_, gpu_stream);
+                                               dp->tok, ng, ne, act_buf, ex_scr_, ex_rows_, gpu_stream, 0,
+                                               down_ready_ev);
     };
     // Bundled v8 EXL3/PAIR1 dispatch: one compact put_words upload + one exl3_in/mid/out pass across all rates.
-    const auto dispatch_v8_exl3 = [&](bool fetched, void* dev_plan_base, uint8_t wave_filter = 0) -> bool {
+    const auto dispatch_v8_exl3 = [&](bool fetched, void* dev_plan_base, uint8_t wave_filter = 0,
+                                      void* down_ready_ev = nullptr) -> bool {
         unsigned long long ptr[core::ExpertTier::kMaxK];
         int32_t gstart[core::ExpertTier::kMaxK + 1];
         int32_t dst[kLookupK], tok_i[kLookupK];
@@ -281,11 +283,13 @@ bool KernelOps::routed_shared_window_impl(int il, int T, const float* w, float* 
                                         (const int32_t*) (dp + off_dst), (const int32_t*) (dp + off_tok),
                                         dp + off_vec, dp + off_dn, (const int32_t*) (dp + off_gui), gu_b, n_gu,
                                         (const int32_t*) (dp + off_di), d_b, n_d, ne, (const float*) act_buf,
-                                        ex_scr_, ex_rows_, gpu_stream, g_.clamp_exp[(size_t) il], max_rows);
+                                        ex_scr_, ex_rows_, gpu_stream, g_.clamp_exp[(size_t) il], max_rows,
+                                        down_ready_ev);
         return true;
     };
-    const auto dispatch_v8 = [&](bool fetched, void* dev_plan_base, uint8_t wave_filter = 0) -> bool {
-        if (layer_is_exl3(el)) return dispatch_v8_exl3(fetched, dev_plan_base, wave_filter);
+    const auto dispatch_v8 = [&](bool fetched, void* dev_plan_base, uint8_t wave_filter = 0,
+                                 void* down_ready_ev = nullptr) -> bool {
+        if (layer_is_exl3(el)) return dispatch_v8_exl3(fetched, dev_plan_base, wave_filter, down_ready_ev);
         bool done[core::ExpertTier::kMaxK] = {};
         int bucket = 0;
         for (int i0 = 0; i0 < nu; ++i0) {
@@ -316,7 +320,7 @@ bool KernelOps::routed_shared_window_impl(int il, int T, const float* w, float* 
             }
             void* slot_dev = (uint8_t*) dev_plan_base + (size_t) (bucket % kMaxPlanBuckets) * kPlanSlotBytes;
             const kernels::NativeExpertLayout lb = kernels::native_expert_layout(gu_t, d_t, n, g_.n_ff_exp);
-            gpu_share_L(lb, pl, slot_dev, ng, ne);
+            gpu_share_L(lb, pl, slot_dev, ng, ne, bucket == 0 ? down_ready_ev : nullptr);
             ++bucket;
         }
         return true;
@@ -333,10 +337,20 @@ bool KernelOps::routed_shared_window_impl(int il, int T, const float* w, float* 
                 kernels::pdl_state().plain = 1;
                 ok = dispatch_v8(true, ex_plan2_, 1);
                 if (ok) {
-                    tier_->await_fetch_wave(st, 2);
-                    kernels::pdl_state().plain = 1;
-                    ok = dispatch_v8(true, ex_plan2_, 2);
+                    if (tier_->fetch_progressive_wave() == 2) {
+                        tier_->await_fetch_gu(st);
+                        kernels::pdl_state().plain = 1;
+                        ok = dispatch_v8(true, ex_plan2_, 2, tier_->fetch_down_event());
+                    } else {
+                        tier_->await_fetch_wave(st, 2);
+                        kernels::pdl_state().plain = 1;
+                        ok = dispatch_v8(true, ex_plan2_, 2);
+                    }
                 }
+            } else if (tier_->fetch_progressive_wave() == 1) {
+                tier_->await_fetch_gu(st);
+                kernels::pdl_state().plain = 1;
+                ok = dispatch_v8(true, ex_plan2_, 1, tier_->fetch_down_event());
             } else {
                 tier_->await_fetch(st);
                 kernels::pdl_state().plain = 1;
@@ -345,7 +359,7 @@ bool KernelOps::routed_shared_window_impl(int il, int T, const float* w, float* 
             tier_->release_fetch(st);
             if (!ok) return false;
             if (!tier_->fetch_has_more()) break;
-            n_fetched = tier_->fetch_next_chunk(tl, lk, /*pipeline_waves=*/true, &err);
+            n_fetched = tier_->fetch_next_chunk(tl, lk, /*pipeline_waves=*/true, &err, /*progressive=*/true);
             if (n_fetched < 0) return false;
         }
     } else {
@@ -383,21 +397,33 @@ bool KernelOps::routed_shared_window_impl(int il, int T, const float* w, float* 
                 }
                 const int ng2 = make_plan(plan, true, entries, 2);
                 if (ng2) {
-                    tier_->await_fetch_wave(st, 2);
-                    kernels::pdl_state().plain = 1;
-                    gpu_share_L(L, plan, ex_plan2_, ng2, entries);
+                    if (tier_->fetch_progressive_wave() == 2) {
+                        tier_->await_fetch_gu(st);
+                        kernels::pdl_state().plain = 1;
+                        gpu_share_L(L, plan, ex_plan2_, ng2, entries, tier_->fetch_down_event());
+                    } else {
+                        tier_->await_fetch_wave(st, 2);
+                        kernels::pdl_state().plain = 1;
+                        gpu_share_L(L, plan, ex_plan2_, ng2, entries);
+                    }
                 }
             } else {
                 const int ng = make_plan(plan, true, entries, 1);
                 if (ng) {
-                    tier_->await_fetch(st);
-                    kernels::pdl_state().plain = 1;
-                    gpu_share_L(L, plan, ex_plan2_, ng, entries);
+                    if (tier_->fetch_progressive_wave() == 1) {
+                        tier_->await_fetch_gu(st);
+                        kernels::pdl_state().plain = 1;
+                        gpu_share_L(L, plan, ex_plan2_, ng, entries, tier_->fetch_down_event());
+                    } else {
+                        tier_->await_fetch(st);
+                        kernels::pdl_state().plain = 1;
+                        gpu_share_L(L, plan, ex_plan2_, ng, entries);
+                    }
                 }
             }
             tier_->release_fetch(st);
             if (!tier_->fetch_has_more()) break;
-            n_fetched = tier_->fetch_next_chunk(tl, lk, /*pipeline_waves=*/true, &err);
+            n_fetched = tier_->fetch_next_chunk(tl, lk, /*pipeline_waves=*/true, &err, /*progressive=*/true);
             if (n_fetched < 0) return false;
         }
     }
@@ -513,7 +539,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     else core::window_sync::host_sync(st);
     core::ExpertTier::Lookup lk;
     if (!tier_->lookup(tl, h_ids_, K, lk, err)) return false;
-    const int n_fetched = tier_->fetch(tl, lk);
+    const int n_fetched = tier_->fetch(tl, lk, nullptr, nullptr, /*progressive=*/true);
     // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
     // experts it fetched over its own link are planned beside the ones it holds
     core::JoinWord jw;
@@ -542,7 +568,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     // the GPU's share: the experts the VRAM tier holds, one group each, writing the row of their router index; the
     // fetched ones in a second plan, once their copies landed, so the hits and the shared expert do not wait for them
     if (per_expert) {
-        const auto dispatch_v8 = [&](bool fetched, void* dev_plan_base) {
+        const auto dispatch_v8 = [&](bool fetched, void* dev_plan_base, void* down_ready_ev = nullptr) {
             if (layer_is_exl3(el)) {
                 unsigned long long ptr[kMaxK];
                 int32_t gstart[kMaxK + 1], dst[kMaxK], tok_i[kMaxK];
@@ -614,7 +640,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
                                                 dp + off_vec, dp + off_dn, (const int32_t*) (dp + off_gui), gu_b,
                                                 n_gu, (const int32_t*) (dp + off_di), d_b, n_d, ng,
                                                 (const float*) act_buf, ex_scr_, ex_rows_, stream,
-                                                g_.clamp_exp[(size_t) il], /*max_group_rows=*/1);
+                                                g_.clamp_exp[(size_t) il], /*max_group_rows=*/1, down_ready_ev);
                 return;
             }
             bool done[kMaxK] = {};
@@ -642,15 +668,22 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
                 const kernels::NativeExpertLayout lb =
                     kernels::native_expert_layout(gu_t, d_t, g_.n_embd, g_.n_ff_exp);
                 kernels::native_expert_grouped_clamped(lb, g_.clamp_exp[(size_t) il], dp->ptr, dp->start, dp->ng,
-                                                       dp->dst, dp->tok, m, m, act_buf, ex_scr_, ex_rows_, stream);
+                                                       dp->dst, dp->tok, m, m, act_buf, ex_scr_, ex_rows_, stream, 0,
+                                                       bucket == 0 ? down_ready_ev : nullptr);
                 ++bucket;
             }
         };
         dispatch_v8(false, ex_plan_);
         if (n_fetched) {
-            tier_->await_fetch(st);
-            kernels::pdl_state().plain = 1;
-            dispatch_v8(true, ex_plan2_);
+            if (tier_->fetch_progressive_wave() == 1) {
+                tier_->await_fetch_gu(st);
+                kernels::pdl_state().plain = 1;
+                dispatch_v8(true, ex_plan2_, tier_->fetch_down_event());
+            } else {
+                tier_->await_fetch(st);
+                kernels::pdl_state().plain = 1;
+                dispatch_v8(true, ex_plan2_);
+            }
             tier_->release_fetch(st);
         }
     } else {
@@ -732,12 +765,19 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         if (n_fetched) {
             ExpertPlan plan2;
             make_plan(plan2, true);
-            tier_->await_fetch(st);
+            void* down_ev = nullptr;
+            if (tier_->fetch_progressive_wave() == 1) {
+                tier_->await_fetch_gu(st);
+                down_ev = tier_->fetch_down_event();
+            } else {
+                tier_->await_fetch(st);
+            }
             kernels::pdl_state().plain = 1;
             put_words(&plan2, ex_plan2_, (int) (sizeof(ExpertPlan) / 4), stream);
             ExpertPlan* dp = (ExpertPlan*) ex_plan2_;
             kernels::native_expert_grouped_clamped(L, g_.clamp_exp[(size_t) il], dp->ptr, dp->start, dp->ng, dp->dst,
-                                                   dp->tok, n_fetched, n_fetched, act_buf, ex_scr_, ex_rows_, stream);
+                                                   dp->tok, n_fetched, n_fetched, act_buf, ex_scr_, ex_rows_, stream,
+                                                   0, down_ev);
             tier_->release_fetch(st);
         }
     }

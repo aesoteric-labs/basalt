@@ -49,6 +49,24 @@ struct NativeFmt {
     bool gelu = false;                  ///< the GELU gate (swiglu.hpp); the caller sets it
 };
 
+/// Byte split of an expert blob for progressive `[gate+up+tail]` / `[down]` H2D overlap.
+struct ProgressiveBlobSplit {
+    uint64_t gu_bytes = 0, down_off = 0, down_bytes = 0, tail_off = 0, tail_bytes = 0;
+    bool valid = false;
+};
+
+/// Computes contiguous, disjoint Stage 1 (`[0, down_off)` + `[tail_off, total_bytes)`) and Stage 2 (`[down_off, tail_off)`)
+/// spans for any `NativeFmt` blob layout (`EXL3`, `STQ-PAIR1`, `NVFP4`, or plain GGUF).
+inline constexpr ProgressiveBlobSplit plan_progressive_blob_split(uint64_t total_bytes, uint64_t down_off,
+                                                                  uint64_t tail_bytes) noexcept {
+    ProgressiveBlobSplit s{};
+    if (total_bytes == 0ull || down_off == 0ull || tail_bytes > total_bytes) return s;
+    const uint64_t toff = total_bytes - tail_bytes;
+    if (down_off >= toff) return s;
+    s = {down_off, down_off, toff - down_off, toff, tail_bytes, true};
+    return s;
+}
+
 /// Fills `f` for a layer (`swiglu_limit`: the model's SwiGLU limit, 0 for none; `up_type`: the up rows' type, -1 for
 /// gu_type's); false (with a reason) when there is no dot product for a type or gate and up need different activations.
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err,

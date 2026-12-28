@@ -65,6 +65,9 @@ ExpertTier::~ExpertTier() {
         for (cudaEvent_t e : out_events_) cudaEventDestroy(e);
         if (fetch_ev_) cudaEventDestroy(fetch_ev_);
         if (fetch_wave1_ev_) cudaEventDestroy(fetch_wave1_ev_);
+        if (fetch_gu_ev_) cudaEventDestroy(fetch_gu_ev_);
+        for (cudaEvent_t e : prefetch_ev_)
+            if (e) cudaEventDestroy(e);
         if (fetch_t0_) cudaEventDestroy(fetch_t0_);
         if (fetch_t1_) cudaEventDestroy(fetch_t1_);
         close_fetch_scratch();
@@ -553,6 +556,9 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     cudaDeviceGetStreamPriorityRange(&lo_prio, &hi_prio);
     if (cudaEventCreateWithFlags(&fetch_ev_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&fetch_wave1_ev_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&fetch_gu_ev_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&prefetch_ev_[0], cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&prefetch_ev_[1], cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&fetch_t0_, cudaEventDefault) != cudaSuccess ||
         cudaEventCreateWithFlags(&fetch_t1_, cudaEventDefault) != cudaSuccess ||
         cudaEventCreateWithFlags(&gap_ev_, cudaEventDisableTiming) != cudaSuccess ||

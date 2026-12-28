@@ -33,6 +33,12 @@ void launch_ds41_dev_moe_plan(const int32_t* ids, int n_entries, int k, const ui
                               uint64_t* d_status, void* stream, uint64_t wide_cond_gu = 0,
                               uint64_t wide_cond_dn = 0);
 
+/// Plain launch on `br_[1]` for 2-layer folded lookahead (`il -> il + 2`): combines layer `il`'s FFN input `x` with
+/// optional shared-expert output `sh_out` (`v = x + shared_scale * sh_out`), applies RMSNorm (`eps`), and folds
+/// target layer's `norm_w` (`ffn_norm[il + 2].weight`, or unit gain when null) into `out` in a single multi-CTA pass.
+void launch_ds41_folded_lookahead_prep(const float* x, const float* sh_out, const float* norm_w, int n_tokens,
+                                       int n_embd, float eps, float shared_scale, float* out, void* stream);
+
 /// Plain launch (waits for preceding lookahead router on `row_st_`): filters `pred_ids[0..n_entries)` against the
 /// current device residency table `ptab[0..n_expert)`, ranks unique off-card predicted misses (`ptab[eid] == 0`) by
 /// descending occurrence count, descending quantized `pred_rw` weight sum (when non-null), then ascending first

@@ -33,7 +33,7 @@ void exl3_copy_rows(const float* x, float* y, int64_t n, void* stream);
 void exl3_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                          const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                          int64_t cap_entries, const float* x, void* scratch, float* out, void* stream,
-                         int64_t grid_groups, float swiglu_limit = 0.f);
+                         int64_t grid_groups, float swiglu_limit = 0.f, void* down_ready_event = nullptr);
 
 /// One rate bucket of a multi-rate v8 grouped call (`exl3_expert_grouped_v8`): `count` groups whose
 /// indices into `grp_ptr`/`grp_start` live at `grp_idx[off .. off + count)`.
@@ -52,7 +52,7 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
                             const int32_t* gu_grp_idx, const Exl3RateBucket* gu_buckets, int n_gu_buckets,
                             const int32_t* d_grp_idx, const Exl3RateBucket* d_buckets, int n_d_buckets,
                             int64_t cap_entries, const float* x, void* scratch, float* out, void* stream,
-                            float swiglu_limit = 0.f, int max_group_rows = 0);
+                            float swiglu_limit = 0.f, int max_group_rows = 0, void* down_ready_event = nullptr);
 
 /// Per-expert device descriptor for CUDA-graph-compatible v8 PAIR1 grouped dispatch (`exl3_expert_grouped_v8_dev`).
 struct Exl3ExpertDesc {

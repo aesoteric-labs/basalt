@@ -377,6 +377,86 @@ void test_stage_span_planner() {
     }
 }
 
+void test_lookahead2_and_progressive_policy() {
+    // 1. 2-layer folded lookahead eligibility (`il -> il + 2`).
+    CHECK(ds::dev_moe_lookahead2_eligible(0, 0, 40, 5120, 384, 6, 8, 64, true, true, true, false, false, false));
+    CHECK(ds::dev_moe_lookahead2_eligible(37, 0, 40, 5120, 384, 6, 8, 64, true, true, true, false, false, false));
+    CHECK(!ds::dev_moe_lookahead2_eligible(38, 0, 40, 5120, 384, 6, 8, 64, true, true, true, false, false, false));  // il+2 OOB
+    CHECK(!ds::dev_moe_lookahead2_eligible(10, 0, 40, 5120, 384, 6, 8, 64, true, true, true, false, false, true));   // target all on main
+    CHECK(!ds::dev_moe_lookahead2_eligible(10, 0, 40, 5120, 384, 6, 8, 64, false, true, true, false, false, false)); // !la2_ready
+    CHECK(!ds::dev_moe_lookahead2_eligible(10, 0, 40, 5120, 384, 6, 8, 64, true, true, false, false, false, false)); // no RAM experts
+    CHECK(!ds::dev_moe_lookahead2_eligible(10, 0, 40, 5120, 384, 6, 8, 64, true, true, true, true, false, false));   // peer mode
+    CHECK(!ds::dev_moe_lookahead2_eligible(10, 0, 40, 5120, 384, 6, 8, 64, true, true, true, false, true, false));   // frozen
+    // Split card range [14, 27): il=24 -> target 26 ok, il=25 -> target 27 OOB.
+    CHECK(ds::dev_moe_lookahead2_eligible(24, 14, 13, 5120, 384, 6, 4, 64, true, true, true, false, false, false));
+    CHECK(!ds::dev_moe_lookahead2_eligible(25, 14, 13, 5120, 384, 6, 4, 64, true, true, true, false, false, false));
+
+    // 2. Dynamic overlap-window trigger (`dev_moe_use_lookahead2`).
+    constexpr uint64_t kBlob6MiB = 6ull * 1024ull * 1024ull;
+    CHECK(!ds::dev_moe_use_lookahead2(0.025, 0ull, 0.10));          // zero blob bytes
+    CHECK(!ds::dev_moe_use_lookahead2(0.025, kBlob6MiB, 0.10, 0));  // zero expected misses
+    CHECK(ds::dev_moe_use_lookahead2(0.0, kBlob6MiB, 0.0));         // warmup: overlap unknown -> allow
+    // 6 MiB @ 0.025 ms/MiB = 0.15 ms > 0.75 * 0.15 ms -> trigger 2-layer lookahead.
+    CHECK(ds::dev_moe_use_lookahead2(0.025, kBlob6MiB, 0.15));
+    // 6 MiB @ 0.025 ms/MiB = 0.15 ms <= 0.75 * 0.50 ms (0.375 ms) -> 1-layer window hides miss, skip depth-2.
+    CHECK(!ds::dev_moe_use_lookahead2(0.025, kBlob6MiB, 0.50));
+    // Multiple misses (3 x 0.15 ms = 0.45 ms > 0.375 ms) -> trigger depth-2.
+    CHECK(ds::dev_moe_use_lookahead2(0.025, kBlob6MiB, 0.50, 3));
+
+    // 3. Folded residual + RMSNorm equivalence: dot(W[e], prep(x, sh, norm_w)) == dot(W[e] * norm_w, prep(x, sh, 1)).
+    {
+        constexpr int T = 3, D = 128, E = 8;
+        std::mt19937 rng(0x11A2u);
+        std::normal_distribution<float> nd(0.f, 1.f);
+        std::vector<float> x(T * D), sh(T * D), nw(D), w(E * D);
+        for (float& v : x) v = nd(rng);
+        for (float& v : sh) v = nd(rng) * 0.3f;
+        for (float& v : nw) v = 0.5f + std::abs(nd(rng));
+        for (float& v : w) v = nd(rng) * 0.1f;
+        std::vector<float> out_gained(T * D), out_unit(T * D);
+        ds::dev_moe_folded_lookahead_prep_ref(x.data(), sh.data(), nw.data(), T, D, 1e-6f, 1.0f, out_gained.data());
+        ds::dev_moe_folded_lookahead_prep_ref(x.data(), sh.data(), nullptr, T, D, 1e-6f, 1.0f, out_unit.data());
+        for (int t = 0; t < T; ++t) {
+            for (int e = 0; e < E; ++e) {
+                double d1 = 0.0, d2 = 0.0;
+                for (int i = 0; i < D; ++i) {
+                    d1 += (double) w[(size_t) e * D + i] * (double) out_gained[(size_t) t * D + i];
+                    d2 += (double) (w[(size_t) e * D + i] * nw[(size_t) i]) * (double) out_unit[(size_t) t * D + i];
+                }
+                CHECK(std::abs(d1 - d2) < 1e-5);
+            }
+        }
+    }
+
+    // 4. Progressive `[gate+up+tail]` / `[down]` split descriptor (`dev_moe_plan_progressive_split`).
+    {
+        // EXL3 / STQ-PAIR1: [gate+up | down | vec(44544 B)]
+        const uint64_t vec_b = 6ull * (5120ull + 2304ull);
+        const uint64_t gu_b = 4ull * 1024ull * 1024ull;
+        const uint64_t dn_b = 2ull * 1024ull * 1024ull;
+        const auto s = ds::dev_moe_plan_progressive_split(gu_b + dn_b + vec_b, gu_b, vec_b);
+        CHECK(s.valid && s.gu_bytes == gu_b && s.down_off == gu_b && s.down_bytes == dn_b &&
+              s.tail_off == gu_b + dn_b && s.tail_bytes == vec_b);
+        CHECK(s.gu_bytes + s.down_bytes + s.tail_bytes == gu_b + dn_b + vec_b);
+
+        // NVFP4: 16-byte global scale tail.
+        const auto nv = ds::dev_moe_plan_progressive_split(3000016ull, 2000000ull, 16ull);
+        CHECK(nv.valid && nv.gu_bytes == 2000000ull && nv.down_bytes == 1000000ull && nv.tail_off == 3000000ull &&
+              nv.tail_bytes == 16ull);
+
+        // Plain GGUF: 0-byte tail.
+        const auto gg = ds::dev_moe_plan_progressive_split(3000000ull, 2000000ull, 0ull);
+        CHECK(gg.valid && gg.gu_bytes == 2000000ull && gg.down_bytes == 1000000ull && gg.tail_bytes == 0ull);
+
+        // Invalid/degenerate blobs rejected cleanly.
+        CHECK(!ds::dev_moe_plan_progressive_split(0ull, 0ull, 0ull).valid);
+        CHECK(!ds::dev_moe_plan_progressive_split(1024ull, 0ull, 0ull).valid);
+        CHECK(!ds::dev_moe_plan_progressive_split(1024ull, 1024ull, 0ull).valid);
+        CHECK(!ds::dev_moe_plan_progressive_split(1024ull, 1000ull, 64ull).valid);   // down_off >= tail_off
+        CHECK(!ds::dev_moe_plan_progressive_split(1024ull, 512ull, 2048ull).valid);  // tail > total
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -385,6 +465,7 @@ int main() {
     test_ref_plan_cases();
     test_pred_prefetch_policy_and_filter();
     test_stage_span_planner();
+    test_lookahead2_and_progressive_policy();
     if (g_fail != 0) {
         std::fprintf(stderr, "ds41_dev_moe_policy_test: %d failure(s)\n", g_fail);
         return 1;

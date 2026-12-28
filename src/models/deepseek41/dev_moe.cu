@@ -298,6 +298,51 @@ ds41_pred_filter_kernel(const int32_t* pred_ids, const float* pred_rw, int n_ent
                            d_gen, d_pred_status);
 }
 
+constexpr int kFoldPrepThreads = 256;
+
+__device__ __forceinline__ void ds41_folded_lookahead_prep_stage(int tid, int tok, const float* __restrict__ x,
+                                                                 const float* __restrict__ sh_out,
+                                                                 const float* __restrict__ norm_w, int n_embd,
+                                                                 float eps, float shared_scale, float* __restrict__ out) {
+    __shared__ float s_warp[kFoldPrepThreads / 32];
+    __shared__ float s_inv;
+    const size_t base = static_cast<size_t>(tok) * static_cast<size_t>(n_embd);
+    const float* xt = x + base;
+    const float* st = (sh_out != nullptr && shared_scale != 0.0f) ? (sh_out + base) : nullptr;
+    float* ot = out + base;
+    float ss = 0.0f;
+    for (int i = tid; i < n_embd; i += kFoldPrepThreads) {
+        const float v = st ? fmaf(shared_scale, st[i], xt[i]) : xt[i];
+        ss = fmaf(v, v, ss);
+    }
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
+    if (lane == 0) s_warp[warp] = ss;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = lane < (kFoldPrepThreads / 32) ? s_warp[lane] : 0.0f;
+#pragma unroll
+        for (int off = (kFoldPrepThreads / 64); off > 0; off >>= 1) tot += __shfl_down_sync(0xffffffffu, tot, off);
+        if (lane == 0) s_inv = rsqrtf(tot / static_cast<float>(n_embd) + eps);
+    }
+    __syncthreads();
+    const float inv = s_inv;
+    for (int i = tid; i < n_embd; i += kFoldPrepThreads) {
+        const float v = st ? fmaf(shared_scale, st[i], xt[i]) : xt[i];
+        ot[i] = v * inv * (norm_w != nullptr ? norm_w[i] : 1.0f);
+    }
+}
+
+__global__ void __launch_bounds__(kFoldPrepThreads)
+ds41_folded_lookahead_prep_kernel(const float* __restrict__ x, const float* __restrict__ sh_out,
+                                  const float* __restrict__ norm_w, int n_embd, float eps, float shared_scale,
+                                  float* __restrict__ out) {
+    ds41_folded_lookahead_prep_stage((int) threadIdx.x, (int) blockIdx.x, x, sh_out, norm_w, n_embd, eps, shared_scale,
+                                     out);
+}
+
 __device__ __forceinline__ void ds41_wsum_dev_all_hits_stage(int i, int t, const float* ex_rows, const float* w,
                                                              const int32_t* ids, const Ds41DevMoePlan* plan,
                                                              const float* add, int n_rows, int n, float* out) {
@@ -447,6 +492,13 @@ void launch_ds41_dev_moe_plan(const int32_t* ids, int n_entries, int k, const ui
         ids, n_entries, k, ptab, n_expert, plan, d_ids_host, d_gen, d_status, wide_cond_gu, wide_cond_dn);
 }
 
+void launch_ds41_folded_lookahead_prep(const float* x, const float* sh_out, const float* norm_w, int n_tokens,
+                                       int n_embd, float eps, float shared_scale, float* out, void* stream) {
+    if (!x || !out || n_tokens <= 0 || n_embd <= 0) return;
+    ds41_folded_lookahead_prep_kernel<<<dim3((unsigned) n_tokens), dim3(kFoldPrepThreads), 0, (cudaStream_t) stream>>>(
+        x, sh_out, norm_w, n_embd, eps, shared_scale, out);
+}
+
 void launch_ds41_pred_filter(const int32_t* pred_ids, int n_entries, const uint64_t* ptab, int n_expert,
                              int32_t* d_pred_ids_host, int max_out, const uint32_t* d_gen,
                              uint64_t* d_pred_status, void* stream, const float* pred_rw) {
@@ -521,6 +573,7 @@ void launch_ds41_dev_moe_l2_prefetch(const Ds41DevMoePlan* plan, const int32_t* 
 void preload_ds41_dev_moe_kernels() {
     cudaFuncAttributes attr{};
     (void) cudaFuncGetAttributes(&attr, ds41_dev_moe_plan_kernel);
+    (void) cudaFuncGetAttributes(&attr, ds41_folded_lookahead_prep_kernel);
     (void) cudaFuncGetAttributes(&attr, ds41_pred_filter_kernel);
     (void) cudaFuncGetAttributes(&attr, ds41_wsum_dev_all_hits_kernel);
     (void) cudaFuncGetAttributes(&attr, ds41_dev_moe_miss_wait_kernel);

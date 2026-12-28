@@ -784,6 +784,126 @@ int main(int argc, char** argv) {
         CUDA_OK(cudaGraphExecDestroy(exec));
     }
 
+    // 3c. 2-layer folded lookahead prep GPU parity vs CPU reference, token-position invariance, and graph capture.
+    {
+        std::vector<float> h_nw((size_t) kNEmbd);
+        for (int i = 0; i < kNEmbd; ++i) h_nw[(size_t) i] = 0.5f + 0.5f * std::sin((float) i * 0.017f);
+        float *d_nw = nullptr, *d_prep = nullptr;
+        CUDA_OK(cudaMalloc(&d_nw, h_nw.size() * sizeof(float)));
+        CUDA_OK(cudaMalloc(&d_prep, (size_t) 16 * kNEmbd * sizeof(float)));
+        CUDA_OK(cudaMemcpy(d_nw, h_nw.data(), h_nw.size() * sizeof(float), cudaMemcpyHostToDevice));
+        double max_prep_err = 0.0;
+        for (int R : {1, 4, 16}) {
+            std::vector<float> ref((size_t) R * kNEmbd), got((size_t) R * kNEmbd);
+            ds::dev_moe_folded_lookahead_prep_ref(h_x.data(), h_sh.data(), h_nw.data(), R, kNEmbd, 1e-6f, 1.0f, ref.data());
+            ds::launch_ds41_folded_lookahead_prep(d_x, d_sh, d_nw, R, kNEmbd, 1e-6f, 1.0f, d_prep, st);
+            CUDA_OK(cudaStreamSynchronize(st));
+            CUDA_OK(cudaMemcpy(got.data(), d_prep, got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < ref.size(); ++i)
+                max_prep_err = std::max(max_prep_err, std::abs((double) got[i] - (double) ref[i]));
+        }
+        CHECK(max_prep_err < 1e-5);
+        std::vector<float> t1(kNEmbd), tg(kNEmbd);
+        ds::launch_ds41_folded_lookahead_prep(d_x + (size_t) 7 * kNEmbd, d_sh + (size_t) 7 * kNEmbd, d_nw, 1, kNEmbd,
+                                              1e-6f, 1.0f, d_prep, st);
+        CUDA_OK(cudaMemcpyAsync(t1.data(), d_prep, t1.size() * sizeof(float), cudaMemcpyDeviceToHost, st));
+        cudaGraph_t pg = nullptr;
+        cudaGraphExec_t pe_exec = nullptr;
+        CUDA_OK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
+        ds::launch_ds41_folded_lookahead_prep(d_x, d_sh, d_nw, 16, kNEmbd, 1e-6f, 1.0f, d_prep, st);
+        CUDA_OK(cudaStreamEndCapture(st, &pg));
+        size_t pnodes = 0;
+        CUDA_OK(cudaGraphGetNodes(pg, nullptr, &pnodes));
+        std::vector<cudaGraphNode_t> pn(pnodes);
+        if (pnodes > 0) CUDA_OK(cudaGraphGetNodes(pg, pn.data(), &pnodes));
+        for (cudaGraphNode_t n : pn) {
+            cudaGraphNodeType nt = cudaGraphNodeTypeEmpty;
+            CUDA_OK(cudaGraphNodeGetType(n, &nt));
+            CHECK(nt == cudaGraphNodeTypeKernel);
+        }
+        CUDA_OK(cudaGraphInstantiateWithFlags(&pe_exec, pg, 0));
+        CUDA_OK(cudaGraphDestroy(pg));
+        CUDA_OK(cudaGraphLaunch(pe_exec, st));
+        CUDA_OK(cudaMemcpyAsync(tg.data(), d_prep + (size_t) 7 * kNEmbd, tg.size() * sizeof(float), cudaMemcpyDeviceToHost, st));
+        CUDA_OK(cudaStreamSynchronize(st));
+        CHECK(std::memcmp(t1.data(), tg.data(), t1.size() * sizeof(float)) == 0);
+        CUDA_OK(cudaGraphExecDestroy(pe_exec));
+        cudaFree(d_nw); cudaFree(d_prep);
+    }
+
+    // 3d. Progressive `[gate+up+vec]` / `[down]` PCIe miss overlap parity vs non-progressive `exl3_expert_grouped_v8`.
+    {
+        constexpr int R = 4;
+        const PoolExpert& pe0 = pool[0];
+        const PoolExpert& pe1 = pool[1];
+        const size_t vec_b = cpu::exl3_vec_bytes(kNEmbd, kNFf);
+        const auto sp0 = ds::dev_moe_plan_progressive_split(pe0.lay.bytes, pe0.lay.down_off, vec_b);
+        const auto sp1 = ds::dev_moe_plan_progressive_split(pe1.lay.bytes, pe1.lay.down_off, vec_b);
+        CHECK(sp0.valid && sp1.valid);
+        uint8_t *h_b0 = nullptr, *h_b1 = nullptr, *d_b0 = nullptr, *d_b1 = nullptr;
+        CUDA_OK(cudaHostAlloc(&h_b0, pe0.lay.bytes, cudaHostAllocDefault));
+        CUDA_OK(cudaHostAlloc(&h_b1, pe1.lay.bytes, cudaHostAllocDefault));
+        std::memcpy(h_b0, pe0.host_blob.data(), pe0.lay.bytes);
+        std::memcpy(h_b1, pe1.host_blob.data(), pe1.lay.bytes);
+        CUDA_OK(cudaMalloc(&d_b0, pe0.lay.bytes));
+        CUDA_OK(cudaMalloc(&d_b1, pe1.lay.bytes));
+        CUDA_OK(cudaMemset(d_b0, 0xA5, pe0.lay.bytes));
+        CUDA_OK(cudaMemset(d_b1, 0xA5, pe1.lay.bytes));
+        cudaStream_t fetch_st = nullptr;
+        cudaEvent_t gu_ev = nullptr, dn_ev = nullptr;
+        CUDA_OK(cudaStreamCreateWithFlags(&fetch_st, cudaStreamNonBlocking));
+        CUDA_OK(cudaEventCreateWithFlags(&gu_ev, cudaEventDisableTiming));
+        CUDA_OK(cudaEventCreateWithFlags(&dn_ev, cudaEventDisableTiming));
+        CUDA_OK(cudaMemcpyAsync(d_b0, h_b0, (size_t) sp0.gu_bytes, cudaMemcpyHostToDevice, fetch_st));
+        CUDA_OK(cudaMemcpyAsync(d_b0 + sp0.tail_off, h_b0 + sp0.tail_off, (size_t) sp0.tail_bytes, cudaMemcpyHostToDevice, fetch_st));
+        CUDA_OK(cudaMemcpyAsync(d_b1, h_b1, (size_t) sp1.gu_bytes, cudaMemcpyHostToDevice, fetch_st));
+        CUDA_OK(cudaMemcpyAsync(d_b1 + sp1.tail_off, h_b1 + sp1.tail_off, (size_t) sp1.tail_bytes, cudaMemcpyHostToDevice, fetch_st));
+        CUDA_OK(cudaEventRecord(gu_ev, fetch_st));
+        CUDA_OK(cudaMemcpyAsync(d_b0 + sp0.down_off, h_b0 + sp0.down_off, (size_t) sp0.down_bytes, cudaMemcpyHostToDevice, fetch_st));
+        CUDA_OK(cudaMemcpyAsync(d_b1 + sp1.down_off, h_b1 + sp1.down_off, (size_t) sp1.down_bytes, cudaMemcpyHostToDevice, fetch_st));
+        CUDA_OK(cudaEventRecord(dn_ev, fetch_st));
+        unsigned long long ptrs[2] = {(unsigned long long) d_b0, (unsigned long long) d_b1};
+        int32_t gstart[3] = {0, R, 2 * R}, ng_val = 2, dst_a[2 * R], tok_a[2 * R], gidx[2] = {0, 1};
+        for (int t = 0; t < R; ++t) { dst_a[t] = t; tok_a[t] = t; dst_a[R + t] = R + t; tok_a[R + t] = t; }
+        uint32_t vo[2] = {(uint32_t) sp0.tail_off, (uint32_t) sp1.tail_off};
+        uint32_t dno[2] = {(uint32_t) sp0.down_off, (uint32_t) sp1.down_off};
+        k::Exl3RateBucket gu_b[2] = {{pe0.gu_type, 0, 1, pe0.lay.up_off}, {pe1.gu_type, 1, 1, pe1.lay.up_off}};
+        k::Exl3RateBucket d_b[2] = {{pe0.d_type, 0, 1, 0}, {pe1.d_type, 1, 1, 0}};
+        unsigned long long* dp_ptr = nullptr;
+        int32_t *dp_st = nullptr, *dp_ng = nullptr, *dp_dst = nullptr, *dp_tok = nullptr, *dp_idx = nullptr;
+        uint32_t *dp_vo = nullptr, *dp_dno = nullptr;
+        CUDA_OK(cudaMalloc(&dp_ptr, sizeof(ptrs))); CUDA_OK(cudaMalloc(&dp_st, sizeof(gstart)));
+        CUDA_OK(cudaMalloc(&dp_ng, sizeof(ng_val))); CUDA_OK(cudaMalloc(&dp_dst, sizeof(dst_a)));
+        CUDA_OK(cudaMalloc(&dp_tok, sizeof(tok_a))); CUDA_OK(cudaMalloc(&dp_idx, sizeof(gidx)));
+        CUDA_OK(cudaMalloc(&dp_vo, sizeof(vo))); CUDA_OK(cudaMalloc(&dp_dno, sizeof(dno)));
+        CUDA_OK(cudaMemcpyAsync(dp_ptr, ptrs, sizeof(ptrs), cudaMemcpyHostToDevice, st));
+        CUDA_OK(cudaMemcpyAsync(dp_st, gstart, sizeof(gstart), cudaMemcpyHostToDevice, st));
+        CUDA_OK(cudaMemcpyAsync(dp_ng, &ng_val, sizeof(ng_val), cudaMemcpyHostToDevice, st));
+        CUDA_OK(cudaMemcpyAsync(dp_dst, dst_a, sizeof(dst_a), cudaMemcpyHostToDevice, st));
+        CUDA_OK(cudaMemcpyAsync(dp_tok, tok_a, sizeof(tok_a), cudaMemcpyHostToDevice, st));
+        CUDA_OK(cudaMemcpyAsync(dp_idx, gidx, sizeof(gidx), cudaMemcpyHostToDevice, st));
+        CUDA_OK(cudaMemcpyAsync(dp_vo, vo, sizeof(vo), cudaMemcpyHostToDevice, st));
+        CUDA_OK(cudaMemcpyAsync(dp_dno, dno, sizeof(dno), cudaMemcpyHostToDevice, st));
+        CUDA_OK(cudaMemsetAsync(d_rows_dev, 0, (size_t) (2 * R) * kNEmbd * sizeof(float), st));
+        CUDA_OK(cudaMemsetAsync(d_rows_ref, 0, (size_t) (2 * R) * kNEmbd * sizeof(float), st));
+        CUDA_OK(cudaStreamWaitEvent(st, gu_ev, 0));
+        k::exl3_expert_grouped_v8(kNEmbd, kNFf, dp_ptr, dp_st, dp_ng, dp_dst, dp_tok, dp_vo, dp_dno, dp_idx, gu_b, 2,
+                                  dp_idx, d_b, 2, 2 * R, d_x, d_scr, d_rows_dev, st, kSwigluClamp, R, (void*) dn_ev);
+        unsigned long long ref_ptrs[2] = {(unsigned long long) pe0.dev_blob, (unsigned long long) pe1.dev_blob};
+        CUDA_OK(cudaMemcpyAsync(dp_ptr, ref_ptrs, sizeof(ref_ptrs), cudaMemcpyHostToDevice, st));
+        k::exl3_expert_grouped_v8(kNEmbd, kNFf, dp_ptr, dp_st, dp_ng, dp_dst, dp_tok, dp_vo, dp_dno, dp_idx, gu_b, 2,
+                                  dp_idx, d_b, 2, 2 * R, d_x, d_scr, d_rows_ref, st, kSwigluClamp, R, nullptr);
+        CUDA_OK(cudaStreamSynchronize(st));
+        std::vector<float> got_p((size_t) (2 * R) * kNEmbd), ref_p((size_t) (2 * R) * kNEmbd);
+        CUDA_OK(cudaMemcpy(got_p.data(), d_rows_dev, got_p.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_OK(cudaMemcpy(ref_p.data(), d_rows_ref, ref_p.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK(std::memcmp(got_p.data(), ref_p.data(), got_p.size() * sizeof(float)) == 0);
+        cudaFree(dp_ptr); cudaFree(dp_st); cudaFree(dp_ng); cudaFree(dp_dst); cudaFree(dp_tok);
+        cudaFree(dp_idx); cudaFree(dp_vo); cudaFree(dp_dno);
+        cudaEventDestroy(gu_ev); cudaEventDestroy(dn_ev); cudaStreamDestroy(fetch_st);
+        cudaFree(d_b0); cudaFree(d_b1); cudaFreeHost(h_b0); cudaFreeHost(h_b1);
+    }
+
     // 4. Optional microbench (--bench): DS41 5120x2304 K=6 fused v8_dev latency across T = {1, 4, 8, 16, 32, 48}.
     if (do_bench) {
         CUDA_OK(cudaMemcpy(d_ptab, h_ptab_all.data(), (size_t) kNExpert * sizeof(uint64_t), cudaMemcpyHostToDevice));

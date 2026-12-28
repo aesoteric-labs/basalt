@@ -12,6 +12,7 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/router.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
@@ -197,6 +198,14 @@ struct CardScratch {
     uint32_t *h_miss_ready = nullptr, *d_miss_ready = nullptr;    // [nl_card * kDevDoorbellStride] GPU->host ready
     uint32_t *h_miss_abort = nullptr, *d_miss_abort = nullptr;    // [1] host->GPU per-card abort generation
     uint32_t* d_miss_done = nullptr;                              // [nl_card * kDevDoorbellStride] miss_st->stream_
+    // 2-layer folded lookahead (`il -> il + 2`) scratch, allocated only when RAM experts exist on this card.
+    bool la2_ready = false;
+    float *d_la2_x = nullptr, *d_la2_rlogits = nullptr, *d_la2_rw = nullptr;
+    int32_t* d_la2_ids = nullptr;
+    uint32_t* d_la2_router_cnt = nullptr;
+    int32_t *h_la2_ids = nullptr, *d_la2_ids_host = nullptr;      // [nl_card * kDevPredMaxMisses]
+    uint64_t *h_la2_status = nullptr, *d_la2_status = nullptr;    // [nl_card * kDevStatusStride]
+    double la2_overlap_ms = 0.0;                                  // EMA of 1-layer attention/pre-FFN overlap window
     ~CardScratch() {
         core::OnDevice here(dev);
         if (miss_st) cudaStreamDestroy(miss_st);
@@ -425,6 +434,8 @@ public:
     bool dev_moe_eligible(int il, int T) const override;
     bool dev_moe_stage_ready() const override;
     void ensure_stage_doorbell();
+    void ensure_la2_scratch();
+    void try_fire_la2_target(int target_il, uint32_t gen, uint64_t& fired_mask);
     void prepare_dev_moe_window(void* stream) override;
     bool enqueue_dev_moe_graph_impl(int il, int T, const float* x, const int32_t* ids, const float* w, float* sh_out,
                                     float* ffn_sum, void* stream, bool stage_mode, bool x_q8_ready, bool defer_wsum,

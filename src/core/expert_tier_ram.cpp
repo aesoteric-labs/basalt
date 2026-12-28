@@ -329,7 +329,8 @@ void ExpertTier::harvest_fetch_timing() {
 }
 
 void ExpertTier::begin_fetch_h2d(int bank) {
-    const bool stream_busy = cudaEventQuery(fetch_ev_) == cudaErrorNotReady;
+    cudaEvent_t active_ev = fetch_active_ev_ ? fetch_active_ev_ : fetch_ev_;
+    const bool stream_busy = active_ev && cudaEventQuery(active_ev) == cudaErrorNotReady;
     const bool bank_busy = fetch_scratch_used_ && fetch_scratch_released_[bank] &&
                            cudaEventQuery(fetch_done_ev_[bank]) == cudaErrorNotReady;
     fetch_had_backlog_ = stream_busy || bank_busy;
@@ -374,7 +375,8 @@ void ExpertTier::note_cpu_finish(bool had_cpu, double worker_ms) {
         cpu_ms_per_exp_[reg] = core::policy::update_ema(cpu_ms_per_exp_[reg], cpu_ms / (double) jobs);
     harvest_fetch_timing();
     if (!fetch_active_.exchange(false, std::memory_order_acquire) || !had_cpu) return;
-    const cudaError_t q = fetch_main_ ? cudaEventQuery(fetch_ev_) : cudaSuccess;   // never a sync: the bus may still be copying
+    cudaEvent_t active_ev = fetch_active_ev_ ? fetch_active_ev_ : fetch_ev_;
+    const cudaError_t q = (fetch_main_ && active_ev) ? cudaEventQuery(active_ev) : cudaSuccess;   // never a sync: the bus may still be copying
     const bool peer_busy = fetch_peer_ && fetch_peer_->fetch_busy();
     if (q == cudaSuccess || q == cudaErrorNotReady) {
         // the CPU share just joined: either PCIe link still busy says the bus share was too big, both idle says it was small.
