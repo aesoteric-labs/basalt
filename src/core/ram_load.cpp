@@ -195,7 +195,8 @@ void prefault_spans(const std::vector<uint8_t*>& spans, const std::vector<uint64
 }
 
 RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const std::vector<uint64_t>& bounds,
-                        bool mapped, const uint8_t** device, uint64_t remaining = ~uint64_t(0)) {
+                        bool mapped, const uint8_t** device, uint64_t remaining = ~uint64_t(0),
+                        bool already_prefaulted = false) {
     RamPin p;
     if (device) *device = nullptr;
     uint64_t allowance = 0;
@@ -209,7 +210,7 @@ RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const st
     const unsigned flags = cudaHostRegisterPortable | (mapped ? cudaHostRegisterMapped : 0u);
     const auto register_range = [&](uint64_t off, uint64_t n, const uint8_t*& alias) {
         void* at = (uint8_t*) base + off;
-        prefault_for_pin(at, n);
+        if (!already_prefaulted) prefault_for_pin(at, n);
         const char* operation = "cudaHostRegister";
         cudaError_t e = cudaHostRegister(at, (size_t) n, flags);
         if (e == cudaSuccess && device) {
@@ -264,12 +265,11 @@ RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const st
     }
     return p;
 }
-}  // namespace
-
-RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const std::vector<uint64_t>& bounds, bool mapped,
-               const uint8_t** device) {
+RamPin pin_ram_impl(void* base, uint64_t register_bytes, uint64_t lock_bytes, const std::vector<uint64_t>& bounds,
+                    bool mapped, const uint8_t** device, bool already_prefaulted) {
     if (platform::kBoundHostRegistration || bounds.size() >= 2)
-        return pin_ram_bounded(base, register_bytes, lock_bytes, bounds, mapped, device);
+        return pin_ram_bounded(base, register_bytes, lock_bytes, bounds, mapped, device, ~uint64_t(0),
+                               already_prefaulted);
     RamPin p;
     const unsigned flags = cudaHostRegisterPortable | (mapped ? cudaHostRegisterMapped : 0u);
     const auto lock_rest = [&](uint64_t from) {
@@ -283,7 +283,7 @@ RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const s
         lock_rest(0);
         return p;
     }
-    prefault_for_pin(base, register_bytes);
+    if (!already_prefaulted) prefault_for_pin(base, register_bytes);
     const cudaError_t e = cudaHostRegister(base, (size_t) register_bytes, flags);
     if (e == cudaSuccess) {
         if (device == nullptr) {
@@ -303,6 +303,12 @@ RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const s
     (void) cudaGetLastError();
     lock_rest(0);
     return p;
+}
+}  // namespace
+
+RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const std::vector<uint64_t>& bounds, bool mapped,
+               const uint8_t** device) {
+    return pin_ram_impl(base, register_bytes, lock_bytes, bounds, mapped, device, /*already_prefaulted=*/false);
 }
 
 void unpin_ram(void* base, const RamPin& p) {
@@ -656,7 +662,8 @@ std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std:
             const uint64_t padded = ram_padded(bytes[i]);
             // Adapter usage can lag registration; also charge each span against the initial allowance.
             const uint64_t remaining = known ? (budget > pinned ? budget - pinned : 0) : ~uint64_t(0);
-            pins[i] = pin_ram_bounded(spans[i], padded, bytes[i], {}, mapped, nullptr, remaining);
+            pins[i] = pin_ram_bounded(spans[i], padded, bytes[i], {}, mapped, nullptr, remaining,
+                                      /*already_prefaulted=*/true);
             pinned += pins[i].registered_bytes;
         }
     } else {
@@ -668,7 +675,8 @@ std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std:
             if (spans[i] == nullptr) continue;
             const uint64_t padded = ram_padded(bytes[i]);
             const bool room = !limited || (pinned <= budget && padded <= budget - pinned);
-            pins[i] = pin_ram(spans[i], room ? padded : 0, bytes[i], {}, mapped);
+            pins[i] = pin_ram_impl(spans[i], room ? padded : 0, bytes[i], {}, mapped, nullptr,
+                                   /*already_prefaulted=*/true);
             pinned += pins[i].registered_bytes;
         }
     }

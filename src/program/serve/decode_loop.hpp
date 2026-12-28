@@ -43,7 +43,9 @@ Flow Request::decode_loop(B& b) {
     const std::vector<int64_t>& eos_ids = runtime_.o.eos_ids;
     std::vector<float> lp_rows;             // logprobs=K: the picks' rows (row_logprobs)
     std::vector<std::string> lp_fields;     // and each pick's P line fields, sent ahead of its T line
-    DegenerateLoopGuard loop_guard(req_think_close, req_think_close_seq, req_think_close_seq_n);
+    const bool starts_in_think =
+        req_think_temperature >= 0.0f && (req_think_close >= 0 || req_think_close_seq_n > 0);
+    DegenerateLoopGuard loop_guard(req_think_close, req_think_close_seq, req_think_close_seq_n, starts_in_think);
     bool loop_detected = false;
     // the decode gap warnings (decode_gaps.hpp): the window record, and this slot's baselines it is judged against
     Clock::time_point prev_emit{};
@@ -397,7 +399,8 @@ Flow Request::decode_loop(B& b) {
         }
         Host::mark(-1);
         if constexpr (kSpec) {
-            if (timed_round && !eos && !grammar_dead) b.observe_policy(from_sfx, from_grammar, n_neural, T, a, sfx_match, round0);
+            if (timed_round && !eos && !grammar_dead && !loop_detected)
+                b.observe_policy(from_sfx, from_grammar, n_neural, T, a, sfx_match, round0);
         }
         Host::mark(Host::kObserve);
         b.mark_loop_end();

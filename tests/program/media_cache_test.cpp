@@ -60,13 +60,13 @@ int run_loop_and_logit_guard_cases() {
         check(!fired, "loop guard stays silent on 10,000 normal reasoning tokens");
     }
 
-    // 3. Thinking short cycle: period 3 requires 64 warm-in + 3 base + 256 repeated tokens.
+    // 3. Thinking short cycle: period 3 requires 64 warm-in + 3 base + 256 repeated tokens when starts_in_think=true.
     {
         std::vector<int32_t> toks;
         for (int i = 0; i < 64; ++i) toks.push_back(1000 + i);
         for (int i = 0; i < 3 + 260; ++i) toks.push_back(10 + (i % 3));
         auto fire_pos = [&](int step) -> int {
-            DegenerateLoopGuard g(/*think_close=*/99999);
+            DegenerateLoopGuard g(/*think_close=*/99999, nullptr, 0, /*starts_in_think=*/true);
             for (size_t i = 0; i < toks.size(); i += (size_t) step) {
                 const int w = (int) std::min<size_t>((size_t) step, toks.size() - i);
                 const auto m = g.check_window(toks.data() + i, w);
@@ -81,6 +81,20 @@ int run_loop_and_logit_guard_cases() {
         const int want = 64 + 3 + 256;
         check(fire_pos(1) == want && fire_pos(6) == want && fire_pos(12) == want,
               "thinking short cycle fires at exact same token across window widths 1, 6, 12");
+
+        // Default starts_in_think=false (e.g. reasoning_effort=none / closed think) uses 512 threshold, not 256.
+        DegenerateLoopGuard closed_g(/*think_close=*/99999);
+        bool false_pos = false;
+        for (size_t i = 0; i < toks.size(); i += 8) {
+            const int w = (int) std::min<size_t>(8, toks.size() - i);
+            if (closed_g.check_window(toks.data() + i, w).cut >= 0) {
+                false_pos = true;
+                break;
+            }
+            closed_g.commit(toks.data() + i, w);
+        }
+        check(!closed_g.think_open() && !false_pos,
+              "default starts_in_think=false keeps 512-token answer threshold even when think_close is set");
     }
 
     // 4. Answer short cycle requires higher threshold (512 repeated tokens) and transitions cleanly after </think>.
@@ -91,7 +105,7 @@ int run_loop_and_logit_guard_cases() {
         const size_t ans0 = toks.size();
         for (int i = 0; i < 64; ++i) toks.push_back(3000 + i);
         for (int i = 0; i < 4 + 520; ++i) toks.push_back(20 + (i % 4));
-        DegenerateLoopGuard g(/*think_close=*/99999);
+        DegenerateLoopGuard g(/*think_close=*/99999, nullptr, 0, /*starts_in_think=*/true);
         int hit = -1;
         bool in_think = true;
         uint32_t period = 0;
@@ -137,7 +151,7 @@ int run_loop_and_logit_guard_cases() {
     // 6. Multi-token think_close_seq transitions from thinking to answer phase cleanly.
     {
         const int32_t close_seq[3] = {701, 702, 703};
-        DegenerateLoopGuard g(-1, close_seq, 3);
+        DegenerateLoopGuard g(-1, close_seq, 3, /*starts_in_think=*/true);
         const int32_t seq[5] = {10, 701, 702, 703, 20};
         g.commit(seq, 5);
         check(!g.think_open(), "multi-token think_close_seq exits thinking phase");

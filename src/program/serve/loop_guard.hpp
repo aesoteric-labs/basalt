@@ -59,12 +59,13 @@ public:
     };
 
     DegenerateLoopGuard(int32_t think_close = -1, const int32_t* think_close_seq = nullptr,
-                        int32_t think_close_seq_n = 0)
+                        int32_t think_close_seq_n = 0, bool starts_in_think = false)
         : think_close_(think_close),
           think_close_seq_n_(think_close_seq != nullptr && think_close_seq_n > 0
                                  ? std::min<int32_t>(think_close_seq_n, 4)
                                  : 0),
-          think_open_(think_close >= 0 || think_close_seq_n_ > 0) {
+          starts_in_think_(starts_in_think && (think_close >= 0 || think_close_seq_n_ > 0)),
+          think_open_(starts_in_think_) {
         for (int32_t i = 0; i < think_close_seq_n_; ++i) think_close_seq_[i] = think_close_seq[i];
     }
 
@@ -72,7 +73,7 @@ public:
         tokens_.clear();
         think_idx_.reset();
         answer_idx_.reset();
-        think_open_ = (think_close_ >= 0 || think_close_seq_n_ > 0);
+        think_open_ = starts_in_think_;
         answer_start_ = 0;
         seq_match_ = 0;
     }
@@ -269,6 +270,7 @@ private:
     int32_t think_close_ = -1;
     int32_t think_close_seq_[4]{-1, -1, -1, -1};
     int32_t think_close_seq_n_ = 0;
+    bool starts_in_think_ = false;
     bool think_open_ = false;
     size_t answer_start_ = 0;
     int32_t seq_match_ = 0;
