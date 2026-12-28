@@ -515,6 +515,30 @@ void test_auto_cache_and_vram_accounting() {
     other_in.head_on_main = false;
     const DsparkVramBreakdown other_b = dspark_compute_vram_breakdown(other_in);
     CHECK(other_b.vram_weights_bytes >= new20_b.vram_weights_bytes + 600ull * MiB);
+
+    // Stage-aware auto-cache & Markov VRAM residency:
+    // - Single-GPU 96 GiB (40L ~180 GiB experts) and 48 GiB keep exact 10/8 LRU + mapped Markov.
+    // - Multi-GPU split stage with >= 60% main-expert coverage + 2 GiB headroom (e.g. 3x 48 GiB Stage 2 = 12L ~55 GiB
+    //   experts, ~44 GiB avail, or 2x 96 GiB Stage 0 = 20L ~90 GiB experts, ~88 GiB avail) promotes to 128/128 + VRAM Markov.
+    // - Tight multi-GPU (3x 32 GiB or large --vram-reserve-mib) stays at 8/128 + mapped Markov.
+    constexpr uint64_t kDsparkFullExp = 3ull * 3ull * DsparkSlabBuilder::align_up(128ull * kExpMat + 16ull);
+    CHECK(dspark_auto_cache_for_stage(84 * GiB, 180 * GiB, kDsparkFullExp) == 10);
+    CHECK(!dspark_keep_markov_in_vram(10, 128, 84 * GiB, 180 * GiB, kDsparkFullExp, kMarkov));
+    CHECK(dspark_auto_cache_for_stage(36 * GiB, 180 * GiB, kDsparkFullExp) == 8);
+    CHECK(dspark_auto_cache_for_stage(44 * GiB, 90 * GiB, kDsparkFullExp) == 8);
+    CHECK(dspark_auto_cache_for_stage(43 * GiB, 55 * GiB, kDsparkFullExp) == 128);
+    CHECK(dspark_keep_markov_in_vram(128, 128, 43 * GiB, 55 * GiB, kDsparkFullExp, kMarkov));
+    CHECK(dspark_auto_cache_for_stage(13 * GiB, 55 * GiB, kDsparkFullExp) == 8);   // large --vram-reserve-mib
+    CHECK(dspark_auto_cache_for_stage(28 * GiB, 55 * GiB, kDsparkFullExp) == 8);   // 3x 32 GiB
+    CHECK(!dspark_keep_markov_in_vram(8, 128, 28 * GiB, 55 * GiB, kDsparkFullExp, kMarkov));
+    const int mid_cap = dspark_auto_cache_for_stage(38 * GiB, 55 * GiB, kDsparkFullExp);
+    CHECK(mid_cap > 8 && mid_cap < 128);
+    CHECK(!dspark_keep_markov_in_vram(mid_cap, 128, 38 * GiB, 55 * GiB, kDsparkFullExp, kMarkov));
+    CHECK(dspark_auto_cache_for_stage(88 * GiB, 90 * GiB, kDsparkFullExp) == 128);
+    CHECK(dspark_keep_markov_in_vram(128, 128, 88 * GiB, 90 * GiB, kDsparkFullExp, kMarkov));
+    // Explicit --draft-experts 8 overrides stage auto-cache.
+    CHECK(dspark_resolve_cache_cap(8, 43 * GiB, 128, 55 * GiB, kDsparkFullExp) == 8);
+    CHECK(dspark_resolve_cache_cap(-1, 43 * GiB, 128, 55 * GiB, kDsparkFullExp) == 128);
 }
 
 void test_vocab_prefix_2_of_32() {

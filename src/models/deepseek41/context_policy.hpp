@@ -116,9 +116,21 @@ inline int split_compute_count(const std::vector<SplitCardInfo>& cards, bool dia
 }
 
 /// Effective main-layer equivalents added to a split stage when scoring multi-stage compute balance:
-/// DSpark drafting (three drafter stages plus Markov head) and the final LM head + sampling on the head stage.
-inline constexpr double kDsparkStageLayerWeight = 2.0;
-inline constexpr double kHeadStageLayerWeight = 0.5;
+/// VRAM-resident DSpark drafting (three drafter stages plus Markov head), extra PCIe stall penalty when DSpark's
+/// routed experts run in a partial LRU + mapped-host cache, and the final 129,280-vocab LM head + sampling.
+inline constexpr double kDsparkStageLayerWeight = 2.75;
+inline constexpr double kDsparkPcieMissLayerPenalty = 8.0;
+inline constexpr double kHeadStageLayerWeight = 1.25;
+
+/// Effective main-layer equivalents for DSpark drafting given its resolved VRAM expert cache capacity `cache_cap`
+/// out of `n_experts`. Full VRAM residency (`cache_cap >= n_experts`) uses `kDsparkStageLayerWeight`; partial LRU
+/// caches add a power-law PCIe miss penalty proportional to `1 - sqrt(cache_cap / n_experts)` so tight-VRAM hosts
+/// automatically offload extra main layers away from a PCIe-bound drafter stage.
+inline double dspark_stage_layer_weight(int cache_cap, int n_experts = 128) {
+    if (n_experts <= 0 || cache_cap <= 0 || cache_cap >= n_experts) return kDsparkStageLayerWeight;
+    const double ratio = std::clamp((double) cache_cap / (double) n_experts, 0.0, 1.0);
+    return kDsparkStageLayerWeight + kDsparkPcieMissLayerPenalty * (1.0 - std::sqrt(ratio));
+}
 
 /// Optional per-stage compute balance parameters for `snap_split_cuts`:
 /// - `extra_layers[k]`: non-layer work on stage `k` expressed in main-layer equivalents (e.g. head + drafter).

@@ -806,9 +806,11 @@ inline std::vector<std::vector<size_t>> split_pipeline_groups(const std::vector<
     return g;
 }
 
-/// Online per-stage duration estimator for N-stage SplitPipe microbatches indexed by slot count `m`.
+/// Online per-stage and round-trip duration estimator for N-stage SplitPipe microbatches indexed by slot count `m`.
 /// Uses a smooth analytical prior `1.0 + 0.5 * (m - 1)` before observations arrive and refines each observed
-/// slot count via EWMA from warm non-cold stage timings (including final-stage post-processing and drafting).
+/// slot count via EWMA from warm non-cold stage timings (including final-stage post-processing, drafting, and
+/// async `draft_end` completion). Tracking both bottleneck stage time `ewma[m]` and total round-trip work
+/// `rt_ewma[m]` avoids overestimating closed-ring latency when pipeline stages have asymmetric compute cost.
 struct SplitPipeStageCost {
     static constexpr int kMaxSlots = 16;
     static constexpr double kAlpha = 0.25;
@@ -818,6 +820,8 @@ struct SplitPipeStageCost {
 
     double ewma[kMaxSlots + 1] = {};
     int seen[kMaxSlots + 1] = {};
+    double rt_ewma[kMaxSlots + 1] = {};
+    int rt_seen[kMaxSlots + 1] = {};
     int probe_m2_launches = 0;
 
     static double prior_scale(int slots) {
@@ -829,6 +833,8 @@ struct SplitPipeStageCost {
         for (int i = 0; i <= kMaxSlots; ++i) {
             ewma[i] = 0.0;
             seen[i] = 0;
+            rt_ewma[i] = 0.0;
+            rt_seen[i] = 0;
         }
         probe_m2_launches = 0;
     }
@@ -843,10 +849,15 @@ struct SplitPipeStageCost {
         if (probe_m2_launches < kProbeM2MaxLaunches) ++probe_m2_launches;
     }
 
-    void observe(int slots, double stage_ms) {
+    void observe(int slots, double stage_ms, double rt_ms = 0.0) {
         if (slots < 1 || slots > kMaxSlots || !(stage_ms > 0.0) || !std::isfinite(stage_ms)) return;
         ewma[slots] = seen[slots] == 0 ? stage_ms : ewma[slots] + kAlpha * (stage_ms - ewma[slots]);
         if (seen[slots] < (1 << 20)) ++seen[slots];
+        if (rt_ms > 0.0 && std::isfinite(rt_ms)) {
+            const double clamped_rt = std::max(rt_ms, stage_ms);
+            rt_ewma[slots] = rt_seen[slots] == 0 ? clamped_rt : rt_ewma[slots] + kAlpha * (clamped_rt - rt_ewma[slots]);
+            if (rt_seen[slots] < (1 << 20)) ++rt_seen[slots];
+        }
     }
 
     double estimate(int slots) const {
@@ -864,10 +875,29 @@ struct SplitPipeStageCost {
         const double base = anchor > 0 ? (ewma[anchor] / prior_scale(anchor)) : 1.0;
         return base * prior_scale(m);
     }
+
+    double rt_estimate(int slots, int n_stages) const {
+        const int m = std::max(1, slots);
+        const double st = estimate(m);
+        if (m <= kMaxSlots && rt_seen[m] > 0) return std::max(rt_ewma[m], st);
+        int anchor = 0;
+        if (rt_seen[1] > 0) {
+            anchor = 1;
+        } else {
+            for (int i = 2; i <= kMaxSlots; ++i) {
+                if (rt_seen[i] > 0 && (anchor == 0 || std::abs(i - m) < std::abs(anchor - m))) anchor = i;
+            }
+        }
+        if (anchor > 0) {
+            const double scaled = (rt_ewma[anchor] / prior_scale(anchor)) * prior_scale(m);
+            return std::max(scaled, st);
+        }
+        return (double) std::max(1, n_stages) * st;
+    }
 };
 
 /// Closed-ring cycle time for partitioning `total_slots` slots into `k_groups` balanced microbatches circulating
-/// asynchronously across `n_stages` pipeline stages: max(sum of group stage times, n_stages * max group stage time).
+/// asynchronously across `n_stages` pipeline stages: max(sum of bottleneck stage times, round-trip latency of largest group).
 inline double split_pipe_ring_cycle_cost(int total_slots, int n_stages, int k_groups, const SplitPipeStageCost& cost) {
     if (total_slots <= 0 || n_stages <= 0 || k_groups <= 0) return 0.0;
     const int k = std::clamp(k_groups, 1, total_slots);
@@ -877,7 +907,7 @@ inline double split_pipe_ring_cycle_cost(int total_slots, int n_stages, int k_gr
     const double t_lo = cost.estimate(lo);
     const double t_hi = cost.estimate(hi);
     const double sum_t = (double) rem * t_hi + (double) (k - rem) * t_lo;
-    const double rt_t = (double) n_stages * t_hi;
+    const double rt_t = cost.rt_estimate(hi, n_stages);
     return std::max(sum_t, rt_t);
 }
 

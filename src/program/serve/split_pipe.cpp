@@ -661,15 +661,11 @@ bool step_nstage_ring(Runtime& rt, Runtime::SplitPipe& pipe,
     const double emit_ms = std::max(0.0, rt.gap_emit_ms - emit0);
     const double post_ms =
         std::max(0.0, std::chrono::duration<double, std::milli>(tick1 - stage_end).count() - emit_ms);
-    const double effective_stage_ms = std::max(fin->max_stage_ms, fin->last_stage_ms + post_ms);
-    if (draft_ok && !any_fin && !fin->ss.empty() && !fin->ss[0]->window_cold() && effective_stage_ms > 0.0) {
-        pipe.observe_stage_ms((int) fin->slots.size(), effective_stage_ms);
-    }
     const double stage_wall_ms = std::chrono::duration<double, std::milli>(std::min(stage_end, tick1) - tick0).count();
     const double tick_wall_ms = std::chrono::duration<double, std::milli>(tick1 - tick0).count();
     const double max_off = std::max(fin->last_stage_offload_ms, pipe.take_max_worker_offload_ms());
-    record_pipe_tick(rt, split_pipe_tick_metrics(stage_wall_ms, tick_wall_ms, max_off, emit_ms),
-                     job_has_decoding(*fin) || any_other_inflight);
+    const bool tick_busy = job_has_decoding(*fin) || any_other_inflight;
+    record_pipe_tick(rt, split_pipe_tick_metrics(stage_wall_ms, tick_wall_ms, max_off, emit_ms), tick_busy);
     rt.stats_lookups_end();
     if (!any_other_inflight) pipe.ring_lookups_open_ = false;
 
@@ -685,9 +681,19 @@ bool step_nstage_ring(Runtime& rt, Runtime::SplitPipe& pipe,
         rt.gap_work_ms += pause_ms;
         rt.decode_busy_s += pause_ms / 1000.0;
     }
+    // Capture async draft_end() wait inside end_pipe_job() so m=1 (async draft_begin + sync draft_end) and
+    // m>=2 (sync draft_batch) report identical end-to-end stage costs and decode_busy_s accounting.
+    const double work_before_end = rt.gap_work_ms;
     if (!end_pipe_job(rt, *fin)) {
         pipe.abort_ring(/*print_err=*/false);
         return false;
+    }
+    const double end_draft_ms = std::max(0.0, rt.gap_work_ms - work_before_end);
+    if (tick_busy && end_draft_ms > 0.0) rt.decode_busy_s += end_draft_ms / 1000.0;
+    const double effective_stage_ms = std::max(fin->max_stage_ms, fin->last_stage_ms + post_ms + end_draft_ms);
+    const double rt_ms = fin->win_ms + post_ms + end_draft_ms;
+    if (!any_fin && !fin->ss.empty() && !fin->ss[0]->window_cold() && effective_stage_ms > 0.0) {
+        pipe.observe_stage_ms((int) fin->slots.size(), effective_stage_ms, rt_ms);
     }
     return true;
 }

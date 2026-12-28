@@ -184,8 +184,10 @@ uint64_t dspark_feature_bytes(const Pack& pack) {
 
 bool dspark_vram_bytes(const Pack& pack, int draft_experts, int sessions, uint64_t avail_vram,
                        uint64_t& weights_head, uint64_t& total_head,
-                       uint64_t& weights_other, uint64_t& total_other, std::string& err) {
+                       uint64_t& weights_other, uint64_t& total_other, std::string& err,
+                       uint64_t stage_full_expert_bytes, int* resolved_cache_cap_out) {
     weights_head = total_head = weights_other = total_other = 0;
+    if (resolved_cache_cap_out) *resolved_cache_cap_out = 0;
     if (pack.dspark.empty() || pack.dspark.bytes == 0) return true;
     try {
         const GgufFile g(pack.dspark.path, pack.dspark.offset, pack.dspark.bytes);
@@ -213,7 +215,14 @@ bool dspark_vram_bytes(const Pack& pack, int draft_experts, int sessions, uint64
         const int n_win = std::max(sessions, 1);
         const int batch_cap = std::clamp(n_win, 1, kDsparkMaxBatchSlots);
         const int mws_rows = std::min(batch_cap * kT, 20);
-        const int cap = dspark_resolve_cache_cap(draft_experts, avail_vram, kExperts);
+        const uint64_t dspark_full_exp =
+            exp_mat_bytes > 0
+                ? (uint64_t) kStages * 3ull *
+                      DsparkSlabBuilder::align_up((uint64_t) kExperts * exp_mat_bytes + (uint64_t) kMxfp4Pad)
+                : 0;
+        const int cap = dspark_resolve_cache_cap(draft_experts, avail_vram, kExperts, stage_full_expert_bytes,
+                                                 dspark_full_exp);
+        if (resolved_cache_cap_out) *resolved_cache_cap_out = cap;
         const bool lru = cap < kExperts;
         const ScratchOffsets so =
             plan_scratch_slab(batch_cap, mws_rows, (size_t) n_win, (size_t) pack.geo.n_vocab, n_targets, lru);
@@ -230,7 +239,8 @@ bool dspark_vram_bytes(const Pack& pack, int draft_experts, int sessions, uint64
         in.n_stages = kStages;
         in.n_experts = kExperts;
         in.cache_cap = cap;
-        in.markov_mapped = true;
+        in.markov_mapped = !dspark_keep_markov_in_vram(cap, kExperts, avail_vram, stage_full_expert_bytes,
+                                                       dspark_full_exp, markov_bytes);
 
         in.head_on_main = true;
         const DsparkVramBreakdown bh = dspark_compute_vram_breakdown(in);
@@ -408,7 +418,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         return t;
     };
 
-    // 1. Validate Markov tables and try zero-copy pinned mapped host RAM (+126.25 MiB VRAM reclaimed).
+    // 1. Validate Markov tables and routed MXFP4 expert tensors, then resolve GPU cache and Markov residency.
     const TensorInfo *t1 = find("markov_w1.weight"), *t2 = find("markov_w2.weight");
     if (!t1 || !t2) return false;
     if (t1->type != 30 || t2->type != 30 || t1->shape.empty() || t2->shape.empty() || t1->shape[0] != kMarkovR ||
@@ -416,34 +426,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         err = "dspark: the Markov tables are not bf16 rank-256";
         return false;
     }
-    const size_t w1_bytes = dspark_tensor_bytes(*t1);
-    const size_t w2_bytes = dspark_tensor_bytes(*t2);
-    {
-        int can_map = 0;
-        cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, dev);
-        void *h1 = nullptr, *h2 = nullptr, *d1 = nullptr, *d2 = nullptr;
-        if (can_map &&
-            cudaHostAlloc(&h1, w1_bytes, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess &&
-            cudaHostAlloc(&h2, w2_bytes, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess &&
-            cudaHostGetDevicePointer(&d1, h1, 0) == cudaSuccess &&
-            cudaHostGetDevicePointer(&d2, h2, 0) == cudaSuccess) {
-            w1_host = static_cast<uint16_t*>(h1);
-            w2_host = static_cast<uint16_t*>(h2);
-            w1 = static_cast<uint16_t*>(d1);
-            w2 = static_cast<uint16_t*>(d2);
-            markov_mapped = true;
-            queue_host_chunks(*reads, file, data_base + t1->offset, w1_bytes, reinterpret_cast<uint8_t*>(w1_host));
-            queue_host_chunks(*reads, file, data_base + t2->offset, w2_bytes, reinterpret_cast<uint8_t*>(w2_host));
-        } else {
-            (void) cudaGetLastError();
-            if (h1) cudaFreeHost(h1);
-            if (h2) cudaFreeHost(h2);
-            markov_mapped = false;
-            basalt::log::warn("basalt deepseek41", "dspark: Markov tables could not be mapped; using device VRAM");
-        }
-    }
-
-    // 2. Validate routed MXFP4 expert tensors and resolve GPU LRU cache capacity.
+    const size_t w1_bytes = dspark_tensor_bytes(*t1), w2_bytes = dspark_tensor_bytes(*t2);
     const TensorInfo* exp_ti[kStages][3] = {};
     for (int l = 0; l < kStages; ++l) {
         const std::string b = "blk." + std::to_string(l) + ".";
@@ -468,7 +451,47 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
 
     size_t free_vram = 0, total_vram = 0;
     basalt::core::gpu_mem_info(&free_vram, &total_vram);
-    cache_cap = dspark_resolve_cache_cap(keep_asked, (uint64_t) free_vram, kExperts);
+    const uint64_t reserve_b = main.tiers().vram_reserve_mib > 0 ? ((uint64_t) main.tiers().vram_reserve_mib << 20) : 0;
+    const uint64_t avail_vram = (uint64_t) free_vram > reserve_b ? ((uint64_t) free_vram - reserve_b) : 0;
+    uint64_t stage_full_exp = 0;
+    const Geometry& mg = main.geo();
+    for (int c = 0; c < main.cards(); ++c) {
+        if (main.card_device(c) != dev) continue;
+        const int lo = main.split_at(c), hi = main.split_end(c);
+        for (int l = lo; l < hi && (size_t) l < main.pack().experts.size(); ++l)
+            stage_full_exp += main.pack().experts[(size_t) l].total_bytes(mg.n_expert);
+    }
+    const uint64_t dspark_full_exp =
+        (uint64_t) kStages * 3ull * DsparkSlabBuilder::align_up((uint64_t) kExperts * exp_mat_bytes + kMxfp4Pad);
+    cache_cap = dspark_resolve_cache_cap(keep_asked, avail_vram, kExperts, stage_full_exp, dspark_full_exp);
+    const bool keep_markov_vram = dspark_keep_markov_in_vram(cache_cap, kExperts, avail_vram, stage_full_exp,
+                                                             dspark_full_exp, (uint64_t) w1_bytes + w2_bytes);
+    if (!keep_markov_vram) {
+        int can_map = 0;
+        cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, dev);
+        void *h1 = nullptr, *h2 = nullptr, *d1 = nullptr, *d2 = nullptr;
+        if (can_map &&
+            cudaHostAlloc(&h1, w1_bytes, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess &&
+            cudaHostAlloc(&h2, w2_bytes, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess &&
+            cudaHostGetDevicePointer(&d1, h1, 0) == cudaSuccess &&
+            cudaHostGetDevicePointer(&d2, h2, 0) == cudaSuccess) {
+            w1_host = static_cast<uint16_t*>(h1);
+            w2_host = static_cast<uint16_t*>(h2);
+            w1 = static_cast<uint16_t*>(d1);
+            w2 = static_cast<uint16_t*>(d2);
+            markov_mapped = true;
+            queue_host_chunks(*reads, file, data_base + t1->offset, w1_bytes, reinterpret_cast<uint8_t*>(w1_host));
+            queue_host_chunks(*reads, file, data_base + t2->offset, w2_bytes, reinterpret_cast<uint8_t*>(w2_host));
+        } else {
+            (void) cudaGetLastError();
+            if (h1) cudaFreeHost(h1);
+            if (h2) cudaFreeHost(h2);
+            markov_mapped = false;
+            basalt::log::warn("basalt deepseek41", "dspark: Markov tables could not be mapped; using device VRAM");
+        }
+    } else {
+        markov_mapped = false;
+    }
 
     // 3. Set up lossless dynamic GPU LRU cache + mapped host expert pool when cache_cap < kExperts.
     std::vector<std::vector<int>> static_keep_ids;

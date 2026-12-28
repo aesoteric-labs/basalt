@@ -137,7 +137,7 @@ struct Runtime::SplitPipe {
     }
 
     const SplitPipeStageCost& stage_cost() const { return stage_cost_; }
-    void observe_stage_ms(int slots, double stage_ms) { stage_cost_.observe(slots, stage_ms); }
+    void observe_stage_ms(int slots, double stage_ms, double rt_ms = 0.0) { stage_cost_.observe(slots, stage_ms, rt_ms); }
     void note_m2_launch() { stage_cost_.note_m2_launch(); }
     void clear_pending_coalesce() { pending_coalesce.clear(); }
 

@@ -74,7 +74,8 @@ std::vector<std::vector<int>> dspark_ranked_experts(const std::vector<std::pair<
 /// Accounts for zero-copy mapped Markov tables, contiguous slab packing, and the dynamic GPU LRU cache.
 bool dspark_vram_bytes(const Pack& pack, int draft_experts, int sessions, uint64_t avail_vram,
                        uint64_t& weights_head, uint64_t& total_head,
-                       uint64_t& weights_other, uint64_t& total_other, std::string& err);
+                       uint64_t& weights_other, uint64_t& total_other, std::string& err,
+                       uint64_t stage_full_expert_bytes = 0, int* resolved_cache_cap_out = nullptr);
 
 class DsparkDrafter {
 public:

@@ -269,6 +269,74 @@ void test_c6_join_into_221_converges_without_oscillation() {
     CHECK(mdl.stage_order_violations.load() == 0);
 }
 
+// 5. Async m=1 draft_begin + draft_end parity:
+//    Reproduces real Session::draft_batch(count==1) returning immediately while draft_end() waits for the GPU,
+//    whereas count>=2 runs synchronously in draft_batch(). Verifies SplitPipeStageCost captures the full
+//    stage + draft_end duration for m=1 (no 3-4x m=2/m=1 distortion), decode_busy_s includes draft_end, and
+//    C=5 coalesces cleanly into K=3 ((2,2,1)).
+void test_async_m1_draft_end_coalesces_c5() {
+    SharedPipeModel mdl;
+    mdl.n_stages = 3;
+    mdl.draft_stage = 2;
+    mdl.async_m1_draft = true;
+    mdl.stage_delay_us = [](int st, int n) {
+        if (n <= 1) return st == 2 ? 1100 : 1200;
+        return st == 2 ? 1500 : 1600;
+    };
+    mdl.draft_delay_us = [](int n) { return n <= 1 ? 2200 : 2800; };
+
+    basalt::program::CommonOptions opts{};
+    basalt::core::ModelFile mf{};
+    std::string err_s;
+    int64_t nv = 32000;
+    std::optional<basalt::program::grammar::PackVocab> pv{};
+    TestSplitRuntime rt(mdl, 5, opts, mf, err_s, nv, pv);
+    const int64_t target = 72;   // 12 full windows per slot
+    for (int b = 0; b < 5; ++b) rt.activate_slot(b, target, 500 + b * 1000);
+
+    CHECK(run_to_completion(rt));
+    const SplitPipeStageCost* sc = rt.pipe_stage_cost();
+    CHECK(sc != nullptr);
+    CHECK(sc->seen[1] >= 2 && sc->seen[2] >= 2);
+    // m=1 effective stage cost must include the 2.2 ms async draft_end wait (~3.3 ms total, not ~1.2 ms).
+    CHECK(sc->ewma[1] >= 2.7);
+    CHECK(sc->ewma[2] < sc->ewma[1] * 1.65);
+    CHECK(sc->rt_seen[1] >= 2 && sc->rt_seen[2] >= 2);
+    CHECK(sc->rt_ewma[1] > sc->ewma[1]);
+    // C=5 must sustain coalesced K=3 ((2,2,1)) rather than de-coalescing into all-m=1.
+    int m2_count = 0;
+    for (int sz : mdl.stage0_batch_sizes)
+        if (sz == 2) ++m2_count;
+    CHECK(m2_count >= 16);
+    CHECK(rt.decode_busy_s * 1000.0 <= rt.gap_work_ms + 1e-3);
+    CHECK(mdl.stage_overlap_violations.load() == 0);
+    CHECK(mdl.slot_overlap_violations.load() == 0);
+    CHECK(mdl.handoff_parity_violations.load() == 0);
+    CHECK(mdl.stage_order_violations.load() == 0);
+}
+
+// 6. Measured round-trip work (`rt_ewma`) avoids overestimating cycle latency when stages are asymmetric:
+//    When Stage 0=12ms, Stage 1=13ms, Stage 2+draft=30ms (rt(1)=55ms) and m=2 takes (17, 18, 42 -> rt(2)=77ms),
+//    exact cycle cost for C=4 K=3 (2,1,1) is max(42+30+30, 77)=102ms < K=4 (1,1,1,1) 120ms, whereas the naive
+//    3*42=126ms bound falsely rejected (2,1,1).
+void test_asymmetric_stage_rt_cost_unlocks_coalesce() {
+    SplitPipeStageCost asym{};
+    asym.observe(1, 30.0, 55.0);
+    asym.observe(2, 42.0, 77.0);
+    CHECK(split_pipe_ring_cycle_cost(4, 3, 3, asym) < 103.0);
+    CHECK(split_pipe_ring_cycle_cost(4, 3, 4, asym) > 119.0);
+    CHECK(split_pipeline_ring_groups_count(4, 3, asym) == 3);
+    CHECK(split_pipeline_ring_groups_count(5, 3, asym) == 3);
+    CHECK(split_pipeline_ring_groups_count(6, 3, asym) == 3);
+
+    // Without rt observations (2-arg observe), falls back to n_stages * estimate(hi) (backward-compatible).
+    SplitPipeStageCost no_rt{};
+    no_rt.observe(1, 30.0);
+    no_rt.observe(2, 42.0);
+    CHECK(split_pipe_ring_cycle_cost(4, 3, 3, no_rt) > 125.0);
+    CHECK(split_pipeline_ring_groups_count(4, 3, no_rt) == 4);
+}
+
 }  // namespace
 
 int main() {
@@ -277,6 +345,8 @@ int main() {
     test_dynamic_coalesce_without_drain(5);
     test_pending_coalesce_edge_cases();
     test_c6_join_into_221_converges_without_oscillation();
+    test_async_m1_draft_end_coalesces_c5();
+    test_asymmetric_stage_rt_cost_unlocks_coalesce();
     if (g_fail) {
         std::printf("split_pipe_coalesce_test: %d failure(s)\n", g_fail);
         return 1;

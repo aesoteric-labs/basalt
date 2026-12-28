@@ -119,7 +119,8 @@ uint64_t DsModel::split_peer_overhead_bytes() const {
 model::SplitSpec DsModel::build_split_spec(const model::GpuCards& c, const model::LoadRequest& req, int64_t want_ctx,
                                            const std::vector<uint64_t>& room, model::SplitSpec* mandatory_out,
                                            uint64_t* dsp_head_out, uint64_t* dsp_other_out,
-                                           uint64_t* dsp_w_head_out, uint64_t* dsp_w_other_out) const {
+                                           uint64_t* dsp_w_head_out, uint64_t* dsp_w_other_out,
+                                           int* dsp_cache_cap_out) const {
     const Geometry& g = pack_.geo;
     const size_t nc = c.cards.size();
     model::SplitSpec s;
@@ -139,6 +140,7 @@ model::SplitSpec DsModel::build_split_spec(const model::GpuCards& c, const model
     if (nc > 0) s.fixed[nc - 1] += global_bytes;
 
     uint64_t dsp_head = 0, dsp_other = 0, dsp_w_head = 0, dsp_w_other = 0;
+    int dsp_cache_cap = 0;
     const bool dfly_pinned_head = req.draft && !req.dfly_model.empty();
     if (dfly_pinned_head) {
         uint64_t dfb = 0;
@@ -163,15 +165,33 @@ model::SplitSpec DsModel::build_split_spec(const model::GpuCards& c, const model
         for (const auto& [name, t] : pack_.tensors)
             if (model::pack_json::tensor_layer(name) >= 0)
                 layer_dense_sum += tensor_dev_bytes(name, t, router_stored_bf16(name, t));
+        const bool draft_on_compute = req.drafter_device < 0 || forced_card >= 0;
         const size_t draft_idx = forced_card >= 0 ? (size_t) forced_card : (nc > 0 ? nc - 1 : 0);
+        bool same_dev_draft = c.diag_same;
+        for (size_t k = 0; !same_dev_draft && draft_on_compute && k < nc; ++k)
+            if (k != draft_idx && c.cards[k].device == c.cards[draft_idx].device) same_dev_draft = true;
         const uint64_t est_card_dense =
-            (nc > 0 ? layer_dense_sum / nc : 0) + (nc > 0 && draft_idx == nc - 1 ? global_bytes : 0);
+            (same_dev_draft ? layer_dense_sum : (nc > 0 ? layer_dense_sum / nc : 0)) +
+            (nc > 0 && (same_dev_draft || draft_idx == nc - 1) ? global_bytes : 0);
         const uint64_t card_room = draft_idx < room.size() ? room[draft_idx] : 0;
-        const uint64_t avail_after_dense = card_room > est_card_dense ? card_room - est_card_dense : 0;
+        const uint64_t reserve_b = tiers_.vram_reserve_mib > 0 ? ((uint64_t) tiers_.vram_reserve_mib << 20) : 0;
+        const uint64_t est_deduct = est_card_dense + reserve_b;
+        const uint64_t avail_after_dense = card_room > est_deduct ? card_room - est_deduct : 0;
+        uint64_t stage_full_exp = 0;
+        if (draft_on_compute && nc > 0 && !pack_.experts.empty() && g.n_layers > 0) {
+            const int head_layers =
+                nc >= 3 ? std::max(1, (g.n_layers - 4) / (int) nc) : std::max(1, g.n_layers / (int) nc);
+            const int lo = same_dev_draft ? 0 : (draft_idx == nc - 1 ? std::max(0, g.n_layers - head_layers) : 0);
+            const int hi =
+                same_dev_draft ? g.n_layers
+                               : (draft_idx == nc - 1 ? g.n_layers : std::min(g.n_layers, g.n_layers / (int) nc));
+            for (int l = lo; l < hi && (size_t) l < pack_.experts.size(); ++l)
+                stage_full_exp += pack_.experts[(size_t) l].total_bytes(g.n_expert);
+        }
         uint64_t wh = 0, th = 0, wo = 0, to = 0;
         std::string derr;
         if (dspark_vram_bytes(pack_, req.draft_experts, std::max(req.sessions, 1), avail_after_dense,
-                              wh, th, wo, to, derr)) {
+                              wh, th, wo, to, derr, stage_full_exp, &dsp_cache_cap)) {
             dsp_w_head = wh;
             dsp_w_other = wo;
             dsp_head = th;
@@ -191,6 +211,7 @@ model::SplitSpec DsModel::build_split_spec(const model::GpuCards& c, const model
     if (dsp_other_out) *dsp_other_out = dsp_other;
     if (dsp_w_head_out) *dsp_w_head_out = dsp_w_head;
     if (dsp_w_other_out) *dsp_w_other_out = dsp_w_other;
+    if (dsp_cache_cap_out) *dsp_cache_cap_out = dsp_cache_cap;
     if (mandatory_out) *mandatory_out = s;
 
     // For 3+ compute stages on a 40-layer pack, include an estimated L20 replica cost on the head stage when
@@ -239,9 +260,11 @@ DsModel::SplitPlanOutcome DsModel::plan_split_layout(const model::GpuCards& comp
         return out;
     }
     model::SplitSpec mandatory;
+    int dsp_cache_cap = 0;
     model::SplitSpec cut_spec = build_split_spec(compute_gpus, req, want_ctx, room, &mandatory,
                                                  &out.dsp_head, &out.dsp_other,
-                                                 &out.dsp_weights_head, &out.dsp_weights_other);
+                                                 &out.dsp_weights_head, &out.dsp_weights_other,
+                                                 &dsp_cache_cap);
     model::SplitCut cut;
     if (precomputed) {
         cut = *precomputed;
@@ -298,7 +321,10 @@ DsModel::SplitPlanOutcome DsModel::plan_split_layout(const model::GpuCards& comp
         }
         const bool has_draft = req.draft && (!pack_.dspark.empty() || !req.dfly_model.empty());
         if (has_draft && expected_draft_card >= 0) {
-            stage_balance.extra_layers[expected_draft_card] += ctxp::kDsparkStageLayerWeight;
+            const bool is_dspark = !pack_.dspark.empty() && req.dfly_model.empty();
+            stage_balance.extra_layers[expected_draft_card] +=
+                is_dspark ? ctxp::dspark_stage_layer_weight(dsp_cache_cap, kDsparkExperts)
+                          : ctxp::kDsparkStageLayerWeight;
         }
         if ((int) compute_gpus.cards.size() >= nc) {
             for (int k = 0; k < nc; ++k) stage_balance.bw[k] = compute_gpus.cards[(size_t) k].info.mem_gbps;

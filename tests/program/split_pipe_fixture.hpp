@@ -29,6 +29,7 @@ struct SharedPipeModel {
     int batch_cap = 48;
     int max_win = 6;
     bool report_parts = false;
+    bool async_m1_draft = false;   // when true, count == 1 defers draft_delay_us(1) to draft_end() like Session::draft_begin
     double stage_offload_us[kMaxTestStages] = {};
 
     // Optional timing simulator: returns microseconds to sleep for (stage, n_slots).
@@ -100,6 +101,7 @@ struct FakeSplitSession final : basalt::model::ModelSession {
     int cur_parity = 0;
     uint32_t busy_mask = 0;
     int pending_draft_n = 0;
+    int pending_draft_us = 0;
     int32_t pending_anchor = 0;
 
     basalt::model::Result decode_window(const basalt::model::DecodeRequest& r) override {
@@ -252,7 +254,9 @@ struct FakeSplitSession final : basalt::model::ModelSession {
         }
         if (m->draft_delay_us) {
             const int us = m->draft_delay_us(count);
-            if (us > 0) {
+            if (m->async_m1_draft && count == 1) {
+                static_cast<FakeSplitSession*>(peers[0])->pending_draft_us = us;
+            } else if (us > 0) {
                 const auto w0 = Clock::now();
                 const auto end = w0 + std::chrono::microseconds(us);
                 while (Clock::now() < end) std::this_thread::yield();
@@ -273,6 +277,15 @@ struct FakeSplitSession final : basalt::model::ModelSession {
     }
 
     basalt::model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) override {
+        if (pending_draft_us > 0) {
+            const int us = pending_draft_us;
+            pending_draft_us = 0;
+            const auto w0 = Clock::now();
+            const auto end = w0 + std::chrono::microseconds(us);
+            while (Clock::now() < end) std::this_thread::yield();
+            const int64_t got = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - w0).count();
+            m->total_work_us.fetch_add(got, std::memory_order_relaxed);
+        }
         n = std::min(max_n, pending_draft_n);
         for (int i = 0; i < n; ++i) {
             ids[i] = pending_anchor + 1 + i;

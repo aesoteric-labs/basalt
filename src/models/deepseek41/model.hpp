@@ -326,7 +326,8 @@ public:
                                       int64_t want_ctx, const std::vector<uint64_t>& room,
                                       model::SplitSpec* mandatory_out = nullptr,
                                       uint64_t* dsp_head_out = nullptr, uint64_t* dsp_other_out = nullptr,
-                                      uint64_t* dsp_w_head_out = nullptr, uint64_t* dsp_w_other_out = nullptr) const;
+                                      uint64_t* dsp_w_head_out = nullptr, uint64_t* dsp_w_other_out = nullptr,
+                                      int* dsp_cache_cap_out = nullptr) const;
     /// The global layer index card `card`'s tier layer 0 covers (0 with one card, where every layer is the tier's).
     int tier_lo(int card = 0) const { return tier_lo_[(size_t) card]; }
     /// The layer count of card `card`'s tier (every layer with one card).

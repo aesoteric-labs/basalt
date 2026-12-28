@@ -231,13 +231,19 @@ int main() {
         // Draft-aware multi-stage balance scoring (SplitStageBalance):
         // Accounts for head + DSpark drafter compute weight on drafter_card while strictly enforcing VRAM fits().
         {
+            CHECK(std::fabs(dspark_stage_layer_weight(128, 128) - kDsparkStageLayerWeight) < 1e-6);
+            CHECK(std::fabs(dspark_stage_layer_weight(0, 128) - kDsparkStageLayerWeight) < 1e-6);
+            CHECK(dspark_stage_layer_weight(8, 128) > kDsparkStageLayerWeight + 5.5);
+            CHECK(dspark_stage_layer_weight(8, 128) > dspark_stage_layer_weight(32, 128));
+            CHECK(dspark_stage_layer_weight(32, 128) > dspark_stage_layer_weight(128, 128));
+
             SplitStageBalance bal3{};
             bal3.active = true;
-            bal3.extra_layers[2] = kHeadStageLayerWeight + kDsparkStageLayerWeight;  // head + DSpark on Stage 2
+            bal3.extra_layers[2] = kHeadStageLayerWeight + dspark_stage_layer_weight(128, 128);  // head + VRAM DSpark
             bal3.bw[0] = bal3.bw[1] = bal3.bw[2] = 768.0;
 
             // Even when byte-only `wanted` skews toward 26 or 31 (which raw L1 snapping turned into unbalanced
-            // 14|10|16 or 14|18|8), draft-aware balance picks 14|14|12 (effective 14.0 | 14.0 | 14.5).
+            // 14|10|16 or 14|18|8), VRAM-resident DSpark balance picks 14|14|12 (effective 14.0 | 14.0 | 16.0).
             CHECK(snap_split_cuts(40, 3, {0, 14, 26}, always_fits, snapped, true, &bal3) &&
                   snapped == std::vector<int>({0, 14, 28}));
             CHECK(snap_split_cuts(40, 3, {0, 15, 31}, always_fits, snapped, true, &bal3) &&
@@ -245,10 +251,10 @@ int main() {
             double loads[kMaxSplitCards] = {};
             const double bn = split_cut_stage_loads(40, 3, snapped, bal3, loads);
             CHECK(std::fabs(loads[0] - 14.0) < 1e-6 && std::fabs(loads[1] - 14.0) < 1e-6 &&
-                  std::fabs(loads[2] - 14.5) < 1e-6 && std::fabs(bn - 14.5) < 1e-6);
+                  std::fabs(loads[2] - 16.0) < 1e-6 && std::fabs(bn - 16.0) < 1e-6);
 
             // Strictly respects VRAM feasibility: when Stage 2 cannot fit 12 layers + drafter (reject_28),
-            // falls back to {0, 14, 32} (14|18|8, bottleneck 18.0 < 14|10|16's 18.5).
+            // falls back to {0, 14, 32} (14|18|8, bottleneck 18.0 < 14|10|16's 20.0).
             CHECK(snap_split_cuts(40, 3, {0, 14, 28}, reject_28, snapped, true, &bal3) &&
                   snapped == std::vector<int>({0, 14, 32}));
             // When Stage 1 also cannot hold 18 layers, falls back further to {0, 14, 24} (14|10|16).
@@ -256,8 +262,27 @@ int main() {
             CHECK(snap_split_cuts(40, 3, {0, 14, 28}, reject_28_and_32, snapped, true, &bal3) &&
                   snapped == std::vector<int>({0, 14, 24}));
 
-            // Asymmetric bandwidth (faster Stage 1) shifts 4 layers off Stage 2 + DSpark onto Stage 1 (14|18|8)
-            // to equalize normalized stage loads (~14.0 vs 14.5 for 14|14|12).
+            // PCIe-spilled DSpark (8/128 LRU on tight VRAM or explicit --draft-experts 8):
+            // effective extra load is 1.25 + 8.75 = 10.0 layers, shifting 3-GPU split to 14|18|8 (14|18|18 vs 14|14|22).
+            SplitStageBalance bal3_pcie{};
+            bal3_pcie.active = true;
+            bal3_pcie.extra_layers[2] = kHeadStageLayerWeight + dspark_stage_layer_weight(8, 128);
+            bal3_pcie.bw[0] = bal3_pcie.bw[1] = bal3_pcie.bw[2] = 768.0;
+            CHECK(snap_split_cuts(40, 3, {0, 14, 28}, always_fits, snapped, true, &bal3_pcie) &&
+                  snapped == std::vector<int>({0, 14, 32}));
+            // Strictly respects VRAM feasibility: if Stage 1 cannot hold 18 layers (reject_32), falls back to
+            // {0, 20, 36} (20|16|4+10, bottleneck 20.0 < 14|14|22's 22.0); if every stage is capped at <= 14 layers,
+            // falls back cleanly to {0, 14, 28} (14|14|12).
+            const auto reject_32 = [](const std::vector<int>& c) { return c[2] != 32; };
+            CHECK(snap_split_cuts(40, 3, {0, 14, 28}, reject_32, snapped, true, &bal3_pcie) &&
+                  snapped == std::vector<int>({0, 20, 36}));
+            const auto max_14_layers = [](const std::vector<int>& c) {
+                return c[1] <= 14 && (c[2] - c[1]) <= 14 && (40 - c[2]) <= 14;
+            };
+            CHECK(snap_split_cuts(40, 3, {0, 14, 28}, max_14_layers, snapped, true, &bal3_pcie) &&
+                  snapped == std::vector<int>({0, 14, 28}));
+
+            // Asymmetric bandwidth (faster Stage 1) shifts 4 layers off Stage 2 + DSpark onto Stage 1 (14|18|8).
             SplitStageBalance asym_bw = bal3;
             asym_bw.bw[0] = 768.0;
             asym_bw.bw[1] = 1000.0;
@@ -265,12 +290,26 @@ int main() {
             CHECK(snap_split_cuts(40, 3, {0, 14, 28}, always_fits, snapped, true, &asym_bw) &&
                   snapped == std::vector<int>({0, 14, 32}));
 
-            // 4-stage split with head + DSpark balances to 8|12|12|8+draft ({0, 8, 20, 32}, bottleneck 12.0).
+            // 2-stage split with head on Card 1 and VRAM DSpark on Card 0 stays at 20|20 ({0, 20}).
+            SplitStageBalance bal2{};
+            bal2.active = true;
+            bal2.extra_layers[0] = dspark_stage_layer_weight(128, 128);
+            bal2.extra_layers[1] = kHeadStageLayerWeight;
+            CHECK(snap_split_cuts(40, 2, {0, 19}, always_fits, snapped, false, &bal2) &&
+                  snapped == std::vector<int>({0, 20}));
+
+            // 4-stage split with head + VRAM DSpark balances to 8|12|12|8 ({0, 8, 20, 32}, bottleneck 12.0);
+            // PCIe-spilled 8/128 shifts further to 8|12|16|4 ({0, 8, 20, 36}, bottleneck 16.0 < 18.0).
             SplitStageBalance bal4{};
             bal4.active = true;
-            bal4.extra_layers[3] = kHeadStageLayerWeight + kDsparkStageLayerWeight;
+            bal4.extra_layers[3] = kHeadStageLayerWeight + dspark_stage_layer_weight(128, 128);
             CHECK(snap_split_cuts(40, 4, {0, 8, 14, 28}, always_fits, snapped, true, &bal4) &&
                   snapped == std::vector<int>({0, 8, 20, 32}));
+            SplitStageBalance bal4_pcie{};
+            bal4_pcie.active = true;
+            bal4_pcie.extra_layers[3] = kHeadStageLayerWeight + dspark_stage_layer_weight(8, 128);
+            CHECK(snap_split_cuts(40, 4, {0, 8, 14, 28}, always_fits, snapped, true, &bal4_pcie) &&
+                  snapped == std::vector<int>({0, 8, 20, 36}));
         }
 
         // choose_drafter_card_n on 3-stage 14|14|12: prefers head card (card 2) when head has fewer layers (12 < 14)
