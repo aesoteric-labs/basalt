@@ -228,6 +228,11 @@ void test_dense_bypass_and_grouping_invariants() {
     check(!dense_ok(IndexMode::Level1, 512, 8, 63, 0, 100), "Level1 not dense when n_eff_blk > cand_blocks");
     check(dense_ok(IndexMode::Level2, 512, 8, 2048, 64, 8192), "Level2 dense when cn*bs <= kTopK even if cn < n_blk");
     check(!dense_ok(IndexMode::Level2, 600, 8, 2048, 65, 8192), "Level2 sparse when cn*bs > kTopK");
+    // Level2 all_blks (cn >= n_blk) with cand_blocks < n_blk clamps eff_nv to score_ld = min(n_comp, cand_cap * bs).
+    auto l2_all_blks_eff_nv = [](int nv, int score_ld) { return (score_ld > 0) ? std::min(nv, score_ld) : nv; };
+    check(l2_all_blks_eff_nv(200, 64) == 64, "Level2 all_blks clamps eff_nv to score_ld");
+    check(l2_all_blks_eff_nv(40, 64) == 40, "Level2 all_blks preserves nv when nv <= score_ld");
+    check(l2_all_blks_eff_nv(200, 0) == 200, "Level2 all_blks leaves nv unchanged if score_ld == 0");
 
     // Verify contiguous flat-tile partition covers every (group, tile) exactly once across heterogeneous workloads.
     for (int num_ctas : {1, 4, 17, 168, 512}) {

@@ -146,7 +146,8 @@ dev_idx_classify_kernel(int mode, int n_rows, int max_n_comp, int score_ld, int 
             const int cn = cand_n[r];
             const bool all_blks = (cn >= n_blk);
             if (all_blks) {
-                dense = (nv <= kTopK);
+                const int eff_nv = (score_ld > 0) ? min(nv, score_ld) : nv;
+                dense = (eff_nv <= kTopK);
             } else {
                 const int max_ci = min(score_ld, max(0, cn) * block_size);
                 if (max_ci <= kTopK) {

@@ -196,6 +196,19 @@ void test_dense_step_bypass(Verdict& v) {
         v.expect(ids_ref.down() == ids_dev.down() && n_ref.down() == n_dev.down() &&
                      cand_ref.down() == cand_dev.down() && cn_ref.down() == cn_dev.down() && cn_dev.down()[0] == 8,
                  "Level1 small cand_blocks does not falsely bypass");
+
+        // Level2 with cand_blocks=8 < n_blk=25 and stale cn >= n_blk: eff_nv must clamp to score_ld (64).
+        Dev<int32_t> stale_cn(std::vector<int32_t>{25, 25});
+        da.mode = IndexMode::Level2;
+        da.cand_ids = cand_dev.p; da.cand_n = stale_cn.p; da.out_ids = ids_dev.p; da.out_n = n_dev.p;
+        indexer_rank_batch_dev(da, dqr.p, dpos.p, iq_buf.p, iw_buf.p, ws_dev.p, ws_sz, nullptr);
+        check(cudaDeviceSynchronize(), "dense_step Level2 score_ld clamp");
+        const auto l2_ids = ids_dev.down(), l2_n = n_dev.down();
+        bool clamp_ok = (l2_n[0] == 64 && l2_n[1] == 64);
+        for (int r = 0; r < R; ++r)
+            for (int i = 0; i < kTopK; ++i)
+                if (l2_ids[(size_t) r * kTopK + i] != (i < 64 ? i : -1)) clamp_ok = false;
+        v.expect(clamp_ok, "Level2 dense bypass clamps all_blks eff_nv to score_ld");
     }
     std::printf("[fp8] dense_step_bypass: boundary + mixed + Level1-guard verified\n");
 }

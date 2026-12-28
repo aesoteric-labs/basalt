@@ -54,8 +54,9 @@ __device__ __forceinline__ void dense_bypass_write_row(int mode, int n_comp, int
     const bool is_l2_sub = (mode == 2) && cand_ids != nullptr && (cn < n_blk);
 
     if (!is_l2_sub) {
-        out_ids[tid] = (tid < nv) ? tid : -1;
-        if (tid == 0) *out_n = nv;
+        const int eff_nv = (mode == 2 && score_ld > 0) ? min(nv, score_ld) : nv;
+        out_ids[tid] = (tid < eff_nv) ? tid : -1;
+        if (tid == 0) *out_n = eff_nv;
         if (mode == 1 && cand_ids && cand_n) {
             const int n_eff_blk = (nv + block_size - 1) / block_size;
             for (int b = tid; b < kMaxCandBlocks; b += kDenseThreads) cand_ids[b] = (b < n_eff_blk) ? b : -1;
