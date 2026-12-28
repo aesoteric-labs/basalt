@@ -439,13 +439,13 @@ public:
     void prepare_dev_moe_window(void* stream) override;
     bool enqueue_dev_moe_graph_impl(int il, int T, const float* x, const int32_t* ids, const float* w, float* sh_out,
                                     float* ffn_sum, void* stream, bool stage_mode, bool x_q8_ready, bool defer_wsum,
-                                    std::string& err);
+                                    const float* residual, std::string& err);
     bool enqueue_dev_moe_graph(int il, int T, const float* x, const int32_t* ids, const float* w, float* sh_out,
                                float* ffn_sum, void* stream, std::string& err, bool x_q8_ready = false,
-                               bool defer_wsum = false) override;
+                               bool defer_wsum = false, const float* residual = nullptr) override;
     bool enqueue_dev_moe_stage_layer(int il, int T, const float* x, const int32_t* ids, const float* w, float* sh_out,
                                      float* ffn_sum, void* stream, std::string& err, bool x_q8_ready = false,
-                                     bool defer_wsum = false) override;
+                                     bool defer_wsum = false, const float* residual = nullptr) override;
     void enqueue_dev_moe_stage_wait(int il, void* stream) override;
     void abort_dev_moe_stage(uint32_t gen, cudaStream_t main_st);
     bool serve_dev_moe_stage(int il_lo, int il_hi, int T, const float* w, float* out, float* shared_out, void* stream,

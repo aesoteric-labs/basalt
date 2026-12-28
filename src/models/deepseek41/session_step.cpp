@@ -207,7 +207,8 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
     kernels::pdl_state().plain = 1;
     if (fused_ && ops_->dev_moe_eligible(il, T)) {
-        if (!ops_->enqueue_dev_moe_graph(il, T, normed_, ids_, rw_, sh_out_, ffn_sum_, st, err_)) return false;
+        if (!ops_->enqueue_dev_moe_graph(il, T, normed_, ids_, rw_, sh_out_, ffn_sum_, st, err_, false, false, cur_))
+            return false;
         DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
         return true;
     }

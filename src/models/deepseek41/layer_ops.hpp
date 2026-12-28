@@ -247,18 +247,20 @@ public:
     /// conditional all-hit sum unless `defer_wsum` defers it to the next layer's `hc_post_pre_rms_norm_fused`).
     virtual bool enqueue_dev_moe_graph(int layer, int n_tokens, const float* x, const int32_t* ids, const float* weights,
                                        float* sh_out, float* ffn_sum, void* stream, std::string& err,
-                                       bool x_q8_ready = false, bool defer_wsum = false) {
+                                       bool x_q8_ready = false, bool defer_wsum = false,
+                                       const float* residual = nullptr) {
         (void) layer; (void) n_tokens; (void) x; (void) ids; (void) weights; (void) sh_out; (void) ffn_sum; (void) stream;
-        (void) x_q8_ready; (void) defer_wsum;
+        (void) x_q8_ready; (void) defer_wsum; (void) residual;
         err = "deepseek41: device-side routed MoE not implemented";
         return false;
     }
     /// Whole-stage variant of `enqueue_dev_moe_graph` that writes routed IDs into this layer's dedicated mapped host slice.
     virtual bool enqueue_dev_moe_stage_layer(int layer, int n_tokens, const float* x, const int32_t* ids,
                                              const float* weights, float* sh_out, float* ffn_sum, void* stream,
-                                             std::string& err, bool x_q8_ready = false, bool defer_wsum = false) {
+                                             std::string& err, bool x_q8_ready = false, bool defer_wsum = false,
+                                             const float* residual = nullptr) {
         return enqueue_dev_moe_graph(layer, n_tokens, x, ids, weights, sh_out, ffn_sum, stream, err, x_q8_ready,
-                                     defer_wsum);
+                                     defer_wsum, residual);
     }
     /// Enqueues the conditional GPU miss doorbell wait inside a whole-stage CUDA graph (no-op on all-hit layers).
     virtual void enqueue_dev_moe_stage_wait(int layer, void* stream) {

@@ -197,9 +197,9 @@ bool Session::enqueue_batch_post_attn_ffn(int il, int R, bool dev_moe, bool stag
     const bool sh_q8_ready = sh_q1 != nullptr;
     if (dev_moe) {
         const bool ok = stage_mode ? ops_->enqueue_dev_moe_stage_layer(il, R, normed_, ids_, rw_, sh_out_, ffn_sum_, st,
-                                                                       err_, sh_q8_ready, defer_wsum)
+                                                                       err_, sh_q8_ready, defer_wsum, cur_)
                                    : ops_->enqueue_dev_moe_graph(il, R, normed_, ids_, rw_, sh_out_, ffn_sum_, st, err_,
-                                                                 sh_q8_ready, defer_wsum);
+                                                                 sh_q8_ready, defer_wsum, cur_);
         if (!ok) return false;
     } else {
         ops_->stage_ids(R, ids_, st);

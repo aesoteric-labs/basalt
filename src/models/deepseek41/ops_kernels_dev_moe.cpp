@@ -165,7 +165,7 @@ void KernelOps::prepare_dev_moe_window(void* stream) {
 
 bool KernelOps::enqueue_dev_moe_graph_impl(int il, int T, const float* x, const int32_t* ids, const float* w,
                                            float* sh_out, float* ffn_sum, void* stream, bool stage_mode,
-                                           bool x_q8_ready, bool defer_wsum, std::string& err) {
+                                           bool x_q8_ready, bool defer_wsum, const float* residual, std::string& err) {
     if (!dev_moe_eligible(il, T)) {
         err = "deepseek41: layer " + std::to_string(il) + " is not eligible for device-side STQ MoE";
         return false;
@@ -286,7 +286,9 @@ bool KernelOps::enqueue_dev_moe_graph_impl(int il, int T, const float* x, const 
             return false;
         }
         kernels::PdlScope pdl_off(false);
-        launch_ds41_folded_lookahead_prep(x, sh_out, (const float*) la2_fn->ptr, T, g_.n_embd, g_.rms_eps,
+        // Prefer the un-normed pre-FFN residual stream (`cur_`) so both residual and `sh_out` share residual scale.
+        const float* la2_in = residual ? residual : x;
+        launch_ds41_folded_lookahead_prep(la2_in, sh_out, (const float*) la2_fn->ptr, T, g_.n_embd, g_.rms_eps,
                                           kDevLookaheadSharedScale, sc_->d_la2_x, br_[1]);
         kernels::RouterArgs la_ra{};
         la_ra.n_expert = g_.n_expert;
@@ -344,20 +346,20 @@ bool KernelOps::enqueue_dev_moe_graph_impl(int il, int T, const float* x, const 
 
 bool KernelOps::enqueue_dev_moe_graph(int il, int T, const float* x, const int32_t* ids, const float* w, float* sh_out,
                                       float* ffn_sum, void* stream, std::string& err, bool x_q8_ready,
-                                      bool defer_wsum) {
+                                      bool defer_wsum, const float* residual) {
     return enqueue_dev_moe_graph_impl(il, T, x, ids, w, sh_out, ffn_sum, stream, /*stage_mode=*/false, x_q8_ready,
-                                      defer_wsum, err);
+                                      defer_wsum, residual, err);
 }
 
 bool KernelOps::enqueue_dev_moe_stage_layer(int il, int T, const float* x, const int32_t* ids, const float* w,
                                             float* sh_out, float* ffn_sum, void* stream, std::string& err,
-                                            bool x_q8_ready, bool defer_wsum) {
+                                            bool x_q8_ready, bool defer_wsum, const float* residual) {
     if (!dev_moe_stage_ready()) {
         err = "deepseek41: whole-stage doorbell is not ready";
         return false;
     }
     return enqueue_dev_moe_graph_impl(il, T, x, ids, w, sh_out, ffn_sum, stream, /*stage_mode=*/true, x_q8_ready,
-                                      defer_wsum, err);
+                                      defer_wsum, residual, err);
 }
 
 void KernelOps::enqueue_dev_moe_stage_wait(int il, void* stream) {
@@ -555,7 +557,6 @@ bool KernelOps::serve_dev_moe_stage(int il_lo, int il_hi, int T, const float* w,
             // All-hit layer: GPU already ran exl3_expert_grouped_v8_dev + ds41_wsum_dev_all_hits and moved straight
             // to layer il + 1 without blocking. Update exact LRU/hit accounting; promotions pump once after the stage.
             tier_->note_dev_all_hits(tl, layer_ids, n_entries);
-            tier_->clear_prefetch_layer(tl);
             try_fire_la2_target(il + kDevLookaheadFarDepth, gen, la2_fired_mask);
             sc_->ids_read = true;
             continue;
@@ -644,7 +645,6 @@ bool KernelOps::finish_dev_moe_layer(int il, int T, const float* w, float* out, 
         // Every routed expert was a VRAM hit (or dropped by route_tail_skip): GPU graph already ran
         // exl3_expert_grouped_v8_dev and ds41_wsum_dev_all_hits. Update exact LRU/hits accounting and move on!
         tier_->note_dev_all_hits(tl, h_ids_, n_entries);
-        tier_->clear_prefetch_layer(tl);
         uint64_t la2_once = 0ull;
         try_fire_la2_target(il + kDevLookaheadFarDepth, gen, la2_once);
         if (!sc_->all_layers_dev_stq) {
