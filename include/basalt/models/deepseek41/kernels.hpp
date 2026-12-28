@@ -44,9 +44,14 @@ using kernels::router_select;
 // ---- row norms ------------------------------------------------------------------------------------------------
 
 // The row norms are shared (basalt/kernels/row_norm.hpp).
+using kernels::HcNormSinks;
+using kernels::HcPostDevWsum;
 using kernels::hc_post_pre_rms_norm;
+using kernels::hc_post_pre_rms_norm_fused;
 using kernels::hc_pre_rms_norm;
+using kernels::hc_pre_rms_norm_q8;
 using kernels::rms_norm_rows;
+using kernels::rms_norm_rows_q8;
 
 // ---- Engram ---------------------------------------------------------------------------------------------------
 

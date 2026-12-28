@@ -3,6 +3,7 @@
 // `hc_post_pre_rms_norm` at DeepSeek-V4.1 geometry (D = 5120, FLAT = 20480, 24 mixes).
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "test_util.hpp"
@@ -203,6 +204,117 @@ int main() {
     std::printf("hc_post_pre_rms_norm vs hc_post + hc_pre_rms_norm: %s\n",
                 fused_exact ? "bitwise identical" : "DIFFERS");
     v.expect(fused_exact, "hc_post_pre_rms_norm bitwise identity");
+
+    // 4b. hc_post_pre_rms_norm_fused (Q8_1 + out_copy + mapped out_host + deferred dev wsum) + rms_norm_rows_q8 + hc_pre_rms_norm_q8
+    {
+        bool sinks_exact = true;
+        bool wsum_exact = true;
+        bool pre_q8_exact = true;
+        float* h_stage = nullptr;
+        float* d_stage = nullptr;
+        check(cudaHostAlloc((void**) &h_stage, (size_t) 16 * D * sizeof(float),
+                            cudaHostAllocPortable | cudaHostAllocMapped),
+              "hc8 mapped stage");
+        check(cudaHostGetDevicePointer((void**) &d_stage, h_stage, 0), "hc8 mapped dev ptr");
+        const size_t q8_row = basalt::kernels::native_q8_1_bytes(D, 1);
+        for (int T : {1, 2, 4, 6, 8, 16}) {
+            std::vector<float> xs(x_h.begin(), x_h.begin() + (size_t) T * FLAT);
+            std::vector<float> fs(f_h.begin(), f_h.begin() + (size_t) T * D);
+            std::vector<float> cs(coef_big.begin(), coef_big.begin() + (size_t) T * 24);
+            Dev<float> dx(xs), df(fs), dc(cs);
+            Dev<float> xo_ref((size_t) T * FLAT), cur_ref((size_t) T * D), nrm_ref((size_t) T * D);
+            Dev<float> xo_fus((size_t) T * FLAT), cur_fus((size_t) T * D), nrm_fus((size_t) T * D);
+            Dev<float> copy_fus((size_t) T * D);
+            Dev<uint8_t> q8_ref((size_t) T * q8_row), q8_fus((size_t) T * q8_row);
+            hc_post_pre_rms_norm(df.p, dx.p, dc.p, kHcCoef, d_nw.p, T, D, 1e-20f, xo_ref.p, cur_ref.p, nrm_ref.p,
+                                 nullptr);
+            basalt::kernels::native_quantize_q8_1(nrm_ref.p, q8_ref.p, D, T, nullptr);
+            check(cudaDeviceSynchronize(), "hc8 q8 ref sync");
+            std::fill(h_stage, h_stage + (size_t) T * D, -7.f);
+            HcNormSinks sinks{q8_fus.p, copy_fus.p, d_stage};
+            hc_post_pre_rms_norm_fused(df.p, dx.p, dc.p, kHcCoef, d_nw.p, T, D, 1e-20f, xo_fus.p, cur_fus.p, nrm_fus.p,
+                                       sinks, HcPostDevWsum{}, nullptr);
+            const auto nr0 = nrm_ref.down(), nr1 = nrm_fus.down(), cp1 = copy_fus.down();
+            const auto q0 = q8_ref.down(), q1 = q8_fus.down();
+            const auto x0 = xo_ref.down(), x1 = xo_fus.down();
+            if (std::memcmp(x0.data(), x1.data(), x0.size() * 4) != 0 ||
+                std::memcmp(nr0.data(), nr1.data(), nr0.size() * 4) != 0 ||
+                std::memcmp(nr0.data(), cp1.data(), nr0.size() * 4) != 0 ||
+                std::memcmp(nr0.data(), h_stage, nr0.size() * 4) != 0 ||
+                std::memcmp(q0.data(), q1.data(), q0.size()) != 0) {
+                sinks_exact = false;
+            }
+            // Deferred wsum (both n_misses == 0 with dropped -1 entry and n_misses == 1 fallback reading f)
+            constexpr int K = 6;
+            const auto ex_rows_h = randn((size_t) T * K * D, 90 + T);
+            const auto sh_h = randn((size_t) T * D, 190 + T);
+            const auto w_h = randn((size_t) T * K, 290 + T, 0.3f, 0.25f);
+            std::vector<int32_t> ids_h((size_t) T * K);
+            for (int r = 0; r < T * K; ++r) ids_h[(size_t) r] = (r % 7 == 5) ? -1 : (r * 13) % 384;
+            std::vector<float> f_wsum((size_t) T * D);
+            for (int t = 0; t < T; ++t) {
+                for (int i = 0; i < D; ++i) {
+                    float s = 0.f;
+                    for (int k = 0; k < K; ++k) {
+                        const int r = t * K + k;
+                        const float vr = ids_h[(size_t) r] >= 0 ? ex_rows_h[(size_t) r * D + i] : 0.f;
+                        s = std::fma(w_h[(size_t) r], vr, s);
+                    }
+                    f_wsum[(size_t) t * D + i] = s + sh_h[(size_t) t * D + i];
+                }
+            }
+            Dev<float> dex(ex_rows_h), dsh(sh_h), dw(w_h), df_ws(f_wsum);
+            Dev<int32_t> dids(ids_h), dmiss0(std::vector<int32_t>{0}), dmiss1(std::vector<int32_t>{1});
+            Dev<float> nrm_ws_ref((size_t) T * D), nrm_ws_got((size_t) T * D), nrm_miss_got((size_t) T * D);
+            Dev<uint8_t> q8_ws_ref((size_t) T * q8_row), q8_ws_got((size_t) T * q8_row);
+            hc_post_pre_rms_norm(df_ws.p, dx.p, dc.p, kHcCoef, d_nw.p, T, D, 1e-20f, xo_ref.p, cur_ref.p, nrm_ws_ref.p,
+                                 nullptr);
+            basalt::kernels::native_quantize_q8_1(nrm_ws_ref.p, q8_ws_ref.p, D, T, nullptr);
+            check(cudaDeviceSynchronize(), "hc8 ws q8 ref sync");
+            HcPostDevWsum ws0{dex.p, dw.p, dids.p, dmiss0.p, dsh.p, K};
+            hc_post_pre_rms_norm_fused(df.p, dx.p, dc.p, kHcCoef, d_nw.p, T, D, 1e-20f, xo_fus.p, cur_fus.p,
+                                       nrm_ws_got.p, HcNormSinks{q8_ws_got.p, nullptr, nullptr}, ws0, nullptr);
+            HcPostDevWsum ws1{dex.p, dw.p, dids.p, dmiss1.p, dsh.p, K};
+            hc_post_pre_rms_norm_fused(df.p, dx.p, dc.p, kHcCoef, d_nw.p, T, D, 1e-20f, nullptr, nullptr,
+                                       nrm_miss_got.p, HcNormSinks{}, ws1, nullptr);
+            const auto wn0 = nrm_ws_ref.down(), wn1 = nrm_ws_got.down(), mn1 = nrm_miss_got.down();
+            const auto wq0 = q8_ws_ref.down(), wq1 = q8_ws_got.down();
+            if (std::memcmp(wn0.data(), wn1.data(), wn0.size() * 4) != 0 ||
+                std::memcmp(wq0.data(), wq1.data(), wq0.size()) != 0 ||
+                std::memcmp(nr0.data(), mn1.data(), nr0.size() * 4) != 0) {
+                wsum_exact = false;
+            }
+            // rms_norm_rows_q8 and hc_pre_rms_norm_q8
+            Dev<float> rn_ref((size_t) T * D), rn_got((size_t) T * D), hp_ref((size_t) T * D), hp_got((size_t) T * D);
+            Dev<uint8_t> rq_ref((size_t) T * q8_row), rq_got((size_t) T * q8_row), hq_ref((size_t) T * q8_row),
+                hq_got((size_t) T * q8_row);
+            rms_norm_rows(df.p, d_nw.p, T, D, 1e-20f, rn_ref.p, nullptr);
+            basalt::kernels::native_quantize_q8_1(rn_ref.p, rq_ref.p, D, T, nullptr);
+            check(cudaDeviceSynchronize(), "rn q8 ref");
+            rms_norm_rows_q8(df.p, d_nw.p, T, D, 1e-20f, rn_got.p, rq_got.p, nullptr);
+            hc_pre_rms_norm(dx.p, dc.p, kHcCoef, d_nw.p, T, D, 1e-20f, cur_ref.p, hp_ref.p, nullptr);
+            basalt::kernels::native_quantize_q8_1(hp_ref.p, hq_ref.p, D, T, nullptr);
+            check(cudaDeviceSynchronize(), "hp q8 ref");
+            hc_pre_rms_norm_q8(dx.p, dc.p, kHcCoef, d_nw.p, T, D, 1e-20f, cur_fus.p, hp_got.p, hq_got.p, nullptr);
+            const auto r0v = rn_ref.down(), r1v = rn_got.down();
+            const auto rq0 = rq_ref.down(), rq1 = rq_got.down();
+            const auto h0v = hp_ref.down(), h1v = hp_got.down();
+            const auto hq0 = hq_ref.down(), hq1 = hq_got.down();
+            if (std::memcmp(r0v.data(), r1v.data(), r0v.size() * 4) != 0 ||
+                std::memcmp(rq0.data(), rq1.data(), rq0.size()) != 0 ||
+                std::memcmp(h0v.data(), h1v.data(), h0v.size() * 4) != 0 ||
+                std::memcmp(hq0.data(), hq1.data(), hq0.size()) != 0) {
+                pre_q8_exact = false;
+            }
+        }
+        cudaFreeHost(h_stage);
+        std::printf("hc_post_pre_rms_norm_fused sinks (Q8_1+copy+host): %s | deferred wsum: %s | pre/rms q8: %s\n",
+                    sinks_exact ? "bitwise" : "DIFFERS", wsum_exact ? "bitwise" : "DIFFERS",
+                    pre_q8_exact ? "bitwise" : "DIFFERS");
+        v.expect(sinks_exact, "hc_post_pre_rms_norm_fused Q8_1+copy+host bitwise identity");
+        v.expect(wsum_exact, "hc_post_pre_rms_norm_fused deferred wsum bitwise identity");
+        v.expect(pre_q8_exact, "rms_norm_rows_q8 + hc_pre_rms_norm_q8 bitwise identity");
+    }
 
     // 5. CUDA Graph capture + multi-replay with PdlScope(true) for hc_mixes_hc8 and hc_post_pre_rms_norm
     bool graph_ok = true;

@@ -134,6 +134,8 @@ struct WindowRows {
     uint64_t *h_pred_status = nullptr, *d_pred_status = nullptr;
     uint32_t pred_gen = 0;
     int pred_il_lo = 0, pred_nl_card = 0;
+    // Per-card self-cleaning atomic counters for fused single-launch router_gemv + topk (16 uint32s = up to 128 rows).
+    uint32_t *router_cnt = nullptr, *pred_router_cnt = nullptr;
     // Device-indirect per-row DSpark feature tap destination pointers ([kMaxRows]), uploaded via put_words per card.
     float** d_tap_dst = nullptr;
     // Batched multi-slot sampled decode draws on head_ (up to kMaxRows rows in one sample_rows_sorted launch).
@@ -578,11 +580,13 @@ private:
     }
 
     void run_router(int il, const float* x, const float* bias, int n_tokens, const RouterArgs& ra, void* st) const {
+        RouterArgs ra_use = ra;
+        if (rows_[(size_t) card_]) ra_use.fuse_cnt = rows_[(size_t) card_]->router_cnt;
         const DevTensor* g = m_.tensor(il, "ffn_gate_inp.weight");
         if (g && g->type == 30)
-            kernels::router_bf16(x, (const uint16_t*) g->ptr, bias, n_tokens, ra, rlogits_, ids_, rw_, st);
+            kernels::router_bf16(x, (const uint16_t*) g->ptr, bias, n_tokens, ra_use, rlogits_, ids_, rw_, st);
         else
-            router(x, g ? (const float*) g->ptr : nullptr, bias, n_tokens, ra, rlogits_, ids_, rw_, st);
+            router(x, g ? (const float*) g->ptr : nullptr, bias, n_tokens, ra_use, rlogits_, ids_, rw_, st);
     }
 
     int graph_row(int T) const { return T - 1; }
@@ -596,7 +600,7 @@ private:
     void sync_rewind(int64_t pos, int64_t min_keep = 0);
     // session_batch.cpp
     bool compute_batch_use_vhead(const model::BatchView& v, int R) const;
-    bool run_batch_head_body(int R, bool use_vhead, void* st);
+    bool run_batch_head_body(int R, bool use_vhead, void* st, bool q8_ready = false);
     bool run_batch_head(const model::BatchView& v, int R, void* st);
     bool run_batch_final_head(const model::BatchView& v, int R, bool allow_external_evict);
     bool batch_prologue(const int32_t* tokens, int T, int64_t pos, bool card0_only, bool reset_drafter = true);
@@ -609,11 +613,13 @@ private:
     bool can_capture_pred(int il, int R) const;
     bool enqueue_pred_router(int il, int R, void* st);
     void poll_and_prefetch_layer(int il);
-    bool enqueue_batch_pre_attn(int il, int R, bool with_prev_tail, bool do_pred, int tap_slot, const HcArgs& hca);
+    bool enqueue_batch_pre_attn(int il, int R, bool with_prev_tail, bool do_pred, int tap_slot, const HcArgs& hca,
+                                bool prev_deferred_wsum = false, bool fuse_attn_q8 = false);
     bool enqueue_batch_post_attn_ffn(int il, int R, bool dev_moe, bool stage_mode, const HcArgs& hca,
-                                     const RouterArgs& ra);
+                                     const RouterArgs& ra, bool defer_wsum = false);
     bool enqueue_batch_layer_full(int il, int R, bool with_prev_tail, bool dev_moe, bool stage_mode, bool do_pred,
-                                  int tap_slot, const HcArgs& hca, const RouterArgs& ra);
+                                  int tap_slot, const HcArgs& hca, const RouterArgs& ra,
+                                  bool prev_deferred_wsum = false, bool defer_wsum = false);
     bool enqueue_batch_layer_pre(int il, int R, bool with_prev_tail, bool do_pred, const HcArgs& hca);
     bool enqueue_batch_layer_post(int il, int R, bool dev_moe, const HcArgs& hca, const RouterArgs& ra);
     CardBatchGraphs::StageLaunchStatus run_batch_stage_span(int s_lo, int s_hi, int R, bool first_with_prev_tail,

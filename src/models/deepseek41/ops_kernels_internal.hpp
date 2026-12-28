@@ -325,8 +325,23 @@ public:
     void commit_window(int64_t next_pos, void* stream) override;
     bool attention_window(int il, int T, const float* x, float* out, void* stream, std::string& err) override;
 
-    bool shared_expert_window(int il, int T, const float* x, float* out, void* stream, std::string& err) override {
-        return shared_impl(il, T, x, out, stream, err);
+    bool shared_expert_window(int il, int T, const float* x, float* out, void* stream, std::string& err,
+                              bool x_q8_ready = false) override {
+        return shared_impl(il, T, x, out, stream, err, x_q8_ready);
+    }
+    void* attn_input_q8_buf() const override { return xq_; }
+    void* shared_input_q8_buf() const override { return sh_q1_; }
+    float* expert_input_f32_buf() const override {
+        return (ex_xf32_ && !ex_xq_) ? static_cast<float*>(ex_xf32_) : nullptr;
+    }
+    float* expert_input_host_buf() const override {
+        return (d_x_host_ && ex_xf32_ && !ex_xq_) ? d_x_host_ : nullptr;
+    }
+    bool dev_moe_wsum_views(const float*& ex_rows, const int32_t*& d_n_misses) const override {
+        if (!sc_ || !sc_->dev_moe_ready || !sc_->d_dev_plan || !ex_rows_) return false;
+        ex_rows = ex_rows_;
+        d_n_misses = &sc_->d_dev_plan->n_misses;
+        return true;
     }
     bool graph_capable() const override { return true; }
     bool ensure_positions(int64_t positions, std::string& err) override;
@@ -354,8 +369,9 @@ public:
                           int rows, void* stream, std::string& err) override;
     bool attn_layer_capturable(int il) const override;
     bool attention_rows_full_graph(int il, int rows, const float* x, float* out, void* stream,
-                                   std::string& err) override;
-    bool attention_rows_pre_graph(int il, int rows, const float* x, void* stream, std::string& err) override;
+                                   std::string& err, bool x_q8_ready = false) override;
+    bool attention_rows_pre_graph(int il, int rows, const float* x, void* stream, std::string& err,
+                                  bool x_q8_ready = false) override;
     bool attention_rows_mid_eager(int il, int n_segs, LayerOps* const* segs, const int* row0, const int* nr, int rows,
                                   const float* x, void* stream, std::string& err) override;
     bool attention_rows_post_graph(int il, int rows, float* out, void* stream, std::string& err) override;
@@ -411,11 +427,14 @@ public:
     void ensure_stage_doorbell();
     void prepare_dev_moe_window(void* stream) override;
     bool enqueue_dev_moe_graph_impl(int il, int T, const float* x, const int32_t* ids, const float* w, float* sh_out,
-                                    float* ffn_sum, void* stream, bool stage_mode, std::string& err);
+                                    float* ffn_sum, void* stream, bool stage_mode, bool x_q8_ready, bool defer_wsum,
+                                    std::string& err);
     bool enqueue_dev_moe_graph(int il, int T, const float* x, const int32_t* ids, const float* w, float* sh_out,
-                               float* ffn_sum, void* stream, std::string& err) override;
+                               float* ffn_sum, void* stream, std::string& err, bool x_q8_ready = false,
+                               bool defer_wsum = false) override;
     bool enqueue_dev_moe_stage_layer(int il, int T, const float* x, const int32_t* ids, const float* w, float* sh_out,
-                                     float* ffn_sum, void* stream, std::string& err) override;
+                                     float* ffn_sum, void* stream, std::string& err, bool x_q8_ready = false,
+                                     bool defer_wsum = false) override;
     void enqueue_dev_moe_stage_wait(int il, void* stream) override;
     void abort_dev_moe_stage(uint32_t gen, cudaStream_t main_st);
     bool serve_dev_moe_stage(int il_lo, int il_hi, int T, const float* w, float* out, float* shared_out, void* stream,
@@ -431,9 +450,10 @@ public:
     bool routed_run(int il, const float* w, float* out, float* shared_out, void* stream,
                     std::string& err);
     bool shared_expert(int il, const float* x, float* out, void* stream, std::string& err) override {
-        return shared_impl(il, 1, x, out, stream, err);
+        return shared_impl(il, 1, x, out, stream, err, false);
     }
-    bool shared_impl(int il, int T, const float* x, float* out, void* stream, std::string& err);
+    bool shared_impl(int il, int T, const float* x, float* out, void* stream, std::string& err,
+                     bool x_q8_ready = false);
 
 private:
     /// The rows layer `il`'s caches hold for `positions` positions.

@@ -162,6 +162,212 @@ __global__ void __launch_bounds__(kHad) exl3_in_v8_dev_kernel(InV8DevArgs a) {
     exl3_in_v8_dev_stage(blockIdx.x, blockIdx.y, gridDim.y, threadIdx.x, sm, smax, a);
 }
 
+constexpr int kDevPlanMaxEntries = 512;
+constexpr int kDevPlanMaxExperts = 512;
+
+struct PlanInV8DevArgs {
+    const int32_t* ids;
+    int n_entries, k, n_expert, n_embd, n_ff;
+    long long cap;
+    const uint64_t* ptab;
+    const Exl3ExpertDesc* descs;
+    const float* x;
+    ActRef xa;
+    unsigned long long* grp_ptr;
+    int32_t* grp_start;
+    int32_t* ent_dst;
+    int32_t* ent_tok;
+    int32_t* out_meta;
+    int32_t* d_ids_host;
+    const uint32_t* d_gen;
+    uint64_t* d_status;
+    uint64_t wide_cond_gu, wide_cond_dn;
+};
+
+// Fused device-side MoE planner + exl3_in_v8_dev:
+// Grid (2 * n_embd / 128, gy), 128 threads. Each CTA builds the compact resident plan in shared memory (zero
+// inter-CTA spin/sync); CTA (0, 0) writes the global plan, d_ids_host, conditional handles, and d_status immediately
+// after the scan before transforming its own (m, b) slice. Bitwise identical to separate plan + exl3_in_v8_dev.
+__global__ void __launch_bounds__(kHad) exl3_dev_moe_plan_in_kernel(PlanInV8DevArgs a) {
+    __shared__ int32_t s_ids[kDevPlanMaxEntries];
+    __shared__ uint8_t s_hit[kDevPlanMaxEntries];
+    __shared__ uint16_t s_rank[kDevPlanMaxEntries];
+    __shared__ int32_t s_cnt[kDevPlanMaxExperts];
+    __shared__ int32_t s_first[kDevPlanMaxExperts];
+    __shared__ int32_t s_ent[kDevPlanMaxExperts];
+    __shared__ int32_t s_grp_eid[kDevPlanMaxEntries];
+    __shared__ int32_t s_grp_start[kDevPlanMaxEntries + 1];
+    __shared__ int32_t s_ent_tok[kDevPlanMaxEntries];
+    __shared__ int32_t s_wg[4];
+    __shared__ int32_t s_we[4];
+    __shared__ int32_t s_n_misses;
+    __shared__ int32_t s_n_dropped;
+    __shared__ int32_t s_max_rows;
+    __shared__ float sm[kHad];
+    __shared__ float smax[4];
+
+    const int tx = (int) threadIdx.x;
+    const bool leader = (blockIdx.x == 0 && blockIdx.y == 0);
+
+    for (int e = tx; e < a.n_expert; e += kHad) {
+        s_cnt[e] = 0;
+        s_first[e] = -1;
+    }
+    if (tx == 0) {
+        s_n_misses = 0;
+        s_n_dropped = 0;
+        s_max_rows = 0;
+    }
+    __syncthreads();
+
+    for (int j = tx; j < a.n_entries; j += kHad) {
+        const int32_t eid = a.ids[j];
+        s_ids[j] = eid;
+        if (leader && a.d_ids_host != nullptr) a.d_ids_host[j] = eid;
+        uint8_t hit = 0;
+        if (eid == -1) {
+            if (leader) atomicAdd(&s_n_dropped, 1);
+        } else if (eid >= 0 && eid < a.n_expert && a.ptab[eid] != 0ull) {
+            hit = 1;
+        } else {
+            if (leader) atomicAdd(&s_n_misses, 1);
+        }
+        s_hit[j] = hit;
+    }
+    __syncthreads();
+
+    if (tx < 32) {
+        for (int c = 0; c < a.n_entries; c += 32) {
+            const int j = c + tx;
+            const bool active = (j < a.n_entries) && (s_hit[j] != 0);
+            const int x = active ? s_ids[j] : -1;
+            unsigned same = __ballot_sync(0xffffffffu, active);
+#pragma unroll
+            for (int bit = 0; bit < 9; ++bit) {
+                const unsigned set = __ballot_sync(0xffffffffu, active && (((x >> bit) & 1) != 0));
+                same &= ((x >> bit) & 1) ? set : ~set;
+            }
+            if (active) {
+                const int base = s_cnt[x];
+                const int r = base + __popc(same & ((1u << tx) - 1u));
+                s_rank[j] = (uint16_t) r;
+                if (r == 0) s_first[x] = j;
+                __syncwarp(same);
+                if (tx == __ffs(same) - 1) s_cnt[x] = base + __popc(same);
+            }
+            __syncwarp();
+        }
+    }
+    __syncthreads();
+
+    const int lane = tx & 31;
+    const int warp = tx >> 5;
+    int run_g = 0, run_e = 0;
+    for (int base = 0; base < a.n_entries; base += kHad) {
+        const int j = base + tx;
+        int x_first = -1, ig = 0, ie = 0;
+        if (j < a.n_entries && s_hit[j] != 0) {
+            const int eid = s_ids[j];
+            if (s_first[eid] == j) {
+                x_first = eid;
+                ig = 1;
+                ie = s_cnt[eid];
+            }
+        }
+        const int ig0 = ig, ie0 = ie;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int vg = __shfl_up_sync(0xffffffffu, ig, o);
+            const int ve = __shfl_up_sync(0xffffffffu, ie, o);
+            if (lane >= o) {
+                ig += vg;
+                ie += ve;
+            }
+        }
+        if (lane == 31) {
+            s_wg[warp] = ig;
+            s_we[warp] = ie;
+        }
+        __syncthreads();
+        int wg_excl = 0, we_excl = 0;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            if (w < warp) {
+                wg_excl += s_wg[w];
+                we_excl += s_we[w];
+            }
+        }
+        const int tot_g = s_wg[0] + s_wg[1] + s_wg[2] + s_wg[3];
+        const int tot_e = s_we[0] + s_we[1] + s_we[2] + s_we[3];
+        if (x_first >= 0) {
+            const int g = run_g + wg_excl + ig - ig0;
+            const int eoff = run_e + we_excl + ie - ie0;
+            s_ent[x_first] = eoff;
+            s_grp_eid[g] = x_first;
+            s_grp_start[g] = eoff;
+            if (leader) {
+                a.grp_ptr[g] = (unsigned long long) a.ptab[x_first];
+                a.grp_start[g] = eoff;
+                atomicMax(&s_max_rows, ie0);
+            }
+        }
+        run_g += tot_g;
+        run_e += tot_e;
+        __syncthreads();
+    }
+
+    for (int j = tx; j < a.n_entries; j += kHad) {
+        if (s_hit[j] != 0) {
+            const int at = s_ent[s_ids[j]] + (int) s_rank[j];
+            const int tok = j / a.k;
+            s_ent_tok[at] = tok;
+            if (leader) {
+                a.ent_dst[at] = j;
+                a.ent_tok[at] = tok;
+            }
+        }
+    }
+    if (tx == 0) s_grp_start[run_g] = run_e;
+    __syncthreads();
+
+    if (leader && tx == 0) {
+        a.grp_start[run_g] = run_e;
+        a.out_meta[0] = run_g;
+        a.out_meta[1] = run_e;
+        a.out_meta[2] = s_n_misses;
+        a.out_meta[3] = s_n_dropped;
+        a.out_meta[4] = s_max_rows;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+        const unsigned int run_wide = (s_max_rows > 4) ? 1u : 0u;
+        if (a.wide_cond_gu != 0ull)
+            cudaGraphSetConditional(static_cast<cudaGraphConditionalHandle>(a.wide_cond_gu), run_wide);
+        if (a.wide_cond_dn != 0ull)
+            cudaGraphSetConditional(static_cast<cudaGraphConditionalHandle>(a.wide_cond_dn), run_wide);
+#endif
+        if (a.d_status != nullptr && a.d_gen != nullptr) {
+            __threadfence_system();
+            const uint32_t gen = *a.d_gen;
+            *a.d_status = (static_cast<uint64_t>(gen) << 32) |
+                          (static_cast<uint64_t>(static_cast<uint32_t>(s_n_misses) & 0xffffu) << 16) |
+                          static_cast<uint64_t>(static_cast<uint32_t>(run_g) & 0xffffu);
+        }
+    }
+
+    const int nb = a.n_embd / kHad, m = (int) blockIdx.x / nb, b = (int) blockIdx.x % nb, i = b * kHad + tx;
+    for (int g = (int) blockIdx.y; g < run_g; g += (int) gridDim.y) {
+        const int e0 = s_grp_start[g], e1 = s_grp_start[g + 1];
+        if (e0 >= e1) continue;
+        const int ex = s_grp_eid[g];
+        const size_t vo = (size_t) a.descs[ex].vec_off;
+        const __half* suh = (const __half*) (a.ptab[ex] + vo) + (m ? a.n_embd + a.n_ff : 0);
+        const float suh_v = __half2float(suh[i]);
+        for (int e = e0; e < e1; ++e) {
+            const float v = fwht128(a.x[(size_t) s_ent_tok[e] * (size_t) a.n_embd + i] * suh_v, sm, tx);
+            split128(v, smax, a.xa, (size_t) m * (size_t) a.cap + (size_t) e, a.n_embd, b, (unsigned) tx);
+        }
+    }
+}
+
 // h[e] = H (suh_d * silu(g) * u), split,  g = H (gate inner) * svh_g,  u = H (up inner) * svh_u.
 // Grid (n_ff / 128, cap).  When swiglu_limit > 0: g capped at limit, u clamped to [-limit, limit].
 __device__ __forceinline__ void exl3_mid_stage(unsigned bx, unsigned by, unsigned tx, float* sm, float* smax,

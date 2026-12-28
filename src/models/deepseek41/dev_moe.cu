@@ -8,6 +8,7 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdlib>
 
 namespace basalt::models::deepseek41 {
@@ -381,6 +382,57 @@ __global__ void ds41_dev_moe_signal_done_kernel(uint32_t* d_miss_done, uint32_t 
     ds41_dev_moe_signal_done_stage(d_miss_done, gen);
 }
 
+#if !defined(BASALT_CUDA_CC) || BASALT_CUDA_CC >= 100
+__device__ __forceinline__ void ds41_wait_until_ns(uint64_t due) {
+    for (;;) {
+        const uint64_t t = ds41_globaltimer_ns();
+        if (t >= due) return;
+        const uint64_t left = due - t;
+        __nanosleep(static_cast<unsigned>(left > 2000u ? 1000u : (left > 64u ? left / 2u : 32u)));
+    }
+}
+
+// GPU router-picked paced cp.async.bulk.prefetch.L2 on sm_100 / sm_120 (Blackwell):
+// reads resident expert blobs [grp_ptr[g], grp_ptr[g] + bytes) into L2 in paced 32 KiB chunks while shared_impl runs
+// concurrently on stream_. Writes nothing — 100% exactness-preserving.
+__global__ void __launch_bounds__(32)
+ds41_dev_moe_l2_prefetch_kernel(const Ds41DevMoePlan* __restrict__ plan, const int32_t* __restrict__ ids,
+                                const kernels::Exl3ExpertDesc* __restrict__ descs, int n_expert, int max_groups,
+                                uint32_t chunk_bytes, uint32_t max_bytes_per_expert, uint64_t ns_per_piece) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    if (threadIdx.x != 0) return;
+    const int ng_raw = plan->n_groups;
+    const int ng = ng_raw < max_groups ? ng_raw : max_groups;
+    if (ng <= 0) return;
+    const uint64_t c = (uint64_t) blockIdx.x;
+    const uint64_t gdim = (uint64_t) gridDim.x;
+    const uint64_t t0 = ds41_globaltimer_ns();
+    uint64_t piece = 0;
+    for (int g = 0; g < ng; ++g) {
+        const int e0 = plan->grp_start[g];
+        const int e1 = plan->grp_start[g + 1];
+        if (e0 >= e1) continue;
+        const int ex = ids[plan->ent_dst[e0]];
+        if (ex < 0 || ex >= n_expert) continue;
+        const unsigned long long ptr = plan->grp_ptr[g];
+        if (ptr == 0ull || (ptr & 15ull) != 0ull) continue;
+        const uint32_t bytes = dev_moe_l2_prefetch_bytes(descs[ex].down_off, max_bytes_per_expert);
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(ptr);
+        for (uint32_t off = 0; off < bytes; off += chunk_bytes, ++piece) {
+            if (piece % gdim != c) continue;
+            if (ns_per_piece > 0ull) ds41_wait_until_ns(t0 + piece * ns_per_piece);
+            const uint32_t left = bytes - off;
+            const uint32_t sz = left < chunk_bytes ? left : chunk_bytes;
+            asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(p + off), "r"(sz) : "memory");
+        }
+    }
+#else
+    (void) plan; (void) ids; (void) descs; (void) n_expert; (void) max_groups; (void) chunk_bytes;
+    (void) max_bytes_per_expert; (void) ns_per_piece;
+#endif
+}
+#endif
+
 }  // namespace
 
 void launch_ds41_dev_moe_plan(const int32_t* ids, int n_entries, int k, const uint64_t* ptab, int n_expert,
@@ -430,6 +482,47 @@ void launch_ds41_dev_moe_signal_done(uint32_t* d_miss_done, uint32_t gen, void* 
     ds41_dev_moe_signal_done_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(d_miss_done, gen);
 }
 
+bool ds41_dev_moe_l2_prefetch_supported() noexcept {
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+    return false;
+#else
+    static const bool enabled = [] {
+        const char* env = std::getenv("BASALT_NO_EXPERT_L2_PREFETCH");
+        return !env || env[0] == '\0' || env[0] == '0';
+    }();
+    if (!enabled) return false;
+    static std::atomic<signed char> known[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    signed char k = known[dev].load(std::memory_order_acquire);
+    if (k == 0) {
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        k = major >= 10 ? 1 : -1;
+        known[dev].store(k, std::memory_order_release);
+    }
+    return k > 0;
+#endif
+}
+
+void launch_ds41_dev_moe_l2_prefetch(const Ds41DevMoePlan* plan, const int32_t* ids,
+                                     const kernels::Exl3ExpertDesc* descs, int n_expert, void* stream) {
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+    (void) plan; (void) ids; (void) descs; (void) n_expert; (void) stream;
+#else
+    if (!plan || !ids || !descs || n_expert <= 0 || !ds41_dev_moe_l2_prefetch_supported()) return;
+    ds41_dev_moe_l2_prefetch_kernel<<<kDevMoeL2PrefetchCtas, 32, 0, (cudaStream_t) stream>>>(
+        plan, ids, descs, n_expert, kDevMoeL2PrefetchMaxGroups, kDevMoeL2PrefetchChunkBytes,
+        kDevMoeL2PrefetchMaxBytesPerExpert, kDevMoeL2PrefetchNsPerPiece);
+#endif
+}
+
 void preload_ds41_dev_moe_kernels() {
     cudaFuncAttributes attr{};
     (void) cudaFuncGetAttributes(&attr, ds41_dev_moe_plan_kernel);
@@ -437,6 +530,9 @@ void preload_ds41_dev_moe_kernels() {
     (void) cudaFuncGetAttributes(&attr, ds41_wsum_dev_all_hits_kernel);
     (void) cudaFuncGetAttributes(&attr, ds41_dev_moe_miss_wait_kernel);
     (void) cudaFuncGetAttributes(&attr, ds41_dev_moe_signal_done_kernel);
+#if !defined(BASALT_CUDA_CC) || BASALT_CUDA_CC >= 100
+    (void) cudaFuncGetAttributes(&attr, ds41_dev_moe_l2_prefetch_kernel);
+#endif
     (void) cudaGetLastError();
 }
 

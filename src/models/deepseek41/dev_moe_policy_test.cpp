@@ -364,6 +364,17 @@ void test_stage_span_planner() {
         CHECK(ds::dev_moe_stage_pump_pieces(25, 24) == ds::kDevMoeStagePumpMaxPieces);
         CHECK(ds::dev_moe_stage_pump_pieces(40, 24) == ds::kDevMoeStagePumpMaxPieces);
     }
+
+    // 9. Router-picked paced L2 bulk prefetch prefix byte sizing (`dev_moe_l2_prefetch_bytes`).
+    {
+        CHECK(ds::dev_moe_l2_prefetch_bytes(0u, ds::kDevMoeL2PrefetchMaxBytesPerExpert) == 0u);
+        CHECK(ds::dev_moe_l2_prefetch_bytes(15u, ds::kDevMoeL2PrefetchMaxBytesPerExpert) == 0u);
+        CHECK(ds::dev_moe_l2_prefetch_bytes(16u, ds::kDevMoeL2PrefetchMaxBytesPerExpert) == 16u);
+        CHECK(ds::dev_moe_l2_prefetch_bytes(65539u, ds::kDevMoeL2PrefetchMaxBytesPerExpert) == 65536u);
+        CHECK(ds::dev_moe_l2_prefetch_bytes(8u << 20, ds::kDevMoeL2PrefetchMaxBytesPerExpert) ==
+              ds::kDevMoeL2PrefetchMaxBytesPerExpert);
+        CHECK((ds::dev_moe_l2_prefetch_bytes(1234567u, 999999u) & 15u) == 0u);
+    }
 }
 
 }  // namespace

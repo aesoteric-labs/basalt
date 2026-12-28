@@ -272,13 +272,34 @@ unsigned exl3_expert_grouped_v8_dev_wide_mask(int64_t n_embd, int64_t n_ff, int6
     return (gu_band ? 1u : 0u) | (dn_band ? 2u : 0u);
 }
 
+void exl3_dev_moe_plan_and_in(const Exl3DevPlanInArgs& args, void* stream) {
+    if (args.n_entries <= 0 || args.n_entries > kDevPlanMaxEntries || args.n_expert <= 0 ||
+        args.n_expert > kDevPlanMaxExperts || args.k <= 0 || args.n_embd <= 0 || args.n_ff <= 0 ||
+        args.n_embd % kHad != 0 || args.n_ff % kHad != 0 || !args.ids || !args.ptab || !args.expert_descs ||
+        !args.x || !args.scratch || !args.grp_ptr || !args.grp_start || !args.ent_dst || !args.ent_tok ||
+        !args.out_meta) {
+        basalt::log::error("basalt", "exl3_dev_moe_plan_and_in: invalid args entries=%d k=%d n_expert=%d %dx%d",
+                           args.n_entries, args.k, args.n_expert, args.n_embd, args.n_ff);
+        std::exit(1);
+    }
+    const ActRef xa = make_act_ref(static_cast<uint8_t*>(args.scratch), 2 * (size_t) args.n_entries, args.n_embd);
+    const unsigned gy = args.n_entries <= 12 ? 1u : (args.n_entries <= 48 ? 2u : 4u);
+    PlanInV8DevArgs ka{args.ids,        args.n_entries,   args.k,           args.n_expert,    args.n_embd,
+                       args.n_ff,       args.n_entries,   args.ptab,        args.expert_descs, args.x,
+                       xa,              args.grp_ptr,     args.grp_start,   args.ent_dst,     args.ent_tok,
+                       args.out_meta,   args.d_ids_host,  args.d_gen,       args.d_status,    args.wide_cond_gu,
+                       args.wide_cond_dn};
+    exl3_dev_moe_plan_in_kernel<<<dim3((unsigned) (2 * args.n_embd / kHad), gy), kHad, 0, (cudaStream_t) stream>>>(ka);
+    check("exl3_dev_moe_plan_and_in");
+}
+
 void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDesc* expert_descs,
                                 const int32_t* ent_expert_ids, const unsigned long long* grp_ptr,
                                 const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
                                 const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const float* x,
                                 void* scratch, float* out, void* stream, int64_t grid_groups, float swiglu_limit,
                                 int max_group_rows, uint64_t wide_cond_gu, uint64_t wide_cond_dn,
-                                const int32_t* d_max_group_rows) {
+                                const int32_t* d_max_group_rows, bool skip_in) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
     const int64_t gg64 = (grid_groups > 0 && grid_groups < cap_groups) ? grid_groups : cap_groups;
     if (n_embd <= 0 || n_ff <= 0 || n_embd % kHad != 0 || n_ff % kHad != 0 || cap_entries > 65535 || gg64 > 65535 ||
@@ -311,7 +332,7 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
         else if (nb % 6 == 0) launch_pair_v8_dev_w<6>(grid, s, a, use_band_pair, need_wide, wide_cond);
         else launch_pair_v8_dev_w<8>(grid, s, a, use_band_pair, need_wide, wide_cond);
     };
-    {
+    if (!skip_in) {
         InV8DevArgs ia{grp_ptr, grp_start, n_groups, ent_tok, ent_dst, ent_expert_ids, expert_descs, x, xa, ne, nf,
                        (long long) cap_entries};
         launch_pdl(exl3_in_v8_dev_kernel, dim3((unsigned) (2 * ne / kHad), gg), dim3(kHad), 0, s, ia);
@@ -443,6 +464,7 @@ void exl3_preload_v8_kernels(int64_t n_embd, int64_t n_ff) {
     (void) cudaFuncGetAttributes(&attr, exl3_mid_kernel);
     (void) cudaFuncGetAttributes(&attr, exl3_out_kernel);
     (void) cudaFuncGetAttributes(&attr, exl3_in_v8_dev_kernel);
+    (void) cudaFuncGetAttributes(&attr, exl3_dev_moe_plan_in_kernel);
     (void) cudaFuncGetAttributes(&attr, exl3_mid_v8_dev_kernel);
     (void) cudaFuncGetAttributes(&attr, exl3_out_v8_dev_kernel);
     if (n_embd > 0 && n_embd % kHad == 0) preload_v8_for_blocks(n_embd / kHad);

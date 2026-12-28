@@ -156,7 +156,8 @@ bool KernelOps::attn_layer_capturable(int il) const {
     return true;
 }
 
-bool KernelOps::attention_rows_full_graph(int il, int R, const float* x, float* out, void* stream, std::string& err) {
+bool KernelOps::attention_rows_full_graph(int il, int R, const float* x, float* out, void* stream, std::string& err,
+                                          bool x_q8_ready) {
     const int li = il - sc_->il_lo;
     if (li < 0 || li >= sc_->nl_card) {
         err = "deepseek41: layer " + std::to_string(il) + " does not belong to card " + std::to_string(card_);
@@ -201,7 +202,7 @@ bool KernelOps::attention_rows_full_graph(int il, int R, const float* x, float* 
     const int idx_slot = sc_->layer_idx_slot[(size_t) li];
 
     ds41_l2_prefetch_q8(qa->type, qa->ptr, (size_t) qa->bytes, stream);
-    kernels::native_quantize_q8_1(x, xq_, kAttnEmbd, R, stream);
+    if (!x_q8_ready) kernels::native_quantize_q8_1(x, xq_, kAttnEmbd, R, stream);
     const bool fuse_qkv =
         ds41_dense_proj_pair_fuses(qa->type, wkv->type, kAttnEmbd, kAttnQRank, kLatent, R, qa->ptr, wkv->ptr, xq_);
     if (!fuse_qkv) {
@@ -246,13 +247,9 @@ bool KernelOps::attention_rows_full_graph(int il, int R, const float* x, float* 
     if (fuse_qkv) {
         ds41_dense_proj_pair(qa->type, qa->ptr, qr_, kAttnQRank, wkv->type, wkv->ptr, kvraw_, kLatent, xq_, kAttnEmbd,
                              R, stream);
-        if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
-        {
-            const kernels::PdlScope pdl_off(false);
-            kv_window_batch_dev(kvraw_, (const float*) kvn->ptr, d_hdr->wpos, R, g_.rms_eps, sc_->freq[kind], d_rings,
-                                d_hdr->row_seg, fmt_, br_[0]);
-        }
-        q_norm_q8_1(qr_, (const float*) qan->ptr, g_.rms_eps, R, xq2_, stream);
+        q_norm_q8_1_kv_window_batch_dev(qr_, (const float*) qan->ptr, xq2_, kvraw_, (const float*) kvn->ptr,
+                                        d_hdr->wpos, sc_->freq[kind], d_rings, d_hdr->row_seg, fmt_ == CacheFormat::Fp8,
+                                        g_.rms_eps, R, stream);
     } else {
         q_latent(xq_, qw, R, qr_, xq2_, stream);
     }
@@ -279,9 +276,9 @@ bool KernelOps::attention_rows_full_graph(int il, int R, const float* x, float* 
         indexer_rank_batch_dev(iba, qr_, d_hdr->wpos, idx_iq_, idx_iw_, iws_, iws_bytes_, br_[1]);
     }
     q_heads_proj(qw, R, xq2_, q_, stream);
-    if (!after(br_[0], ms, br_ev_[4]) || ((compressing || indexing) && !after(br_[1], ms, br_ev_[5])))
+    if ((!fuse_qkv && !after(br_[0], ms, br_ev_[4])) || ((compressing || indexing) && !after(br_[1], ms, br_ev_[5])))
         return failed("attention branch");
-    kernels::pdl_state().plain = 1;
+    if (!fuse_qkv || compressing || indexing) kernels::pdl_state().plain = 1;
 
     MqaBatchDevArgs ba;
     ba.n_rows = R;
@@ -311,7 +308,8 @@ bool KernelOps::attention_rows_full_graph(int il, int R, const float* x, float* 
     return true;
 }
 
-bool KernelOps::attention_rows_pre_graph(int il, int R, const float* x, void* stream, std::string& err) {
+bool KernelOps::attention_rows_pre_graph(int il, int R, const float* x, void* stream, std::string& err,
+                                         bool x_q8_ready) {
     const int li = il - sc_->il_lo;
     if (li < 0 || li >= sc_->nl_card) {
         err = "deepseek41: layer " + std::to_string(il) + " does not belong to card " + std::to_string(card_);
@@ -341,7 +339,7 @@ bool KernelOps::attention_rows_pre_graph(int il, int R, const float* x, void* st
     void* const* d_rings =
         reinterpret_cast<void* const*>(sc_->d_attn_meta + sizeof(BatchAttnMetaHeader)) + (size_t) li * kMaxRows;
     ds41_l2_prefetch_q8(qa->type, qa->ptr, (size_t) qa->bytes, stream);
-    kernels::native_quantize_q8_1(x, xq_, kAttnEmbd, R, stream);
+    if (!x_q8_ready) kernels::native_quantize_q8_1(x, xq_, kAttnEmbd, R, stream);
     const bool fuse_qkv =
         ds41_dense_proj_pair_fuses(qa->type, wkv->type, kAttnEmbd, kAttnQRank, kLatent, R, qa->ptr, wkv->ptr, xq_);
     if (!fuse_qkv) {
@@ -360,19 +358,15 @@ bool KernelOps::attention_rows_pre_graph(int il, int R, const float* x, void* st
     if (fuse_qkv) {
         ds41_dense_proj_pair(qa->type, qa->ptr, qr_, kAttnQRank, wkv->type, wkv->ptr, kvraw_, kLatent, xq_, kAttnEmbd,
                              R, stream);
-        if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
-        {
-            const kernels::PdlScope pdl_off(false);
-            kv_window_batch_dev(kvraw_, (const float*) kvn->ptr, d_hdr->wpos, R, g_.rms_eps, sc_->freq[kind], d_rings,
-                                d_hdr->row_seg, fmt_, br_[0]);
-        }
-        q_norm_q8_1(qr_, (const float*) qan->ptr, g_.rms_eps, R, xq2_, stream);
+        q_norm_q8_1_kv_window_batch_dev(qr_, (const float*) qan->ptr, xq2_, kvraw_, (const float*) kvn->ptr,
+                                        d_hdr->wpos, sc_->freq[kind], d_rings, d_hdr->row_seg, fmt_ == CacheFormat::Fp8,
+                                        g_.rms_eps, R, stream);
     } else {
         q_latent(xq_, qw, R, qr_, xq2_, stream);
     }
-    if (!after(br_[0], ms, br_ev_[4]) || (indexing && !after(br_[1], ms, br_ev_[5])))
+    if ((!fuse_qkv && !after(br_[0], ms, br_ev_[4])) || (indexing && !after(br_[1], ms, br_ev_[5])))
         return failed("attention branch");
-    kernels::pdl_state().plain = 1;
+    if (!fuse_qkv || indexing) kernels::pdl_state().plain = 1;
     return true;
 }
 

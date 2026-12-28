@@ -1,6 +1,7 @@
 // src/models/deepseek41/dev_moe.hpp - CUDA-graph-capturable device-side STQ MoE planner and conditional all-hit sum.
 #pragma once
 
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "models/deepseek41/dev_moe_policy.hpp"
 
 #include <cstdint>
@@ -65,6 +66,15 @@ void launch_ds41_dev_moe_miss_wait(const Ds41DevMoePlan* plan, const uint32_t* d
 /// Plain launch on the miss side stream right after `weighted_sum_window`: flushes writes to `ffn_sum_` and stores
 /// `gen` into `*d_miss_done` with system release semantics to wake `launch_ds41_dev_moe_miss_wait` GPU-to-GPU.
 void launch_ds41_dev_moe_signal_done(uint32_t* d_miss_done, uint32_t gen, void* stream);
+
+/// True when the active device and build target support router-picked paced `cp.async.bulk.prefetch.L2` (sm_100+ /
+/// sm_120+) and `BASALT_NO_EXPERT_L2_PREFETCH` is not set. Always false on sm_86 / sm_90 (compile-time no-op).
+bool ds41_dev_moe_l2_prefetch_supported() noexcept;
+
+/// GPU router-picked paced `cp.async.bulk.prefetch.L2` for resident STQ PAIR1 experts in `plan` (read-only L2 hint,
+/// writes nothing). Launches on `stream` (typically an idle side stream overlapping `shared_impl`) only on sm_100+.
+void launch_ds41_dev_moe_l2_prefetch(const Ds41DevMoePlan* plan, const int32_t* ids,
+                                     const kernels::Exl3ExpertDesc* descs, int n_expert, void* stream);
 
 /// Eagerly load all device-MoE doorbell kernels onto the current device so CUDA lazy module loading cannot stall
 /// waiting for the GPU to idle while `launch_ds41_dev_moe_miss_wait` is spinning inside a whole-stage CUDA graph.

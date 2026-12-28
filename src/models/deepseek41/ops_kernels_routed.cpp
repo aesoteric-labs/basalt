@@ -782,7 +782,8 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     return overlap_ok;
 }
 
-bool KernelOps::shared_impl(int il, int T, const float* x, float* out, void* stream, std::string& err) {
+bool KernelOps::shared_impl(int il, int T, const float* x, float* out, void* stream, std::string& err,
+                            bool x_q8_ready) {
     auto W = [&](const char* s) { return m_.tensor(il, s); };
     const DevTensor *gt = W("ffn_gate_shexp.weight"), *up = W("ffn_up_shexp.weight"), *dn = W("ffn_down_shexp.weight");
     if (!gt || !up || !dn) {
@@ -791,7 +792,7 @@ bool KernelOps::shared_impl(int il, int T, const float* x, float* out, void* str
     }
     const int nf = g_.n_ff_exp * std::max(g_.n_shared, 1);
     ds41_l2_prefetch_q8(gt->type, gt->ptr, (size_t) gt->bytes, stream);
-    kernels::native_quantize_q8_1(x, sh_q1_, kAttnEmbd, T, stream);
+    if (!x_q8_ready) kernels::native_quantize_q8_1(x, sh_q1_, kAttnEmbd, T, stream);
     ds41_dense_proj_pair(gt->type, gt->ptr, sh_g_, nf, up->type, up->ptr, sh_u_, nf, sh_q1_, kAttnEmbd, T, stream);
     ds41_l2_prefetch_q8(dn->type, dn->ptr, (size_t) dn->bytes, stream);
     kernels::native_swiglu_clamped_quantize_q8_1(sh_g_, sh_u_, g_.clamp_shexp[(size_t) il], sh_q2_, nf, T, stream);

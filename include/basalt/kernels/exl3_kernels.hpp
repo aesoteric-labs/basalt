@@ -80,13 +80,44 @@ unsigned exl3_expert_grouped_v8_dev_wide_mask(int64_t n_embd, int64_t n_ff, int6
 /// used during CUDA graph capture to skip the wide kernel launches when `max_group_rows <= 4` at replay time.
 /// Optional `d_max_group_rows` points to device memory holding the actual max rows per group so unconditional wide
 /// kernels exit immediately on the device when `*d_max_group_rows <= 4` without requiring conditional graph nodes.
+/// When `skip_in` is true, skips `exl3_in_v8_dev` because `exl3_dev_moe_plan_and_in` already populated `scratch`'s xa.
 void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDesc* expert_descs,
                                 const int32_t* ent_expert_ids, const unsigned long long* grp_ptr,
                                 const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
                                 const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const float* x,
                                 void* scratch, float* out, void* stream, int64_t grid_groups = 0,
                                 float swiglu_limit = 0.f, int max_group_rows = 0, uint64_t wide_cond_gu = 0,
-                                uint64_t wide_cond_dn = 0, const int32_t* d_max_group_rows = nullptr);
+                                uint64_t wide_cond_dn = 0, const int32_t* d_max_group_rows = nullptr,
+                                bool skip_in = false);
+
+/// Arguments for fused device-side MoE planning + `exl3_in` Hadamard/split128 activation transform.
+struct Exl3DevPlanInArgs {
+    const int32_t* ids = nullptr;
+    int n_entries = 0;
+    int k = 0;
+    const uint64_t* ptab = nullptr;
+    int n_expert = 0;
+    const Exl3ExpertDesc* expert_descs = nullptr;
+    const float* x = nullptr;
+    void* scratch = nullptr;
+    int n_embd = 0;
+    int n_ff = 0;
+    unsigned long long* grp_ptr = nullptr;
+    int32_t* grp_start = nullptr;
+    int32_t* ent_dst = nullptr;
+    int32_t* ent_tok = nullptr;
+    int32_t* out_meta = nullptr;       ///< [5]: n_groups, n_hits, n_misses, n_dropped, max_group_rows
+    int32_t* d_ids_host = nullptr;
+    const uint32_t* d_gen = nullptr;
+    uint64_t* d_status = nullptr;
+    uint64_t wide_cond_gu = 0;
+    uint64_t wide_cond_dn = 0;
+};
+
+/// Single plain launch fusing device-side MoE hit planning and `exl3_in_v8_dev`: builds the resident hit plan,
+/// publishes `d_ids_host` and `d_status` from block (0, 0) immediately after the scan, sets optional conditional handles,
+/// and transforms all resident entries into `scratch`'s `xa` buffer. Bitwise identical to plan + `exl3_in_v8_dev`.
+void exl3_dev_moe_plan_and_in(const Exl3DevPlanInArgs& args, void* stream);
 
 /// One expert blob's gate and up in the original basis as fp16, interleaved as the prompt path reads them: row 2r =
 /// gate row r, row 2r+1 = up row r, n_embd values each.

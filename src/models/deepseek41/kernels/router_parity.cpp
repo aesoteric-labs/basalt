@@ -426,6 +426,83 @@ int main(int argc, char** argv) {
         std::printf("bf16 prompt router (f32_rows_dot) vs F32 (T=68..4096): %s\n", pr_same ? "bitwise identical" : "DIFFERS");
         v.expect(pr_same, "bf16 prompt router differs from F32 prompt router");
 
+        // Fused single-launch router_gemv + topk (with self-cleaning fuse_cnt) vs unfused across T=1..32,
+        // both BF16 and FP32, with and without bias, and across multi-replay CUDA graphs.
+        {
+            Dev<uint32_t> d_cnt(16);
+            check(cudaMemset(d_cnt.p, 0, 16 * sizeof(uint32_t)), "zero fuse_cnt");
+            RouterArgs af = a;
+            af.fuse_cnt = d_cnt.p;
+            bool fused_bf16_ok = true;
+            bool fused_fp32_ok = true;
+            for (int T : {1, 2, 3, 4, 5, 6, 7, 8, 16, 32}) {
+                std::vector<float> xt(xfull.begin(), xfull.begin() + (size_t) T * ND);
+                Dev<float> dx(xt), dl_u((size_t) T * NE), dl_f((size_t) T * NE), dw_u((size_t) T * K),
+                    dw_f((size_t) T * K);
+                Dev<int32_t> di_u((size_t) T * K), di_f((size_t) T * K);
+                for (const float* bp : {(const float*) bias.p, (const float*) nullptr}) {
+                    basalt::kernels::router_bf16(dx.p, dg_bf16.p, bp, T, a, dl_u.p, di_u.p, dw_u.p, nullptr);
+                    basalt::kernels::router_bf16(dx.p, dg_bf16.p, bp, T, af, dl_f.p, di_f.p, dw_f.p, nullptr);
+                    const auto lu = dl_u.down(), lf = dl_f.down(), wu = dw_u.down(), wf = dw_f.down();
+                    const auto iu = di_u.down(), if_ = di_f.down();
+                    if (std::memcmp(lu.data(), lf.data(), lu.size() * 4) != 0 || iu != if_ ||
+                        std::memcmp(wu.data(), wf.data(), wu.size() * 4) != 0) {
+                        std::printf("fused router_bf16 T=%d bias=%d: DIFFERS\n", T, bp != nullptr);
+                        fused_bf16_ok = false;
+                    }
+                    if (T <= 8) {
+                        router(dx.p, dg_f32.p, bp, T, a, dl_u.p, di_u.p, dw_u.p, nullptr);
+                        router(dx.p, dg_f32.p, bp, T, af, dl_f.p, di_f.p, dw_f.p, nullptr);
+                        const auto lu2 = dl_u.down(), lf2 = dl_f.down(), wu2 = dw_u.down(), wf2 = dw_f.down();
+                        const auto iu2 = di_u.down(), if2 = di_f.down();
+                        if (std::memcmp(lu2.data(), lf2.data(), lu2.size() * 4) != 0 || iu2 != if2 ||
+                            std::memcmp(wu2.data(), wf2.data(), wu2.size() * 4) != 0) {
+                            std::printf("fused router FP32 T=%d bias=%d: DIFFERS\n", T, bp != nullptr);
+                            fused_fp32_ok = false;
+                        }
+                    }
+                }
+            }
+            // CUDA graph multi-replay verifying self-cleaning atomicInc counter across 5 consecutive replays
+            bool graph_ok = true;
+            cudaStream_t gst = nullptr;
+            check(cudaStreamCreate(&gst), "fused router graph stream");
+            for (int T : {1, 4, 8, 16}) {
+                std::vector<float> xt(xfull.begin(), xfull.begin() + (size_t) T * ND);
+                Dev<float> dx(xt), dl_ref((size_t) T * NE), dw_ref((size_t) T * K);
+                Dev<int32_t> di_ref((size_t) T * K);
+                basalt::kernels::router_bf16(dx.p, dg_bf16.p, bias.p, T, a, dl_ref.p, di_ref.p, dw_ref.p, nullptr);
+                const auto lref = dl_ref.down(), wref = dw_ref.down();
+                const auto iref = di_ref.down();
+                Dev<float> dl_g((size_t) T * NE), dw_g((size_t) T * K);
+                Dev<int32_t> di_g((size_t) T * K);
+                cudaGraph_t gr = nullptr;
+                cudaGraphExec_t ge = nullptr;
+                check(cudaStreamBeginCapture(gst, cudaStreamCaptureModeThreadLocal), "fused router cap begin");
+                basalt::kernels::router_bf16(dx.p, dg_bf16.p, bias.p, T, af, dl_g.p, di_g.p, dw_g.p, gst);
+                check(cudaStreamEndCapture(gst, &gr), "fused router cap end");
+                check(cudaGraphInstantiateWithFlags(&ge, gr, 0), "fused router inst");
+                cudaGraphDestroy(gr);
+                for (int rep = 0; rep < 5; ++rep) {
+                    check(cudaGraphLaunch(ge, gst), "fused router launch");
+                    check(cudaStreamSynchronize(gst), "fused router sync");
+                    const auto lg = dl_g.down(), wg = dw_g.down();
+                    const auto ig = di_g.down();
+                    if (std::memcmp(lg.data(), lref.data(), lref.size() * 4) != 0 || ig != iref ||
+                        std::memcmp(wg.data(), wref.data(), wref.size() * 4) != 0)
+                        graph_ok = false;
+                }
+                cudaGraphExecDestroy(ge);
+            }
+            cudaStreamDestroy(gst);
+            std::printf("fused router_gemv+topk: bf16 %s, fp32 %s, graph 5x replay %s\n",
+                        fused_bf16_ok ? "bitwise" : "DIFFERS", fused_fp32_ok ? "bitwise" : "DIFFERS",
+                        graph_ok ? "bitwise" : "DIFFERS");
+            v.expect(fused_bf16_ok, "fused router_bf16 bitwise identity");
+            v.expect(fused_fp32_ok, "fused router FP32 bitwise identity");
+            v.expect(graph_ok, "fused router CUDA graph multi-replay");
+        }
+
         // Cold-gate microbench: BF16 router_bf16 and BF16 f32_rows_dot across decode and prompt widths
         if (run_bench) {
         constexpr int kCopies = 32;

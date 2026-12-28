@@ -17,6 +17,24 @@ inline constexpr int kDevPredMaxMisses = 64;    ///< max unique predicted off-ca
 inline constexpr int kDevStageMaxSpans = 8;     ///< max whole-stage CUDA graph spans cached per card bucket
 inline constexpr int kDevMoeStagePumpMaxPieces = 32; ///< max 1 MiB background promotion pieces pumped at stage/window end
 
+/// Paced L2 bulk prefetch policy for router-picked STQ PAIR1 experts on sm_100 / sm_120 (Blackwell):
+/// streams the gate/up prefix of up to `kDevMoeL2PrefetchMaxGroups` resident experts in 32 KiB pieces paced so
+/// prefetch overlaps `shared_impl` without starving shared-expert HBM or interconnect traffic.
+inline constexpr uint32_t kDevMoeL2PrefetchChunkBytes = 32768u;
+inline constexpr uint32_t kDevMoeL2PrefetchMaxBytesPerExpert = 2u * 1024u * 1024u;
+inline constexpr int kDevMoeL2PrefetchMaxGroups = 8;
+inline constexpr int kDevMoeL2PrefetchCtas = 4;
+inline constexpr uint64_t kDevMoeL2PrefetchNsPerPiece = 40ull;
+
+/// Returns the 16-byte-aligned byte prefix to prefetch for an expert whose gate+up spans `down_off` bytes.
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline constexpr uint32_t dev_moe_l2_prefetch_bytes(uint32_t down_off, uint32_t cap_bytes) noexcept {
+    const uint32_t raw = down_off < cap_bytes ? down_off : cap_bytes;
+    return raw & ~15u;
+}
+
 /// Piece budget (1 MiB/piece) for stage-end background promotion pumping: caps copy-stream H2D bursts so
 /// background promotions fit inside the draft gap without contending with the next window's miss fetches.
 inline constexpr int dev_moe_stage_pump_pieces(int n_layers, int n_tokens) noexcept {

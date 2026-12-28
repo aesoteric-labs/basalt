@@ -54,6 +54,7 @@ bool Session::enqueue_pred_router(int il, int R, void* st) {
         ra.n_embd = (int) n;
         ra.k = g_.n_used;
         ra.weight_scale = g_.weight_scale;
+        ra.fuse_cnt = wr.pred_router_cnt;
         if (lossy_) {
             ra.held = lossy_->held_tabs(il);
             ra.prior = lossy_->route_prior();
@@ -106,23 +107,38 @@ void Session::poll_and_prefetch_layer(int il) {
 }
 
 bool Session::enqueue_batch_pre_attn(int il, int R, bool with_prev_tail, bool do_pred, int tap_slot,
-                                     const HcArgs& hca) {
+                                     const HcArgs& hca, bool prev_deferred_wsum, bool fuse_attn_q8) {
     const size_t n = (size_t) g_.n_embd;
     void* st = stream_;
     const float* pre_prev = il > 0 ? coef_f_[(il - 1) & 1] : nullptr;
+    void* attn_q8 = (fuse_attn_q8 && (n % 32) == 0) ? ops_->attn_input_q8_buf() : nullptr;
     if (with_prev_tail && pre_prev) {
-        hc_post_pre_rms_norm(ffn_sum_, x2_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), R, (int) n, g_.rms_eps,
-                             x_, cur_, normed_, st);
+        HcPostDevWsum wsum{};
+        if (prev_deferred_wsum) {
+            const float* ex_rows = nullptr;
+            const int32_t* d_n_misses = nullptr;
+            if (ops_->dev_moe_wsum_views(ex_rows, d_n_misses)) {
+                wsum.ex_rows = ex_rows;
+                wsum.w = rw_;
+                wsum.ids = ids_;
+                wsum.d_n_misses = d_n_misses;
+                wsum.add = sh_out_;
+                wsum.n_rows = g_.n_used;
+            }
+        }
+        hc_post_pre_rms_norm_fused(ffn_sum_, x2_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), R, (int) n, g_.rms_eps,
+                                   x_, cur_, normed_, HcNormSinks{attn_q8, nullptr, nullptr}, wsum, st);
         DS_CUDA(cudaEventRecord(mix_ev_[0], stream_));
     } else {
         if (with_prev_tail) hc_post(ffn_sum_, x2_, coef_f_[(il - 1) & 1], kHcCoef, R, (int) n, x_, st);
         DS_CUDA(cudaEventRecord(mix_ev_[0], stream_));
         if (pre_prev) {
-            hc_pre_rms_norm(x_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), R, (int) n, g_.rms_eps, cur_, normed_, st);
+            hc_pre_rms_norm_q8(x_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), R, (int) n, g_.rms_eps, cur_, normed_,
+                               attn_q8, st);
         } else {
             if (engram_at(0))
                 for (int t = 0; t < R; ++t) copy_rows(x_ + (size_t) t * kHcMult * n, cur_ + (size_t) t * n, (int) n, st);
-            rms_norm(cur_, wf(il, "attn_norm.weight"), R, (int) n, g_.rms_eps, normed_, st);
+            rms_norm_rows_q8(cur_, wf(il, "attn_norm.weight"), R, (int) n, g_.rms_eps, normed_, attn_q8, st);
         }
     }
     if (do_pred && !enqueue_pred_router(il, R, st)) return false;
@@ -141,12 +157,17 @@ bool Session::enqueue_batch_pre_attn(int il, int R, bool with_prev_tail, bool do
 }
 
 bool Session::enqueue_batch_post_attn_ffn(int il, int R, bool dev_moe, bool stage_mode, const HcArgs& hca,
-                                          const RouterArgs& ra_in) {
+                                          const RouterArgs& ra_in, bool defer_wsum) {
     const size_t n = (size_t) g_.n_embd;
     void* st = stream_;
     float* coef_f = coef_f_[il & 1];
-    hc_post_pre_rms_norm(attn_out_, x_, coef_a_, kHcCoef, wf(il, "ffn_norm.weight"), R, (int) n, g_.rms_eps,
-                         x2_, cur_, normed_, st);
+    void* sh_q1 = (n % 32) == 0 ? ops_->shared_input_q8_buf() : nullptr;
+    float* ex_f32 = ops_->expert_input_f32_buf();
+    float* ex_host = ops_->expert_input_host_buf();
+    const bool fuse_stage_all = (ex_f32 != nullptr && ex_host != nullptr) && (stage_mode || R <= 8);
+    const HcNormSinks sinks{sh_q1, fuse_stage_all ? ex_f32 : nullptr, fuse_stage_all ? ex_host : nullptr};
+    hc_post_pre_rms_norm_fused(attn_out_, x_, coef_a_, kHcCoef, wf(il, "ffn_norm.weight"), R, (int) n, g_.rms_eps, x2_,
+                               cur_, normed_, sinks, HcPostDevWsum{}, st);
     {
         const kernels::PdlScope pdl_off(false);
         DS_CUDA(cudaEventRecord(mix_ev_[2], stream_));
@@ -154,7 +175,7 @@ bool Session::enqueue_batch_post_attn_ffn(int il, int R, bool dev_moe, bool stag
         run_hc_mixes(x2_, il, "hc_ffn_fn.weight", "hc_ffn_scale.weight", "hc_ffn_base.weight", R, hca, coef_f, mix_st_);
         DS_CUDA(cudaEventRecord(mix_ev_[3], mix_st_));
     }
-    {
+    if (!fuse_stage_all) {
         const kernels::PdlScope pdl_off(false);
         DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
         DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
@@ -171,16 +192,18 @@ bool Session::enqueue_batch_post_attn_ffn(int il, int R, bool dev_moe, bool stag
     if (lossy_ && lossy_->route_tail_skip() > 0)
         kernels::route_tail_skip(ids_, rw_, ra.held, R * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
                                  lossy_->route_counts(), st);
-    DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
+    if (!fuse_stage_all) DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
     kernels::pdl_state().plain = 1;
+    const bool sh_q8_ready = sh_q1 != nullptr;
     if (dev_moe) {
-        const bool ok = stage_mode
-                            ? ops_->enqueue_dev_moe_stage_layer(il, R, normed_, ids_, rw_, sh_out_, ffn_sum_, st, err_)
-                            : ops_->enqueue_dev_moe_graph(il, R, normed_, ids_, rw_, sh_out_, ffn_sum_, st, err_);
+        const bool ok = stage_mode ? ops_->enqueue_dev_moe_stage_layer(il, R, normed_, ids_, rw_, sh_out_, ffn_sum_, st,
+                                                                       err_, sh_q8_ready, defer_wsum)
+                                   : ops_->enqueue_dev_moe_graph(il, R, normed_, ids_, rw_, sh_out_, ffn_sum_, st, err_,
+                                                                 sh_q8_ready, defer_wsum);
         if (!ok) return false;
     } else {
         ops_->stage_ids(R, ids_, st);
-        if (!ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_)) return false;
+        if (!ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_, sh_q8_ready)) return false;
     }
     // Join mix_st_ after FFN kernels so hc_mixes(ffn) overlaps router, shared expert, and device-side routed MoE
     // while keeping every forked child stream cleanly rejoined before miss handoff / cudaStreamEndCapture.
@@ -190,18 +213,23 @@ bool Session::enqueue_batch_post_attn_ffn(int il, int R, bool dev_moe, bool stag
 }
 
 bool Session::enqueue_batch_layer_full(int il, int R, bool with_prev_tail, bool dev_moe, bool stage_mode, bool do_pred,
-                                       int tap_slot, const HcArgs& hca, const RouterArgs& ra) {
-    if (!enqueue_batch_pre_attn(il, R, with_prev_tail, do_pred, tap_slot, hca)) return false;
-    if (!ops_->attention_rows_full_graph(il, R, normed_, attn_out_, stream_, err_)) return false;
+                                       int tap_slot, const HcArgs& hca, const RouterArgs& ra, bool prev_deferred_wsum,
+                                       bool defer_wsum) {
+    const bool fuse_attn_q8 = (g_.n_embd % 32) == 0 && ops_->attn_input_q8_buf() != nullptr;
+    if (!enqueue_batch_pre_attn(il, R, with_prev_tail, do_pred, tap_slot, hca, prev_deferred_wsum, fuse_attn_q8))
+        return false;
+    if (!ops_->attention_rows_full_graph(il, R, normed_, attn_out_, stream_, err_, fuse_attn_q8)) return false;
     DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[1], 0));
     if (do_pred) DS_CUDA(cudaStreamWaitEvent(stream_, pred_ev_[1], 0));
     kernels::pdl_state().plain = 1;
-    return enqueue_batch_post_attn_ffn(il, R, dev_moe, stage_mode, hca, ra);
+    return enqueue_batch_post_attn_ffn(il, R, dev_moe, stage_mode, hca, ra, defer_wsum);
 }
 
 bool Session::enqueue_batch_layer_pre(int il, int R, bool with_prev_tail, bool do_pred, const HcArgs& hca) {
-    if (!enqueue_batch_pre_attn(il, R, with_prev_tail, do_pred, /*tap_slot=*/-1, hca)) return false;
-    if (!ops_->attention_rows_pre_graph(il, R, normed_, stream_, err_)) return false;
+    const bool fuse_attn_q8 = (g_.n_embd % 32) == 0 && ops_->attn_input_q8_buf() != nullptr;
+    if (!enqueue_batch_pre_attn(il, R, with_prev_tail, do_pred, /*tap_slot=*/-1, hca, false, fuse_attn_q8))
+        return false;
+    if (!ops_->attention_rows_pre_graph(il, R, normed_, stream_, err_, fuse_attn_q8)) return false;
     DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[1], 0));
     if (do_pred) DS_CUDA(cudaStreamWaitEvent(stream_, pred_ev_[1], 0));
     return true;
@@ -244,7 +272,10 @@ CardBatchGraphs::StageLaunchStatus Session::run_batch_stage_span(int s_lo, int s
                 const bool wpt = (il == s_lo) ? first_with_prev_tail : true;
                 const bool lp = any_pred && can_capture_pred(il, R);
                 const int tap_slot = with_drafter ? drafter_->feature_slot(il) : -1;
-                if (!enqueue_batch_layer_full(il, R, wpt, /*dev_moe=*/true, /*stage_mode=*/true, lp, tap_slot, hca, ra))
+                const bool prev_deferred = (il > s_lo);
+                const bool defer_wsum = (il + 1 < s_hi);
+                if (!enqueue_batch_layer_full(il, R, wpt, /*dev_moe=*/true, /*stage_mode=*/true, lp, tap_slot, hca, ra,
+                                              prev_deferred, defer_wsum))
                     return false;
             }
             return true;
@@ -340,10 +371,12 @@ bool Session::run_batch_final_head_graphed(int R, bool use_vhead, bool allow_ext
     CardBatchGraphs::Bucket* bucket = allow_capture ? &bg.touch_bucket(key, stream_) : bg.find_bucket(key);
     const size_t n = (size_t) g_.n_embd;
     const auto head_body = [&]() {
-        hc_post_pre_rms_norm(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef,
-                             (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps,
-                             nullptr, nullptr, normed_, stream_);
-        return run_batch_head_body(R, use_vhead, stream_);
+        const bool fuse_q8 = q8_ != nullptr && (n % 32) == 0;
+        hc_post_pre_rms_norm_fused(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef,
+                                   (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, nullptr,
+                                   nullptr, normed_, HcNormSinks{fuse_q8 ? q8_ : nullptr, nullptr, nullptr},
+                                   HcPostDevWsum{}, stream_);
+        return run_batch_head_body(R, use_vhead, stream_, fuse_q8);
     };
     if (!bucket) {
         kernels::PdlScope pdl(!bg.pdl_force_off && kernels::pdl_requested(), /*first_plain=*/true);

@@ -56,6 +56,15 @@ __device__ __forceinline__ float4 load_w4(const uint16_t* __restrict__ p, int i)
                        __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xffff0000u));
 }
 
+__device__ __forceinline__ float sqrt_softplus(float x) {
+    const float sp = x > 20.f ? x : logf(1.f + expf(x));
+    return sqrtf(sp);
+}
+
+__device__ __forceinline__ float score(float x, int gate) {
+    return gate == 0 ? sqrt_softplus(x) : gate == 1 ? 1.f / (1.f + expf(-x)) : x;
+}
+
 #include "router_5120.cuh"
 
 // Stage: one gate row against up to kMaxTok token vectors. The row is loaded once into registers, each thread owns
@@ -190,15 +199,6 @@ router_logits_xreg_kernel(const float* x, const W* __restrict__ gate, int n_embd
     __shared__ float red[MT][kLogitThreads / 32][32];
     router_logits_xreg_stage<W, NV, MT>(x, gate, n_embd, n_expert, n_tokens, e_per_block, (int) blockIdx.x,
                                         (int) blockIdx.y, logits, red);
-}
-
-__device__ __forceinline__ float sqrt_softplus(float x) {
-    const float sp = x > 20.f ? x : logf(1.f + expf(x));
-    return sqrtf(sp);
-}
-
-__device__ __forceinline__ float score(float x, int gate) {
-    return gate == 0 ? sqrt_softplus(x) : gate == 1 ? 1.f / (1.f + expf(-x)) : x;
 }
 
 // Shared memory of one token's selection.
@@ -560,6 +560,29 @@ void router_logits(const float* x, const float* gate, int n_tokens, const Router
 
 void router(const float* x, const float* gate, const float* bias, int n_tokens, const RouterArgs& a, float* logits,
             int32_t* ids, float* weights, void* stream) {
+    if (n_tokens <= 0) return;
+    if (a.fuse_cnt != nullptr && a.n_embd == 5120 && a.n_expert == 384 && n_tokens >= 1 && n_tokens <= 8 &&
+        a.k >= 1 && a.k <= 16) {
+        cudaStream_t st = (cudaStream_t) stream;
+        const bool has_prior = a.prior > 0.0f && a.held.n > 0;
+        const auto go = [&]<int G, int NT>() {
+            launch_pdl(router_fused_5120_fp32_kernel<G, NT>, dim3(384 / G), dim3(kLogitThreads), 0, st, x, gate, bias,
+                       logits, a.k, a.weight_scale, (int) a.gate, has_prior, a.held, has_prior ? a.prior : 0.0f, ids,
+                       weights, a.fuse_cnt);
+        };
+        switch (n_tokens) {
+            case 1: go.template operator()<3, 1>(); break;
+            case 2: go.template operator()<3, 2>(); break;
+            case 3: go.template operator()<3, 3>(); break;
+            case 4: go.template operator()<3, 4>(); break;
+            case 5: go.template operator()<3, 5>(); break;
+            case 6: go.template operator()<3, 6>(); break;
+            case 7: go.template operator()<4, 7>(); break;
+            default: go.template operator()<4, 8>(); break;
+        }
+        if (!stream) cudaStreamSynchronize(nullptr);
+        return;
+    }
     // Overlap the small per-token selection grid with router_logits' tail when no outer PdlScope is active.
     if (!pdl_state().on && n_tokens < 64) {
         const PdlScope pdl(true, true);
@@ -577,6 +600,32 @@ void router_logits_bf16(const float* x, const uint16_t* gate, int n_tokens, cons
 
 void router_bf16(const float* x, const uint16_t* gate, const float* bias, int n_tokens, const RouterArgs& a, float* logits,
                  int32_t* ids, float* weights, void* stream) {
+    if (n_tokens <= 0) return;
+    if (a.fuse_cnt != nullptr && a.n_embd == 5120 && a.n_expert == 384 && n_tokens >= 1 && n_tokens <= 64 &&
+        a.k >= 1 && a.k <= 16) {
+        cudaStream_t st = (cudaStream_t) stream;
+        const bool has_prior = a.prior > 0.0f && a.held.n > 0;
+        if (n_tokens <= 5) {
+            const auto go = [&]<int NT>() {
+                launch_pdl(router_fused_5120_bf16_stream_kernel<4, NT>, dim3(384 / 4), dim3(kLogitThreads), 0, st, x,
+                           gate, bias, logits, a.k, a.weight_scale, (int) a.gate, has_prior, a.held,
+                           has_prior ? a.prior : 0.0f, ids, weights, a.fuse_cnt);
+            };
+            switch (n_tokens) {
+                case 1: go.template operator()<1>(); break;
+                case 2: go.template operator()<2>(); break;
+                case 3: go.template operator()<3>(); break;
+                case 4: go.template operator()<4>(); break;
+                default: go.template operator()<5>(); break;
+            }
+        } else {
+            launch_pdl(router_fused_5120_bf16_kernel<4>, dim3(384 / 4, (n_tokens + kMaxTok - 1) / kMaxTok),
+                       dim3(kLogitThreads), 0, st, x, gate, bias, n_tokens, logits, a.k, a.weight_scale, (int) a.gate,
+                       has_prior, a.held, has_prior ? a.prior : 0.0f, ids, weights, a.fuse_cnt);
+        }
+        if (!stream) cudaStreamSynchronize(nullptr);
+        return;
+    }
     const int pdl_cap = a.n_embd == 5120 ? kXregWindowTok : 64;
     if (!pdl_state().on && n_tokens < pdl_cap) {
         const PdlScope pdl(true, true);

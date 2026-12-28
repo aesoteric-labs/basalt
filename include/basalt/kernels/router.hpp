@@ -25,6 +25,10 @@ struct RouterArgs {
     /// weights stay the unbiased s of the chosen, normalised as above.  0 = the plain router, bit for bit.
     float prior = 0.0f;
     ResidentTabs held;
+    /// Optional device-resident self-cleaning counter array (at least `(n_tokens + 7) / 8` zeroed uint32s, allocated
+    /// once per stream/card and never requiring per-launch memset). When non-null on `n_embd == 5120`, `n_expert == 384`
+    /// geometry, fuses `router_logits` + `router_select` into one PDL kernel launch.
+    uint32_t* fuse_cnt = nullptr;
 };
 
 /// logits = gate . x (fp32, gate row-major [n_expert][n_embd]); s = the gate function of the logit; the top-k of s + bias

@@ -84,4 +84,29 @@ __device__ __forceinline__ void q8_1_store_fm_quad(const float (&v0)[4], const f
     if (q4 == 0) y[ib].ds = q8_1_ds(d, sum);
 }
 
+/// Block `ib` of `y` from 8 consecutive lanes (`lane8 = lane & 7`): lane `lane8` holds 4 consecutive elements
+/// `4 * lane8 + {0, 1, 2, 3}` in `v` (float4). Replays the exact `q8_1_store_fm` butterfly tree (`o = 16, 8, 4, 2, 1`),
+/// producing bitwise identical bytes. All 32 lanes of the warp must call this function uniformly; `active` gates writes.
+__device__ __forceinline__ void q8_1_store_fm_f4(float4 v, Q81Fm* y, size_t ib, int lane8, bool active) {
+    float amax = fm_max(fm_max(fm_abs(v.x), fm_abs(v.y)), fm_max(fm_abs(v.z), fm_abs(v.w)));
+    float s0 = v.x, s1 = v.y, s2 = v.z, s3 = v.w;
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) {
+        amax = fm_max(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        s0 = fm_add(s0, __shfl_xor_sync(0xffffffffu, s0, o));
+        s1 = fm_add(s1, __shfl_xor_sync(0xffffffffu, s1, o));
+        s2 = fm_add(s2, __shfl_xor_sync(0xffffffffu, s2, o));
+        s3 = fm_add(s3, __shfl_xor_sync(0xffffffffu, s3, o));
+    }
+    if (!active) return;
+    const float sum = fm_add(fm_add(s0, s2), fm_add(s1, s3));
+    const float d = q8_1_finite(fm_div(amax, 127.0f));
+    const uint32_t q4 = (uint32_t) (uint8_t) q8_1_code_fm(v.x, d, amax) |
+                        ((uint32_t) (uint8_t) q8_1_code_fm(v.y, d, amax) << 8) |
+                        ((uint32_t) (uint8_t) q8_1_code_fm(v.z, d, amax) << 16) |
+                        ((uint32_t) (uint8_t) q8_1_code_fm(v.w, d, amax) << 24);
+    reinterpret_cast<uint32_t*>(y[ib].qs)[lane8] = q4;
+    if (lane8 == 0) y[ib].ds = q8_1_ds(d, sum);
+}
+
 }  // namespace basalt::kernels

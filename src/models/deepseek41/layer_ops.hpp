@@ -174,15 +174,17 @@ public:
     /// be captured inside one unified per-layer batch CUDA graph.
     virtual bool attn_layer_capturable(int il) const { (void) il; return false; }
     /// Graph-capturable full batch attention (non-compressing, non-indexing layers) reading staged device metadata.
+    /// When `x_q8_ready` is true, `attn_input_q8_buf()` already holds Q8_1-quantized `x`.
     virtual bool attention_rows_full_graph(int layer, int rows, const float* x, float* out, void* stream,
-                                           std::string& err) {
-        (void) layer; (void) rows; (void) x; (void) out; (void) stream;
+                                           std::string& err, bool x_q8_ready = false) {
+        (void) layer; (void) rows; (void) x; (void) out; (void) stream; (void) x_q8_ready;
         err = "deepseek41: graphed batch attention not implemented";
         return false;
     }
     /// Graph-capturable pre-attention part for indexing/compressing layers (wkv + kv_window_dev + idx_w + q_latent).
-    virtual bool attention_rows_pre_graph(int layer, int rows, const float* x, void* stream, std::string& err) {
-        (void) layer; (void) rows; (void) x; (void) stream;
+    virtual bool attention_rows_pre_graph(int layer, int rows, const float* x, void* stream, std::string& err,
+                                          bool x_q8_ready = false) {
+        (void) layer; (void) rows; (void) x; (void) stream; (void) x_q8_ready;
         err = "deepseek41: graphed batch pre-attention not implemented";
         return false;
     }
@@ -213,8 +215,22 @@ public:
     /// Enqueues the copy of the router's expert ids [n_tokens][k] to pinned host memory: once they land, the host reads
     /// the rows too.
     virtual void stage_ids(int n_tokens, const int32_t* ids, void* stream) = 0;
-    /// The shared expert over the rows of a window.
-    virtual bool shared_expert_window(int layer, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
+    /// The shared expert over the rows of a window. When `x_q8_ready` is true, `shared_input_q8_buf()` already holds
+    /// Q8_1-quantized `x`.
+    virtual bool shared_expert_window(int layer, int n_tokens, const float* x, float* out, void* stream,
+                                      std::string& err, bool x_q8_ready = false) = 0;
+    /// Optional card-shared scratch buffers for fusing Q8_1 quantization and expert input staging directly into
+    /// `hc_post_pre_rms_norm_fused` / `rms_norm_rows_q8`.
+    virtual void* attn_input_q8_buf() const { return nullptr; }
+    virtual void* shared_input_q8_buf() const { return nullptr; }
+    virtual float* expert_input_f32_buf() const { return nullptr; }
+    virtual float* expert_input_host_buf() const { return nullptr; }
+    /// Device views of `ex_rows_` and `d_dev_plan->n_misses` for deferring `ds41_wsum_dev_all_hits` into the next
+    /// layer's `hc_post_pre_rms_norm_fused`.
+    virtual bool dev_moe_wsum_views(const float*& ex_rows, const int32_t*& d_n_misses) const {
+        (void) ex_rows; (void) d_n_misses;
+        return false;
+    }
     /// routed_and_shared_staged for the rows of a window: each distinct expert runs once over the rows that routed to it.
     virtual bool routed_shared_window(int layer, int n_tokens, const float* weights, float* out, float* shared_out, void* stream,
                                       std::string& err) = 0;
@@ -227,18 +243,22 @@ public:
     virtual bool dev_moe_stage_ready() const { return false; }
     /// Prepares this card's device residency table and per-window generation word before the card's first layer runs.
     virtual void prepare_dev_moe_window(void* stream) { (void) stream; }
-    /// Enqueues the graph-capturable device-side STQ MoE chain (plan + shared expert + exl3_v8_dev + conditional all-hit sum).
+    /// Enqueues the graph-capturable device-side STQ MoE chain (plan+exl3_in + shared expert + exl3_v8_dev +
+    /// conditional all-hit sum unless `defer_wsum` defers it to the next layer's `hc_post_pre_rms_norm_fused`).
     virtual bool enqueue_dev_moe_graph(int layer, int n_tokens, const float* x, const int32_t* ids, const float* weights,
-                                       float* sh_out, float* ffn_sum, void* stream, std::string& err) {
+                                       float* sh_out, float* ffn_sum, void* stream, std::string& err,
+                                       bool x_q8_ready = false, bool defer_wsum = false) {
         (void) layer; (void) n_tokens; (void) x; (void) ids; (void) weights; (void) sh_out; (void) ffn_sum; (void) stream;
+        (void) x_q8_ready; (void) defer_wsum;
         err = "deepseek41: device-side routed MoE not implemented";
         return false;
     }
     /// Whole-stage variant of `enqueue_dev_moe_graph` that writes routed IDs into this layer's dedicated mapped host slice.
     virtual bool enqueue_dev_moe_stage_layer(int layer, int n_tokens, const float* x, const int32_t* ids,
                                              const float* weights, float* sh_out, float* ffn_sum, void* stream,
-                                             std::string& err) {
-        return enqueue_dev_moe_graph(layer, n_tokens, x, ids, weights, sh_out, ffn_sum, stream, err);
+                                             std::string& err, bool x_q8_ready = false, bool defer_wsum = false) {
+        return enqueue_dev_moe_graph(layer, n_tokens, x, ids, weights, sh_out, ffn_sum, stream, err, x_q8_ready,
+                                     defer_wsum);
     }
     /// Enqueues the conditional GPU miss doorbell wait inside a whole-stage CUDA graph (no-op on all-hit layers).
     virtual void enqueue_dev_moe_stage_wait(int layer, void* stream) {

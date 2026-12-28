@@ -331,6 +331,8 @@ bool Session::init_card(int card, std::string& err) {
             o_pgen = res(sizeof(uint32_t));
         }
         const size_t o_tap_dst = res((size_t) kMaxRows * sizeof(float*));
+        const size_t o_rcnt = res(16 * sizeof(uint32_t));
+        const size_t o_prcnt = res(16 * sizeof(uint32_t));
         uint8_t* slab = nullptr;
         bool ok = w->buf(slab, off + 256u);
         if (ok && card == head_) ok = w->host(w->h_batch_pick, (size_t) std::max(W, B));
@@ -360,6 +362,13 @@ bool Session::init_card(int card, std::string& err) {
             w->d_pred_gen = (uint32_t*) (slab + o_pgen);
         }
         w->d_tap_dst = (float**) (slab + o_tap_dst);
+        w->router_cnt = (uint32_t*) (slab + o_rcnt);
+        w->pred_router_cnt = (uint32_t*) (slab + o_prcnt);
+        if (cudaMemset(w->router_cnt, 0, 16 * sizeof(uint32_t)) != cudaSuccess ||
+            cudaMemset(w->pred_router_cnt, 0, 16 * sizeof(uint32_t)) != cudaSuccess) {
+            err = "out of device memory for the window rows";
+            return false;
+        }
         if (card == head_) {
             w->blogits = (float*) (slab + o_blogits);
             w->lp_buf = (float*) (slab + o_lp);

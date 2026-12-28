@@ -7,6 +7,7 @@
 // Copyright (c) 2023-2026 The ggml authors).
 #include "basalt/kernels/mhc.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/q8_1_fm.cuh"
 #include "basalt/kernels/row_norm.hpp"
 
 #include <cuda_fp16.h>
@@ -527,6 +528,145 @@ hc_post_pre_rms_norm_kernel(const float* __restrict__ w, int n, float eps, const
     }
 }
 
+// Fused hc_post_pre_rms_norm with optional deferred device-MoE all-hit weighted sum (`kHasWsum`) and optional extra
+// normed output sinks (`out_q8`, `out_copy`, `out_host`). Bitwise identical to the unfused sequence.
+template <int kVecs, bool kHasWsum>
+__global__ void __launch_bounds__(kThreads)
+hc_post_pre_rms_norm_fused_kernel(const float* __restrict__ w, int n, float eps, const float* f, const float* x,
+                                  const float* coef, int coef_stride, float* x_out, float* cur, float* out,
+                                  HcNormSinks sinks, HcPostDevWsum wsum) {
+    pdl_wait();
+    pdl_launch_dependents();
+
+    __shared__ float red[kWarps];
+    __shared__ float s_cf[24];
+    __shared__ int32_t s_wsum_ids[8];
+    __shared__ float s_wsum_w[8];
+    __shared__ int s_all_hits;
+
+    const int t = (int) blockIdx.x;
+    const int n4 = n >> 2;
+    const float* cf = coef + (size_t) t * coef_stride;
+    if (threadIdx.x < 24) s_cf[threadIdx.x] = cf[threadIdx.x];
+
+    if constexpr (kHasWsum) {
+        if (threadIdx.x == 0) {
+            s_all_hits = (wsum.d_n_misses != nullptr && *wsum.d_n_misses == 0) ? 1 : 0;
+        }
+        if ((int) threadIdx.x < wsum.n_rows && (int) threadIdx.x < 8) {
+            const int r = t * wsum.n_rows + (int) threadIdx.x;
+            s_wsum_ids[threadIdx.x] = wsum.ids[r];
+            s_wsum_w[threadIdx.x] = wsum.w[r];
+        }
+    }
+    __syncthreads();
+
+    const bool all_hits = kHasWsum && (s_all_hits != 0);
+    const int wsum_k = kHasWsum ? (wsum.n_rows < 8 ? wsum.n_rows : 8) : 0;
+
+    const float4* ft = reinterpret_cast<const float4*>(f + (size_t) t * n);
+    const float4* xt = reinterpret_cast<const float4*>(x + (size_t) t * kHcMult * n);
+    float4* xot = x_out ? reinterpret_cast<float4*>(x_out + (size_t) t * kHcMult * n) : nullptr;
+    float4* curt = cur ? reinterpret_cast<float4*>(cur + (size_t) t * n) : nullptr;
+    float4* outt = reinterpret_cast<float4*>(out + (size_t) t * n);
+    float4* copyt = sinks.out_copy ? reinterpret_cast<float4*>(sinks.out_copy + (size_t) t * n) : nullptr;
+    float4* hostt = sinks.out_host ? reinterpret_cast<float4*>(sinks.out_host + (size_t) t * n) : nullptr;
+    Q81Fm* out_q8 = static_cast<Q81Fm*>(sinks.out_q8);
+
+    float4 v[kVecs];
+    float ss = 0.f;
+#pragma unroll
+    for (int c = 0; c < kVecs; ++c) {
+        const int i = (int) threadIdx.x + c * kThreads;
+        if (i < n4) {
+            float4 fv;
+            if constexpr (kHasWsum) {
+                if (all_hits) {
+                    float sx = 0.f, sy = 0.f, sz = 0.f, sw = 0.f;
+                    for (int k = 0; k < wsum_k; ++k) {
+                        const int32_t eid = s_wsum_ids[k];
+                        const float wk = s_wsum_w[k];
+                        const float4 vk =
+                            eid >= 0
+                                ? reinterpret_cast<const float4*>(wsum.ex_rows + (size_t) (t * wsum_k + k) * n)[i]
+                                : make_float4(0.f, 0.f, 0.f, 0.f);
+                        sx = fmaf(wk, vk.x, sx);
+                        sy = fmaf(wk, vk.y, sy);
+                        sz = fmaf(wk, vk.z, sz);
+                        sw = fmaf(wk, vk.w, sw);
+                    }
+                    if (wsum.add) {
+                        const float4 av = reinterpret_cast<const float4*>(wsum.add + (size_t) t * n)[i];
+                        fv = make_float4(sx + av.x, sy + av.y, sz + av.z, sw + av.w);
+                    } else {
+                        fv = make_float4(sx, sy, sz, sw);
+                    }
+                } else {
+                    fv = ft[i];
+                }
+            } else {
+                fv = ft[i];
+            }
+            float4 xs[kHcMult];
+#pragma unroll
+            for (int s = 0; s < kHcMult; ++s) xs[s] = xt[(size_t) s * n4 + i];
+            float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+            for (int d = 0; d < kHcMult; ++d) {
+                const float pd = s_cf[4 + d];
+                float4 o = make_float4(fv.x * pd, fv.y * pd, fv.z * pd, fv.w * pd);
+#pragma unroll
+                for (int s = 0; s < kHcMult; ++s) {
+                    const float csd = s_cf[8 + s * 4 + d];
+                    o.x = fmaf(xs[s].x, csd, o.x);
+                    o.y = fmaf(xs[s].y, csd, o.y);
+                    o.z = fmaf(xs[s].z, csd, o.z);
+                    o.w = fmaf(xs[s].w, csd, o.w);
+                }
+                if (xot) xot[(size_t) d * n4 + i] = o;
+                const float pr = s_cf[d];
+                if (d == 0) {
+                    acc = make_float4(o.x * pr, o.y * pr, o.z * pr, o.w * pr);
+                } else {
+                    acc.x = fmaf(o.x, pr, acc.x);
+                    acc.y = fmaf(o.y, pr, acc.y);
+                    acc.z = fmaf(o.z, pr, acc.z);
+                    acc.w = fmaf(o.w, pr, acc.w);
+                }
+            }
+            v[c] = acc;
+            if (curt) curt[i] = acc;
+            ss = fmaf(acc.x, acc.x, ss);
+            ss = fmaf(acc.y, acc.y, ss);
+            ss = fmaf(acc.z, acc.z, ss);
+            ss = fmaf(acc.w, acc.w, ss);
+        }
+    }
+
+    ss = warp_sum(ss);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    float tot = 0.f;
+#pragma unroll
+    for (int i = 0; i < kWarps; ++i) tot += red[i];
+    const float scale = rsqrtf(tot / (float) n + eps);
+    const int lane8 = (int) (threadIdx.x & 7);
+    const size_t q8_row = out_q8 ? (size_t) t * (size_t) (n >> 5) : 0;
+#pragma unroll
+    for (int c = 0; c < kVecs; ++c) {
+        const int i = (int) threadIdx.x + c * kThreads;
+        float4 y = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (i < n4) {
+            const float4 wv = make_float4(w[4 * i], w[4 * i + 1], w[4 * i + 2], w[4 * i + 3]);
+            y = make_float4(v[c].x * scale * wv.x, v[c].y * scale * wv.y, v[c].z * scale * wv.z, v[c].w * scale * wv.w);
+            outt[i] = y;
+            if (copyt) copyt[i] = y;
+            if (hostt) hostt[i] = y;
+        }
+        if (out_q8) q8_1_store_fm_f4(y, out_q8, q8_row + (size_t) (i >> 3), lane8, i < n4);
+    }
+}
+
 void launch_hc8_split_chunk(const float* x, const int8_t* codes, const uint16_t* scales, const float* hc_scale,
                             const float* hc_base, int n_tokens, int flat, int n_slices, const HcArgs& a, float* ws,
                             unsigned* cnt, float* coef, cudaStream_t st) {
@@ -639,6 +779,35 @@ void hc_post_pre_rms_norm(const float* f, const float* x, const float* coef, int
     if (n % 4 || n > 4 * kNormMaxVec * kThreads) throw std::invalid_argument("hc_post_pre_rms_norm: unsupported width");
     launch_pdl(hc_post_pre_rms_norm_kernel, dim3(n_tokens), dim3(kThreads), 0, (cudaStream_t) stream, w, n, eps, f, x,
                coef, coef_stride, x_out, cur, out);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+void hc_post_pre_rms_norm_fused(const float* f, const float* x, const float* coef, int coef_stride, const float* w,
+                                int n_tokens, int n, float eps, float* x_out, float* cur, float* out,
+                                const HcNormSinks& sinks, const HcPostDevWsum& wsum, void* stream) {
+    if (n_tokens <= 0) return;
+    if (n % 4 || n > 4 * kNormMaxVec * kThreads)
+        throw std::invalid_argument("hc_post_pre_rms_norm_fused: unsupported width");
+    if (sinks.out_q8 && (n % 32) != 0)
+        throw std::invalid_argument("hc_post_pre_rms_norm_fused: out_q8 requires n % 32 == 0");
+    const bool has_wsum = wsum.d_n_misses != nullptr;
+    if (has_wsum && (!wsum.ex_rows || !wsum.w || !wsum.ids || wsum.n_rows < 1 || wsum.n_rows > 8))
+        throw std::invalid_argument("hc_post_pre_rms_norm_fused: invalid deferred wsum descriptor");
+    if (!has_wsum && !sinks.out_q8 && !sinks.out_copy && !sinks.out_host) {
+        hc_post_pre_rms_norm(f, x, coef, coef_stride, w, n_tokens, n, eps, x_out, cur, out, stream);
+        return;
+    }
+    if (n == 5120) {
+        const auto kernel =
+            has_wsum ? hc_post_pre_rms_norm_fused_kernel<5, true> : hc_post_pre_rms_norm_fused_kernel<5, false>;
+        launch_pdl(kernel, dim3(n_tokens), dim3(kThreads), 0, (cudaStream_t) stream, w, n, eps, f, x, coef, coef_stride,
+                   x_out, cur, out, sinks, wsum);
+    } else {
+        const auto kernel = has_wsum ? hc_post_pre_rms_norm_fused_kernel<kNormMaxVec, true>
+                                     : hc_post_pre_rms_norm_fused_kernel<kNormMaxVec, false>;
+        launch_pdl(kernel, dim3(n_tokens), dim3(kThreads), 0, (cudaStream_t) stream, w, n, eps, f, x, coef, coef_stride,
+                   x_out, cur, out, sinks, wsum);
+    }
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 

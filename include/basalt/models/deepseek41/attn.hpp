@@ -81,6 +81,15 @@ void q_path(const void* x_q8_1, const QPathWeights& w, int n_tokens, const int32
 void q_latent(const void* x_q8_1, const QPathWeights& w, int n_tokens, float* qr, void* qr_q8_1, void* stream);
 /// In-place RMS norm + q8_1 quantization of pre-projected query latent qr[n_tokens][kAttnQRank].
 void q_norm_q8_1(float* qr, const float* q_norm, float rms_eps, int n_tokens, void* qr_q8_1, void* stream);
+/// Fused `q_norm_q8_1` + `kv_window_batch_dev` in one PDL launch (for `fuse_qkv` layers where `wq_a` and `wkv`
+/// already ran together): blockIdx.y == 0 normalizes and quantizes `qr` into `qr_q8_1`; blockIdx.y == 1 normalizes,
+/// rotates, and stores `kv_raw` into each row's device-resolved window ring `layer_rings[row_seg[t]]`.
+/// `kv_packed == true` selects packed FP8 (`CacheFormat::Fp8`), `false` selects FP16 (`CacheFormat::Fp16`).
+/// Bitwise identical to `q_norm_q8_1` + `kv_window_batch_dev`.
+void q_norm_q8_1_kv_window_batch_dev(float* qr, const float* q_norm, void* qr_q8_1, const float* kv_raw,
+                                     const float* kv_norm, const int32_t* pos, const float* freq,
+                                     void* const* layer_rings, const uint8_t* row_seg, bool kv_packed, float rms_eps,
+                                     int n_tokens, void* stream);
 /// Unrotated query head projection `q = wq_b . qr_q8_1` (for callers fusing forward RoPE into sparse_mqa).
 void q_heads_proj(const QPathWeights& w, int n_tokens, const void* qr_q8_1, float* q, void* stream);
 void q_heads(const QPathWeights& w, int n_tokens, const int32_t* pos, const RopeTable& rope, const void* qr_q8_1,

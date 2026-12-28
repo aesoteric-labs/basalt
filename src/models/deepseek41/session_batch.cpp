@@ -728,14 +728,17 @@ bool Session::compute_batch_use_vhead(const model::BatchView& v, int R) const {
                                 head && vhead_supported(head->type, m_.head_is_q80p(), n, g_.n_vocab, R), slots, ns);
 }
 
-bool Session::run_batch_head_body(int R, bool use_vhead, void* st) {
+bool Session::run_batch_head_body(int R, bool use_vhead, void* st, bool q8_ready) {
     const DevTensor* head = m_.tensor("output.weight");
     if (!head || !head->ptr) return fail("deepseek41: missing output.weight");
     const int n = (int) g_.n_embd;
     if (use_vhead) {
-        kernels::native_quantize_q8_1(normed_, q8_, n, R, st);
+        if (!q8_ready) kernels::native_quantize_q8_1(normed_, q8_, n, R, st);
         vhead_run(head->type, m_.head_is_q80p(), m_.vhead_proxy(), head->ptr, q8_, blogits_, n, g_.n_vocab, R,
                   m_.vhead_ws(), st);
+    } else if (q8_ready) {
+        if (m_.head_is_q80p()) kernels::q80p_mmvq(head->ptr, q8_, blogits_, n, g_.n_vocab, R, st);
+        else ds41_dense_proj(head->type, head->ptr, q8_, blogits_, n, g_.n_vocab, R, st);
     } else {
         head_exact_f32(*head, m_.head_is_q80p(), normed_, q8_, blogits_, n, g_.n_vocab, R, st);
     }
@@ -779,9 +782,11 @@ bool Session::run_batch_final_head(const model::BatchView& v, int R, bool allow_
     }
     void* st = stream_;
     kernels::PdlScope pdl(!pdl_force_off_, /*first_plain=*/true);
-    hc_post_pre_rms_norm(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef,
-                         (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps,
-                         nullptr, nullptr, normed_, st);
+    const bool fuse_q8 = q8_ != nullptr && (n % 32) == 0;
+    hc_post_pre_rms_norm_fused(ffn_sum_, x2_, coef_f_[(g_.n_layers - 1) & 1], kHcCoef,
+                               (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, nullptr,
+                               nullptr, normed_, HcNormSinks{fuse_q8 ? q8_ : nullptr, nullptr, nullptr},
+                               HcPostDevWsum{}, st);
     if (any_dfly) {
         for (int i = 0; i < v.n; ++i) {
             Session* s = static_cast<Session*>(v.ss[i]);
@@ -796,7 +801,7 @@ bool Session::run_batch_final_head(const model::BatchView& v, int R, bool allow_
             }
         }
     }
-    return run_batch_head_body(R, use_vhead, st);
+    return run_batch_head_body(R, use_vhead, st, fuse_q8);
 }
 
 // A batch window's layers and head on this session's scratch: every row through the mixes, norms, router, experts and

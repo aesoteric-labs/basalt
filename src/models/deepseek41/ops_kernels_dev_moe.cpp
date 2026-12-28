@@ -106,7 +106,7 @@ void KernelOps::prepare_dev_moe_window(void* stream) {
 
 bool KernelOps::enqueue_dev_moe_graph_impl(int il, int T, const float* x, const int32_t* ids, const float* w,
                                            float* sh_out, float* ffn_sum, void* stream, bool stage_mode,
-                                           std::string& err) {
+                                           bool x_q8_ready, bool defer_wsum, std::string& err) {
     if (!dev_moe_eligible(il, T)) {
         err = "deepseek41: layer " + std::to_string(il) + " is not eligible for device-side STQ MoE";
         return false;
@@ -158,16 +158,50 @@ bool KernelOps::enqueue_dev_moe_graph_impl(int il, int T, const float* x, const 
     }
 #endif
     int32_t* ids_dst = stage_mode ? (sc_->d_ids_stage + (size_t) li * (size_t) kLookupK) : d_ids_host_;
-    // 1. Plain launch after router + row_ev_[1]: builds hit plan in d_dev_plan, copies ids -> ids_dst, sets
-    //    conditional wide handles, and publishes (gen << 32) | (n_misses << 16) | n_groups to mapped host status.
-    launch_ds41_dev_moe_plan(ids, n_entries, K, d_ptab_layer, g_.n_expert, sc_->d_dev_plan, ids_dst, sc_->d_dev_gen,
-                             sc_->d_dev_status + (size_t) li * (size_t) kDevStatusStride, stream, wide_cond_gu,
-                             wide_cond_dn);
+    static_assert(offsetof(Ds41DevMoePlan, n_hits) == offsetof(Ds41DevMoePlan, n_groups) + 4 &&
+                      offsetof(Ds41DevMoePlan, n_misses) == offsetof(Ds41DevMoePlan, n_groups) + 8 &&
+                      offsetof(Ds41DevMoePlan, n_dropped) == offsetof(Ds41DevMoePlan, n_groups) + 12 &&
+                      offsetof(Ds41DevMoePlan, max_group_rows) == offsetof(Ds41DevMoePlan, n_groups) + 16,
+                  "Ds41DevMoePlan meta fields must be contiguous for exl3_dev_moe_plan_and_in");
+    // 1. Plain launch fusing ds41_dev_moe_plan + exl3_in_v8_dev: builds hit plan in d_dev_plan, copies ids -> ids_dst,
+    //    publishes d_dev_status immediately from CTA (0, 0), and transforms all resident inputs into ex_scr_.
+    kernels::Exl3DevPlanInArgs pia{};
+    pia.ids = ids;
+    pia.n_entries = n_entries;
+    pia.k = K;
+    pia.ptab = d_ptab_layer;
+    pia.n_expert = g_.n_expert;
+    pia.expert_descs = layer_descs;
+    pia.x = static_cast<const float*>(ex_xf32_);
+    pia.scratch = ex_scr_;
+    pia.n_embd = g_.n_embd;
+    pia.n_ff = g_.n_ff_exp;
+    pia.grp_ptr = sc_->d_dev_plan->grp_ptr;
+    pia.grp_start = sc_->d_dev_plan->grp_start;
+    pia.ent_dst = sc_->d_dev_plan->ent_dst;
+    pia.ent_tok = sc_->d_dev_plan->ent_tok;
+    pia.out_meta = &sc_->d_dev_plan->n_groups;
+    pia.d_ids_host = ids_dst;
+    pia.d_gen = sc_->d_dev_gen;
+    pia.d_status = sc_->d_dev_status + (size_t) li * (size_t) kDevStatusStride;
+    pia.wide_cond_gu = wide_cond_gu;
+    pia.wide_cond_dn = wide_cond_dn;
+    kernels::exl3_dev_moe_plan_and_in(pia, stream);
+    kernels::pdl_state().plain = 1;
+    // 1b. On sm_100 / sm_120, fork idle attention branch br_[0] to stream router-picked expert weights into L2 via
+    //     paced cp.async.bulk.prefetch.L2 while shared_impl runs on stream_ (compile-time no-op on sm_86 / sm_90).
+    const bool do_l2pf = ds41_dev_moe_l2_prefetch_supported();
+    if (do_l2pf) {
+        if (!after((cudaStream_t) stream, br_[0], br_ev_[0])) {
+            err = "deepseek41: dev_moe L2 prefetch branch failed";
+            return false;
+        }
+        launch_ds41_dev_moe_l2_prefetch(sc_->d_dev_plan, ids, layer_descs, g_.n_expert, br_[0]);
+    }
     // 2. Shared expert runs immediately inside the graph while the host wakes up from the status word.
-    if (!shared_impl(il, T, x, sh_out, stream, err)) return false;
-    // 3. All VRAM-resident STQ PAIR1 hits run inside the graph via exl3_expert_grouped_v8_dev.
-    //    When wide conditional graph nodes are disabled (whole-stage graphs or eager launches), pass the device-side
-    //    max_group_rows pointer so wide kernels exit immediately on the device whenever every group has <= 4 rows.
+    if (!shared_impl(il, T, x, sh_out, stream, err, x_q8_ready)) return false;
+    // 3. All VRAM-resident STQ PAIR1 hits run inside the graph via exl3_expert_grouped_v8_dev (skip_in=true since
+    //    exl3_dev_moe_plan_and_in already wrote xa into ex_scr_).
     const int32_t* d_max_rows_guard =
         (wide_cond_gu == 0ull || wide_cond_dn == 0ull) ? &sc_->d_dev_plan->max_group_rows : nullptr;
     kernels::exl3_expert_grouped_v8_dev(g_.n_embd, g_.n_ff_exp, layer_descs, ids, sc_->d_dev_plan->grp_ptr,
@@ -175,24 +209,37 @@ bool KernelOps::enqueue_dev_moe_graph_impl(int il, int T, const float* x, const 
                                         sc_->d_dev_plan->ent_dst, sc_->d_dev_plan->ent_tok, cap_groups, n_entries,
                                         (const float*) ex_xf32_, ex_scr_, ex_rows_, stream, grid_groups,
                                         g_.clamp_exp[(size_t) il], /*max_group_rows=*/T, wide_cond_gu, wide_cond_dn,
-                                        d_max_rows_guard);
-    // 4. Conditional all-hit weighted sum + shared add into ffn_sum_ (no-op when n_misses != 0).
-    launch_ds41_wsum_dev_all_hits(ex_rows_, w, ids, sc_->d_dev_plan, sh_out, T, K, g_.n_embd, ffn_sum, stream);
+                                        d_max_rows_guard, /*skip_in=*/true);
+    if (do_l2pf) {
+        if (!after(br_[0], (cudaStream_t) stream, br_ev_[4])) {
+            err = "deepseek41: dev_moe L2 prefetch join failed";
+            return false;
+        }
+        kernels::pdl_state().plain = 1;
+    }
+    // 4. Conditional all-hit weighted sum + shared add into ffn_sum_ (skipped when deferred to next layer's
+    //    hc_post_pre_rms_norm_fused inside a whole-stage CUDA graph span).
+    if (!defer_wsum)
+        launch_ds41_wsum_dev_all_hits(ex_rows_, w, ids, sc_->d_dev_plan, sh_out, T, K, g_.n_embd, ffn_sum, stream);
     return true;
 }
 
 bool KernelOps::enqueue_dev_moe_graph(int il, int T, const float* x, const int32_t* ids, const float* w, float* sh_out,
-                                      float* ffn_sum, void* stream, std::string& err) {
-    return enqueue_dev_moe_graph_impl(il, T, x, ids, w, sh_out, ffn_sum, stream, /*stage_mode=*/false, err);
+                                      float* ffn_sum, void* stream, std::string& err, bool x_q8_ready,
+                                      bool defer_wsum) {
+    return enqueue_dev_moe_graph_impl(il, T, x, ids, w, sh_out, ffn_sum, stream, /*stage_mode=*/false, x_q8_ready,
+                                      defer_wsum, err);
 }
 
 bool KernelOps::enqueue_dev_moe_stage_layer(int il, int T, const float* x, const int32_t* ids, const float* w,
-                                            float* sh_out, float* ffn_sum, void* stream, std::string& err) {
+                                            float* sh_out, float* ffn_sum, void* stream, std::string& err,
+                                            bool x_q8_ready, bool defer_wsum) {
     if (!dev_moe_stage_ready()) {
         err = "deepseek41: whole-stage doorbell is not ready";
         return false;
     }
-    return enqueue_dev_moe_graph_impl(il, T, x, ids, w, sh_out, ffn_sum, stream, /*stage_mode=*/true, err);
+    return enqueue_dev_moe_graph_impl(il, T, x, ids, w, sh_out, ffn_sum, stream, /*stage_mode=*/true, x_q8_ready,
+                                      defer_wsum, err);
 }
 
 void KernelOps::enqueue_dev_moe_stage_wait(int il, void* stream) {
