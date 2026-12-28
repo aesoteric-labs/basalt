@@ -216,6 +216,202 @@ void test_concurrency_aware_wave_planning() {
     }
 }
 
+void test_single_flight_prefix_join_and_isolation() {
+    auto make_prompt = [](int sys_len, int suffix_seed, int suffix_len) {
+        std::vector<int32_t> ids;
+        ids.reserve((size_t) (sys_len + suffix_len));
+        for (int i = 0; i < sys_len; ++i) ids.push_back(100 + (i % 97));
+        for (int i = 0; i < suffix_len; ++i) ids.push_back(10000 + suffix_seed * 1000 + i);
+        return ids;
+    };
+
+    // 1) Four concurrent identical prompts in the same scope: fan into 1 leader (whole-fill join at n - 1).
+    {
+        const auto p = make_prompt(1024, 1, 257);   // 1281 tokens -> prefill [0..1280)
+        std::vector<SingleFlightInput> in(4);
+        for (int i = 0; i < 4; ++i) {
+            in[(size_t) i] = {i, i, p.data(), (int64_t) p.size(), 0, 1024, 1280, "tenant_a", false, true, true};
+        }
+        const SingleFlightPlan plan = plan_single_flight(in, /*cache_enabled=*/true, /*slots_copy_ck=*/true);
+        CHECK(plan.joins[0].leader == -1);
+        for (int i = 1; i < 4; ++i) {
+            CHECK(plan.joins[(size_t) i].leader == 0);
+            CHECK(plan.joins[(size_t) i].join_at == 1280);
+        }
+        CHECK(plan.leader_stops[0] == (std::vector<int64_t>{1280}));
+    }
+
+    // 2) Shared system prompt (root_at=1024) + distinct user questions: followers join leader at 1024.
+    {
+        const auto p0 = make_prompt(1024, 1, 100);
+        const auto p1 = make_prompt(1024, 2, 120);
+        const auto p2 = make_prompt(1024, 3, 90);
+        std::vector<SingleFlightInput> in = {
+            {0, 0, p0.data(), (int64_t) p0.size(), 0, 1024, -1, "tenant_a", false, true, true},
+            {1, 1, p1.data(), (int64_t) p1.size(), 0, 1024, -1, "tenant_a", false, true, true},
+            {2, 2, p2.data(), (int64_t) p2.size(), 0, 1024, -1, "tenant_a", false, true, true},
+        };
+        const SingleFlightPlan plan = plan_single_flight(in, true, true);
+        CHECK(plan.joins[0].leader == -1);
+        CHECK(plan.joins[1].leader == 0 && plan.joins[1].join_at == 1024);
+        CHECK(plan.joins[2].leader == 0 && plan.joins[2].join_at == 1024);
+        CHECK(plan.leader_stops[0] == (std::vector<int64_t>{1024}));
+    }
+
+    // 3) STRICT MULTI-TENANT ISOLATION: differing scopes, empty vs scoped, no_store, and cvec mismatch NEVER join.
+    {
+        const auto p = make_prompt(2048, 1, 128);
+        std::vector<SingleFlightInput> in = {
+            {0, 0, p.data(), (int64_t) p.size(), 0, 2048, -1, "scope_aaa", false, true, true},
+            {1, 1, p.data(), (int64_t) p.size(), 0, 2048, -1, "scope_bbb", false, true, true},   // different tenant
+            {2, 2, p.data(), (int64_t) p.size(), 0, 2048, -1, "", false, true, true},            // unscoped != scoped
+            {3, 3, p.data(), (int64_t) p.size(), 0, 2048, -1, "scope_aaa", true, true, true},    // no_store follower
+            {4, 4, p.data(), (int64_t) p.size(), 0, 2048, -1, "scope_aaa", false, false, true},  // cvec mismatch
+            {5, 5, p.data(), (int64_t) p.size(), 0, 2048, -1, "scope_aaa", false, true, true},   // same tenant -> joins 0
+        };
+        const SingleFlightPlan plan = plan_single_flight(in, true, true);
+        CHECK(plan.joins[0].leader == -1);
+        CHECK(plan.joins[1].leader == -1);
+        CHECK(plan.joins[2].leader == -1);
+        CHECK(plan.joins[3].leader == -1);
+        CHECK(plan.joins[4].leader == -1);
+        CHECK(plan.joins[5].leader == 0 && plan.joins[5].join_at == (int64_t) p.size() - 1);
+    }
+
+    // 4) A no_store leader is NEVER shared with a normal follower in the same scope.
+    {
+        const auto p = make_prompt(1024, 1, 128);
+        std::vector<SingleFlightInput> in = {
+            {0, 0, p.data(), (int64_t) p.size(), 0, 1024, -1, "scope_aaa", true, true, true},
+            {1, 1, p.data(), (int64_t) p.size(), 0, 1024, -1, "scope_aaa", false, true, true},
+        };
+        const SingleFlightPlan plan = plan_single_flight(in, true, true);
+        CHECK(plan.joins[0].leader == -1 && plan.joins[1].leader == -1);
+    }
+
+    // 5) Cold cache (cache_enabled=false) or !slots_copy_ck disarms single-flight completely.
+    {
+        const auto p = make_prompt(1024, 1, 128);
+        std::vector<SingleFlightInput> in = {
+            {0, 0, p.data(), (int64_t) p.size(), 0, 1024, -1, "", false, true, true},
+            {1, 1, p.data(), (int64_t) p.size(), 0, 1024, -1, "", false, true, true},
+        };
+        CHECK(plan_single_flight(in, false, true).joins[1].leader == -1);
+        CHECK(plan_single_flight(in, true, false).joins[1].leader == -1);
+    }
+
+    // 6) Multi-level shared prefix hierarchy forms a strict acyclic DAG (no cycles):
+    //    A, B, C share 1024; B, C also share 2048 -> B joins A@1024, C joins B@2048.
+    {
+        auto pA = make_prompt(1024, 1, 200);
+        auto pB = make_prompt(2048, 2, 200);
+        auto pC = make_prompt(2048, 3, 200);
+        // Ensure first 1024 tokens match across all three, and [1024..2048) match across B and C only.
+        for (int i = 0; i < 1024; ++i) pB[(size_t) i] = pC[(size_t) i] = pA[(size_t) i];
+        for (int i = 1024; i < 2048; ++i) pC[(size_t) i] = pB[(size_t) i];
+        std::vector<SingleFlightInput> in = {
+            {0, 0, pA.data(), (int64_t) pA.size(), 0, 1024, -1, "s", false, true, true},
+            {1, 1, pB.data(), (int64_t) pB.size(), 0, 1024, -1, "s", false, true, true},
+            {2, 2, pC.data(), (int64_t) pC.size(), 0, 1024, -1, "s", false, true, true},
+        };
+        const SingleFlightPlan plan = plan_single_flight(in, true, true);
+        CHECK(plan.joins[0].leader == -1);
+        CHECK(plan.joins[1].leader == 0 && plan.joins[1].join_at == 1024);
+        CHECK(plan.joins[2].leader == 1 && plan.joins[2].join_at == 2048);
+        CHECK(plan.leader_stops[0] == (std::vector<int64_t>{1024}));
+        CHECK(plan.leader_stops[1] == (std::vector<int64_t>{2048}));
+    }
+
+    // 7) Short shared prefix (< kSingleFlightMinShared) does not arm single-flight (coalesces in one wave instead).
+    {
+        const auto p0 = make_prompt(128, 1, 200);
+        const auto p1 = make_prompt(128, 2, 200);
+        std::vector<SingleFlightInput> in = {
+            {0, 0, p0.data(), (int64_t) p0.size(), 0, -1, -1, "", false, true, true},
+            {1, 1, p1.data(), (int64_t) p1.size(), 0, -1, -1, "", false, true, true},
+        };
+        const SingleFlightPlan plan = plan_single_flight(in, true, true);
+        CHECK(plan.joins[0].leader == -1 && plan.joins[1].leader == -1);
+    }
+
+    // 8) Leader already further along (at > follower.at) wins even if at a higher member index; cancelled leader ignored.
+    {
+        const auto p = make_prompt(2048, 1, 128);
+        std::vector<SingleFlightInput> in = {
+            {0, 0, p.data(), (int64_t) p.size(), 0, 1024, -1, "", false, true, true},
+            {1, 1, p.data(), (int64_t) p.size(), 512, 1024, -1, "", false, true, true},
+        };
+        const SingleFlightPlan plan = plan_single_flight(in, true, true);
+        CHECK(plan.joins[1].leader == -1);
+        CHECK(plan.joins[0].leader == 1 && plan.joins[0].join_at == (int64_t) p.size() - 1);
+
+        // Ineligible/cancelled leader never blocks follower.
+        in[1].eligible = false;
+        const SingleFlightPlan plan2 = plan_single_flight(in, true, true);
+        CHECK(plan2.joins[0].leader == -1 && plan2.joins[1].leader == -1);
+    }
+
+    // 9) Partial shared prefix slightly past root_at (< min_shared past root_at) snaps to existing root_at checkpoint.
+    {
+        auto p0 = make_prompt(1024, 1, 200);
+        auto p1 = make_prompt(1024, 2, 200);
+        for (int i = 0; i < 1024 + 40; ++i) p1[(size_t) i] = p0[(size_t) i];   // diverge 40 tokens past root_at
+        std::vector<SingleFlightInput> in = {
+            {0, 0, p0.data(), (int64_t) p0.size(), 0, 1024, -1, "s", false, true, true},
+            {1, 1, p1.data(), (int64_t) p1.size(), 0, 1024, -1, "s", false, true, true},
+        };
+        const SingleFlightPlan plan = plan_single_flight(in, true, true);
+        CHECK(plan.joins[1].leader == 0 && plan.joins[1].join_at == 1024);
+    }
+
+    // 10) Identical prompts with a foldable <=128-token post-turn header join at turn_at (so leader & follower both fold).
+    {
+        const auto p = make_prompt(1024, 1, 26);   // n=1050, n-1=1049, turn_at=1024 -> 25-token foldable header
+        std::vector<SingleFlightInput> in = {
+            {0, 0, p.data(), (int64_t) p.size(), 0, 512, 1024, "s", false, true, true},
+            {1, 1, p.data(), (int64_t) p.size(), 0, 512, 1024, "s", false, true, true},
+        };
+        const SingleFlightPlan plan = plan_single_flight(in, true, true);
+        CHECK(plan.joins[1].leader == 0 && plan.joins[1].join_at == 1024);
+        CHECK(plan.leader_stops[0] == (std::vector<int64_t>{1024}));
+    }
+}
+
+void test_even_tail_slice_and_2feature_cost_waves() {
+    // Even tail slicing avoids tiny trailing chunks while preserving exact multiples and full chunks > 2*cap.
+    CHECK(even_tail_slice(4096, 4096) == 4096);
+    CHECK(even_tail_slice(4352, 4096) == 2176);
+    CHECK(even_tail_slice(8704, 4096) == 4096);
+    CHECK(even_tail_slice(4608, 4096) == 2304);
+    CHECK(even_tail_slice(4200, 4096) == 2048);
+
+    // 2-feature cost model distinguishes deep-context quadratic attention from fresh pos=0 prompts.
+    ServePrefillCost cost;
+    const auto synth = [](int64_t pos0, int64_t rows) {
+        return 120.0 + 0.18 * (double) rows + 6e-6 * prefill_attention_pairs(pos0, rows);
+    };
+    for (int i = 0; i < 4; ++i) {
+        cost.observe(512, prefill_attention_pairs(0, 512), synth(0, 512));
+        cost.observe(2048, prefill_attention_pairs(0, 2048), synth(0, 2048));
+        cost.observe(1024, prefill_attention_pairs(65536, 1024), synth(65536, 1024));
+        cost.observe(2048, prefill_attention_pairs(32768, 2048), synth(32768, 2048));
+    }
+    // Two fresh 1024-token prompts fit under a 650ms decode budget and coalesce into 1 wave.
+    const std::vector<BatchAdmitItem> fresh = {{0, 0, 1024, 0}, {1, 1, 1024, 0}};
+    const auto w_fresh = plan_prefill_waves(fresh, 4096, &cost, 650.0);
+    CHECK(w_fresh.size() == 1 && w_fresh[0] == (std::vector<int>{0, 1}));
+
+    // Two deep-context 1024-token continuations at pos=65536 exceed 650ms combined and split into 2 waves to protect decode.
+    const std::vector<BatchAdmitItem> deep = {{0, 0, 1024, 65536}, {1, 1, 1024, 65536}};
+    const auto w_deep = plan_prefill_waves(deep, 4096, &cost, 650.0);
+    CHECK(w_deep.size() == 2 && w_deep[0] == (std::vector<int>{0}) && w_deep[1] == (std::vector<int>{1}));
+
+    // slice_for shrinks deep-context slices vs fresh slices under the same latency target.
+    const int s_fresh = cost.slice_for(0, 4096, 4096, 512, 650.0, 1024);
+    const int s_deep = cost.slice_for(65536, 4096, 4096, 512, 650.0, 1024);
+    CHECK(s_fresh > s_deep && s_deep >= 512);
+}
+
 }  // namespace
 
 int main() {
@@ -224,6 +420,8 @@ int main() {
     test_decide_admit_refusal();
     test_default_session_prefill_batch();
     test_concurrency_aware_wave_planning();
+    test_single_flight_prefix_join_and_isolation();
+    test_even_tail_slice_and_2feature_cost_waves();
     if (g_failures != 0) {
         std::fprintf(stderr, "batch_admit_test: %d failure(s)\n", g_failures);
         return 1;

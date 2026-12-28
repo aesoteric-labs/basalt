@@ -94,6 +94,9 @@ Flow SessionRuntime::run_batch_admit(const std::vector<std::string>& lines) {
         uint64_t live_ts = 0;
         bool restored = false;
         bool cancelled = false;
+        int sf_leader = -1;
+        int64_t sf_join_at = 0;
+        std::vector<int64_t> sf_stops;
     };
 
     const int M = (int) lines.size();
@@ -289,7 +292,9 @@ Flow SessionRuntime::run_batch_admit(const std::vector<std::string>& lines) {
     // Finishes the deferred DMA before moving `checks` back to the local vector so no async copy targets stack storage.
     const auto take_member_checkpoint = [&](Member& m, int64_t to) -> bool {
         SessionRequest& q = *m.req;
-        if (!q.part_checkpoint(to)) return true;
+        if (q.req_no_store) return true;
+        const bool sf_stop = std::find(m.sf_stops.begin(), m.sf_stops.end(), to) != m.sf_stops.end();
+        if (!q.part_checkpoint(to) && !sf_stop) return true;
         const int prev_active = active_;
         set_active(m.slot);
         std::vector<ConvCheckpoint> saved_checks = std::move(checks);
@@ -308,6 +313,36 @@ Flow SessionRuntime::run_batch_admit(const std::vector<std::string>& lines) {
         set_active(prev_active);
         return ok;
     };
+
+    // Plan single-flight in-flight prefix joins across ready BGENM members (strictly isolated by scope/no_store/cvec).
+    {
+        std::vector<SingleFlightInput> sf_in((size_t) M);
+        for (int i = 0; i < M; ++i) {
+            const Member& m = members[(size_t) i];
+            SingleFlightInput& s = sf_in[(size_t) i];
+            s.member = i;
+            s.slot = m.slot;
+            s.eligible = (m.state == Member::State::Ready && m.req != nullptr && !m.cancelled);
+            if (s.eligible) {
+                const SessionRequest& q = *m.req;
+                s.tokens = q.ids32.data();
+                s.n_tokens = q.n;
+                s.at = q.at;
+                s.root_at = q.root_at;
+                s.turn_at = q.turn_at;
+                s.scope = q.req_scope;
+                s.no_store = q.req_no_store;
+                s.cvec = m.cvec_cached;
+            }
+        }
+        const bool sf_cache_on = o.prompt_cache > 0 && sessions_[0]->running_bytes() > 0;
+        const SingleFlightPlan sf = plan_single_flight(sf_in, sf_cache_on, slots_copy_checkpoints());
+        for (int i = 0; i < M; ++i) {
+            members[(size_t) i].sf_leader = sf.joins[(size_t) i].leader;
+            members[(size_t) i].sf_join_at = sf.joins[(size_t) i].join_at;
+            members[(size_t) i].sf_stops = sf.leader_stops[(size_t) i];
+        }
+    }
 
     // Helper: handle a single member whose prefill_chunk returned Status::Refused (after idle eviction exhausted).
     const auto refuse_member_room = [&](Member& m, int64_t at_pos, const std::string& msg) {
@@ -342,7 +377,7 @@ Flow SessionRuntime::run_batch_admit(const std::vector<std::string>& lines) {
         batch_admit_slots_[(size_t) m.slot] = 0;
     };
 
-    // Phase 2: coalesced multi-prompt prefill waves.
+    // Phase 2: coalesced multi-prompt prefill waves with 2-feature cost pacing, even tail splitting, and single-flight join.
     const int pb_cap_max = sessions_[0]->prefill_batch_rows();
     const Clock::time_point batch_t0 = Clock::now();
     double live_ms = -1e9;
@@ -350,6 +385,109 @@ Flow SessionRuntime::run_batch_admit(const std::vector<std::string>& lines) {
     for (const Member& m : members)
         if (m.state == Member::State::Ready && m.req->at < m.req->n - 1) total_work += m.req->n - 1 - m.req->at;
     int64_t done_work = 0;
+    ServePrefillCost cost_model;
+
+    const auto decode_gap_budget_ms = [&]() -> double {
+        const int dec = active_decoders();
+        if (dec <= 0) return 0.0;
+        return dec >= 3 ? basalt::model::kSliceTargetMsHigh : basalt::model::kSliceTargetMsLow;
+    };
+
+    // Joins any follower whose leader has reached `sf_join_at` and saved a verified same-scope checkpoint; fails open
+    // cleanly if a leader is cancelled, refused, or fails to copy.
+    const auto try_join_single_flight = [&]() -> bool {
+        bool joined_any = false;
+        bool progress = true;
+        while (progress) {
+            progress = false;
+            for (int i = 0; i < M; ++i) {
+                Member& m = members[(size_t) i];
+                if (m.state != Member::State::Ready || m.cancelled || m.sf_leader < 0) continue;
+                const Member& ldr = members[(size_t) m.sf_leader];
+                const int64_t join_at = m.sf_join_at;
+                if (ldr.state != Member::State::Ready || ldr.cancelled) {
+                    m.sf_leader = -1;
+                    m.sf_join_at = 0;
+                    joined_any = true;
+                    progress = true;
+                    continue;
+                }
+                if (ldr.req->at < join_at) continue;
+                const ConvCheckpoint* ck = nullptr;
+                int64_t copy_pos = 0;
+                const SessionRequest& fq = *m.req;
+                const SessionRequest& lq = *ldr.req;
+                if (!fq.req_no_store && !lq.req_no_store && fq.req_scope == lq.req_scope &&
+                    m.cvec_cached == ldr.cvec_cached) {
+                    for (const ConvCheckpoint& c : ldr.checks) {
+                        const int64_t clen = (int64_t) c.ids.size();
+                        if (clen > fq.at && clen <= join_at && clen > copy_pos && c.scope == fq.req_scope &&
+                            basalt::core::conversation_ids_equal(c.ids.data(), c.ids.size(), fq.ids32.data()) &&
+                            slot_copy_possible(ldr.slot, clen)) {
+                            ck = &c;
+                            copy_pos = clen;
+                        }
+                    }
+                }
+                if (!ck) {
+                    m.sf_leader = -1;
+                    m.sf_join_at = 0;
+                    joined_any = true;
+                    progress = true;
+                    continue;
+                }
+                const int prev_active = active_;
+                set_active(m.slot);
+                std::string cerr;
+                const bool copied = copy_from_slot(ldr.slot, ck, cerr) &&
+                                    slot_session(m.slot).set_history(fq.ids32.data(), copy_pos).ok();
+                set_active(prev_active);
+                if (copied) {
+                    for (const ConvCheckpoint& c : ldr.checks) {
+                        if (c.ids.empty() || (int64_t) c.ids.size() > copy_pos || c.scope != fq.req_scope) continue;
+                        if (!basalt::core::conversation_ids_equal(c.ids.data(), c.ids.size(), fq.ids32.data())) continue;
+                        const bool dup = std::any_of(m.checks.begin(), m.checks.end(), [&](const ConvCheckpoint& e) {
+                            return e.ids.size() == c.ids.size();
+                        });
+                        if (!dup) m.checks.push_back(c);
+                    }
+                    std::stable_sort(m.checks.begin(), m.checks.end(),
+                                     [](const ConvCheckpoint& a, const ConvCheckpoint& b) { return a.ids.size() < b.ids.size(); });
+                    const int64_t saved = copy_pos - m.req->at;
+                    m.req->at = copy_pos;
+                    m.req->resume = copy_pos;
+                    m.req->read_from = copy_pos;
+                    m.req->turn_anchor = true;
+                    char rbuf[128];
+                    std::snprintf(rbuf, sizeof rbuf, "RESUME %lld %lld %lld\n", (long long) m.req->resume,
+                                  (long long) m.req->n, m.max_new);
+                    m.req->batch_resume_line = rbuf;
+                    done_work += saved;
+                    basalt::log::info("basalt batch", "single-flight prefix join: slot %d copied %lld tokens from slot %d",
+                                      m.slot, (long long) copy_pos, ldr.slot);
+                } else {
+                    basalt::log::warn("basalt batch",
+                                      "single-flight prefix join failed on slot %d (%s); prefilling independently",
+                                      m.slot, cerr.empty() ? "history sync failed" : cerr.c_str());
+                    if (m.req->at > 0) {
+                        total_work += m.req->at;
+                        m.req->at = 0;
+                        m.req->resume = 0;
+                        m.req->read_from = 0;
+                        m.checks.clear();
+                        char rbuf[128];
+                        std::snprintf(rbuf, sizeof rbuf, "RESUME 0 %lld %lld\n", (long long) m.req->n, m.max_new);
+                        m.req->batch_resume_line = rbuf;
+                    }
+                }
+                m.sf_leader = -1;
+                m.sf_join_at = 0;
+                joined_any = true;
+                progress = true;
+            }
+        }
+        return joined_any;
+    };
 
     // Close the previous leader's prompt workspace before switching to a different slot so workspaces never stack in VRAM.
     const auto switch_prompt_leader = [&](int slot) {
@@ -377,8 +515,13 @@ Flow SessionRuntime::run_batch_admit(const std::vector<std::string>& lines) {
         last_prompt_slot = m.slot;
         while (q.at < stop_at) {
             const int64_t rem = stop_at - q.at;
-            const int chunk_cap = pb_cap_max > 0 ? prefill_pacer_.slice_cap(pb_cap_max, active_decoders()) : (int) rem;
-            const int step = (int) std::min<int64_t>(rem, std::max(1, chunk_cap));
+            const int fallback_cap =
+                pb_cap_max > 0 ? prefill_pacer_.slice_cap(pb_cap_max, active_decoders()) : (int) rem;
+            const int step = pb_cap_max > 0
+                                 ? cost_model.slice_for(q.at, rem, pb_cap_max,
+                                                        std::min(pb_cap_max, basalt::model::kMinConcurrentSlice),
+                                                        decode_gap_budget_ms(), fallback_cap)
+                                 : (int) rem;
             basalt::model::PrefillRequest pr;
             pr.tokens = q.ids32.data() + q.at;
             pr.n_tokens = step;
@@ -433,6 +576,7 @@ Flow SessionRuntime::run_batch_admit(const std::vector<std::string>& lines) {
             const double elapsed_ms =
                 std::chrono::duration<double, std::milli>(Clock::now() - last_chunk_t0).count();
             prefill_pacer_.observe(step, elapsed_ms);
+            cost_model.observe(step, prefill_attention_pairs(q.at, step), elapsed_ms);
             q.at += step;
             done_work += step;
             basalt::core::progress_beat();
@@ -454,11 +598,12 @@ Flow SessionRuntime::run_batch_admit(const std::vector<std::string>& lines) {
     };
 
     while (!halted()) {
+        (void) try_join_single_flight();
         std::vector<BatchAdmitItem> items;
         std::vector<int64_t> member_stop((size_t) M, -1);
         for (int i = 0; i < M; ++i) {
             Member& m = members[(size_t) i];
-            if (m.state != Member::State::Ready || m.cancelled) continue;
+            if (m.state != Member::State::Ready || m.cancelled || m.sf_leader >= 0) continue;
             SessionRequest& q = *m.req;
             if (q.at >= q.n - 1) continue;
             // Defer a tiny post-turn header into BSlot::pend so it runs in the next batch decode window instead of a second sweep.
@@ -470,19 +615,28 @@ Flow SessionRuntime::run_batch_admit(const std::vector<std::string>& lines) {
                 continue;
             }
             int64_t stop_at = q.n - 1;
-            for (const int64_t bnd : {q.root_at, q.turn_at, q.n - 1}) {
-                if (bnd > q.at) {
-                    stop_at = bnd;
-                    break;
+            for (const int64_t bnd : {q.root_at, q.turn_at, q.n - 1})
+                if (bnd > q.at && bnd < stop_at) stop_at = bnd;
+            for (const int64_t bnd : m.sf_stops)
+                if (bnd > q.at && bnd < stop_at) stop_at = bnd;
+            member_stop[(size_t) i] = stop_at;
+            items.push_back({i, m.slot, stop_at - q.at, q.at});
+        }
+        if (items.empty()) {
+            bool released = false;
+            for (Member& m : members) {
+                if (m.state == Member::State::Ready && !m.cancelled && m.sf_leader >= 0) {
+                    m.sf_leader = -1;
+                    m.sf_join_at = 0;
+                    released = true;
                 }
             }
-            member_stop[(size_t) i] = stop_at;
-            items.push_back({i, m.slot, stop_at - q.at});
+            if (released) continue;
+            break;
         }
-        if (items.empty()) break;
 
         const int wave_cap = pb_cap_max > 0 ? prefill_pacer_.slice_cap(pb_cap_max, active_decoders()) : 0;
-        const auto waves = plan_prefill_waves(items, wave_cap);
+        const auto waves = plan_prefill_waves(items, wave_cap, &cost_model, decode_gap_budget_ms());
         for (size_t wi = 0; wi < waves.size() && !halted(); ++wi) {
             const std::vector<int>& wave = waves[wi];
             int64_t wave_tokens = 0;
@@ -573,7 +727,13 @@ Flow SessionRuntime::run_batch_admit(const std::vector<std::string>& lines) {
                     if (halted()) break;
                     const double elapsed_ms =
                         std::chrono::duration<double, std::milli>(Clock::now() - last_chunk_t0).count();
+                    double wave_pairs = 0.0;
+                    for (const int idx : wave) {
+                        const Member& m = members[(size_t) idx];
+                        wave_pairs += prefill_attention_pairs(m.req->at, member_stop[(size_t) idx] - m.req->at);
+                    }
                     prefill_pacer_.observe(wave_tokens, elapsed_ms);
+                    cost_model.observe(wave_tokens, wave_pairs, elapsed_ms);
                     for (const int idx : wave) {
                         Member& m = members[(size_t) idx];
                         const int64_t stop_at = member_stop[(size_t) idx];
@@ -604,10 +764,12 @@ Flow SessionRuntime::run_batch_admit(const std::vector<std::string>& lines) {
                 }
             }
             if (halted()) break;
+            const bool sf_released = try_join_single_flight();
             bool more_work = (wi + 1 < waves.size());
             if (!more_work) {
                 for (const Member& mm : members) {
-                    if (mm.state == Member::State::Ready && !mm.cancelled && mm.req->at < mm.req->n - 1) {
+                    if (mm.state == Member::State::Ready && !mm.cancelled &&
+                        (mm.sf_leader >= 0 || mm.req->at < mm.req->n - 1)) {
                         more_work = true;
                         break;
                     }
@@ -617,7 +779,9 @@ Flow SessionRuntime::run_batch_admit(const std::vector<std::string>& lines) {
                 const Flow df = interleave_decode_windows(last_chunk_t0);
                 if (df == Flow::error) return Flow::error;
                 if (df == Flow::quit) break;
-                if (wave_cap < pb_cap_max && active_decoders() == 0) break;
+                if (sf_released || (wave_cap < pb_cap_max && active_decoders() == 0)) break;
+            } else if (sf_released) {
+                break;
             }
         }
     }

@@ -140,6 +140,7 @@ while True:
             while time.monotonic() < t_end and not stop_ev.is_set():
                 send("PL 10 100 5 2000.0")
                 time.sleep(0.02)
+        seen_in_bgenm = []
         for s in sub:
             f = s.split()
             b = int(f[1])
@@ -159,10 +160,31 @@ while True:
                 note(f"BWAIT {b}")
                 send(f"BWAIT {b}")
                 continue
+            scope = ""
+            no_store = False
+            for tok in f[3:-1]:
+                if tok.startswith("scope="):
+                    scope = tok[6:]
+                elif tok == "no_store=1":
+                    no_store = True
+            # Mirror single-flight prefix join inside BGENM: followers sharing >=256 tokens with an earlier
+            # member in the same scope (and neither no_store) report REUSED for the shared prefix.
+            reused = 0
+            if not no_store:
+                for prev_ids, prev_scope, prev_no_store in seen_in_bgenm:
+                    if prev_no_store or prev_scope != scope:
+                        continue
+                    lim = min(len(ids) - 1, len(prev_ids) - 1)
+                    k = 0
+                    while k < lim and ids[k] == prev_ids[k]:
+                        k += 1
+                    if k >= 256 and k > reused:
+                        reused = k
+            seen_in_bgenm.append((ids, scope, no_store))
             active[b] = [reply_for(ids), mn, 0, ids]
-            send(f"RESUME 0 {len(ids)} {mn}")
-            send(f"REUSED 0")
-            send(f"DONE 0 {len(ids)} 2.0 0.0 length 0 0 0 0 0 0 0 0.0 {len(ids)} 0 0 2.0")
+            send(f"RESUME {reused} {len(ids)} {mn}")
+            send(f"REUSED {reused}")
+            send(f"DONE 0 {len(ids)} 2.0 0.0 length 0 0 {reused} 0 0 0 0 0.0 {len(ids) - reused} 0 0 2.0")
             send(f"BADM {b} 2")
         continue
     if line.startswith(("BGEN ", "BGENI ")):
@@ -423,6 +445,39 @@ class PrefillBatchTests(unittest.TestCase):
         lines = self.log_lines()
         mix_bgenm = [l for l in lines if l.startswith("BGENM 2 ") and " 32 " in l]
         self.assertEqual(len(mix_bgenm), 1, lines)
+        self.assertFalse(any(self.engine.slot_busy))
+
+    def test_single_flight_prefix_join_reused_accounting_and_scope_isolation(self):
+        self.start(slots=6, cap=4096)
+        shared_prefix = "SYS:" + "p" * 300
+        scope_a = "a" * 32
+        scope_b = "b" * 32
+        out = {}
+        reused = {}
+
+        def run_with_reused(key, text, sampling):
+            out[key] = self.run_req(text, sampling=sampling)
+            reused[key] = int((self.engine.last or {}).get("reused", -1))
+
+        t0 = threading.Thread(target=lambda: out.setdefault("h", self.run_req("HOLDCTL:x")))
+        t0.start()
+        time.sleep(0.03)
+        t1 = threading.Thread(target=run_with_reused, args=("a1", shared_prefix + "q1", {"_basalt_cache_scope": scope_a}))
+        t2 = threading.Thread(target=run_with_reused, args=("a2", shared_prefix + "q2", {"_basalt_cache_scope": scope_a}))
+        t3 = threading.Thread(target=run_with_reused, args=("b1", shared_prefix + "q3", {"_basalt_cache_scope": scope_b}))
+        t4 = threading.Thread(target=run_with_reused, args=("ns", shared_prefix + "q4", {"_basalt_cache_scope": scope_a, "_basalt_cache_no_store": True}))
+        for t in (t1, t2, t3, t4):
+            t.start()
+        for t in (t0, t1, t2, t3, t4):
+            t.join(15)
+        for k in ("a1", "a2", "b1", "ns"):
+            self.assertEqual(out[k], "ans:SYS")
+        bgenm = [l for l in self.log_lines() if l.startswith("BGENM 4 ")]
+        self.assertEqual(len(bgenm), 1, self.log_lines())
+        self.assertEqual(reused["b1"], 0)
+        self.assertEqual(reused["ns"], 0)
+        self.assertGreaterEqual(max(reused["a1"], reused["a2"]), 304)
+        self.assertEqual(min(reused["a1"], reused["a2"]), 0)
         self.assertFalse(any(self.engine.slot_busy))
 
     def test_eligibility_guard_helper(self):

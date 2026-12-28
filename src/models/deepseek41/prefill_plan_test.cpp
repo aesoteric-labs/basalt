@@ -869,6 +869,74 @@ int main() {
         CHECK(released == 2 && detached == 1 && hp.owner == nullptr);
     }
 
+    // Even tail chunk splitting, 2-feature (linear + quadratic) prefill cost model, and decoder suffix pruning.
+    {
+        CHECK(even_tail_chunk(0, 4096) == 0 && even_tail_chunk(100, 0) == 0);
+        CHECK(even_tail_chunk(4096, 4096) == 4096 && even_tail_chunk(512, 4096) == 512);
+        CHECK(even_tail_chunk(4352, 4096) == 2176 && even_tail_chunk(2176, 4096) == 2176);
+        CHECK(even_tail_chunk(4200, 4096) == 2048 && even_tail_chunk(2152, 4096) == 2152);
+        CHECK(even_tail_chunk(8192, 4096) == 4096 && even_tail_chunk(8704, 4096) == 4096);
+        CHECK(even_tail_chunk(4608, 4096) == 2304);
+        std::vector<int> seen;
+        auto run_collect = [&](int n, int cap) {
+            seen.clear();
+            return run_chunks(n, cap, [&](int, int T) { seen.push_back(T); return ChunkStatus::Done; },
+                              nullptr, nullptr, [] {}, [] {});
+        };
+        CHECK(run_collect(4352, 4096).ok && seen == (std::vector<int>{2176, 2176}));
+        CHECK(run_collect(8704, 4096).ok && seen == (std::vector<int>{4096, 2304, 2304}));
+
+        CHECK(attention_pairs(0, 1024) == 524800.0 && attention_pairs(65536, 1024) > 67000000.0);
+        PrefillCostModel cm;
+        CHECK(!cm.ready());
+        const auto synth_ms = [](int64_t pos0, int64_t rows) {
+            return 150.0 + 0.20 * (double) rows + 5e-6 * attention_pairs(pos0, rows);
+        };
+        for (int i = 0; i < 4; ++i) {
+            cm.observe(512, attention_pairs(0, 512), synth_ms(0, 512));
+            cm.observe(2048, attention_pairs(0, 2048), synth_ms(0, 2048));
+            cm.observe(1024, attention_pairs(65536, 1024), synth_ms(65536, 1024));
+            cm.observe(2048, attention_pairs(32768, 2048), synth_ms(32768, 2048));
+        }
+        const PrefillCostLine ln = cm.line();
+        CHECK(cm.ready() && ln.row_ms > 0.0 && ln.pair_ms > 0.0);
+        CHECK(ln.predict(1024.0, attention_pairs(65536, 1024)) > ln.predict(1024.0, attention_pairs(0, 1024)) + 200.0);
+        const int c_fresh = cm.plan_chunk(0, 4096, 4096, 512, 600.0);
+        const int c_deep = cm.plan_chunk(65536, 4096, 4096, 512, 600.0);
+        CHECK(c_fresh > c_deep && c_deep >= 512 && c_fresh <= 4096);
+        CHECK(cm.plan_chunk(0, (int) (c_fresh * 1.05), 4096, 512, 600.0) == (int) (c_fresh * 1.05));
+        cm.observe(0, 0.0, 10.0);
+        cm.observe(512, -1.0, 10.0);
+        cm.observe(512, 100.0, std::numeric_limits<double>::quiet_NaN());
+        CHECK(std::isfinite(cm.line().predict(1024.0, attention_pairs(0, 1024))));
+
+        CHECK(final_layer_kv_only_eligible(39, 40, true, false, false, false));
+        CHECK(!final_layer_kv_only_eligible(38, 40, true, false, false, false));
+        CHECK(!final_layer_kv_only_eligible(39, 40, false, false, false, false));
+        CHECK(!final_layer_kv_only_eligible(39, 40, true, true, false, false));
+        CHECK(!final_layer_kv_only_eligible(39, 40, true, false, true, false));
+        CHECK(!final_layer_kv_only_eligible(39, 40, true, false, false, true));
+        for (int il = 0; il < 20; ++il) {
+            const DecoderLayerKeep k = batch_decoder_layer_keep(il, 40, 20, 128, 4096, true, true);
+            CHECK(k.attn_keep == 4096 && k.ffn_keep == 4096 && !k.skip_attn_hc_mix);
+        }
+        const DecoderLayerKeep k20 = batch_decoder_layer_keep(20, 40, 20, 128, 4096, true, true);
+        CHECK(k20.attn_keep == 4096 && k20.ffn_keep == 128 + 18 * 127 && !k20.skip_attn_hc_mix);
+        for (int il = 20; il < 39; ++il) {
+            const DecoderLayerKeep cur = batch_decoder_layer_keep(il, 40, 20, 128, 4096, true, true);
+            const DecoderLayerKeep nxt = batch_decoder_layer_keep(il + 1, 40, 20, 128, 4096, true, true);
+            CHECK(cur.ffn_keep == nxt.attn_keep && cur.attn_keep >= 128 && nxt.attn_keep >= 128);
+        }
+        const DecoderLayerKeep k39 = batch_decoder_layer_keep(39, 40, 20, 128, 4096, true, true);
+        CHECK(k39.attn_keep == 128 && k39.ffn_keep == 0 && k39.skip_attn_hc_mix);
+        const DecoderLayerKeep k39_s = batch_decoder_layer_keep(39, 40, 20, 128, 48, true, true);
+        CHECK(k39_s.attn_keep == 48 && k39_s.ffn_keep == 0 && k39_s.skip_attn_hc_mix);
+        CHECK(batch_decoder_layer_keep(38, 40, -1, 128, 4096, true, true).ffn_keep == 4096);
+        CHECK(batch_decoder_layer_keep(39, 40, -1, 128, 4096, true, true).attn_keep == 128);
+        const DecoderLayerKeep k39_dump = batch_decoder_layer_keep(39, 40, 20, 128, 4096, false, false);
+        CHECK(k39_dump.attn_keep == 4096 && k39_dump.ffn_keep == 4096 && !k39_dump.skip_attn_hc_mix);
+    }
+
     if (g_fail) return 1;
     std::printf("prefill_plan_test: ok\n");
     return 0;

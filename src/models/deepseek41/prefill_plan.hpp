@@ -6,6 +6,8 @@
 #include "models/deepseek41/context_policy.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -431,21 +433,177 @@ struct ChunkRunResult {
     bool stopped = false;
 };
 
-/// Drives `n` tokens in chunks of `cap`, checking `stop` before and after each chunk and distinguishing clean
-/// mid-chunk stops (`ChunkStatus::Stopped`) from errors (`ChunkStatus::Error`). Reports progress only for completed
-/// chunks and runs `on_abort` + `cancel_ahead` on stop or error so streams and prefetched reads drain cleanly.
+/// Next chunk width for splitting `rem` tokens into `ceil(rem / cap)` chunks without producing a tiny inefficient
+/// tail chunk alongside full chunks: emits full `cap` chunks while `rem > 2 * cap` (preserving maximum MoE batch
+/// amortization and Engram read-ahead continuity), then splits the final two-chunk tail (`cap < rem <= 2 * cap`)
+/// evenly into two aligned halves (`>= cap / 2` each).
+inline int even_tail_chunk(int rem, int cap, int align = 128) {
+    if (rem <= 0 || cap <= 0) return 0;
+    if (rem <= cap) return rem;
+    if (rem > 2 * cap) return cap;
+    const int raw = (rem + 1) / 2;
+    if (align <= 1 || cap < align) return std::min(cap, raw);
+    const int lo_min = std::max(1, rem - cap);
+    const int up = ((raw + align - 1) / align) * align;
+    const int dn = (raw / align) * align;
+    if (dn >= lo_min && dn > 0 && (up > cap || (raw - dn) <= (up - raw))) return dn;
+    if (up <= cap && up >= lo_min) return up;
+    return std::min(cap, std::max(lo_min, raw));
+}
+
+/// Causal query-key attention pairs evaluated by `rows` tokens starting at position `pos0`.
+inline double attention_pairs(int64_t pos0, int64_t rows) {
+    if (rows <= 0) return 0.0;
+    const double p0 = (double) std::max<int64_t>(0, pos0);
+    const double r = (double) rows;
+    return r * p0 + 0.5 * r * (r + 1.0);
+}
+
+/// Fitted 2-feature prefill latency line: `fixed_ms + row_ms * rows + pair_ms * attention_pairs`.
+struct PrefillCostLine {
+    double fixed_ms = 0.0;
+    double row_ms = 0.0;
+    double pair_ms = 0.0;
+
+    double predict(double rows, double pairs) const {
+        return std::max(0.0, fixed_ms + row_ms * rows + pair_ms * pairs);
+    }
+};
+
+/// Exponentially decayed 2-feature (linear row + quadratic attention-pair) online prefill cost estimator.
+/// Regularizes the 2x2 normal equations with a weak zero-origin prior and clamps slopes non-negative so cold or
+/// collinear samples degrade smoothly to a linear rate without oscillation.
+struct PrefillCostModel {
+    static constexpr double kDecay = 0.85;
+    static constexpr double kPriorSamples = 0.25;
+    static constexpr double kWholeRest = 1.1;   // merge a <=10% remainder into one chunk to avoid an extra fixed sweep
+
+    std::array<double, 9> s{};   // {w, R, P, t, RR, RP, PP, Rt, Pt}
+
+    bool ready() const { return s[0] > 0.0; }
+
+    PrefillCostLine line() const {
+        PrefillCostLine out;
+        if (s[0] <= 0.0) return out;
+        const double w = s[0], r = s[1] / w, p = s[2] / w, t = s[3] / w;
+        if (!(r > 0.0)) return out;
+        const double prior = kPriorSamples * (128.0 * 128.0) / (r * r);
+        const double c = w - prior;
+        const double rr = s[4] - c * r * r;
+        const double rp = s[5] - c * r * p;
+        const double pp = s[6] - (c - prior) * p * p;
+        const double rt = s[7] - c * r * t;
+        const double pt = s[8] - c * p * t;
+        const double det = rr * pp - rp * rp;
+        if (det > 1e-12 && std::isfinite(det)) out.pair_ms = std::max(0.0, (pt * rr - rt * rp) / det);
+        if (rr > 1e-12 && std::isfinite(rr)) out.row_ms = std::max(0.0, (rt - rp * out.pair_ms) / rr);
+        else out.row_ms = std::max(0.0, t / r);
+        out.fixed_ms = t - out.row_ms * r - out.pair_ms * p;
+        if (!std::isfinite(out.fixed_ms) || !std::isfinite(out.row_ms) || !std::isfinite(out.pair_ms)) return {};
+        return out;
+    }
+
+    void observe(int64_t rows, double pairs, double ms) {
+        if (rows <= 0 || !std::isfinite(pairs) || pairs < 0.0 || !std::isfinite(ms) || ms <= 0.0) return;
+        double t = ms;
+        if (s[0] > 0.0) {
+            const double pred = line().predict((double) rows, pairs);
+            const double mean_t = s[3] / s[0];
+            const double cap_t = std::max(pred, mean_t) * 4.0;
+            if (cap_t > 0.0 && t > cap_t) t = cap_t;
+        }
+        for (double& v : s) v *= kDecay;
+        const double r = (double) rows;
+        const double add[9] = {1.0, r, pairs, t, r * r, r * pairs, pairs * pairs, r * t, pairs * t};
+        for (size_t i = 0; i < 9; ++i) s[i] += add[i];
+    }
+
+    /// Sizes the next chunk at `pos0` for `rem` tokens within `[min_cap, base_cap]` to fit `target_ms`, merging a
+    /// small (<= 10%) remainder whole and splitting two-chunk tails evenly via `even_tail_chunk`.
+    int plan_chunk(int64_t pos0, int rem, int base_cap, int min_cap, double target_ms, int align = 128) const {
+        if (rem <= 0 || base_cap <= 0) return 0;
+        const int floor_c = std::clamp(min_cap, 1, base_cap);
+        if (rem <= floor_c) return rem;
+        if (!ready() || !std::isfinite(target_ms) || target_ms <= 0.0) return even_tail_chunk(rem, base_cap, align);
+        const PrefillCostLine ln = line();
+        const int step = std::max(1, align);
+        int lo = (floor_c + step - 1) / step;
+        int hi = base_cap / step;
+        int unit = floor_c;
+        if (lo <= hi) {
+            int best = lo;
+            while (lo <= hi) {
+                const int mid = lo + (hi - lo) / 2;
+                const int cand = mid * step;
+                if (ln.predict((double) cand, attention_pairs(pos0, cand)) <= target_ms) {
+                    best = mid;
+                    lo = mid + 1;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            unit = std::clamp(best * step, floor_c, base_cap);
+        }
+        if (rem <= unit) return rem;
+        if (rem <= base_cap && (double) rem <= kWholeRest * (double) unit) return rem;
+        return even_tail_chunk(rem, unit, align);
+    }
+};
+
+/// Per-layer decoder suffix keep counts for a segment of `n_tokens` inside `prefill_batch`.
+struct DecoderLayerKeep {
+    int attn_keep = 0;
+    int ffn_keep = 0;
+    bool skip_attn_hc_mix = false;   ///< true on final KV-only layer where `coef_a` is never consumed
+};
+
+/// True when layer `il` is the final layer and computes no compressed KV, indexer output, Engram, or dump output,
+/// so only the trailing sliding-window rows need attention and post-KV FFN + attention HC mixes can be skipped.
+inline bool final_layer_kv_only_eligible(int il, int n_layers, bool dump_empty, bool owns_cache, bool is_index_source,
+                                         bool has_engram) {
+    return dump_empty && n_layers > 1 && il == n_layers - 1 && !owns_cache && !is_index_source && !has_engram;
+}
+
+/// Computes how many trailing rows of a `n_tokens` segment must run attention and FFN at layer `il` in `prefill_batch`.
+/// Preserves exact compressed KV for `[0, n_tokens)` at `skip_layer` and exact sliding-window rings (`window` slots)
+/// plus drafter feature taps at `chunk_end` across all layers `0..n_layers-1`.
+inline DecoderLayerKeep batch_decoder_layer_keep(int il, int n_layers, int skip_layer, int window, int n_tokens,
+                                                 bool dump_empty, bool final_kv_only) {
+    if (n_tokens <= 0) return {};
+    const int n_ffn = n_layers - (dump_empty ? 1 : 0);
+    if (il == n_layers - 1 && final_kv_only) {
+        return {std::min(n_tokens, std::max(1, window)), 0, true};
+    }
+    if (!dump_empty || skip_layer <= 0 || il < skip_layer || window <= 0 || n_layers <= skip_layer) {
+        return {n_tokens, il < n_ffn ? n_tokens : 0, il >= n_ffn};
+    }
+    const int64_t step = std::max(0, window - 1);
+    const int64_t attn_need =
+        il == skip_layer ? (int64_t) n_tokens : (int64_t) window + (int64_t) (n_layers - 1 - il) * step;
+    const int64_t ffn_need = il >= n_ffn ? 0 : (int64_t) window + (int64_t) (n_layers - 2 - il) * step;
+    return {
+        (int) std::min<int64_t>(n_tokens, std::max<int64_t>(1, attn_need)),
+        (int) std::min<int64_t>(n_tokens, std::max<int64_t>(0, ffn_need)),
+        il >= n_ffn,
+    };
+}
+
+/// Drives `n` tokens in chunks up to `cap` (splitting two-chunk tails evenly via `even_tail_chunk`), checking `stop`
+/// before and after each chunk and distinguishing clean mid-chunk stops (`ChunkStatus::Stopped`) from errors
+/// (`ChunkStatus::Error`). Reports progress only for completed chunks and runs `on_abort` + `cancel_ahead` on stop or
+/// error so streams and prefetched reads drain cleanly.
 template <class RunChunk, class AbortFn, class CancelAheadFn>
 inline ChunkRunResult run_chunks(int n, int cap, RunChunk&& run_chunk, const std::function<bool()>& stop,
                                  const std::function<void(int)>& on_progress, AbortFn&& on_abort,
                                  CancelAheadFn&& cancel_ahead) {
     ChunkRunResult out;
-    for (int off = 0; off < n; off += cap) {
+    for (int off = 0; off < n;) {
         if (stop && stop()) {
             out.stopped = true;
             cancel_ahead();
             break;
         }
-        const int T = std::min(cap, n - off);
+        const int T = even_tail_chunk(n - off, cap);
         const ChunkStatus st = run_chunk(off, T);
         if (st == ChunkStatus::Error) {
             on_abort();
@@ -459,7 +617,8 @@ inline ChunkRunResult run_chunks(int n, int cap, RunChunk&& run_chunk, const std
             cancel_ahead();
             break;
         }
-        if (on_progress) on_progress(off + T);
+        off += T;
+        if (on_progress) on_progress(off);
         if (stop && stop()) {
             out.stopped = true;
             cancel_ahead();

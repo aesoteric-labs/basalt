@@ -270,13 +270,44 @@ bool PrefillImpl::chunk_batch(const BatchSegment* segs, const int* row0, int n_s
     if (!en.layers.empty()) issue_batch_reads(cur, segs, row0, n_segs, T);
 
     const int n_run = g_.n_layers;
+    const bool dump_empty = dump_dir_.empty();
     // Nothing reads what leaves the last layer here (each prompt's last token runs as a decode step): once its
     // attention has written the cache, the batch chunk is done. A dump still gets all of it.
-    const int n_ffn = g_.n_layers - (dump_dir_.empty() ? 1 : 0);
-    for (int c = 0; c < nc_; ++c) {
-        const size_t lo = (size_t) m_.tier_lo(c);
-        const size_t hi = std::min((size_t) n_ffn, lo + (size_t) m_.tier_layers(c));
-        if (cd_[c].ffn && lo < hi) cd_[c].ffn->chunk_layers(std::vector<int>(hi - lo, T));
+    const int n_ffn = n_run - (dump_empty ? 1 : 0);
+    int prune_yl = skip_layer();
+    if (prune_yl > 0) {
+        for (int il = prune_yl + 1; il < n_run; ++il) {
+            if (ctxp::owns_cache(il, g_.compress_ratio[(size_t) il])) {
+                prune_yl = -1;
+                break;
+            }
+        }
+    }
+    bool engram_last = false;
+    for (int l : en.layers)
+        if (l == n_run - 1) engram_last = true;
+    const bool final_kv_only =
+        n_run > 1 &&
+        prefillp::final_layer_kv_only_eligible(n_run - 1, n_run, dump_empty,
+                                               ctxp::owns_cache(n_run - 1, g_.compress_ratio[(size_t) (n_run - 1)]),
+                                               index_source(n_run - 1) == n_run - 1, engram_last);
+    {
+        std::vector<int> layer_tokens((size_t) n_ffn, 0);
+        for (int il = 0; il < n_ffn; ++il) {
+            int sum = 0;
+            for (int i = 0; i < n_segs; ++i)
+                sum += prefillp::batch_decoder_layer_keep(il, n_run, prune_yl, kWindow, segs[i].n_tokens, dump_empty,
+                                                          final_kv_only)
+                           .ffn_keep;
+            layer_tokens[(size_t) il] = sum;
+        }
+        for (int c = 0; c < nc_; ++c) {
+            const size_t lo = (size_t) m_.tier_lo(c);
+            const size_t hi = std::min(layer_tokens.size(), lo + (size_t) m_.tier_layers(c));
+            if (cd_[c].ffn && lo < hi)
+                cd_[c].ffn->chunk_layers(std::vector<int>(layer_tokens.begin() + (ptrdiff_t) lo,
+                                                          layer_tokens.begin() + (ptrdiff_t) hi));
+        }
     }
 
     EngramTiming timing;
@@ -321,6 +352,14 @@ bool PrefillImpl::chunk_batch(const BatchSegment* segs, const int* row0, int n_s
         cudaEventRecord(ev_.back(), st_[0]);
     }
     ticks_.resize((size_t) n_run);
+    std::vector<int> attn_keep((size_t) n_segs, 0);
+    std::vector<int> attn_skip((size_t) n_segs, 0);
+    std::vector<int> ffn_keep((size_t) n_segs, 0);
+    std::vector<int> ffn_skip((size_t) n_segs, 0);
+    std::vector<int> ffn_pack0((size_t) n_segs, 0);
+    int64_t pruned_attn_rows = 0;
+    int64_t pruned_ffn_rows = 0;
+
     for (int il = 0; il < n_run; ++il) {
         if (stop && stop()) {
             chunk_stopped = true;
@@ -328,12 +367,30 @@ bool PrefillImpl::chunk_batch(const BatchSegment* segs, const int* row0, int n_s
                               n_segs, T, il, n_run);
             return true;
         }
+        int T_attn = 0, T_ffn = 0;
+        bool skip_hc_a = false;
+        for (int i = 0; i < n_segs; ++i) {
+            const prefillp::DecoderLayerKeep dk = prefillp::batch_decoder_layer_keep(
+                il, n_run, prune_yl, kWindow, segs[i].n_tokens, dump_empty, final_kv_only);
+            attn_keep[(size_t) i] = dk.attn_keep;
+            attn_skip[(size_t) i] = segs[i].n_tokens - dk.attn_keep;
+            ffn_keep[(size_t) i] = dk.ffn_keep;
+            ffn_skip[(size_t) i] = segs[i].n_tokens - dk.ffn_keep;
+            ffn_pack0[(size_t) i] = T_ffn;
+            T_attn += dk.attn_keep;
+            T_ffn += dk.ffn_keep;
+            skip_hc_a = dk.skip_attn_hc_mix;
+        }
+        pruned_attn_rows += T - T_attn;
+        if (il < n_ffn) pruned_ffn_rows += T - T_ffn;
+
         const int card = m_.card_of(il);
         core::OnDevice here(dev_[(size_t) card]);
         Card& cd = cd_[(size_t) card];
         cudaStream_t st = st_[(size_t) card];
         if (nc_ > 1 && il > 0 && card != m_.card_of(il - 1)) {
-            if (!hand_off(card - 1, 0, T, pre_prev)) return false;
+            const int min_r0 = row0[0] + attn_skip[0];
+            if (!hand_off(card - 1, min_r0, T - min_r0, pre_prev)) return false;
         }
         if (!stage_ahead(il)) return false;
         for (size_t k = 0; k < en.layers.size(); ++k) {
@@ -360,52 +417,111 @@ bool PrefillImpl::chunk_batch(const BatchSegment* segs, const int* row0, int n_s
             if (!stage_ahead(il)) return false;
         }
 
-        // Per-segment drafter feature tap (strictly isolated per segment).
+        // Per-segment drafter feature tap (strictly isolated per segment; reads only the trailing <= kDsparkWindow rows).
         for (int i = 0; i < n_segs; ++i)
-            if (segs[i].layer_tap) segs[i].layer_tap(il, cd.x + (size_t) row0[i] * 4 * n, segs[i].n_tokens, st);
+            if (segs[i].layer_tap && attn_keep[(size_t) i] > 0) {
+                const int r_off = row0[i] + attn_skip[(size_t) i];
+                segs[i].layer_tap(il, cd.x + (size_t) r_off * 4 * n, attn_keep[(size_t) i], st);
+            }
 
-        // Shared attention pre-mix and RMSNorm across all T tokens.
-        run_hc_mixes_prompt(cd.x, il, "hc_attn_fn.weight", "hc_attn_scale.weight", "hc_attn_base.weight", T, hca, cd,
-                            cd.coef_a, st);
-        if (pre_prev) {
-            hc_pre_rms_norm(cd.x, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, cd.cur,
-                            cd.normed, st);
+        // Attention pre-mix and RMSNorm: skip unused attention HC mixes on final KV-only layer and restrict
+        // pruned decoder layers strictly to each segment's trailing kept suffix.
+        if (T_attn == T) {
+            if (!skip_hc_a)
+                run_hc_mixes_prompt(cd.x, il, "hc_attn_fn.weight", "hc_attn_scale.weight", "hc_attn_base.weight", T, hca,
+                                    cd, cd.coef_a, st);
+            if (pre_prev) {
+                hc_pre_rms_norm(cd.x, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, cd.cur,
+                                cd.normed, st);
+            } else {
+                hc_pre_first(cd, T, n, st);
+                rms_norm(cd.cur, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, cd.normed, st);
+            }
         } else {
-            hc_pre_first(cd, T, n, st);
-            rms_norm(cd.cur, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, cd.normed, st);
+            for (int i = 0; i < n_segs; ++i) {
+                const int ak = attn_keep[(size_t) i];
+                if (ak <= 0) continue;
+                const int r_off = row0[i] + attn_skip[(size_t) i];
+                if (!skip_hc_a)
+                    run_hc_mixes_prompt(cd.x + (size_t) r_off * 4 * n, il, "hc_attn_fn.weight", "hc_attn_scale.weight",
+                                        "hc_attn_base.weight", ak, hca, cd, cd.coef_a + (size_t) r_off * kHcCoef, st);
+                if (pre_prev) {
+                    hc_pre_rms_norm(cd.x + (size_t) r_off * 4 * n, pre_prev + (size_t) r_off * kHcCoef, kHcCoef,
+                                    wf(il, "attn_norm.weight"), ak, (int) n, g_.rms_eps, cd.cur + (size_t) r_off * n,
+                                    cd.normed + (size_t) r_off * n, st);
+                } else {
+                    DS_CUDA(cudaMemcpy2DAsync(cd.cur + (size_t) r_off * n, n * sizeof(float),
+                                              cd.x + (size_t) r_off * 4 * n, 4 * n * sizeof(float), n * sizeof(float),
+                                              (size_t) ak, cudaMemcpyDeviceToDevice, st));
+                    rms_norm(cd.cur + (size_t) r_off * n, wf(il, "attn_norm.weight"), ak, (int) n, g_.rms_eps,
+                             cd.normed + (size_t) r_off * n, st);
+                }
+            }
         }
 
         // Per-segment causal attention (each segment writes strictly to its own KV pool, ring, compressor, and slices).
         cudaEventRecord(ev_[(size_t) il * 3], st);
         for (int i = 0; i < n_segs; ++i) {
-            if (!op_[card]->attention_batch_segment(il, *segs[i].ops[card], segs[i].pos0, row0[i], segs[i].n_tokens,
-                                                    cd.normed + (size_t) row0[i] * n, cd.attn + (size_t) row0[i] * n, st,
+            const int ak = attn_keep[(size_t) i];
+            if (ak <= 0) continue;
+            const int sk = attn_skip[(size_t) i];
+            const int r_off = row0[i] + sk;
+            if (!op_[card]->attention_batch_segment(il, *segs[i].ops[card], segs[i].pos0 + sk, r_off, ak,
+                                                    cd.normed + (size_t) r_off * n, cd.attn + (size_t) r_off * n, st,
                                                     err))
                 return fail(err);
         }
         cudaEventRecord(ev_[(size_t) il * 3 + 1], st);
         if (!replicate_kv_after_batch(card, il, segs, row0, n_segs, T)) return false;
 
-        if (il < n_ffn) {
+        if (il < n_ffn && T_ffn > 0) {
             // Shared post-attention hc_post + FFN pre-collapse/norm, FFN mix, router, shared FFN, and routed FFN.
             float* coef_f = cd.coef_f[il & 1];
-            hc_post_pre_rms_norm(cd.attn, cd.x, cd.coef_a, kHcCoef, wf(il, "ffn_norm.weight"), T, (int) n, g_.rms_eps,
-                                 cd.x2, cd.cur, cd.normed, st);
-            run_hc_mixes_prompt(cd.x2, il, "hc_ffn_fn.weight", "hc_ffn_scale.weight", "hc_ffn_base.weight", T, hca, cd,
-                                coef_f, st);
             const float* bias = wf(il, "exp_probs_b.bias");
-            run_router(il, cd.normed, bias, T, ra, cd, st);
-            if (cd.ffn) {
-                cd.ffn->prepare_routed(il, T, cd.ids, st, cd.normed);
-                if (!cd.ffn->shared(il, T, cd.normed, cd.sh, st, err)) return fail(err);
-                if (!cd.ffn->routed(il, T, cd.normed, cd.ids, cd.rw, cd.moe, st, err)) return fail(err);
+            if (T_ffn == T) {
+                hc_post_pre_rms_norm(cd.attn, cd.x, cd.coef_a, kHcCoef, wf(il, "ffn_norm.weight"), T, (int) n,
+                                     g_.rms_eps, cd.x2, cd.cur, cd.normed, st);
+                run_hc_mixes_prompt(cd.x2, il, "hc_ffn_fn.weight", "hc_ffn_scale.weight", "hc_ffn_base.weight", T, hca,
+                                    cd, coef_f, st);
             } else {
-                if (!op_[card]->routed_experts_batch(il, 0, T, cd.normed, cd.ids, cd.rw, K, cd.moe, (int) n, st, err))
-                    return fail(err);
-                if (!op_[card]->shared_expert_batch(il, 0, T, cd.normed, cd.sh, (int) n, st, err)) return fail(err);
+                // Pack active decoder suffix rows contiguously into cd.normed[0..T_ffn) while keeping x2/coef_f in place.
+                for (int i = 0; i < n_segs; ++i) {
+                    const int fk = ffn_keep[(size_t) i];
+                    if (fk <= 0) continue;
+                    const int src_r = row0[i] + ffn_skip[(size_t) i];
+                    const int dst_r = ffn_pack0[(size_t) i];
+                    hc_post_pre_rms_norm(cd.attn + (size_t) src_r * n, cd.x + (size_t) src_r * 4 * n,
+                                         cd.coef_a + (size_t) src_r * kHcCoef, kHcCoef, wf(il, "ffn_norm.weight"), fk,
+                                         (int) n, g_.rms_eps, cd.x2 + (size_t) src_r * 4 * n,
+                                         cd.cur + (size_t) dst_r * n, cd.normed + (size_t) dst_r * n, st);
+                    run_hc_mixes_prompt(cd.x2 + (size_t) src_r * 4 * n, il, "hc_ffn_fn.weight", "hc_ffn_scale.weight",
+                                        "hc_ffn_base.weight", fk, hca, cd, coef_f + (size_t) src_r * kHcCoef, st);
+                }
             }
-            add(cd.moe, cd.sh, cd.sum, (int) ((size_t) T * n), st);
-            hc_post(cd.sum, cd.x2, coef_f, kHcCoef, T, (int) n, cd.x, st);
+            run_router(il, cd.normed, bias, T_ffn, ra, cd, st);
+            if (cd.ffn) {
+                cd.ffn->prepare_routed(il, T_ffn, cd.ids, st, cd.normed);
+                if (!cd.ffn->shared(il, T_ffn, cd.normed, cd.sh, st, err)) return fail(err);
+                if (!cd.ffn->routed(il, T_ffn, cd.normed, cd.ids, cd.rw, cd.moe, st, err)) return fail(err);
+            } else {
+                if (!op_[card]->routed_experts_batch(il, 0, T_ffn, cd.normed, cd.ids, cd.rw, K, cd.moe, (int) n, st,
+                                                     err))
+                    return fail(err);
+                if (!op_[card]->shared_expert_batch(il, 0, T_ffn, cd.normed, cd.sh, (int) n, st, err)) return fail(err);
+            }
+            add(cd.moe, cd.sh, cd.sum, (int) ((size_t) T_ffn * n), st);
+            if (T_ffn == T) {
+                hc_post(cd.sum, cd.x2, coef_f, kHcCoef, T, (int) n, cd.x, st);
+            } else {
+                for (int i = 0; i < n_segs; ++i) {
+                    const int fk = ffn_keep[(size_t) i];
+                    if (fk <= 0) continue;
+                    const int src_r = row0[i] + ffn_skip[(size_t) i];
+                    const int dst_r = ffn_pack0[(size_t) i];
+                    hc_post(cd.sum + (size_t) dst_r * n, cd.x2 + (size_t) src_r * 4 * n,
+                            coef_f + (size_t) src_r * kHcCoef, kHcCoef, fk, (int) n, cd.x + (size_t) src_r * 4 * n, st);
+                }
+            }
             pre_prev = coef_f;
         }
         cudaEventRecord(ev_[(size_t) il * 3 + 2], st);
@@ -452,10 +568,14 @@ bool PrefillImpl::chunk_batch(const BatchSegment* segs, const int* row0, int n_s
             rest_ms += t;
         }
         const float pass_ms = n_run > 1 ? rest_ms * (float) n_run / (float) (n_run - 1) : all_ms;
+        char prune_note[64] = "";
+        if (pruned_attn_rows > 0 || pruned_ffn_rows > 0)
+            std::snprintf(prune_note, sizeof prune_note, ", pruned %lld/%lld attn/ffn rows",
+                          (long long) pruned_attn_rows, (long long) pruned_ffn_rows);
         basalt::log::info("basalt deepseek41",
-                          "prefill batch of %d prompts (%d tokens): attention %.0f ms, ffn %.0f ms, engram %.0f ms "
+                          "prefill batch of %d prompts (%d tokens%s): attention %.0f ms, ffn %.0f ms, engram %.0f ms "
                           "(wait %.0f, io %.0f, dequant %.0f, host %.0f), other %.0f ms; layers 1.. %.0f ms (%.0f ms per pass)\n",
-                          n_segs, T, attn_ms, ffn_ms, timing.wait + timing.io + timing.dequant + timing.host,
+                          n_segs, T, prune_note, attn_ms, ffn_ms, timing.wait + timing.io + timing.dequant + timing.host,
                           timing.wait, timing.io, timing.dequant, timing.host, all_ms - attn_ms - ffn_ms, rest_ms,
                           pass_ms);
     }
