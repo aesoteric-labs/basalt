@@ -26,6 +26,8 @@
 // experts on the CPU with every row where RAM holds many), so a window grows only where its drafts pay.
 #pragma once
 
+#include "basalt/spec/entropy_governor.hpp"
+
 #include <array>
 
 namespace basalt::spec {
@@ -64,6 +66,14 @@ public:
     void observe_chances(const float* chance, int t, int accepted);
     /// Only the round's time for window size `t` (e.g. a grammar-modified window whose drafts were not all the drafter's).
     void observe_cost(int t, double round_ms);
+    /// Update the embedded entropy draft governor from a target or drafter concentration signal; returns governed K.
+    int observe_entropy(const EntropySignal& sig);
+    /// Reset the embedded entropy draft governor to its unobserved state.
+    void reset_entropy_governor();
+    /// Current entropy-governed upper bound on neural draft window size (1 + governed K; equals max_t before observing).
+    int governed_max_t() const;
+    const EntropyGovernor& entropy_governor() const { return entropy_gov_; }
+    EntropyGovernor& entropy_governor() { return entropy_gov_; }
 
     double lookup_rate(int match) const;   // current q for a match length
     double chance_rate(float chance) const;   // current pooled q for a draft stated at `chance`
@@ -96,6 +106,7 @@ private:
     std::array<double, kBuckets> ok_{}, bad_{};            // lookup drafts accepted / windows cut short, decayed
     std::array<double, kChanceBins> c_ok_{}, c_n_{};       // drafter drafts accepted / tested, by stated chance, decayed
     std::array<std::array<double, kChanceBins>, kChancePos> cp_ok_{}, cp_n_{};   // per-position counts, shrunk to pooled
+    EntropyGovernor entropy_gov_{};                        // lossless entropy/fork draft-depth governor
 };
 
 }  // namespace basalt::spec

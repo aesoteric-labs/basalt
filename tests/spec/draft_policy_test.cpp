@@ -19,10 +19,17 @@
 //  13. a short copy that keeps failing loses to confident drafts; windows past 8 rows stay within the cap.
 #include "basalt/spec/draft_policy.hpp"
 
+#include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <limits>
 #include <random>
 
 using basalt::spec::DraftPolicy;
+using basalt::spec::EntropyGovernor;
+using basalt::spec::EntropyPolicy;
+using basalt::spec::EntropyRegime;
+using basalt::spec::EntropySignal;
 
 namespace {
 int g_fail = 0;
@@ -293,6 +300,176 @@ int run_draft_policy_test() {
               "position window: prunes unprofitable pos5 on steep position-decay acceptance curve");
         check(strong.window(mild_ch, 5) == 6,
               "position window: keeps full 5-draft window when all positions have high acceptance");
+    }
+    {   // EntropyGovernor: deterministic low-entropy stretch ramps cleanly to max_k
+        const float calm_p[4] = {0.985f, 0.010f, 0.003f, 0.002f};
+        const EntropySignal calm = EntropySignal::from_top_probs(calm_p, 4);
+        check(calm.valid && calm.entropy_bits < 0.20f && calm.margin > 0.95f,
+              "entropy gov: calm signal has low entropy and high margin");
+        EntropyGovernor g1 = EntropyGovernor::init(1, 7, 2);
+        EntropyGovernor g2 = EntropyGovernor::init(1, 7, 2);
+        const uint32_t want[12] = {2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 7};
+        bool ramp_ok = true;
+        for (int i = 0; i < 12; ++i) {
+            const uint32_t k1 = g1.observe(calm);
+            const uint32_t k2 = g2.observe(calm);
+            ramp_ok = ramp_ok && k1 == want[i] && k1 == k2;
+        }
+        check(ramp_ok && g1.stretches == 5 && g1.fork_throttles == 0 && g1.fail_closed_events == 0 &&
+                  g1.last_regime == EntropyRegime::Calm,
+              "entropy gov: deterministic low-entropy stretch ramps cleanly to max_k");
+    }
+    {   // EntropyGovernor: bimodal fork and high entropy throttle immediately to min_k, then recover with hysteresis
+        const float calm_p[4] = {0.99f, 0.005f, 0.003f, 0.002f};
+        const float fork_p[4] = {0.49f, 0.48f, 0.02f, 0.01f};
+        const float unif_p[4] = {0.25f, 0.25f, 0.25f, 0.25f};
+        const float flat_p[4] = {0.10f, 0.10f, 0.10f, 0.10f};
+        const EntropySignal calm = EntropySignal::from_top_probs(calm_p, 4);
+        const EntropySignal fork = EntropySignal::from_top_probs(fork_p, 4);
+        const EntropySignal unif = EntropySignal::from_top_probs(unif_p, 4);
+        const EntropySignal flat = EntropySignal::from_top_probs(flat_p, 4);
+        check(fork.valid && fork.is_bimodal_fork(EntropyPolicy{}), "entropy gov: bimodal fork classified");
+        check(unif.valid && unif.entropy_bits >= 1.99f && flat.valid && flat.entropy_bits >= 3.30f,
+              "entropy gov: uniform and flat tail yield high entropy");
+        bool fork_ok = true;
+        for (uint32_t min_k : {1u, 0u}) {
+            EntropyGovernor g = EntropyGovernor::init(min_k, 6, 2);
+            for (int i = 0; i < 10; ++i) g.observe(calm);
+            fork_ok = fork_ok && g.current_k == 6;
+            fork_ok = fork_ok && g.observe(fork) == min_k && g.last_regime == EntropyRegime::BimodalFork &&
+                      g.fork_throttles == 1 && g.is_throttled();
+            fork_ok = fork_ok && g.observe(calm) == min_k && g.observe(calm) == min_k &&
+                      g.observe(calm) == min_k + 1 && !g.is_throttled();
+        }
+        check(fork_ok, "entropy gov: bimodal fork throttles to min_k and recovers after recover_streak");
+
+        EntropyGovernor g = EntropyGovernor::init(1, 6, 3);
+        for (int i = 0; i < 8; ++i) g.observe(calm);
+        check(g.current_k == 6 && g.observe(unif) == 1, "entropy gov: uniform distribution throttles to min_k");
+        for (int i = 0; i < 10; ++i) g.observe(calm);
+        check(g.current_k >= 4 && g.observe(flat) == 1 && g.last_regime == EntropyRegime::HighEntropy &&
+                  g.entropy_throttles >= 1,
+              "entropy gov: flat tail triggers HighEntropy throttle");
+    }
+    {   // EntropyGovernor: malformed / non-finite signals and invalid policies fail closed
+        const float calm_p[4] = {0.99f, 0.005f, 0.003f, 0.002f};
+        const EntropySignal calm = EntropySignal::from_top_probs(calm_p, 4);
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        const float pinf = std::numeric_limits<float>::infinity();
+        const float ninf = -std::numeric_limits<float>::infinity();
+        auto f32_to_bf16 = [](float x) -> uint16_t {
+            uint32_t u = 0;
+            std::memcpy(&u, &x, 4);
+            return (uint16_t) (u >> 16);
+        };
+        const float p_nan[2] = {nan, 0.5f};
+        const float p_pinf[2] = {pinf, 0.1f};
+        const float p_neg[2] = {-0.05f, 1.0f};
+        const float p_zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const float p_over[2] = {0.80f, 0.80f};
+        const float l_nan[2] = {nan, 1.0f};
+        const float l_pinf[2] = {pinf, 1.0f};
+        const float l_ninf[2] = {ninf, ninf};
+        const uint16_t bf_nan[2] = {0x7fc0u, f32_to_bf16(1.0f)};
+        const uint16_t bf_pinf[2] = {0x7f80u, f32_to_bf16(1.0f)};
+        const EntropySignal bads[] = {
+            EntropySignal::from_top_probs(nullptr, 0),
+            EntropySignal::from_top_probs(p_nan, 2),
+            EntropySignal::from_top_probs(p_pinf, 2),
+            EntropySignal::from_top_probs(p_neg, 2),
+            EntropySignal::from_top_probs(p_zero, 4),
+            EntropySignal::from_top_probs(p_over, 2),
+            EntropySignal::from_logits(nullptr, 0),
+            EntropySignal::from_logits(l_nan, 2),
+            EntropySignal::from_logits(l_pinf, 2),
+            EntropySignal::from_logits(l_ninf, 2),
+            EntropySignal::from_bf16_logits(bf_nan, 2),
+            EntropySignal::from_bf16_logits(bf_pinf, 2),
+            EntropySignal::from_confidence(0.0f),
+            EntropySignal::from_confidence(nan),
+            EntropySignal{nan, 0.0f, 1.0f, 0.1f, true},
+        };
+        EntropyGovernor g = EntropyGovernor::init(1, 6, 3);
+        bool bad_ok = true;
+        for (const EntropySignal& bad : bads) {
+            for (int i = 0; i < 8; ++i) g.observe(calm);
+            bad_ok = bad_ok && g.current_k >= 3 && g.observe(bad) == 1 &&
+                     g.last_regime == EntropyRegime::FailClosed && g.is_throttled();
+        }
+        check(bad_ok && g.fail_closed_events == sizeof(bads) / sizeof(bads[0]),
+              "entropy gov: NaN/Inf/degenerate inputs fail closed to min_k");
+        EntropyPolicy bad_pol;
+        bad_pol.stretch_entropy_bits = nan;
+        EntropyGovernor g_bad = EntropyGovernor::init(1, 6, 3, bad_pol);
+        check(g_bad.observe(calm) == 1 && g_bad.last_regime == EntropyRegime::FailClosed,
+              "entropy gov: invalid policy fails closed");
+    }
+    {   // EntropyGovernor: hysteresis bounds oscillation and f32/bf16 logit extraction matches
+        const float calm_p[4] = {0.99f, 0.005f, 0.003f, 0.002f};
+        const float neut_p[4] = {0.72f, 0.18f, 0.06f, 0.04f};
+        const float fork_p[4] = {0.49f, 0.48f, 0.02f, 0.01f};
+        const EntropySignal calm = EntropySignal::from_top_probs(calm_p, 4);
+        const EntropySignal neut = EntropySignal::from_top_probs(neut_p, 4);
+        const EntropySignal fork = EntropySignal::from_top_probs(fork_p, 4);
+
+        EntropyGovernor g_alt = EntropyGovernor::init(1, 6, 3);
+        int changes = 0;
+        uint32_t prev = g_alt.current_k;
+        for (int i = 0; i < 20; ++i) {
+            const uint32_t k = g_alt.observe(i % 2 == 0 ? calm : neut);
+            if (k != prev) ++changes;
+            prev = k;
+        }
+        check(changes == 0, "entropy gov: choppy calm/neutral does not oscillate");
+
+        EntropyGovernor g_chop = EntropyGovernor::init(1, 6, 3);
+        bool chop_ok = g_chop.observe(fork) == 1;
+        for (int i = 0; i < 20; ++i) chop_ok = chop_ok && g_chop.observe(i % 2 == 0 ? calm : fork) == 1;
+        check(chop_ok, "entropy gov: choppy calm/fork stays throttled");
+
+        EntropyGovernor g_cool = EntropyGovernor::init(1, 6, 2);
+        for (int i = 0; i < 10; ++i) g_cool.observe(calm);
+        bool cool_ok = g_cool.current_k == 6;
+        for (int i = 0; i < 24; ++i) g_cool.observe(neut);
+        check(cool_ok && g_cool.current_k == 2, "entropy gov: neutral span cools elevated K back to baseline");
+
+        auto f32_to_bf16 = [](float x) -> uint16_t {
+            uint32_t u = 0;
+            std::memcpy(&u, &x, 4);
+            return (uint16_t) (u >> 16);
+        };
+        const float logits[5] = {10.0f, 0.0f, 0.0f, 0.0f, -std::numeric_limits<float>::infinity()};
+        const uint16_t bf16[5] = {f32_to_bf16(10.0f), f32_to_bf16(0.0f), f32_to_bf16(0.0f), f32_to_bf16(0.0f),
+                                  0xff80u};
+        const EntropySignal sf = EntropySignal::from_logits(logits, 5);
+        const EntropySignal sb = EntropySignal::from_bf16_logits(bf16, 5);
+        check(sf.valid && sb.valid && std::fabs(sf.top1 - sb.top1) < 1e-4f &&
+                  std::fabs(sf.entropy_bits - sb.entropy_bits) < 1e-3f,
+              "entropy gov: f32 and bf16 logit signals agree");
+    }
+    {   // DraftPolicy + EntropyGovernor integration: fork throttles neural window while suffix lookup stays lossless
+        DraftPolicy p(8, 0.03, true, 0.0);
+        const float sure[7] = {0.99f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f};
+        for (int i = 0; i < 40; ++i) p.observe_cost(1 + (i % 8), 12.0 + 0.8 * (i % 8));
+        check(p.window(sure, 7) == 8, "draft policy entropy: full window before fork");
+
+        const float fork_p[4] = {0.50f, 0.47f, 0.02f, 0.01f};
+        check(p.observe_entropy(EntropySignal::from_top_probs(fork_p, 4)) == 1 && p.governed_max_t() == 2,
+              "draft policy entropy: fork throttles governed_max_t to 2 (K=1)");
+        check(p.window(sure, 7) <= 2 && !p.may_verify(sure, 1, 7),
+              "draft policy entropy: window and may_verify respect throttled ceiling");
+        check(p.choose(6, 0, 0).t == 2, "draft policy entropy: MTP choose clamps to governed_max_t");
+        // High-confidence verbatim suffix copy still overrides throttled neural drafter.
+        for (int i = 0; i < 30; ++i) p.observe(true, 8, 7, 40, 12.0 + 0.8 * 7);
+        const DraftPolicy::Pick lpk = p.choose_window(sure, 7, 7, 40);
+        check(lpk.lookup && lpk.t == 8, "draft policy entropy: confident suffix lookup is not blocked by neural fork");
+
+        // Sustained calm signals stretch back to full window cleanly.
+        const float calm_p[4] = {0.99f, 0.005f, 0.003f, 0.002f};
+        const EntropySignal calm = EntropySignal::from_top_probs(calm_p, 4);
+        for (int i = 0; i < 20; ++i) p.observe_entropy(calm);
+        check(p.governed_max_t() == 8 && p.window(sure, 7) == 8,
+              "draft policy entropy: sustained calm stretches back to max_t");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

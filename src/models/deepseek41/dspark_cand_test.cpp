@@ -517,6 +517,72 @@ void test_auto_cache_and_vram_accounting() {
     CHECK(other_b.vram_weights_bytes >= new20_b.vram_weights_bytes + 600ull * MiB);
 }
 
+void test_vocab_prefix_2_of_32() {
+    constexpr int kV = 129280;
+    constexpr int32_t kMask = 128799;
+
+    // Head-path prefix support matrix: row-major q80p_vhead_cert / mmvq support prefixing; external 2-bit proxies do not.
+    CHECK(dspark_head_supports_vocab_prefix(/*use_q80p_vhead=*/true, /*use_ext_vhead=*/false));
+    CHECK(dspark_head_supports_vocab_prefix(/*use_q80p_vhead=*/false, /*use_ext_vhead=*/false));
+    CHECK(!dspark_head_supports_vocab_prefix(/*use_q80p_vhead=*/false, /*use_ext_vhead=*/true));
+
+    // Delimiter classification: chat/reserved >= 128000, mask_id, negative, and OOB are ignored.
+    CHECK(dspark_is_vocab_delimiter(-1, kMask, kV));
+    CHECK(dspark_is_vocab_delimiter(kMask, kMask, kV));
+    CHECK(dspark_is_vocab_delimiter(128803, kMask, kV));
+    CHECK(dspark_is_vocab_delimiter(128804, kMask, kV));
+    CHECK(dspark_is_vocab_delimiter(128822, kMask, kV));
+    CHECK(dspark_is_vocab_delimiter(kV, kMask, kV));
+    CHECK(!dspark_is_vocab_delimiter(0, kMask, kV));
+    CHECK(!dspark_is_vocab_delimiter(kDsparkVocabPrefix - 1, kMask, kV));
+    CHECK(!dspark_is_vocab_delimiter(kDsparkVocabPrefix, kMask, kV));
+    CHECK(!dspark_is_vocab_delimiter(127999, kMask, kV));
+
+    // Small vocab <= kDsparkVocabPrefix never truncates.
+    DsparkVocabTracker tr;
+    CHECK(tr.head_vocab(65536, kMask) == 65536);
+    CHECK(tr.head_vocab(kDsparkVocabPrefix, kMask) == kDsparkVocabPrefix);
+
+    // 0 misses + chat delimiters -> stays on kDsparkVocabPrefix (98,304).
+    tr.observe_anchor(0, 128803);
+    tr.observe_anchor(1, 128804);
+    tr.observe_anchor(2, 128822);
+    tr.observe_anchor(3, kMask);
+    CHECK(tr.head_vocab(kV, kMask) == kDsparkVocabPrefix);
+
+    // 1 rare token (>= 98,304, < 128,000) -> still prefix.
+    tr.observe_anchor(4, 105000);
+    CHECK(tr.head_vocab(kV, kMask) == kDsparkVocabPrefix);
+
+    // 2nd rare token within 32 tokens -> switches immediately to full vocab (129,280).
+    tr.observe_anchor(5, 112345);
+    CHECK(tr.head_vocab(kV, kMask) == kV);
+
+    // Rewind via forget_from(5) removes the 2nd rare token -> returns to prefix.
+    tr.forget_from(5);
+    CHECK(tr.head_vocab(kV, kMask) == kDsparkVocabPrefix);
+
+    // Multi-token accepted draft capture via note_draft + observe_anchor records intermediate rare tokens too.
+    const int32_t drafted[4] = {100, 115000, 200, 300};
+    tr.note_draft(4, drafted, 4);
+    // Suppose 2 drafts accepted (pos 5 = 100, pos 6 = 115000) and bonus anchor at pos 7 = 42.
+    tr.observe_anchor(7, 42);
+    CHECK(tr.head_vocab(kV, kMask) == kV);
+
+    // Push 31 low-ID tokens so the earlier rare tokens expire out of the 32-token window (pos 6 still in? check exact 32).
+    for (int i = 0; i < 31; ++i) tr.observe_anchor(8 + i, 500 + i);
+    // Last 32 tokens are pos 7..38 (all low-ID) -> back to prefix!
+    CHECK(tr.head_vocab(kV, kMask) == kDsparkVocabPrefix);
+
+    // Single rare token at pos 39 still stays on prefix; reset clears cleanly.
+    tr.observe_anchor(39, 120000);
+    CHECK(tr.head_vocab(kV, kMask) == kDsparkVocabPrefix);
+    tr.observe_anchor(40, 120001);
+    CHECK(tr.head_vocab(kV, kMask) == kV);
+    tr.reset();
+    CHECK(tr.head_vocab(kV, kMask) == kDsparkVocabPrefix);
+}
+
 }  // namespace
 
 int main() {
@@ -526,6 +592,7 @@ int main() {
     test_slab_builder_alignment_and_overlay();
     test_expert_lru_hit_miss_eviction_promotion();
     test_auto_cache_and_vram_accounting();
+    test_vocab_prefix_2_of_32();
     if (g_fail) return 1;
     std::printf("ds41_dspark_cand_test: ok\n");
     return 0;

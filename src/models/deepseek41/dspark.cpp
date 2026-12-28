@@ -143,10 +143,12 @@ void DsparkDrafter::Impl::after(cudaStream_t from, cudaStream_t to, cudaEvent_t 
 bool DsparkDrafter::Impl::has_batch_graphs(int s) const {
     if (s < 2 || s > kDsparkMaxBatchSlots) return false;
     if (g_body_b[s]) return true;
-    for (cudaGraphExec_t e : g_head_b[s])
-        if (e) return true;
-    for (cudaGraphExec_t e : g_head_draw_b[s])
-        if (e) return true;
+    for (int pm = 0; pm < 2; ++pm) {
+        for (cudaGraphExec_t e : g_head_b[pm][s])
+            if (e) return true;
+        for (cudaGraphExec_t e : g_head_draw_b[pm][s])
+            if (e) return true;
+    }
     return false;
 }
 
@@ -164,16 +166,18 @@ bool DsparkDrafter::Impl::destroy_batch_graphs(int s, bool sync) {
         (void) cudaGraphExecDestroy(g_body_b[s]);
         g_body_b[s] = nullptr;
     }
-    for (cudaGraphExec_t& e : g_head_b[s]) {
-        if (e) {
-            (void) cudaGraphExecDestroy(e);
-            e = nullptr;
+    for (int pm = 0; pm < 2; ++pm) {
+        for (cudaGraphExec_t& e : g_head_b[pm][s]) {
+            if (e) {
+                (void) cudaGraphExecDestroy(e);
+                e = nullptr;
+            }
         }
-    }
-    for (cudaGraphExec_t& e : g_head_draw_b[s]) {
-        if (e) {
-            (void) cudaGraphExecDestroy(e);
-            e = nullptr;
+        for (cudaGraphExec_t& e : g_head_draw_b[pm][s]) {
+            if (e) {
+                (void) cudaGraphExecDestroy(e);
+                e = nullptr;
+            }
         }
     }
     return true;
@@ -208,6 +212,7 @@ std::unique_ptr<DsparkDrafter> DsparkDrafter::create(const DsModel& main, int de
     i->device = device;
     const int n_win = std::max(windows, 1);
     i->ring_pos.resize((size_t) n_win);
+    i->vocab_tracker.resize((size_t) n_win);
     i->batch_cap = std::clamp(n_win, 1, kDsparkMaxBatchSlots);
     i->mws_rows = std::min(i->batch_cap * kT, 20);
     try {
@@ -314,9 +319,13 @@ int DsparkDrafter::open_window() { return p_->opened < (int) p_->ring_pos.size()
 void DsparkDrafter::forget_from(int w, int64_t pos) {
     for (int64_t& rp : p_->ring_pos[(size_t) w])
         if (rp >= pos) rp = -1;
+    p_->vocab_tracker[(size_t) w].forget_from(pos);
 }
 
-void DsparkDrafter::reset(int w) { std::fill(p_->ring_pos[(size_t) w].begin(), p_->ring_pos[(size_t) w].end(), -1); }
+void DsparkDrafter::reset(int w) {
+    std::fill(p_->ring_pos[(size_t) w].begin(), p_->ring_pos[(size_t) w].end(), -1);
+    p_->vocab_tracker[(size_t) w].reset();
+}
 
 bool DsparkDrafter::inject(int w, int64_t pos0, int n_rows, const float* features, std::string& err) {
     core::OnDevice g(p_->device);
@@ -481,15 +490,20 @@ bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, s
                 return false;
             }
         }
+        d.vocab_tracker[(size_t) w].observe_anchor(pos, anchor);
+        const int V = d.main.geo().n_vocab;
+        const int head_v = d.resolve_head_vocab(d.vocab_tracker[(size_t) w].head_vocab(V, d.mask_id), n_out);
+        const int pref_idx = head_v < V ? 1 : 0;
         d.wait_expert_promotions();
         cudaEventRecord(d.ev0, d.st);
         if (!d.launch(d.g_body, [&] { d.run_body(); }, err)) return false;
         cudaEventRecord(d.ev_body, d.st);
-        cudaGraphExec_t& head_g = stochastic ? d.g_head_draw[n_out] : d.g_head[n_out];
-        if (!d.launch(head_g, [&] { d.run_head(n_out, stochastic); }, err)) return false;
+        cudaGraphExec_t& head_g = stochastic ? d.g_head_draw[pref_idx][n_out] : d.g_head[pref_idx][n_out];
+        if (!d.launch(head_g, [&] { d.run_head(n_out, stochastic, head_v); }, err)) return false;
         cudaEventRecord(d.ev1, d.st);
         d.block_live = true;
         d.block_drawn = stochastic;
+        d.block_window = w;
         d.block_pos = pos;
         d.block_anchor = anchor;
         d.n_out = n_out;
@@ -532,6 +546,7 @@ bool DsparkDrafter::draft_end(DsparkDraft& out, std::string& err) {
             std::memcpy(out.q_p[i], d.h_q_p + (size_t) i * kDsparkQMax, (size_t) kDsparkQMax * sizeof(float));
         }
     }
+    d.vocab_tracker[(size_t) d.block_window].note_draft(d.block_pos, out.token, d.n_out);
     return true;
 }
 
@@ -560,12 +575,16 @@ bool DsparkDrafter::draft_batch(const DsparkBatchItem* items, int count, DsparkD
             int max_n = 1;
             bool any_stochastic = false;
             int n_outs[kDsparkMaxBatchSlots] = {};
+            const int V = d.main.geo().n_vocab;
+            int want_v = V > kDsparkVocabPrefix ? kDsparkVocabPrefix : V;
             for (int s = 0; s < S; ++s) {
                 const DsparkBatchItem& it = items[base + s];
                 if (it.window < 0 || (size_t) it.window >= d.ring_pos.size()) {
                     err = "dspark draft_batch: window out of range";
                     return false;
                 }
+                d.vocab_tracker[(size_t) it.window].observe_anchor(it.pos, it.anchor);
+                if (d.vocab_tracker[(size_t) it.window].head_vocab(V, d.mask_id) >= V) want_v = V;
                 const int no = std::clamp(it.n_out, 1, kT);
                 n_outs[s] = no;
                 if (no > max_n) max_n = no;
@@ -620,12 +639,15 @@ bool DsparkDrafter::draft_batch(const DsparkBatchItem* items, int count, DsparkD
                     if (!impl.has_batch_graphs(s)) impl.batch_lru.erase(s);
                 }
             } lru_guard{d, S};
+            const int head_v = d.resolve_head_vocab(want_v, S * max_n);
+            const int pref_idx = head_v < V ? 1 : 0;
             d.wait_expert_promotions();
             cudaEventRecord(d.ev0, d.st);
             if (!d.launch(d.g_body_b[S], [&] { d.run_body_batch(S); }, err, S)) return false;
             cudaEventRecord(d.ev_body, d.st);
-            cudaGraphExec_t& head_g = any_stochastic ? d.g_head_draw_b[S][max_n] : d.g_head_b[S][max_n];
-            if (!d.launch(head_g, [&] { d.run_head_batch(S, max_n, any_stochastic); }, err, S)) {
+            cudaGraphExec_t& head_g =
+                any_stochastic ? d.g_head_draw_b[pref_idx][S][max_n] : d.g_head_b[pref_idx][S][max_n];
+            if (!d.launch(head_g, [&] { d.run_head_batch(S, max_n, any_stochastic, head_v); }, err, S)) {
                 (void) cudaStreamSynchronize(d.st);
                 return false;
             }
@@ -662,6 +684,7 @@ bool DsparkDrafter::draft_batch(const DsparkBatchItem* items, int count, DsparkD
                         std::memcpy(o.q_p[i], d.h_q_p_b + q_off, (size_t) kDsparkQMax * sizeof(float));
                     }
                 }
+                d.vocab_tracker[(size_t) it.window].note_draft(it.pos, o.token, no);
             }
             base += S;
         }

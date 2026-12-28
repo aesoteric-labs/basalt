@@ -296,16 +296,20 @@ DsparkDrafter::Impl::~Impl() {
     for (cudaEvent_t e : ev_br)
         if (e) cudaEventDestroy(e);
     if (g_body) cudaGraphExecDestroy(g_body);
-    for (cudaGraphExec_t e : g_head)
-        if (e) cudaGraphExecDestroy(e);
-    for (cudaGraphExec_t e : g_head_draw)
-        if (e) cudaGraphExecDestroy(e);
+    for (auto& row : g_head)
+        for (cudaGraphExec_t e : row)
+            if (e) cudaGraphExecDestroy(e);
+    for (auto& row : g_head_draw)
+        for (cudaGraphExec_t e : row)
+            if (e) cudaGraphExecDestroy(e);
     for (int s = 0; s <= kDsparkMaxBatchSlots; ++s) {
         if (g_body_b[s]) { cudaGraphExecDestroy(g_body_b[s]); g_body_b[s] = nullptr; }
-        for (cudaGraphExec_t& e : g_head_b[s])
-            if (e) { cudaGraphExecDestroy(e); e = nullptr; }
-        for (cudaGraphExec_t& e : g_head_draw_b[s])
-            if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+        for (int pm = 0; pm < 2; ++pm) {
+            for (cudaGraphExec_t& e : g_head_b[pm][s])
+                if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+            for (cudaGraphExec_t& e : g_head_draw_b[pm][s])
+                if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+        }
     }
     batch_lru.clear();
     if (br_st) cudaStreamDestroy(br_st);

@@ -102,15 +102,30 @@ void DsparkDrafter::Impl::run_body() {
                          normed, st);
 }
 
+int DsparkDrafter::Impl::resolve_head_vocab(int requested_v, int ncols) const {
+    const int V = main.geo().n_vocab;
+    if (requested_v <= 0 || requested_v >= V) return V;
+    const bool use_q80p_vhead = head_is_q80p && vhead_ws && kernels::q80p_vhead_cert_supported(kN, V, ncols);
+    const void* vp = head_on_main ? main.vhead_proxy() : owned_vproxy;
+    const bool use_ext_vhead =
+        !use_q80p_vhead && vp && vhead_ws &&
+        ((head.type == 14 && kernels::q6k_vhead_supported(kN, V, ncols)) ||
+         (head.type == 8 && kernels::q80_vhead_supported(kN, V, ncols)));
+    if (!dspark_head_supports_vocab_prefix(use_q80p_vhead, use_ext_vhead)) return V;
+    if (use_q80p_vhead && !kernels::q80p_vhead_cert_supported(kN, requested_v, ncols)) return V;
+    return requested_v;
+}
+
 // The main model's output matrix and the Markov chain over the first `n` rows (row i is biased by the token before
 // it), their tokens and confidences (and proposal distributions when drawing stochastically) to the host.
-void DsparkDrafter::Impl::run_head(int n, bool draw_stochastic) {
-    const size_t V = (size_t) main.geo().n_vocab;
+void DsparkDrafter::Impl::run_head(int n, bool draw_stochastic, int head_v) {
+    const size_t full_v = (size_t) main.geo().n_vocab;
+    const size_t V = (size_t) std::clamp(head_v, 1, (int) full_v);
     const bool use_q80p_vhead = head_is_q80p && vhead_ws && kernels::q80p_vhead_cert_supported(kN, (int) V, n);
     const void* vp = head_on_main ? main.vhead_proxy() : owned_vproxy;
-    const bool use_q6k_vhead =
-        !use_q80p_vhead && vp && vhead_ws && head.type == 14 && kernels::q6k_vhead_supported(kN, (int) V, n);
-    const bool use_q80_vhead = !use_q80p_vhead && !use_q6k_vhead && vp && vhead_ws && head.type == 8 &&
+    const bool use_q6k_vhead = V == full_v && !use_q80p_vhead && vp && vhead_ws && head.type == 14 &&
+                               kernels::q6k_vhead_supported(kN, (int) V, n);
+    const bool use_q80_vhead = V == full_v && !use_q80p_vhead && !use_q6k_vhead && vp && vhead_ws && head.type == 8 &&
                                kernels::q80_vhead_supported(kN, (int) V, n);
     const bool use_cands =
         (use_q80p_vhead || use_q6k_vhead || use_q80_vhead) && cand_ids && cand_logits && cand_count && cand_col;
@@ -299,14 +314,15 @@ void DsparkDrafter::Impl::run_body_batch(int S) {
 }
 
 // Batched LM head + Markov chain + confidence + argmax/sample over `S` slots and `n` draft steps.
-void DsparkDrafter::Impl::run_head_batch(int S, int n, bool draw_stochastic) {
-    const size_t V = (size_t) main.geo().n_vocab;
+void DsparkDrafter::Impl::run_head_batch(int S, int n, bool draw_stochastic, int head_v) {
+    const size_t full_v = (size_t) main.geo().n_vocab;
+    const size_t V = (size_t) std::clamp(head_v, 1, (int) full_v);
     const int total_n = S * n;
     const bool use_q80p_vhead = head_is_q80p && vhead_ws && kernels::q80p_vhead_cert_supported(kN, (int) V, total_n);
     const void* vp = head_on_main ? main.vhead_proxy() : owned_vproxy;
-    const bool use_q6k_vhead =
-        !use_q80p_vhead && vp && vhead_ws && head.type == 14 && kernels::q6k_vhead_supported(kN, (int) V, total_n);
-    const bool use_q80_vhead = !use_q80p_vhead && !use_q6k_vhead && vp && vhead_ws && head.type == 8 &&
+    const bool use_q6k_vhead = V == full_v && !use_q80p_vhead && vp && vhead_ws && head.type == 14 &&
+                               kernels::q6k_vhead_supported(kN, (int) V, total_n);
+    const bool use_q80_vhead = V == full_v && !use_q80p_vhead && !use_q6k_vhead && vp && vhead_ws && head.type == 8 &&
                                kernels::q80_vhead_supported(kN, (int) V, total_n);
     const bool use_cands =
         (use_q80p_vhead || use_q6k_vhead || use_q80_vhead) && cand_ids && cand_logits && cand_count && cand_col;

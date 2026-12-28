@@ -2,6 +2,9 @@
 #include "basalt/spec/draft_policy.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
 
 namespace basalt::spec {
 namespace {
@@ -38,10 +41,259 @@ constexpr double kChancePriorN = 10.0;
 constexpr double kPosPriorN = 4.0;      // shrinkage weight of a position bin toward the pooled bin rate
 constexpr double kProbeChance = 0.85;   // the joint chance at which a drafter window one row past the best is probed
 
+float bf16_to_f32(uint16_t word) {
+    const uint32_t bits = (uint32_t) word << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+uint8_t sat_inc_u8(uint8_t x) { return x < 255 ? (uint8_t) (x + 1) : 255; }
+
 }  // namespace
+
+bool EntropyPolicy::is_valid() const {
+    if (!std::isfinite(stretch_entropy_bits) || stretch_entropy_bits < 0.0f) return false;
+    if (!std::isfinite(throttle_entropy_bits) || throttle_entropy_bits <= stretch_entropy_bits) return false;
+    if (!std::isfinite(stretch_margin) || stretch_margin < 0.0f || stretch_margin > 1.0f) return false;
+    if (!std::isfinite(fork_margin) || fork_margin < 0.0f || fork_margin > 1.0f) return false;
+    if (!std::isfinite(fork_second_min) || fork_second_min <= 0.0f || fork_second_min > 0.5f) return false;
+    if (!std::isfinite(ema_alpha) || ema_alpha <= 0.0f || ema_alpha > 1.0f) return false;
+    return true;
+}
+
+bool EntropySignal::is_bimodal_fork(const EntropyPolicy& p) const {
+    return valid && top2 >= p.fork_second_min && margin <= p.fork_margin;
+}
+
+EntropySignal EntropySignal::from_top_probs(const float* probs, size_t n) {
+    if (!probs || n == 0) return invalid();
+    double top[4] = {0.0, 0.0, 0.0, 0.0};
+    size_t filled = 0;
+    double total = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const float raw = probs[i];
+        if (!std::isfinite(raw) || raw < 0.0f || raw > 1.0001f) return invalid();
+        const double p = std::min((double) raw, 1.0);
+        total += p;
+        if (filled < 4 || p > top[3]) {
+            size_t at = std::min<size_t>(filled, 3);
+            while (at > 0 && p > top[at - 1]) {
+                top[at] = top[at - 1];
+                --at;
+            }
+            top[at] = p;
+            if (filled < 4) ++filled;
+        }
+    }
+    if (!std::isfinite(total) || total <= 1e-6 || total > 1.001) return invalid();
+
+    double sum_top = 0.0;
+    double entropy = 0.0;
+    for (size_t i = 0; i < filled; ++i) {
+        const double p = top[i];
+        sum_top += p;
+        if (p > 0.0) entropy -= p * std::log2(p);
+    }
+    const double tail = std::max(0.0, 1.0 - sum_top);
+    const double last = top[filled - 1];
+    if (tail > 1e-9) {
+        const double bound = last > 0.0 ? std::min(tail, last) : tail;
+        if (bound > 0.0) entropy -= tail * std::log2(bound);
+    }
+    if (!std::isfinite(entropy) || entropy < 0.0) return invalid();
+
+    const double t1 = top[0];
+    const double t2 = n >= 2 ? top[1] : std::min(t1, tail);
+    const double m = std::max(0.0, t1 - t2);
+    return EntropySignal{(float) t1, (float) t2, (float) m, (float) entropy, true};
+}
+
+EntropySignal EntropySignal::from_logits(const float* logits, size_t n) {
+    if (!logits || n == 0) return invalid();
+    double top[4] = {-std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(),
+                     -std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()};
+    size_t filled = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const float raw = logits[i];
+        if (std::isnan(raw) || (std::isinf(raw) && raw > 0.0f)) return invalid();
+        if (std::isinf(raw) && raw < 0.0f) continue;
+        const double x = (double) raw;
+        if (filled < 4 || x > top[3]) {
+            size_t at = std::min<size_t>(filled, 3);
+            while (at > 0 && x > top[at - 1]) {
+                top[at] = top[at - 1];
+                --at;
+            }
+            top[at] = x;
+            if (filled < 4) ++filled;
+        }
+    }
+    if (filled == 0 || !std::isfinite(top[0])) return invalid();
+    const double max_logit = top[0];
+    double sum_exp = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const float raw = logits[i];
+        if (std::isinf(raw) && raw < 0.0f) continue;
+        sum_exp += std::exp((double) raw - max_logit);
+    }
+    if (!std::isfinite(sum_exp) || sum_exp <= 0.0) return invalid();
+    float probs[4];
+    for (size_t i = 0; i < filled; ++i) probs[i] = (float) (std::exp(top[i] - max_logit) / sum_exp);
+    return from_top_probs(probs, filled);
+}
+
+EntropySignal EntropySignal::from_bf16_logits(const uint16_t* logits, size_t n) {
+    if (!logits || n == 0) return invalid();
+    double top[4] = {-std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity(),
+                     -std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()};
+    size_t filled = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const float raw = bf16_to_f32(logits[i]);
+        if (std::isnan(raw) || (std::isinf(raw) && raw > 0.0f)) return invalid();
+        if (std::isinf(raw) && raw < 0.0f) continue;
+        const double x = (double) raw;
+        if (filled < 4 || x > top[3]) {
+            size_t at = std::min<size_t>(filled, 3);
+            while (at > 0 && x > top[at - 1]) {
+                top[at] = top[at - 1];
+                --at;
+            }
+            top[at] = x;
+            if (filled < 4) ++filled;
+        }
+    }
+    if (filled == 0 || !std::isfinite(top[0])) return invalid();
+    const double max_logit = top[0];
+    double sum_exp = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const float raw = bf16_to_f32(logits[i]);
+        if (std::isinf(raw) && raw < 0.0f) continue;
+        sum_exp += std::exp((double) raw - max_logit);
+    }
+    if (!std::isfinite(sum_exp) || sum_exp <= 0.0) return invalid();
+    float probs[4];
+    for (size_t i = 0; i < filled; ++i) probs[i] = (float) (std::exp(top[i] - max_logit) / sum_exp);
+    return from_top_probs(probs, filled);
+}
+
+EntropySignal EntropySignal::from_confidence(float p) { return from_top_probs(&p, 1); }
+
+EntropyGovernor EntropyGovernor::init(uint32_t min_k_in, uint32_t max_k_in, uint32_t baseline_k_in,
+                                      EntropyPolicy pol) {
+    EntropyGovernor g;
+    g.policy = pol;
+    g.min_k = std::min(min_k_in, max_k_in);
+    g.max_k = std::max(min_k_in, max_k_in);
+    g.baseline_k = std::clamp(baseline_k_in, g.min_k, g.max_k);
+    g.current_k = g.baseline_k;
+    return g;
+}
+
+void EntropyGovernor::reset() {
+    current_k = baseline_k;
+    ema_entropy = 0.0f;
+    ema_initialized = false;
+    calm_streak = 0;
+    neutral_streak = 0;
+    in_recovery = false;
+    has_observed = false;
+    last_regime = EntropyRegime::Neutral;
+}
+
+bool EntropyGovernor::is_throttled() const {
+    return has_observed &&
+           (in_recovery || last_regime == EntropyRegime::BimodalFork || last_regime == EntropyRegime::HighEntropy ||
+            last_regime == EntropyRegime::FailClosed);
+}
+
+uint32_t EntropyGovernor::fail_closed() {
+    current_k = min_k;
+    calm_streak = 0;
+    neutral_streak = 0;
+    in_recovery = true;
+    ema_initialized = false;
+    ema_entropy = 0.0f;
+    last_regime = EntropyRegime::FailClosed;
+    ++fail_closed_events;
+    return current_k;
+}
+
+uint32_t EntropyGovernor::observe(const EntropySignal& sig) {
+    ++observations;
+    has_observed = true;
+    const bool bad_sig = !sig.valid || !std::isfinite(sig.entropy_bits) || !std::isfinite(sig.margin) ||
+                         !std::isfinite(sig.top1) || !std::isfinite(sig.top2);
+    const bool bad_state = !policy.is_valid() || (ema_initialized && !std::isfinite(ema_entropy));
+    if (bad_sig || bad_state) return fail_closed();
+
+    const float alpha = policy.ema_alpha;
+    const float next_ema = ema_initialized ? alpha * sig.entropy_bits + (1.0f - alpha) * ema_entropy : sig.entropy_bits;
+    if (!std::isfinite(next_ema) || next_ema < 0.0f) return fail_closed();
+    ema_entropy = next_ema;
+    ema_initialized = true;
+
+    if (sig.is_bimodal_fork(policy)) {
+        current_k = min_k;
+        calm_streak = 0;
+        neutral_streak = 0;
+        in_recovery = true;
+        last_regime = EntropyRegime::BimodalFork;
+        ++fork_throttles;
+        return current_k;
+    }
+
+    if (sig.entropy_bits >= policy.throttle_entropy_bits) {
+        current_k = min_k;
+        calm_streak = 0;
+        neutral_streak = 0;
+        in_recovery = true;
+        last_regime = EntropyRegime::HighEntropy;
+        ++entropy_throttles;
+        return current_k;
+    }
+
+    if (sig.entropy_bits <= policy.stretch_entropy_bits && sig.margin >= policy.stretch_margin) {
+        neutral_streak = 0;
+        last_regime = EntropyRegime::Calm;
+        calm_streak = sat_inc_u8(calm_streak);
+        const uint8_t need = in_recovery ? std::max<uint8_t>(1, policy.recover_streak)
+                                         : std::max<uint8_t>(1, policy.stretch_streak);
+        if (calm_streak >= need && ema_entropy <= policy.stretch_entropy_bits) {
+            calm_streak = 0;
+            in_recovery = false;
+            if (current_k < max_k) {
+                ++current_k;
+                ++stretches;
+            }
+        }
+        return current_k;
+    }
+
+    calm_streak = 0;
+    last_regime = EntropyRegime::Neutral;
+    const float mid_entropy = 0.5f * (policy.stretch_entropy_bits + policy.throttle_entropy_bits);
+    if (current_k > baseline_k && ema_entropy >= mid_entropy) {
+        neutral_streak = sat_inc_u8(neutral_streak);
+        if (neutral_streak >= std::max<uint8_t>(1, policy.neutral_cooldown)) {
+            neutral_streak = 0;
+            --current_k;
+        }
+    } else {
+        neutral_streak = 0;
+    }
+    return current_k;
+}
+
+uint32_t EntropyGovernor::govern_depth(uint32_t max_allowed) const {
+    const uint32_t chosen = has_observed ? current_k : baseline_k;
+    return std::min(chosen, max_allowed);
+}
 
 DraftPolicy::DraftPolicy(int max_t, double margin, bool timed, double off_card_share)
     : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin), timed_(timed) {
+    const uint32_t max_k = (uint32_t) std::max(1, max_t_ - 1);
+    entropy_gov_ = EntropyGovernor::init(1, max_k, max_k, {});
     const double w = std::clamp(off_card_share * 2.5, 0.0, 1.0);
     shape_[0] = 0.0;
     shape_[1] = 1.0;
@@ -49,6 +301,17 @@ DraftPolicy::DraftPolicy(int max_t, double margin, bool timed, double off_card_s
         const double res = 1.0 + kResidentRow * (double) (t - 1);
         shape_[t] = (1.0 - w) * res + w * kShape[t];
     }
+}
+
+int DraftPolicy::observe_entropy(const EntropySignal& sig) {
+    return (int) entropy_gov_.observe(sig);
+}
+
+void DraftPolicy::reset_entropy_governor() { entropy_gov_.reset(); }
+
+int DraftPolicy::governed_max_t() const {
+    if (max_t_ <= 1 || !entropy_gov_.has_observed) return max_t_;
+    return 1 + (int) entropy_gov_.govern_depth((uint32_t) (max_t_ - 1));
 }
 
 int DraftPolicy::bucket(int match) {
@@ -135,7 +398,7 @@ double DraftPolicy::mtp_tokens(int t) const {
 }
 
 DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const {
-    const int t = std::clamp(t_mtp, 1, max_t_);
+    const int t = std::clamp(t_mtp, 1, governed_max_t());
     if (lookup_k <= 0) {
         Pick p;
         p.t = t;
@@ -190,7 +453,7 @@ DraftPolicy::Pick DraftPolicy::lookup_over(int t, double base, int lookup_k, int
 }
 
 int DraftPolicy::window(const float* chance, int n) const {
-    const int most = std::clamp(n + 1, 1, max_t_);
+    const int most = std::clamp(n + 1, 1, governed_max_t());
     double e = 1.0, all = 1.0, best = 1.0 / cost_ms(1);
     int best_t = 1;
     for (int t = 2; t <= most; ++t) {
@@ -212,7 +475,7 @@ int DraftPolicy::window(const float* chance, int n) const {
 // window()'s choice with draft j's chance known and the later ones at best_rate(pos): the windows without draft j are
 // priced exactly; one with it wins only above them (E grows with every chance), or by the probe one row past t = j + 1
 bool DraftPolicy::may_verify(const float* chance, int j, int n) const {
-    const int most = std::clamp(n + 1, 1, max_t_);
+    const int most = std::clamp(n + 1, 1, governed_max_t());
     if (j < 0 || j + 2 > most) return false;
     double e = 1.0, all = 1.0, best = 1.0 / cost_ms(1);
     int best_t = 1;
@@ -237,6 +500,7 @@ void DraftPolicy::observe_window(const float* chance, int t, int accepted, doubl
 }
 
 void DraftPolicy::observe_chances(const float* chance, int t, int accepted) {
+    if (!chance || t <= 1) return;
     // drafts 0..accepted-1 were accepted given their prefix and draft `accepted` (if the window had it) was not; the
     // drafts after it were never tested
     const int tested = std::min(t - 1, accepted + 1);
@@ -248,6 +512,10 @@ void DraftPolicy::observe_chances(const float* chance, int t, int accepted) {
         c_n_[b] = kChanceDecay * c_n_[b] + 1.0;
         cp_ok_[p][b] = kChanceDecay * cp_ok_[p][b] + hit;
         cp_n_[p][b] = kChanceDecay * cp_n_[p][b] + 1.0;
+    }
+    if (tested > 0) {
+        const double p0 = std::min((double) std::clamp(chance[0], 0.0f, 1.0f), chance_rate(chance[0]));
+        entropy_gov_.observe(EntropySignal::from_confidence((float) p0));
     }
 }
 

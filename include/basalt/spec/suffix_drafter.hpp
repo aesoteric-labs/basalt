@@ -4,12 +4,11 @@
 // output quotes its input (edits, refactors, repeated code) the continuation is usually exact, and a verify pass
 // accepts many tokens at once. It needs no model and costs microseconds.
 //
-// Index: every trigram of the history (prompt + accepted output) maps to its WAYS most recent end positions in an
-// open-addressing table, and so does every LONG_ORDER-gram in a second one: a common trigram's few slots
-// fill with recent repeats, while the longer key still finds an old source of the text being quoted. The tables double as
-// the history grows, up to 128 to 256 bytes per token of capacity (8 more per token used); appends are amortized O(1).
-// A proposal checks the candidates of both, extends each match backwards up to `max_match`, and takes the longest
-// (most recent on ties). Matches shorter than `min_match` propose nothing.
+// Index: a compressed reverse trie of token suffixes ending at each history position (up to `max_match` deep).
+// The root indexes 3-token suffixes in a compact 8-byte-edge open-addressing table; every internal node stores the
+// most recent end position in its subtree and holds its first two branches inline, only spilling 3rd+ branches to
+// the edge table. Unlike fixed-way n-gram hash tables, frequent short repeats never evict older long matches, and
+// each append computes the exact longest (most recent on ties) suffix match in O(match_length) time.
 // A generation that quotes its input follows one source position for hundreds of tokens, so the drafter also keeps
 // the position its last proposal read from and reads on from it while the history keeps reproducing it: a cursor
 // hit needs no search and cannot answer with another occurrence of the same suffix. The cursor is state like
@@ -78,31 +77,50 @@ public:
     /// Length of the match behind the last proposal (0 if none).
     int last_match() const { return last_match_; }
     size_t size() const { return hist_.size(); }
+    /// Compact index telemetry for diagnostics and unit tests.
+    size_t trie_nodes() const { return nodes_.size(); }
+    size_t trie_edges() const { return occupied_; }
 
 private:
-    struct Slot {
-        uint64_t key = 0;             // trigram hash + 1 (0 = empty)
-        uint32_t pos[WAYS] = {};      // end positions, most recent first
-        uint8_t n = 0;
+    static constexpr uint32_t kRootOrder = 3;
+    static constexpr uint32_t kLeaf = 1u << 31;
+    static constexpr size_t kInitialSlots = 256;
+    static constexpr size_t kNotFound = ~size_t{0};
+
+    struct Branch {
+        int32_t token = 0;
+        uint32_t child = 0;
     };
-    Slot* find_slot(std::vector<Slot>& table, uint64_t key, bool insert);
-    const Slot* find_slot_ro(const std::vector<Slot>& table, uint64_t key) const;
-    static void push(Slot* s, size_t end);
-    uint64_t key_at(size_t end) const;
-    uint64_t long_key_at(size_t end) const;
-    void grow();   // both tables twice as wide, the keys in again
+    struct Node {
+        uint32_t depth = 0;
+        uint32_t end = 0;
+        Branch first{};
+        Branch second{};
+    };
+    struct Edge {
+        uint32_t parent = 0;
+        uint32_t child = 0;
+    };
+    struct TrieMatch {
+        uint32_t length = 0;
+        uint32_t end = 0;
+    };
+
+    uint32_t latest(uint32_t child) const { return (child & kLeaf) ? (child ^ kLeaf) : nodes_[child].end; }
+    size_t locate(uint32_t parent, uint32_t pos) const;
+    size_t locate_after(uint32_t parent, const int32_t* extra, size_t cur) const;
+    void grow();
+    void extend(uint32_t pos);
     bool is_prefix_of(const int32_t* tokens, size_t n) const;
-    void sync_prefix(const int32_t* tokens, size_t n, bool extend);
+    void sync_prefix(const int32_t* tokens, size_t n, bool extend_hist);
 
     int min_match_, max_match_;
     std::vector<int32_t> hist_;
-    static constexpr uint32_t kLongBit = 1u << 31;
-    std::vector<Slot> table_, long_;
-    std::vector<uint32_t> dirty_;   // the slots in use (long table flagged), so a reset clears only those
-    size_t mask_ = 0;
-    static constexpr size_t kFirstCap = 1u << 13;   // the tables start this wide and double with the history
-    size_t max_cap_ = 1;
-    size_t used_[2] = {0, 0};   // the slots in use in table_ and long_
+    std::vector<Node> nodes_;
+    std::vector<Edge> table_;
+    size_t occupied_ = 0;
+    size_t max_cap_ = kInitialSlots;
+    TrieMatch trie_match_{};
     int last_match_ = 0;
     /// Where the last proposal read from: the index in hist_ of the next expected continuation token, advanced one
     /// per accepted token by append() and re-verified backwards by every proposal. 0 means no active cursor, which

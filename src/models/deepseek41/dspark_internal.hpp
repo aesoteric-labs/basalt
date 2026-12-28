@@ -156,15 +156,16 @@ struct DsparkDrafter::Impl {
     DsparkDrawMeta* d_draw_meta = nullptr;
     float* x_mask = nullptr;   // the mask rows of the block's input, four streams each
 
-    // solo graphs: the stages, then the head for the rows a window can use (greedy or stochastic draw)
+    // solo graphs: the stages, then the head for the rows a window can use (greedy or stochastic draw,
+    // indexed by [prefix_mode: 0=full, 1=prefix][n_out])
     cudaGraphExec_t g_body = nullptr;
-    cudaGraphExec_t g_head[kT + 1] = {};
-    cudaGraphExec_t g_head_draw[kT + 1] = {};
-    // batched graphs (indexed by S in 2..kDsparkMaxBatchSlots): single full-body graph (with device-indirect MQA) + head.
-    // Bounded to at most kDsparkMaxCachedBatchSizes distinct batch sizes instantiated at a time via `batch_lru`.
+    cudaGraphExec_t g_head[2][kT + 1] = {};
+    cudaGraphExec_t g_head_draw[2][kT + 1] = {};
+    // batched graphs (indexed by [prefix_mode][S in 2..kDsparkMaxBatchSlots][n_out]): single full-body graph
+    // (with device-indirect MQA) + head. Bounded to at most kDsparkMaxCachedBatchSizes batch sizes via `batch_lru`.
     cudaGraphExec_t g_body_b[kDsparkMaxBatchSlots + 1] = {};
-    cudaGraphExec_t g_head_b[kDsparkMaxBatchSlots + 1][kT + 1] = {};
-    cudaGraphExec_t g_head_draw_b[kDsparkMaxBatchSlots + 1][kT + 1] = {};
+    cudaGraphExec_t g_head_b[2][kDsparkMaxBatchSlots + 1][kT + 1] = {};
+    cudaGraphExec_t g_head_draw_b[2][kDsparkMaxBatchSlots + 1][kT + 1] = {};
     BatchGraphLru<kDsparkMaxCachedBatchSizes> batch_lru;
     bool oom_graph_warned = false;
 
@@ -194,11 +195,13 @@ struct DsparkDrafter::Impl {
 
     // per window: which position each ring slot holds; the window the stages' rings hold, and the windows handed out
     std::vector<std::vector<int64_t>> ring_pos;
+    std::vector<DsparkVocabTracker> vocab_tracker;
     int live = 0, opened = 0;
     // with more than one window, each one's rings while another's are live: [window][stage][kWindowSlots * kLatent]
     uint16_t* store = nullptr;
     bool block_live = false;
     bool block_drawn = false;
+    int block_window = 0;
     int64_t block_pos = -1;
     int32_t block_anchor = -1;
     int n_out = kT;   // the rows the live block drafts
@@ -243,13 +246,14 @@ struct DsparkDrafter::Impl {
     void touch_batch_size(int s);
     bool evict_other_batch_graphs(int keep_s);
     // dspark_run.cpp
+    int resolve_head_vocab(int requested_v, int ncols) const;
     void run_body();
-    void run_head(int n, bool draw_stochastic);
+    void run_head(int n, bool draw_stochastic, int head_v);
     void run_stage_pre_attn_batch(int S, int l);
     void run_stage_post_ffn_batch(int S, int l);
     void run_mqa_batch_dev(int S, int l);
     void run_body_batch(int S);
-    void run_head_batch(int S, int n, bool draw_stochastic);
+    void run_head_batch(int S, int n, bool draw_stochastic, int head_v);
 
     // Captures `body` into `exec` once, then launches the instance.
     // On `cudaErrorMemoryAllocation` during instantiation, evicts other cached batch sizes and retries once,
