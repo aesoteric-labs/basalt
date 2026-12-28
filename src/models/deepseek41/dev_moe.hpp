@@ -68,7 +68,7 @@ void launch_ds41_dev_moe_miss_wait(const Ds41DevMoePlan* plan, const uint32_t* d
 void launch_ds41_dev_moe_signal_done(uint32_t* d_miss_done, uint32_t gen, void* stream);
 
 /// True when the active device and build target support router-picked paced `cp.async.bulk.prefetch.L2` (sm_100+ /
-/// sm_120+) and `BASALT_NO_EXPERT_L2_PREFETCH` is not set. Always false on sm_86 / sm_90 (compile-time no-op).
+/// sm_120+). Always false on sm_86 / sm_90 (compile-time no-op).
 bool ds41_dev_moe_l2_prefetch_supported() noexcept;
 
 /// GPU router-picked paced `cp.async.bulk.prefetch.L2` for resident STQ PAIR1 experts in `plan` (read-only L2 hint,

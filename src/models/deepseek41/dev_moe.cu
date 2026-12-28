@@ -486,11 +486,6 @@ bool ds41_dev_moe_l2_prefetch_supported() noexcept {
 #if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
     return false;
 #else
-    static const bool enabled = [] {
-        const char* env = std::getenv("BASALT_NO_EXPERT_L2_PREFETCH");
-        return !env || env[0] == '\0' || env[0] == '0';
-    }();
-    if (!enabled) return false;
     static std::atomic<signed char> known[64];
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {

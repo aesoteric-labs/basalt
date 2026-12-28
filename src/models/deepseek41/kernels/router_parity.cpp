@@ -463,17 +463,27 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            // CUDA graph multi-replay verifying self-cleaning atomicInc counter across 5 consecutive replays
+            // CUDA graph multi-replay verifying self-cleaning atomicInc counter and cross-CTA __ldcg L1 coherence
+            // when alternating distinct inputs (dx_a -> dx_b -> dx_a) reuse the exact same logits buffer across layers.
             bool graph_ok = true;
             cudaStream_t gst = nullptr;
             check(cudaStreamCreate(&gst), "fused router graph stream");
             for (int T : {1, 4, 8, 16}) {
-                std::vector<float> xt(xfull.begin(), xfull.begin() + (size_t) T * ND);
-                Dev<float> dx(xt), dl_ref((size_t) T * NE), dw_ref((size_t) T * K);
-                Dev<int32_t> di_ref((size_t) T * K);
-                basalt::kernels::router_bf16(dx.p, dg_bf16.p, bias.p, T, a, dl_ref.p, di_ref.p, dw_ref.p, nullptr);
-                const auto lref = dl_ref.down(), wref = dw_ref.down();
-                const auto iref = di_ref.down();
+                std::vector<float> xt_a(xfull.begin(), xfull.begin() + (size_t) T * ND);
+                auto xt_b = randn((size_t) T * ND, 900 + T);
+                Dev<float> dx_a(xt_a), dx_b(xt_b), dx(xt_a);
+                Dev<float> dl_ref_a((size_t) T * NE), dw_ref_a((size_t) T * K);
+                Dev<float> dl_ref_b((size_t) T * NE), dw_ref_b((size_t) T * K);
+                Dev<int32_t> di_ref_a((size_t) T * K), di_ref_b((size_t) T * K);
+                basalt::kernels::router_bf16(dx_a.p, dg_bf16.p, bias.p, T, a, dl_ref_a.p, di_ref_a.p, dw_ref_a.p,
+                                             nullptr);
+                basalt::kernels::router_bf16(dx_b.p, dg_bf16.p, bias.p, T, a, dl_ref_b.p, di_ref_b.p, dw_ref_b.p,
+                                             nullptr);
+                const auto lref_a = dl_ref_a.down(), wref_a = dw_ref_a.down();
+                const auto iref_a = di_ref_a.down();
+                const auto lref_b = dl_ref_b.down(), wref_b = dw_ref_b.down();
+                const auto iref_b = di_ref_b.down();
+
                 Dev<float> dl_g((size_t) T * NE), dw_g((size_t) T * K);
                 Dev<int32_t> di_g((size_t) T * K);
                 cudaGraph_t gr = nullptr;
@@ -483,19 +493,51 @@ int main(int argc, char** argv) {
                 check(cudaStreamEndCapture(gst, &gr), "fused router cap end");
                 check(cudaGraphInstantiateWithFlags(&ge, gr, 0), "fused router inst");
                 cudaGraphDestroy(gr);
-                for (int rep = 0; rep < 5; ++rep) {
+                for (int rep = 0; rep < 6; ++rep) {
+                    const bool use_b = (rep & 1) != 0;
+                    check(basalt::core::device_copy(dx.p, use_b ? dx_b.p : dx_a.p, (size_t) T * ND * sizeof(float),
+                                                    cudaMemcpyDeviceToDevice),
+                          "fused router alt copy");
                     check(cudaGraphLaunch(ge, gst), "fused router launch");
                     check(cudaStreamSynchronize(gst), "fused router sync");
                     const auto lg = dl_g.down(), wg = dw_g.down();
                     const auto ig = di_g.down();
+                    const auto& lref = use_b ? lref_b : lref_a;
+                    const auto& wref = use_b ? wref_b : wref_a;
+                    const auto& iref = use_b ? iref_b : iref_a;
                     if (std::memcmp(lg.data(), lref.data(), lref.size() * 4) != 0 || ig != iref ||
                         std::memcmp(wg.data(), wref.data(), wref.size() * 4) != 0)
                         graph_ok = false;
                 }
                 cudaGraphExecDestroy(ge);
+
+                // Back-to-back two-layer graph sharing one logits buffer (dx_a -> dx_b -> dx_a in a single graph)
+                Dev<float> dw_a2((size_t) T * K), dw_b2((size_t) T * K), dw_a3((size_t) T * K);
+                Dev<int32_t> di_a2((size_t) T * K), di_b2((size_t) T * K), di_a3((size_t) T * K);
+                cudaGraph_t gr2 = nullptr;
+                cudaGraphExec_t ge2 = nullptr;
+                check(cudaStreamBeginCapture(gst, cudaStreamCaptureModeThreadLocal), "fused router chain cap begin");
+                basalt::kernels::router_bf16(dx_a.p, dg_bf16.p, bias.p, T, af, dl_g.p, di_a2.p, dw_a2.p, gst);
+                basalt::kernels::router_bf16(dx_b.p, dg_bf16.p, bias.p, T, af, dl_g.p, di_b2.p, dw_b2.p, gst);
+                basalt::kernels::router_bf16(dx_a.p, dg_bf16.p, bias.p, T, af, dl_g.p, di_a3.p, dw_a3.p, gst);
+                check(cudaStreamEndCapture(gst, &gr2), "fused router chain cap end");
+                check(cudaGraphInstantiateWithFlags(&ge2, gr2, 0), "fused router chain inst");
+                cudaGraphDestroy(gr2);
+                for (int rep = 0; rep < 3; ++rep) {
+                    check(cudaGraphLaunch(ge2, gst), "fused router chain launch");
+                    check(cudaStreamSynchronize(gst), "fused router chain sync");
+                    if (di_a2.down() != iref_a ||
+                        std::memcmp(dw_a2.down().data(), wref_a.data(), wref_a.size() * 4) != 0 ||
+                        di_b2.down() != iref_b ||
+                        std::memcmp(dw_b2.down().data(), wref_b.data(), wref_b.size() * 4) != 0 ||
+                        di_a3.down() != iref_a ||
+                        std::memcmp(dw_a3.down().data(), wref_a.data(), wref_a.size() * 4) != 0)
+                        graph_ok = false;
+                }
+                cudaGraphExecDestroy(ge2);
             }
             cudaStreamDestroy(gst);
-            std::printf("fused router_gemv+topk: bf16 %s, fp32 %s, graph 5x replay %s\n",
+            std::printf("fused router_gemv+topk: bf16 %s, fp32 %s, graph alt/chain replay %s\n",
                         fused_bf16_ok ? "bitwise" : "DIFFERS", fused_fp32_ok ? "bitwise" : "DIFFERS",
                         graph_ok ? "bitwise" : "DIFFERS");
             v.expect(fused_bf16_ok, "fused router_bf16 bitwise identity");

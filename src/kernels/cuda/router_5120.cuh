@@ -232,7 +232,7 @@ __device__ __forceinline__ void router_select_warp_384_token(const float* tl, co
 #pragma unroll
     for (int j = 0; j < EP; ++j) {
         const int idx = lane + 32 * j;
-        s[j] = score(tl[idx], gate);
+        s[j] = score(__ldcg(tl + idx), gate);
         b[j] = bias ? s[j] + bias[idx] : s[j];
         if (has_prior && resident_held_unrolled(held, idx)) b[j] += prior;
         if (isnan(b[j])) {
@@ -326,6 +326,7 @@ __device__ __forceinline__ void router_fused_384_tail(const float* logits, const
         router_select_warp_384_token(logits + (size_t) tok * 384, bias, k, scale, gate, has_prior, held, prior,
                                      ids + (size_t) tok * k, weights + (size_t) tok * k);
     }
+    __syncthreads();
     pdl_launch_dependents();
 }
 
