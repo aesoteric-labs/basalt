@@ -3,6 +3,7 @@
 // reads (with the keep-alive and injected delays mixed in). Every row must equal its single-row read and the
 // table's own bytes, every ticket must be collected exactly once, and closing with tickets in flight must return.
 #include "basalt/ngram/ple_reader.hpp"
+#include "basalt/ngram/row_cache.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -139,6 +140,233 @@ uint64_t hammer(ng::PleReader& rd, uint32_t rb, int threads, double secs, std::s
     return collected.load();
 }
 
+// Direct unit tests for the 2-choice 4-way TinyLFU RowCache: alignment, disabled mode, capacity bounds,
+// scan resistance vs plain LRU, advisory pinning & generation release, and Count-Min Sketch saturation/halving.
+void test_row_cache_unit() {
+    // 1. Cache-line alignment & disabled modes (0 and < 4).
+    static_assert(sizeof(ng::RowCache::Set) == 64);
+    static_assert(alignof(ng::RowCache::Set) == 64);
+    {
+        ng::RowCache disabled;
+        disabled.init(0, 90);
+        CHECK(disabled.capacity() == 0 && disabled.size() == 0 && disabled.set_count() == 0, "0-cap cache not empty");
+        std::vector<uint8_t> buf(90, 0x5A);
+        disabled.prefetch_lookup(0);
+        disabled.prefetch_sets(0);
+        CHECK(disabled.insert(0, buf.data()) == nullptr, "0-cap insert succeeded");
+        CHECK(disabled.insert_advisory(0, buf.data()) == nullptr, "0-cap insert_advisory succeeded");
+        CHECK(disabled.find(0) == nullptr, "0-cap find hit");
+        CHECK(!disabled.pin_if_present(0) && !disabled.unpin(0) && !disabled.is_pinned(0), "0-cap pin state");
+
+        disabled.init(3, 90);
+        CHECK(disabled.capacity() == 0 && disabled.size() == 0, "<4-row cache should disable");
+    }
+
+    // 2. Correctness, data fidelity across row widths, kEmpty rejection, and power-of-two / non-power-of-two sets.
+    for (uint32_t rb : {90u, 160u, 176u}) {
+        for (uint64_t cap_req : {8ull, 12ull, 64ull}) {
+            ng::RowCache cache;
+            cache.init(cap_req, rb);
+            CHECK(cache.capacity() == cap_req, "rb=%u cap=%llu mismatch", rb, (unsigned long long) cap_req);
+            CHECK(reinterpret_cast<uintptr_t>(cache.set_ptr(0)) % 64 == 0, "Set array not 64-byte aligned");
+            std::vector<uint8_t> buf(rb);
+            expected_row(42, rb, buf.data());
+            CHECK(cache.insert(ng::RowCache::kEmpty, buf.data()) == nullptr, "kEmpty must be rejected");
+            CHECK(cache.find(ng::RowCache::kEmpty) == nullptr, "kEmpty must miss");
+            for (uint32_t r = 0; r < (uint32_t) cap_req; ++r) {
+                expected_row(r, rb, buf.data());
+                cache.prefetch_lookup(r);
+                CHECK(cache.insert(r, buf.data()) != nullptr, "insert failed for row %u", r);
+            }
+            CHECK(cache.size() <= cap_req, "size=%llu exceeded cap=%llu", (unsigned long long) cache.size(),
+                  (unsigned long long) cap_req);
+            if (cap_req == 8) {
+                CHECK(cache.size() == 8, "fully-associative 2-set cache did not hold all 8 rows (size=%llu)",
+                      (unsigned long long) cache.size());
+            } else {
+                CHECK(cache.size() >= (cap_req * 4) / 5, "2-choice occupancy unexpectedly low: %llu/%llu",
+                      (unsigned long long) cache.size(), (unsigned long long) cap_req);
+            }
+            uint32_t found_count = 0;
+            uint32_t resident_row = ng::RowCache::kEmpty;
+            for (uint32_t r = 0; r < (uint32_t) cap_req; ++r) {
+                expected_row(r, rb, buf.data());
+                if (const uint8_t* got = cache.find(r)) {
+                    CHECK(std::memcmp(got, buf.data(), rb) == 0, "data fidelity mismatch for row %u", r);
+                    ++found_count;
+                    if (resident_row == ng::RowCache::kEmpty) resident_row = r;
+                }
+            }
+            CHECK(found_count == cache.size(), "found %u resident rows != size %llu", found_count,
+                  (unsigned long long) cache.size());
+            // Refresh payload in-place for an already resident row: must not grow size.
+            const uint64_t size_before = cache.size();
+            std::vector<uint8_t> updated(rb, 0xE7);
+            CHECK(cache.insert(resident_row, updated.data()) != nullptr, "in-place update failed");
+            const uint8_t* got_upd = cache.find(resident_row);
+            CHECK(got_upd != nullptr && std::memcmp(got_upd, updated.data(), rb) == 0,
+                  "in-place update bytes mismatch");
+            CHECK(cache.size() == size_before, "in-place update changed size (%llu -> %llu)",
+                  (unsigned long long) size_before, (unsigned long long) cache.size());
+        }
+    }
+
+    // 3. Scan resistance: warm hot working set (768 rows in 1024-row cache), stream a 6x cold scan (6144 rows),
+    // verify hot working set retains >= 90% hit rate (plain LRU loses ~100% under a 6x scan).
+    {
+        constexpr uint64_t kCap = 1024;
+        constexpr uint32_t kHot = 768;
+        constexpr uint32_t kCold = 6144;   // 6x cache capacity
+        constexpr uint32_t kRb = 96;
+        ng::RowCache cache;
+        cache.init(kCap, kRb);
+        std::vector<uint8_t> buf(kRb);
+
+        // Warm the hot working set (4 passes -> freq >= 4).
+        for (int pass = 0; pass < 4; ++pass) {
+            for (uint32_t r = 0; r < kHot; ++r) {
+                expected_row(r, kRb, buf.data());
+                if (!cache.find(r)) cache.insert(r, buf.data());
+            }
+        }
+        uint32_t pre_scan_hits = 0;
+        for (uint32_t r = 0; r < kHot; ++r) {
+            if (cache.find(r) != nullptr) ++pre_scan_hits;
+        }
+        CHECK(pre_scan_hits >= (kHot * 95) / 100, "pre-scan hot hit rate too low: %u/%u", pre_scan_hits, kHot);
+        // Stream 6x cold scan.
+        for (uint32_t c = 0; c < kCold; ++c) {
+            const uint32_t row = 100000u + c;
+            expected_row(row, kRb, buf.data());
+            if (!cache.find(row)) cache.insert(row, buf.data());
+        }
+        CHECK(cache.size() <= cache.capacity(), "scan exceeded capacity");
+        uint32_t retained = 0;
+        for (uint32_t r = 0; r < kHot; ++r) {
+            const uint8_t* p = cache.find(r);
+            if (p != nullptr) {
+                expected_row(r, kRb, buf.data());
+                CHECK(std::memcmp(p, buf.data(), kRb) == 0, "retained hot row %u corrupted", r);
+                ++retained;
+            }
+        }
+        const double hit_rate = (double) retained / (double) kHot;
+        CHECK(hit_rate >= 0.90, "TinyLFU scan resistance too low: %u/%u (%.1f%%)", retained, kHot, hit_rate * 100.0);
+    }
+
+    // 4. Advisory pinning: pin_if_present, insert_advisory, unpin, full-set pin immunity, and O(1) generation release.
+    {
+        constexpr uint64_t kCap = 8;   // 2 sets x 4 ways -> every key's candidate pair covers all 8 ways
+        constexpr uint32_t kRb = 90;
+        ng::RowCache cache;
+        cache.init(kCap, kRb);
+        std::vector<uint8_t> buf(kRb);
+
+        for (uint32_t r = 0; r < 8; ++r) {
+            expected_row(r, kRb, buf.data());
+            cache.insert(r, buf.data());
+        }
+        // Pin rows 0..3 via pin_if_present.
+        for (uint32_t r = 0; r < 4; ++r) {
+            CHECK(cache.pin_if_present(r), "pin_if_present(%u) failed", r);
+            CHECK(cache.is_pinned(r), "row %u should report pinned", r);
+        }
+        CHECK(!cache.pin_if_present(999), "pin_if_present on absent row must fail");
+
+        // Flood with high-frequency unpinned contenders: rows 0..3 must NEVER be evicted.
+        for (uint32_t r = 100; r < 140; ++r) {
+            expected_row(r, kRb, buf.data());
+            for (int k = 0; k < 5; ++k) cache.insert(r, buf.data());
+        }
+        for (uint32_t r = 0; r < 4; ++r) {
+            const uint8_t* p = cache.find(r);
+            expected_row(r, kRb, buf.data());
+            CHECK(p != nullptr && std::memcmp(p, buf.data(), kRb) == 0, "pinned row %u was evicted", r);
+            CHECK(cache.is_pinned(r), "find() must preserve active pin on row %u", r);
+        }
+
+        // insert_advisory admits a brand-new freq=1 row even when all unpinned ways are hot.
+        expected_row(500, kRb, buf.data());
+        CHECK(cache.insert_advisory(500, buf.data()) != nullptr, "insert_advisory failed to admit");
+        CHECK(cache.is_pinned(500) && cache.find(500) != nullptr, "advisory row 500 missing or unpinned");
+
+        // Pin all 8 currently resident slots (rows 0..3 + 500 + 3 more advisory rows).
+        for (uint32_t r = 501; r < 504; ++r) {
+            expected_row(r, kRb, buf.data());
+            CHECK(cache.insert_advisory(r, buf.data()) != nullptr, "insert_advisory(%u) failed", r);
+        }
+        // Normal insert must NOT evict when all 8 candidate ways are actively pinned.
+        expected_row(600, kRb, buf.data());
+        for (int k = 0; k < 20; ++k) {
+            CHECK(cache.insert(600, buf.data()) == nullptr, "normal insert evicted an actively pinned row");
+        }
+        for (uint32_t r : {0u, 1u, 2u, 3u, 500u, 501u, 502u, 503u}) {
+            CHECK(cache.find(r) != nullptr && cache.is_pinned(r), "all-pinned row %u lost", r);
+        }
+
+        // Unpin one row: normal high-frequency insert may now evict ONLY that unpinned row.
+        CHECK(cache.unpin(503) && !cache.is_pinned(503), "unpin(503) failed");
+        CHECK(cache.insert(600, buf.data()) != nullptr, "insert should evict newly unpinned row 503");
+        CHECK(cache.find(503) == nullptr && cache.find(600) != nullptr, "row 600 did not replace unpinned 503");
+        for (uint32_t r : {0u, 1u, 2u, 3u, 500u, 501u, 502u}) {
+            CHECK(cache.find(r) != nullptr, "still-pinned row %u was evicted", r);
+        }
+
+        // O(1) generation advance releases all remaining pins at once.
+        cache.advance_pin_generation();
+        for (uint32_t r : {0u, 1u, 2u, 3u, 500u, 501u, 502u}) {
+            CHECK(!cache.is_pinned(r), "row %u still pinned after advance_pin_generation", r);
+        }
+    }
+
+    // 5. Count-Min Sketch saturation at 255, periodic halving at 10 * capacity, and phase-change adaptation.
+    {
+        constexpr uint64_t kCap = 64;
+        constexpr uint32_t kRb = 90;
+        ng::RowCache cache;
+        cache.init(kCap, kRb);
+        std::vector<uint8_t> buf(kRb);
+        expected_row(7, kRb, buf.data());
+        cache.insert(7, buf.data());
+        // Touch row 7 300 times (below 10 * 64 = 640 halving threshold): must saturate at 255.
+        for (int i = 0; i < 300; ++i) CHECK(cache.find(7) != nullptr, "row 7 missing");
+        CHECK(cache.sketch_halvings() == 0, "unexpected early halving");
+        CHECK(cache.estimate_frequency(7) == 255, "counter did not saturate at 255 (got %u)",
+              (unsigned) cache.estimate_frequency(7));
+
+        // Push observations past 10 * capacity = 640 to trigger halving.
+        for (uint32_t r = 1000; r < 1400; ++r) {
+            expected_row(r, kRb, buf.data());
+            cache.insert(r, buf.data());
+        }
+        CHECK(cache.sketch_halvings() >= 1, "expected at least one sketch halving");
+        const uint8_t aged = cache.estimate_frequency(7);
+        CHECK(aged <= 128 && aged >= 100, "halved counter out of expected range: %u", (unsigned) aged);
+
+        // Phase change: warm set A (48 rows, 8x), then switch permanently to set B (48 rows, 16x across aging).
+        ng::RowCache phase;
+        phase.init(64, kRb);
+        for (int pass = 0; pass < 8; ++pass) {
+            for (uint32_t r = 0; r < 48; ++r) {
+                expected_row(r, kRb, buf.data());
+                if (!phase.find(r)) phase.insert(r, buf.data());
+            }
+        }
+        for (int pass = 0; pass < 20; ++pass) {
+            for (uint32_t r = 1000; r < 1048; ++r) {
+                expected_row(r, kRb, buf.data());
+                if (!phase.find(r)) phase.insert(r, buf.data());
+            }
+        }
+        CHECK(phase.sketch_halvings() >= 1, "phase-change workload did not trigger halving");
+        uint32_t b_hits = 0;
+        for (uint32_t r = 1000; r < 1048; ++r) {
+            if (phase.find(r) != nullptr) ++b_hits;
+        }
+        CHECK(b_hits >= 44, "new working set failed to displace stale set after aging: %u/48", b_hits);
+    }
+}
+
 int run(const std::filesystem::path& dir, uint32_t rb) {
     const std::filesystem::path path = dir / ("table_" + std::to_string(rb) + ".bin");
     if (!make_table(path, kRows, rb)) { std::fprintf(stderr, "cannot write %s\n", path.string().c_str()); return 2; }
@@ -166,6 +394,88 @@ int run(const std::filesystem::path& dir, uint32_t rb) {
         CHECK(rd.cache_size() == 8, "eviction changed occupancy");
         rd.close();
         CHECK(rd.cache_size() == 0 && rd.cache_capacity() == 0, "close retained cache entries");
+    }
+
+    // End-to-end PleReader scan resistance + advisory pinning (issue_advisory, pin_rows, unpin_rows, release_advisory_pins).
+    {
+        constexpr uint64_t kCap = 512;
+        constexpr uint32_t kHot = 320;
+        constexpr uint32_t kCold = 2560;   // 5x cache capacity
+        ng::PleReader rd;
+        std::string err;
+        CHECK(rd.open(path.string(), kHeader, kRows, 32, kCap, err, rb), "open scan test: %s", err.c_str());
+
+        std::vector<uint32_t> hot(kHot);
+        for (uint32_t i = 0; i < kHot; ++i) hot[i] = i * 3u + 1u;
+        std::vector<uint8_t> hot_out((size_t) kHot * rb);
+        for (int pass = 0; pass < 4; ++pass) {
+            const auto tk = rd.issue(hot.data(), hot.size(), hot_out.data());
+            CHECK(rd.collect(tk, err), "hot warm pass %d: %s", pass, err.c_str());
+            rows_match(hot, hot_out.data(), rb, "hot warm");
+        }
+        // Issue an advisory-pinned lookahead batch (fresh rows not in hot set).
+        std::vector<uint32_t> adv(16);
+        for (uint32_t i = 0; i < 16; ++i) adv[i] = 200000u + i * 5u;
+        std::vector<uint8_t> adv_out(adv.size() * rb);
+        {
+            const auto tk = rd.issue_advisory(adv.data(), adv.size(), adv_out.data());
+            CHECK(rd.collect(tk, err), "issue_advisory: %s", err.c_str());
+            rows_match(adv, adv_out.data(), rb, "issue_advisory");
+        }
+        // Stream a 5x cold scan in batches (exercises 16-ahead software prefetch + TinyLFU rejection).
+        std::vector<uint32_t> cold(kCold);
+        for (uint32_t i = 0; i < kCold; ++i) cold[i] = 50000u + i;
+        std::vector<uint8_t> cold_out((size_t) kCold * rb);
+        {
+            const auto tk = rd.issue(cold.data(), cold.size(), cold_out.data());
+            CHECK(rd.collect(tk, err), "cold scan: %s", err.c_str());
+            rows_match(cold, cold_out.data(), rb, "cold scan");
+        }
+        // Verify hot working set retained >= 90% hit rate and ALL 16 advisory-pinned rows hit cache (zero SSD reads).
+        rd.reset_stats();
+        {
+            const auto tk = rd.issue(hot.data(), hot.size(), hot_out.data());
+            CHECK(rd.collect(tk, err), "hot re-read: %s", err.c_str());
+            rows_match(hot, hot_out.data(), rb, "hot re-read");
+            const auto st = rd.snapshot();
+            CHECK(st.cache_hits >= (uint64_t) (kHot * 9 / 10), "PleReader scan resistance too low: %llu/%u hits",
+                  (unsigned long long) st.cache_hits, kHot);
+        }
+        rd.reset_stats();
+        {
+            const auto tk = rd.issue(adv.data(), adv.size(), adv_out.data());
+            CHECK(rd.collect(tk, err), "advisory re-read: %s", err.c_str());
+            rows_match(adv, adv_out.data(), rb, "advisory re-read");
+            const auto st = rd.snapshot();
+            CHECK(st.cache_hits == adv.size() && st.reads == 0,
+                  "advisory-pinned rows were evicted: hits=%llu/%zu reads=%llu",
+                  (unsigned long long) st.cache_hits, adv.size(), (unsigned long long) st.reads);
+        }
+        // Test pin_rows, unpin_rows, and release_advisory_pins under concurrent callers.
+        CHECK(rd.pin_rows(hot.data(), 32) > 0, "pin_rows returned 0 for resident hot rows");
+        rd.unpin_rows(hot.data(), 16);
+        rd.release_advisory_pins();
+        {
+            std::atomic<bool> done{false};
+            std::thread pinner([&] {
+                for (int i = 0; i < 64 && !done.load(std::memory_order_relaxed); ++i) {
+                    std::vector<uint8_t> tmp(adv.size() * rb);
+                    const auto tk = rd.issue_advisory(adv.data(), adv.size(), tmp.data());
+                    std::string e;
+                    if (!rd.collect(tk, e)) { CHECK(false, "concurrent advisory: %s", e.c_str()); break; }
+                    rows_match(adv, tmp.data(), rb, "concurrent advisory");
+                    rd.pin_rows(hot.data(), 32);
+                    rd.unpin_rows(hot.data(), 16);
+                    rd.release_advisory_pins();
+                }
+            });
+            std::set<uint32_t> adv_ids;
+            hammer(rd, rb, 3, 0.25, adv_ids, "concurrent advisory + hammer");
+            done.store(true, std::memory_order_relaxed);
+            pinner.join();
+        }
+        CHECK(rd.cache_size() <= rd.cache_capacity(), "scan/advisory test exceeded cache bound");
+        rd.close();
     }
 
     // A window as one request, as one request per token and one per row: the same bytes.
@@ -271,7 +581,8 @@ int main() {
         std::fprintf(stderr, "cannot create temp dir %s: %s\n", dir.string().c_str(), ec.message().c_str());
         return 2;
     }
-    int rc = run(dir, ng::ROW_BYTES);
+    test_row_cache_unit();
+    int rc = g_fail ? 1 : run(dir, ng::ROW_BYTES);
     if (rc == 0) rc = run(dir, 176);   // a row size that straddles pages more often
     std::filesystem::remove_all(dir, ec);
     return rc;
