@@ -3,6 +3,8 @@
 
 #include "basalt/platform/file.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -10,6 +12,7 @@
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -20,6 +23,17 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__linux__) && defined(__has_include)
+#if __has_include(<linux/io_uring.h>) && __has_include(<sys/syscall.h>) && __has_include(<sys/mman.h>)
+#include <linux/io_uring.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#if defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter) && defined(__NR_io_uring_register)
+#define BASALT_HAS_IO_URING 1
+#endif
+#endif
+#endif
 #endif
 
 namespace basalt::platform {
@@ -79,6 +93,24 @@ bool valid_workers(int workers, std::string& err) {
     if (workers >= 0 && workers <= 256) return true;
     err = "DirectFile: workers must be 0 (default) or 1..256";
     return false;
+}
+
+bool valid_request(uint64_t offset, const void* buffer, uint32_t length) {
+    const uint32_t align = DirectFile::alignment();
+    return buffer != nullptr && length != 0 && (offset % align) == 0 && (length % align) == 0 &&
+           (reinterpret_cast<uintptr_t>(buffer) % align) == 0 && offset <= UINT64_MAX - length;
+}
+
+bool valid_batch(bool open, const ReadRequest* reqs, size_t count, std::string& err) {
+    if (!open) { err = "DirectFile: not open"; return false; }
+    if (count == 0) return true;
+    if (reqs == nullptr) { err = "DirectFile: null batch"; return false; }
+    for (size_t i = 0; i < count; ++i)
+        if (!valid_request(reqs[i].offset, reqs[i].buffer, reqs[i].length)) {
+            err = "DirectFile: unaligned request";
+            return false;
+        }
+    return true;
 }
 }  // namespace
 
@@ -274,11 +306,12 @@ void DirectFile::close() {
 
 bool DirectFile::is_open() const { return impl_->file != INVALID_HANDLE_VALUE; }
 bool DirectFile::bypasses_cache() const { return is_open() && impl_->no_buffering; }
+bool DirectFile::uses_io_uring() const { return false; }
 uint64_t DirectFile::size() const { return impl_->size; }
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
     if (!is_open()) { err = "DirectFile: not open"; return false; }
-    if (offset % alignment() || length % alignment() || ((uintptr_t) buffer) % alignment() || length == 0) {
+    if (!valid_request(offset, buffer, length)) {
         err = "DirectFile: unaligned request";
         return false;
     }
@@ -287,6 +320,19 @@ bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t
         impl_->queue.push_back(Pending{offset, buffer, length, tag});
     }
     impl_->cv.notify_one();
+    return true;
+}
+
+bool DirectFile::submit_batch(const ReadRequest* reqs, size_t count, std::string& err) {
+    if (!valid_batch(is_open(), reqs, count, err)) return false;
+    if (count == 0) return true;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        for (size_t i = 0; i < count; ++i)
+            impl_->queue.push_back(Pending{reqs[i].offset, reqs[i].buffer, reqs[i].length, reqs[i].tag});
+    }
+    if (count == 1) impl_->cv.notify_one();
+    else impl_->cv.notify_all();
     return true;
 }
 
@@ -358,18 +404,414 @@ void DirectFile::wake() {
 
 #else
 // ------------------------------------------------------------------------------------------------ POSIX
-// A pool of threads, each doing blocking O_DIRECT preads, so reads run in parallel (the thread
-// count is the queue depth).
+#if defined(BASALT_HAS_IO_URING)
+namespace {
+
+constexpr uint32_t kUringDepth = 128;
+constexpr uint32_t kUringStagingSlots = 64;
+constexpr uint32_t kUringMaxCoalesce = 65536;    // 64 KiB fixed staging slot
+constexpr size_t kUringMultiLaneMinOps = 8;
+constexpr uint32_t kUringMaxTransientRetries = 64;
+
+inline int sys_io_uring_setup(uint32_t entries, io_uring_params* params) {
+    return (int) ::syscall(__NR_io_uring_setup, entries, params);
+}
+inline int sys_io_uring_enter(int fd, uint32_t to_submit, uint32_t min_complete, uint32_t flags) {
+    return (int) ::syscall(__NR_io_uring_enter, fd, to_submit, min_complete, flags, nullptr, (size_t) 0);
+}
+inline int sys_io_uring_register(int fd, unsigned int opcode, const void* arg, unsigned int nr_args) {
+    return (int) ::syscall(__NR_io_uring_register, fd, opcode, arg, nr_args);
+}
+
+bool uring_disabled_by_env() {
+    const char* v = std::getenv("BASALT_NO_IO_URING");
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
+
+int default_uring_lanes(int workers) {
+    if (workers > 0) return std::min(workers, 8);
+    return std::min(4, std::max(2, (int) (std::thread::hardware_concurrency() / 4)));
+}
+
+struct CoalescedOp {
+    uint64_t offset = 0;
+    uint32_t length = 0;
+    bool use_fixed = true;
+    std::vector<Pending> frags;
+};
+
+void coalesce_pending(std::vector<Pending>& raw, std::vector<CoalescedOp>& out) {
+    if (raw.empty()) return;
+    std::vector<Pending> small;
+    small.reserve(raw.size());
+    for (const Pending& p : raw) {
+        if (p.length > kUringMaxCoalesce) out.push_back(CoalescedOp{p.offset, p.length, false, {p}});
+        else small.push_back(p);
+    }
+    if (small.empty()) return;
+    if (small.size() > 1) {
+        std::sort(small.begin(), small.end(), [](const Pending& a, const Pending& b) {
+            return a.offset != b.offset ? a.offset < b.offset : a.length < b.length;
+        });
+    }
+    const size_t small_begin = out.size();
+    for (const Pending& p : small) {
+        const uint64_t p_end = p.offset + p.length;
+        if (out.size() > small_begin) {
+            CoalescedOp& cur = out.back();
+            const uint64_t cur_end = cur.offset + cur.length;
+            if (p.offset <= cur_end) {
+                const uint64_t merged_end = std::max(cur_end, p_end);
+                if (merged_end - cur.offset <= kUringMaxCoalesce) {
+                    cur.length = (uint32_t) (merged_end - cur.offset);
+                    cur.frags.push_back(p);
+                    continue;
+                }
+            }
+        }
+        out.push_back(CoalescedOp{p.offset, p.length, true, {p}});
+    }
+}
+
+struct UringSlot {
+    CoalescedOp op;
+    uint32_t done = 0, retries = 0;
+    bool active = false, force_async = false;
+    struct iovec iov{};
+};
+
+/// One parked io_uring worker lane owning an independent ring, registered file, and fixed aligned staging arena.
+struct UringLane {
+    int ring_fd = -1;
+    void *sq_ptr = nullptr, *cq_ptr = nullptr;
+    size_t sq_ring_sz = 0, cq_ring_sz = 0, sqes_sz = 0;
+    bool single_mmap = false, files_registered = false, buffers_registered = false;
+    io_uring_sqe* sqes = nullptr;
+    uint32_t *sq_head = nullptr, *sq_tail = nullptr, *sq_array = nullptr;
+    uint32_t *cq_head = nullptr, *cq_tail = nullptr;
+    io_uring_cqe* cqes = nullptr;
+    uint32_t sq_mask = 0, sq_entries = 0, cq_mask = 0, cq_entries = 0, max_inflight = 0, local_sq_tail = 0;
+    uint8_t* staging_buf = nullptr;
+    size_t staging_bytes = 0;
+    std::vector<UringSlot> slots;
+    std::vector<uint32_t> free_slots;
+
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<Pending> inbox_raw;
+    std::vector<CoalescedOp> inbox_ops;
+    bool stop = false;
+    std::atomic<bool> has_inbox{false}, stop_flag{false};
+    std::thread thread;
+
+    ~UringLane() { destroy(); }
+
+    bool init(int file_fd) {
+        auto fail = [&]() -> bool { destroy(); return false; };
+        io_uring_params p;
+        std::memset(&p, 0, sizeof(p));
+        if ((ring_fd = sys_io_uring_setup(kUringDepth, &p)) < 0) return false;
+        (void) fcntl(ring_fd, F_SETFD, FD_CLOEXEC);
+
+        sq_ring_sz = (size_t) p.sq_off.array + (size_t) p.sq_entries * sizeof(uint32_t);
+        cq_ring_sz = (size_t) p.cq_off.cqes + (size_t) p.cq_entries * sizeof(io_uring_cqe);
+        single_mmap = (p.features & IORING_FEAT_SINGLE_MMAP) != 0;
+        if (single_mmap) sq_ring_sz = cq_ring_sz = std::max(sq_ring_sz, cq_ring_sz);
+        auto map_ring = [&](size_t sz, off_t off) -> void* {
+            void* m = ::mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring_fd, off);
+            return m == MAP_FAILED ? nullptr : m;
+        };
+        if ((sq_ptr = map_ring(sq_ring_sz, IORING_OFF_SQ_RING)) == nullptr) return fail();
+        cq_ptr = single_mmap ? sq_ptr : map_ring(cq_ring_sz, IORING_OFF_CQ_RING);
+        if (cq_ptr == nullptr) return fail();
+        sqes_sz = (size_t) p.sq_entries * sizeof(io_uring_sqe);
+        if ((sqes = static_cast<io_uring_sqe*>(map_ring(sqes_sz, IORING_OFF_SQES))) == nullptr) return fail();
+
+        auto* sb = static_cast<uint8_t*>(sq_ptr);
+        auto* cb = static_cast<uint8_t*>(cq_ptr);
+        sq_head = reinterpret_cast<uint32_t*>(sb + p.sq_off.head);
+        sq_tail = reinterpret_cast<uint32_t*>(sb + p.sq_off.tail);
+        sq_mask = *reinterpret_cast<uint32_t*>(sb + p.sq_off.ring_mask);
+        sq_entries = *reinterpret_cast<uint32_t*>(sb + p.sq_off.ring_entries);
+        sq_array = reinterpret_cast<uint32_t*>(sb + p.sq_off.array);
+        cq_head = reinterpret_cast<uint32_t*>(cb + p.cq_off.head);
+        cq_tail = reinterpret_cast<uint32_t*>(cb + p.cq_off.tail);
+        cq_mask = *reinterpret_cast<uint32_t*>(cb + p.cq_off.ring_mask);
+        cq_entries = *reinterpret_cast<uint32_t*>(cb + p.cq_off.ring_entries);
+        cqes = reinterpret_cast<io_uring_cqe*>(cb + p.cq_off.cqes);
+        if (sq_entries == 0 || cq_entries == 0 || (sq_entries & (sq_entries - 1)) != 0 ||
+            (cq_entries & (cq_entries - 1)) != 0) return fail();
+        local_sq_tail = *sq_tail;
+
+        int fds[1] = {file_fd};
+        if (sys_io_uring_register(ring_fd, IORING_REGISTER_FILES, fds, 1) != 0) return fail();
+        files_registered = true;
+        max_inflight = std::min<uint32_t>(kUringStagingSlots, std::min(sq_entries, cq_entries));
+        staging_bytes = (size_t) max_inflight * kUringMaxCoalesce;
+        if ((staging_buf = static_cast<uint8_t*>(DirectFile::alloc_aligned(staging_bytes))) == nullptr) return fail();
+        struct iovec iov{staging_buf, staging_bytes};
+        if (sys_io_uring_register(ring_fd, IORING_REGISTER_BUFFERS, &iov, 1) != 0) return fail();
+        buffers_registered = true;
+        slots.resize(max_inflight);
+        free_slots.reserve(max_inflight);
+        for (uint32_t s = max_inflight; s-- > 0;) free_slots.push_back(s);
+        return true;
+    }
+
+    void destroy() {
+        if (ring_fd >= 0) {
+            if (buffers_registered) (void) sys_io_uring_register(ring_fd, IORING_UNREGISTER_BUFFERS, nullptr, 0);
+            if (files_registered) (void) sys_io_uring_register(ring_fd, IORING_UNREGISTER_FILES, nullptr, 0);
+            buffers_registered = files_registered = false;
+        }
+        if (sqes != nullptr) { ::munmap(sqes, sqes_sz); sqes = nullptr; }
+        if (cq_ptr != nullptr && !single_mmap) ::munmap(cq_ptr, cq_ring_sz);
+        cq_ptr = nullptr;
+        if (sq_ptr != nullptr) { ::munmap(sq_ptr, sq_ring_sz); sq_ptr = nullptr; }
+        single_mmap = false;
+        if (ring_fd >= 0) { ::close(ring_fd); ring_fd = -1; }
+        DirectFile::free_aligned(staging_buf);
+        staging_buf = nullptr; staging_bytes = 0;
+        slots.clear(); free_slots.clear();
+    }
+
+    template <typename PublishFn>
+    void run(bool no_buffering, PublishFn&& publish_done) {
+        std::vector<Pending> local_raw;
+        std::vector<CoalescedOp> local_ops;
+        std::vector<uint32_t> retry_slots;
+        std::vector<Completion> batch_done;
+        size_t next_op = 0;
+        uint32_t inflight = 0;
+
+        auto pull_inbox = [&](bool block) -> bool {
+            std::unique_lock<std::mutex> lk(mu);
+            if (block) cv.wait(lk, [&] { return stop || !inbox_raw.empty() || !inbox_ops.empty(); });
+            if (stop) { inbox_raw.clear(); inbox_ops.clear(); has_inbox.store(false, std::memory_order_relaxed); return false; }
+            if (!inbox_raw.empty()) local_raw.swap(inbox_raw);
+            for (CoalescedOp& op : inbox_ops) local_ops.push_back(std::move(op));
+            inbox_ops.clear();
+            has_inbox.store(false, std::memory_order_relaxed);
+            lk.unlock();
+            if (!local_raw.empty()) { coalesce_pending(local_raw, local_ops); local_raw.clear(); }
+            return true;
+        };
+        auto prep_sqe = [&](uint32_t slot_idx) {
+            UringSlot& slot = slots[slot_idx];
+            const uint32_t idx = local_sq_tail & sq_mask;
+            io_uring_sqe& sqe = sqes[idx];
+            std::memset(&sqe, 0, sizeof(sqe));
+            sqe.flags = (uint8_t) (IOSQE_FIXED_FILE | (slot.force_async ? IOSQE_ASYNC : 0u));
+            sqe.fd = 0; sqe.off = slot.op.offset + slot.done; sqe.user_data = slot_idx;
+            if (slot.op.use_fixed) {
+                sqe.opcode = IORING_OP_READ_FIXED;
+                sqe.addr = (uint64_t) (uintptr_t) (staging_buf + (size_t) slot_idx * kUringMaxCoalesce + slot.done);
+                sqe.len = slot.op.length - slot.done;
+                sqe.buf_index = 0;
+            } else {
+                slot.iov.iov_base = static_cast<uint8_t*>(slot.op.frags[0].buffer) + slot.done;
+                slot.iov.iov_len = slot.op.length - slot.done;
+                sqe.opcode = IORING_OP_READV;
+                sqe.addr = (uint64_t) (uintptr_t) &slot.iov;
+                sqe.len = 1;
+            }
+            sq_array[idx] = idx;
+            ++local_sq_tail; ++inflight;
+        };
+        auto complete_slot = [&](uint32_t slot_idx, bool ok, uint32_t os_error, bool stopping) {
+            UringSlot& slot = slots[slot_idx];
+            if (!stopping) {
+                if (!ok) {
+                    for (const Pending& p : slot.op.frags) batch_done.push_back(Completion{p.tag, 0, false, os_error});
+                } else if (slot.op.use_fixed) {
+                    const uint8_t* src = staging_buf + (size_t) slot_idx * kUringMaxCoalesce;
+                    for (const Pending& p : slot.op.frags) {
+                        const uint64_t rel = p.offset - slot.op.offset;
+                        const uint32_t avail = rel < slot.done ? std::min<uint32_t>(p.length, slot.done - (uint32_t) rel) : 0u;
+                        if (avail > 0) std::memcpy(p.buffer, src + rel, avail);
+                        batch_done.push_back(Completion{p.tag, avail, true, 0});
+                    }
+                } else {
+                    batch_done.push_back(Completion{slot.op.frags[0].tag, slot.done, true, 0});
+                }
+            }
+            slot.op.frags.clear(); slot.active = slot.force_async = false; slot.done = slot.retries = 0;
+            free_slots.push_back(slot_idx);
+        };
+        auto reap_cqes = [&](bool stopping) -> uint32_t {
+            uint32_t head = *cq_head, reaped = 0;
+            const uint32_t tail = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
+            for (; head != tail; ++head, ++reaped) {
+                const io_uring_cqe& cqe = cqes[head & cq_mask];
+                const uint32_t s = (uint32_t) cqe.user_data;
+                const int32_t res = cqe.res;
+                if (inflight > 0) --inflight;
+                if (s >= max_inflight || !slots[s].active) continue;
+                if (stopping) { complete_slot(s, true, 0, true); continue; }
+                UringSlot& slot = slots[s];
+                if (res < 0) {
+                    const uint32_t err = (uint32_t) (-res);
+                    if ((err == EAGAIN || err == EINTR) && slot.retries < kUringMaxTransientRetries) {
+                        ++slot.retries; if (err == EAGAIN) slot.force_async = true;
+                        retry_slots.push_back(s);
+                    } else { complete_slot(s, false, err, false); }
+                } else if (res == 0) {
+                    complete_slot(s, true, 0, false);
+                } else {
+                    slot.done = std::min(slot.op.length, slot.done + (uint32_t) res);
+                    slot.retries = 0; slot.force_async = false;
+                    if (slot.done >= slot.op.length || (no_buffering && (slot.done % DirectFile::alignment()) != 0))
+                        complete_slot(s, true, 0, false);
+                    else retry_slots.push_back(s);
+                }
+            }
+            if (reaped > 0) __atomic_store_n(cq_head, head, __ATOMIC_RELEASE);
+            return reaped;
+        };
+
+        for (;;) {
+            if (!pull_inbox(/*block=*/true)) return;
+            while (next_op < local_ops.size() || !retry_slots.empty() || inflight > 0) {
+                bool stopping = stop_flag.load(std::memory_order_acquire);
+                if (!stopping && has_inbox.load(std::memory_order_acquire) && !pull_inbox(/*block=*/false))
+                    stopping = true;
+                if (stopping) {
+                    local_ops.clear(); next_op = 0;
+                    for (uint32_t s : retry_slots) complete_slot(s, true, 0, true);
+                    retry_slots.clear();
+                } else {
+                    uint32_t sq_avail = sq_entries - (local_sq_tail - __atomic_load_n(sq_head, __ATOMIC_ACQUIRE));
+                    while (sq_avail > 0 && !retry_slots.empty()) {
+                        prep_sqe(retry_slots.back()); retry_slots.pop_back(); --sq_avail;
+                    }
+                    while (sq_avail > 0 && next_op < local_ops.size() && !free_slots.empty()) {
+                        const uint32_t s = free_slots.back(); free_slots.pop_back();
+                        UringSlot& slot = slots[s];
+                        slot.op = std::move(local_ops[next_op++]);
+                        slot.done = slot.retries = 0; slot.active = true; slot.force_async = false;
+                        prep_sqe(s); --sq_avail;
+                    }
+                }
+                __atomic_store_n(sq_tail, local_sq_tail, __ATOMIC_RELEASE);
+                reap_cqes(stopping);
+
+                const uint32_t pending_sq = local_sq_tail - __atomic_load_n(sq_head, __ATOMIC_ACQUIRE);
+                const bool can_more = !stopping && (!retry_slots.empty() || (next_op < local_ops.size() && !free_slots.empty()));
+                const bool need_wait = inflight > 0 && !can_more && batch_done.empty();
+                if (pending_sq > 0 || need_wait) {
+                    for (;;) {
+                        const uint32_t to_sub = local_sq_tail - __atomic_load_n(sq_head, __ATOMIC_ACQUIRE);
+                        const uint32_t min_c = (need_wait && inflight > 0) ? 1u : 0u;
+                        if (to_sub == 0 && min_c == 0) break;
+                        if (sys_io_uring_enter(ring_fd, to_sub, min_c, min_c > 0 ? IORING_ENTER_GETEVENTS : 0u) >= 0) break;
+                        const int e = errno;
+                        if (e == EINTR) continue;
+                        if (e == EBUSY || e == EAGAIN) {
+                            if (reap_cqes(stopping) > 0) break;
+                            std::this_thread::yield();
+                            continue;
+                        }
+                        const uint32_t err = (uint32_t) e;
+                        for (uint32_t s = 0; s < max_inflight; ++s)
+                            if (slots[s].active) complete_slot(s, false, err, stopping);
+                        retry_slots.clear();
+                        for (; next_op < local_ops.size(); ++next_op)
+                            if (!stopping)
+                                for (const Pending& p : local_ops[next_op].frags)
+                                    batch_done.push_back(Completion{p.tag, 0, false, err});
+                        inflight = 0; break;
+                    }
+                    reap_cqes(stopping);
+                }
+                if (!batch_done.empty()) { publish_done(batch_done); batch_done.clear(); }
+                if (stopping && inflight == 0) return;
+            }
+            local_ops.clear(); next_op = 0;
+        }
+    }
+};
+
+}  // namespace
+#endif  // defined(BASALT_HAS_IO_URING)
+
+// Multi-lane io_uring on Linux when available, falling back automatically to an O_DIRECT pread thread pool.
 struct DirectFile::Impl {
     int fd = -1;
-    bool no_buffering = false;
+    bool no_buffering = false, using_uring = false, stop = false;
     uint64_t size = 0;
     std::mutex mu;
     std::condition_variable cv_work, cv_done;
     std::deque<Pending> queue;
     std::deque<Completion> done;
-    bool stop = false;
     std::vector<std::thread> pool;
+#if defined(BASALT_HAS_IO_URING)
+    std::vector<std::unique_ptr<UringLane>> lanes;
+    std::atomic<uint32_t> submit_seq{0}, rr_lane{0};
+
+    void publish_done(const std::vector<Completion>& batch) {
+        std::lock_guard<std::mutex> lk(mu);
+        const bool was_empty = done.empty();
+        for (const Completion& c : batch) done.push_back(c);
+        if (was_empty) cv_done.notify_all();
+    }
+
+    bool try_init_uring(int workers) {
+        if (uring_disabled_by_env()) return false;
+        const int n = default_uring_lanes(workers);
+        lanes.reserve((size_t) n);
+        for (int i = 0; i < n; ++i) {
+            auto lane = std::make_unique<UringLane>();
+            if (!lane->init(fd)) { lanes.clear(); return false; }
+            lanes.push_back(std::move(lane));
+        }
+        try {
+            const bool direct = no_buffering;
+            for (auto& lane : lanes) {
+                UringLane* lp = lane.get();
+                lp->thread = std::thread([this, lp, direct] {
+                    lp->run(direct, [this](const std::vector<Completion>& b) { publish_done(b); });
+                });
+            }
+        } catch (...) { stop_uring(); return false; }
+        using_uring = true;
+        return true;
+    }
+
+    void stop_uring() {
+        for (auto& lane : lanes) {
+            lane->stop_flag.store(true, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lk(lane->mu);
+                lane->stop = true; lane->inbox_raw.clear(); lane->inbox_ops.clear();
+                lane->has_inbox.store(false, std::memory_order_relaxed);
+            }
+            lane->cv.notify_one();
+        }
+        for (auto& lane : lanes) if (lane->thread.joinable()) lane->thread.join();
+        lanes.clear(); using_uring = false;
+    }
+
+    void dispatch_coalesced(std::vector<CoalescedOp>& ops) {
+        if (ops.empty() || lanes.empty()) return;
+        const size_t nl = lanes.size();
+        const size_t active = (ops.size() < kUringMultiLaneMinOps || nl == 1)
+                                  ? 1u : std::min(nl, std::max<size_t>(2, ops.size() / 4));
+        const size_t base = ops.size() / active, rem = ops.size() % active;
+        const size_t start = rr_lane.fetch_add((uint32_t) active, std::memory_order_relaxed) % nl;
+        for (size_t i = 0, pos = 0; i < active; ++i) {
+            const size_t take = base + (i < rem ? 1 : 0);
+            if (take == 0) continue;
+            UringLane& lane = *lanes[(start + i) % nl];
+            {
+                std::lock_guard<std::mutex> lk(lane.mu);
+                for (size_t k = 0; k < take; ++k) lane.inbox_ops.push_back(std::move(ops[pos + k]));
+                lane.has_inbox.store(true, std::memory_order_release);
+            }
+            lane.cv.notify_one();
+            pos += take;
+        }
+    }
+#endif
 
     void worker() {
         std::unique_lock<std::mutex> lk(mu);
@@ -379,25 +821,20 @@ struct DirectFile::Impl {
             const Pending p = queue.front();
             queue.pop_front();
             lk.unlock();
-            uint32_t total = 0;
+            uint32_t total = 0, os_error = 0;
             bool ok = true;
-            uint32_t os_error = 0;
             auto* dst = static_cast<uint8_t*>(p.buffer);
             while (total < p.length) {
                 const ssize_t got = pread(fd, dst + total, p.length - total, (off_t) (p.offset + total));
                 if (got < 0) {
                     if (errno == EINTR) continue;
-                    ok = false;
-                    os_error = (uint32_t) errno;
-                    total = 0;
-                    break;
+                    ok = false; os_error = (uint32_t) errno; total = 0; break;
                 }
                 if (got == 0) break;   // end of file
                 total += (uint32_t) got;
                 if (no_buffering && (total % DirectFile::alignment()) != 0) break;   // unaligned short O_DIRECT read is EOF
             }
             lk.lock();
-            // only a waiter that found the list empty is blocked, so only the first completion needs to wake it
             const bool was_empty = done.empty();
             done.push_back(Completion{p.tag, total, ok, os_error});
             if (was_empty) cv_done.notify_all();
@@ -405,14 +842,10 @@ struct DirectFile::Impl {
     }
 
     void stop_pool() {
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            stop = true;
-        }
+        { std::lock_guard<std::mutex> lk(mu); stop = true; }
         cv_work.notify_all();
         for (std::thread& t : pool) t.join();
-        pool.clear();
-        stop = false;
+        pool.clear(); stop = false;
     }
 };
 
@@ -427,8 +860,6 @@ bool DirectFile::open(const std::string& path, std::string& err, int workers, bo
         impl_->no_buffering = true;
         impl_->fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
         if (impl_->fd < 0 && errno == EINVAL) {
-            // File systems without O_DIRECT (such as tmpfs, FUSE, or some ZFS/overlayfs mounts) return EINVAL: fall back
-            // to buffered reads and report bypasses_cache() == false.
             impl_->no_buffering = false;
             impl_->fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
         }
@@ -448,44 +879,75 @@ bool DirectFile::finish_open(const std::string& path, std::string& err, int work
     struct stat st;
     if (fstat(impl_->fd, &st) != 0) { err = "DirectFile: cannot size " + path; close(); return false; }
     impl_->size = (uint64_t) st.st_size;
-    // one blocking read per thread: a drive serves random pages at its full rate only with a deep queue
+#if defined(BASALT_HAS_IO_URING)
+    if (impl_->try_init_uring(workers)) return true;
+#endif
     const int n = workers == 0 ? 256 : workers;
     try {
-        impl_->pool.reserve(n);
+        impl_->pool.reserve((size_t) n);
         for (int i = 0; i < n; ++i) impl_->pool.emplace_back([this] { impl_->worker(); });
     } catch (const std::exception& e) {
-        close();
-        err = "DirectFile: cannot start issuing threads: " + std::string(e.what());
-        return false;
+        close(); err = "DirectFile: cannot start issuing threads: " + std::string(e.what()); return false;
     }
     return true;
 }
 
 void DirectFile::close() {
+#if defined(BASALT_HAS_IO_URING)
+    if (!impl_->lanes.empty()) impl_->stop_uring();
+#endif
     impl_->stop_pool();
     if (impl_->fd >= 0) ::close(impl_->fd);
-    impl_->fd = -1;
-    impl_->no_buffering = false;
-    impl_->size = 0;
-    impl_->done.clear();
-    impl_->queue.clear();
+    impl_->fd = -1; impl_->no_buffering = false; impl_->using_uring = false; impl_->size = 0;
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->done.clear(); impl_->queue.clear();
 }
 
 bool DirectFile::is_open() const { return impl_->fd >= 0; }
 bool DirectFile::bypasses_cache() const { return is_open() && impl_->no_buffering; }
+bool DirectFile::uses_io_uring() const { return is_open() && impl_->using_uring; }
 uint64_t DirectFile::size() const { return impl_->size; }
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
     if (!is_open()) { err = "DirectFile: not open"; return false; }
-    if (offset % alignment() || length % alignment() || ((uintptr_t) buffer) % alignment() || length == 0) {
-        err = "DirectFile: unaligned request";
-        return false;
+    if (!valid_request(offset, buffer, length)) { err = "DirectFile: unaligned request"; return false; }
+#if defined(BASALT_HAS_IO_URING)
+    if (impl_->using_uring) {
+        UringLane& lane = *impl_->lanes[(impl_->submit_seq.fetch_add(1, std::memory_order_relaxed) / 16) % impl_->lanes.size()];
+        {
+            std::lock_guard<std::mutex> lk(lane.mu);
+            lane.inbox_raw.push_back(Pending{offset, buffer, length, tag});
+            lane.has_inbox.store(true, std::memory_order_release);
+        }
+        lane.cv.notify_one();
+        return true;
     }
+#endif
+    { std::lock_guard<std::mutex> lk(impl_->mu); impl_->queue.push_back(Pending{offset, buffer, length, tag}); }
+    impl_->cv_work.notify_one();
+    return true;
+}
+
+bool DirectFile::submit_batch(const ReadRequest* reqs, size_t count, std::string& err) {
+    if (!valid_batch(is_open(), reqs, count, err)) return false;
+    if (count == 0) return true;
+#if defined(BASALT_HAS_IO_URING)
+    if (impl_->using_uring) {
+        std::vector<Pending> raw; raw.reserve(count);
+        for (size_t i = 0; i < count; ++i)
+            raw.push_back(Pending{reqs[i].offset, reqs[i].buffer, reqs[i].length, reqs[i].tag});
+        std::vector<CoalescedOp> ops; ops.reserve(count);
+        coalesce_pending(raw, ops);
+        impl_->dispatch_coalesced(ops);
+        return true;
+    }
+#endif
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
-        impl_->queue.push_back(Pending{offset, buffer, length, tag});
+        for (size_t i = 0; i < count; ++i)
+            impl_->queue.push_back(Pending{reqs[i].offset, reqs[i].buffer, reqs[i].length, reqs[i].tag});
     }
-    impl_->cv_work.notify_one();
+    if (count == 1) impl_->cv_work.notify_one(); else impl_->cv_work.notify_all();
     return true;
 }
 
@@ -504,10 +966,7 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
         else impl_->cv_done.wait_for(lk, std::chrono::milliseconds(timeout_ms), ready);
     }
     int n = 0;
-    while (n < max && !impl_->done.empty()) {
-        out[n++] = impl_->done.front();
-        impl_->done.pop_front();
-    }
+    while (n < max && !impl_->done.empty()) { out[n++] = impl_->done.front(); impl_->done.pop_front(); }
     return n;
 }
 #endif
