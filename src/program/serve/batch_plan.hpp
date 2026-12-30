@@ -951,28 +951,39 @@ inline int split_pipeline_ring_groups_count(int total_slots, int n_stages, const
     return best_k;
 }
 
-/// Build per-slot cumulative draft survival vectors `joint[i][k]` for `DraftCost::shares` and
-/// `batch_confident_shares` from a global policy and optional per-slot calibration states `slot_cal[i]`.
-/// Each `slot_cal[i]` may be null (falling back to the global prior).
-template <class Policy, class ReqCal>
-inline std::vector<std::vector<double>> calibrated_batch_joint(
-    const Policy& policy, const std::vector<const float*>& chances, const std::vector<int>& n_drafts,
-    int max_drafts, const std::vector<const ReqCal*>& slot_cal = {}) {
+/// Build per-slot cumulative survival vectors `joint[i][k]` for `DraftCost::shares` and `batch_confident_shares`.
+template <class RateFn>
+inline std::vector<std::vector<double>> build_batch_joint(const std::vector<const float*>& chances,
+                                                          const std::vector<int>& n_drafts, int max_drafts,
+                                                          RateFn&& rate) {
     const size_t n = std::min(chances.size(), n_drafts.size());
     std::vector<std::vector<double>> joint(n);
     if (max_drafts <= 0) return joint;
     for (size_t i = 0; i < n; ++i) {
         if (!chances[i] || n_drafts[i] <= 0) continue;
-        const ReqCal* cal = i < slot_cal.size() ? slot_cal[i] : nullptr;
         const int lim = std::min(n_drafts[i], max_drafts);
         joint[i].reserve((size_t) lim);
         double all = 1.0;
-        for (int k = 0; k < lim; ++k) {
-            all *= policy.chance_rate(k, chances[i][k], cal);
-            joint[i].push_back(all);
-        }
+        for (int k = 0; k < lim; ++k) joint[i].push_back(all *= rate(i, k, chances[i][k]));
     }
     return joint;
+}
+
+template <class Policy, class ReqCal>
+inline std::vector<std::vector<double>> calibrated_batch_joint(
+    const Policy& policy, const std::vector<const float*>& chances, const std::vector<int>& n_drafts,
+    int max_drafts, const std::vector<const ReqCal*>& slot_cal) {
+    return build_batch_joint(chances, n_drafts, max_drafts, [&](size_t i, int k, float c) {
+        return policy.chance_rate(k, c, i < slot_cal.size() ? slot_cal[i] : nullptr);
+    });
+}
+
+template <class Policy>
+inline std::vector<std::vector<double>> calibrated_batch_joint(
+    const Policy& policy, const std::vector<const float*>& chances, const std::vector<int>& n_drafts,
+    int max_drafts) {
+    return build_batch_joint(chances, n_drafts, max_drafts,
+                             [&](size_t, int k, float c) { return policy.chance_rate(k, c); });
 }
 
 }  // namespace basalt::program::serve

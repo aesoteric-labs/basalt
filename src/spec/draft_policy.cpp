@@ -525,22 +525,21 @@ bool DraftPolicy::may_verify(const float* chance, int j, int n, const RequestSpe
 
 void DraftPolicy::observe_window(const float* chance, int t, int accepted, double round_ms,
                                  RequestSpecCalibration* req_cal) {
-    observe_chances(chance, t, accepted, req_cal);
+    if (chance && t > 1 && accepted >= 0) observe_chances(chance, t, accepted, req_cal);
+    else if (req_cal != nullptr) req_cal->decay_tokens(1.0);
     observe(false, t, accepted, 0, round_ms);
 }
 
 void DraftPolicy::observe_window_rb(const float* chance, const float* alpha, int t, double round_ms,
                                     RequestSpecCalibration* req_cal) {
-    const double exp_acc = observe_chances_rb(chance, alpha, t - 1, req_cal);
-    t = std::clamp(t, 1, kMaxT);
-    observe_cost(t, round_ms);
-    const double got = 1.0 + exp_acc;
-    mtp_tok_[t] = mtp_n_[t] > 0 ? (1.0 - kTokAlpha) * mtp_tok_[t] + kTokAlpha * got : got;
-    mtp_n_[t] += 1.0;
+    double exp_acc = 0.0;
+    if (chance && alpha && t > 1) exp_acc = observe_chances_rb(chance, alpha, t - 1, req_cal);
+    else if (req_cal != nullptr) req_cal->decay_tokens(1.0);
+    observe_drafter_outcome(t, exp_acc, round_ms);
 }
 
 void DraftPolicy::observe_chances(const float* chance, int t, int accepted, RequestSpecCalibration* req_cal) {
-    if (!chance || t <= 1) return;
+    if (!chance || t <= 1 || accepted < 0) return;
     const int n = std::min(t - 1, kMaxT - 1);
     float alpha[kMaxT];
     greedy_acceptance_probs(n, accepted, alpha);
@@ -560,7 +559,7 @@ double DraftPolicy::observe_chances_rb(const float* chance, const float* alpha, 
     for (int i = 0; i < n; ++i) {
         if (prefix <= 1e-9) break;
         const double a = std::isfinite(alpha[i]) ? std::clamp((double) alpha[i], 0.0, 1.0) : 0.0;
-        pred[i] = chance_rate(i, chance[i]);
+        if (req_cal != nullptr) pred[i] = chance_rate(i, chance[i]);
         a_clamped[i] = a;
         w_prefix[i] = prefix;
         expected_accepted += prefix * a;
@@ -570,6 +569,8 @@ double DraftPolicy::observe_chances_rb(const float* chance, const float* alpha, 
     if (req_cal != nullptr && active > 0) {
         req_cal->observe_weighted(pred, a_clamped, w_prefix, active, 1.0 + expected_accepted);
     }
+    // Sequential per-position updates preserve exact greedy parity with legacy observe_chances;
+    // per-position bins (cp_ok_/cp_n_) are disjoint across depths i < kChancePos.
     for (int i = 0; i < active; ++i) {
         const int b = chance_bin(chance[i]);
         const int p = std::clamp(i, 0, kChancePos - 1);
@@ -602,18 +603,24 @@ void DraftPolicy::observe_cost(int t, double round_ms) {
     }
 }
 
-void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms) {
+void DraftPolicy::observe_drafter_outcome(int t, double expected_accepted, double round_ms) {
     t = std::clamp(t, 1, kMaxT);
     observe_cost(t, round_ms);
+    const double got = expected_accepted + 1.0;
+    mtp_tok_[t] = mtp_n_[t] > 0 ? (1.0 - kTokAlpha) * mtp_tok_[t] + kTokAlpha * got : got;
+    mtp_n_[t] += 1.0;
+}
+
+void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms) {
+    t = std::clamp(t, 1, kMaxT);
     if (lookup) {
+        observe_cost(t, round_ms);
         if (!match) return;   // a series/fields proposal has no suffix match to train
         const int b = bucket(match);
         ok_[b] = kDecay * ok_[b] + accepted;
         bad_[b] = kDecay * bad_[b] + (accepted < t - 1 ? 1.0 : 0.0);
     } else {
-        const double got = accepted + 1.0;
-        mtp_tok_[t] = mtp_n_[t] > 0 ? (1.0 - kTokAlpha) * mtp_tok_[t] + kTokAlpha * got : got;
-        mtp_n_[t] += 1.0;
+        observe_drafter_outcome(t, (double) accepted, round_ms);
     }
 }
 

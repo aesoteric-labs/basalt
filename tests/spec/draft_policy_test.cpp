@@ -523,7 +523,24 @@ int run_draft_policy_test() {
         check(ga[0] == 1.0f && ga[1] == 1.0f && ga[2] == 0.0f && ga[3] == 0.0f && ga[4] == 0.0f,
               "rb alpha: greedy_acceptance_probs emits exact {1, 0} prefix");
     }
-    {   // Exact preservation of greedy (temp == 0) behavior between legacy binary and RB paths
+    {   // Non-circular greedy parity: compare DraftPolicy::observe_window and observe_window_rb (with
+        // greedy {0, 1} alpha) against an independent reference implementation of the pre-RB binary equations.
+        static constexpr float kRefEdges[] = {0.3f, 0.5f, 0.7f, 0.8f, 0.9f, 0.95f, 0.98f, 0.995f};
+        auto ref_bin = [](float c) {
+            int b = 0;
+            while (b < 8 && c >= kRefEdges[b]) ++b;
+            return b;
+        };
+        double ref_c_ok[9] = {}, ref_c_n[9] = {};
+        double ref_cp_ok[8][9] = {}, ref_cp_n[8][9] = {};
+        auto ref_rate = [&](int pos, float c) {
+            const int b = ref_bin(c);
+            const int p = std::clamp(pos, 0, 7);
+            const double cl = std::clamp((double) c, 0.0, 1.0);
+            const double pooled = (ref_c_ok[b] + 10.0 * cl) / (ref_c_n[b] + 10.0);
+            return (ref_cp_ok[p][b] + 4.0 * pooled) / (ref_cp_n[p][b] + 4.0);
+        };
+
         DraftPolicy legacy(6, 0.03, true, 0.45), rb(6, 0.03, true, 0.45);
         std::mt19937 rng(2026);
         std::uniform_real_distribution<float> u(0.0f, 1.0f);
@@ -541,13 +558,29 @@ int run_draft_policy_test() {
             greedy_acceptance_probs(t_leg - 1, a, ga);
             legacy.observe_window(ch, t_leg, a, ms);
             rb.observe_window_rb(ch, ga, t_rb, ms);
+            const int tested = std::min(t_leg - 1, a + 1);
+            for (int i = 0; i < tested; ++i) {
+                const int b = ref_bin(ch[i]);
+                const int p = std::clamp(i, 0, 7);
+                const double hit = i < a ? 1.0 : 0.0;
+                ref_c_ok[b] = 0.98 * ref_c_ok[b] + hit;
+                ref_c_n[b] = 0.98 * ref_c_n[b] + 1.0;
+                ref_cp_ok[p][b] = 0.98 * ref_cp_ok[p][b] + hit;
+                ref_cp_n[p][b] = 0.98 * ref_cp_n[p][b] + 1.0;
+            }
             for (int pos = 0; pos < 5; ++pos) {
-                exact = exact && legacy.chance_rate(pos, ch[pos]) == rb.chance_rate(pos, ch[pos]);
+                const double r_ref = ref_rate(pos, ch[pos]);
+                exact = exact && legacy.chance_rate(pos, ch[pos]) == r_ref && rb.chance_rate(pos, ch[pos]) == r_ref;
                 exact = exact && legacy.may_verify(ch, pos, 5) == rb.may_verify(ch, pos, 5);
             }
             exact = exact && legacy.cost_ms(t_leg) == rb.cost_ms(t_rb);
         }
-        check(exact, "rb greedy parity: greedy {0, 1} RB path is bit-exact with legacy updates");
+        // Negative accepted count must be a no-op (matching legacy tested = min(t-1, accepted+1) == 0).
+        const float probe_ch[5] = {0.75f, 0.75f, 0.75f, 0.75f, 0.75f};
+        const double before_neg = legacy.chance_rate(0, 0.75f);
+        legacy.observe_chances(probe_ch, 6, -1);
+        check(exact && legacy.chance_rate(0, 0.75f) == before_neg,
+              "rb greedy parity: matches independent legacy binary reference bit-for-bit (incl. accepted < 0)");
     }
     {   // Variance reduction: Rao-Blackwellized min(1, p/q) updates converge strictly closer to true
         // acceptance probabilities than binary {0, 1} updates over 20 stochastic steps (global + per-request)
@@ -608,9 +641,9 @@ int run_draft_policy_test() {
         }
         std::printf("  (RB 20-step MSE: global %.5f vs bin %.5f; two-level %.5f vs bin %.5f)\n",
                     sum_rb / 5.0, sum_bin / 5.0, sum_req_rb / 5.0, sum_req_bin / 5.0);
-        check(all_better && sum_rb < 0.55 * sum_bin,
+        check(all_better && sum_rb < 0.40 * sum_bin,
               "rb variance: global RB updates beat binary MSE at every depth over 20 steps");
-        check(req_all_better && sum_req_rb < 0.50 * sum_req_bin,
+        check(req_all_better && sum_req_rb < 0.10 * sum_bin,
               "rb variance: two-level RB updates beat binary MSE at every depth over 20 steps");
     }
     {   // Two-level per-request isolation, shrinkage to global prior, and slot reset
@@ -694,7 +727,45 @@ int run_draft_policy_test() {
                   p_lo.chance_rate(2, 0.82f, &hi_cal) > 0.72,
               "depth inherit: upward shallow calibration propagates cleanly to unobserved deeper depths");
 
-        // Half-life decay: switching regime mid-request adapts cleanly within ~128-token half-life.
+        // Half-life decay: isolated against a frozen global prior (pred = 0.80) so decay is verified
+        // independently of global DraftPolicy movement, plus T == 1 drought recovery (no permanent freeze).
+        {
+            RequestSpecCalibration iso;
+            const double pr[2] = {0.80, 0.80};
+            const double al[2] = {0.20, 0.20};
+            const double wp[2] = {1.0, 0.20};
+            iso.observe_weighted(pr, al, wp, 2, 1.0);
+            const double w0_init = iso.pos_weight(0);
+            const double f1_init = iso.factor(1);
+            check(iso.pos_weight(2) == 0.0 && iso.factor(2) == f1_init && f1_init < 1.0,
+                  "isolated depth inherit: frozen-prior unobserved depth inherits shallower factor");
+            iso.decay_tokens(128.0);
+            check(std::fabs(iso.pos_weight(0) - 0.5 * w0_init) < 1e-9,
+                  "isolated half-life: pos_weight halves identically after 128 tokens");
+        }
+        {
+            // T == 1 freeze/deadlock prevention: drive one slot down to T == 1 with repeated zero-alpha drafts
+            // while healthy traffic keeps the global prior warm, then observe T == 1 rounds on that slot;
+            // per-request calibration must decay back toward 1.0 and unfreeze drafting automatically.
+            DraftPolicy p_rec(6, 0.03, true, 0.55);
+            for (int i = 0; i < 40; ++i) p_rec.observe_cost(1 + (i % 6), ds_cost(1 + (i % 6)));
+            const float good_a[5] = {0.85f, 0.85f, 0.85f, 0.85f, 0.85f};
+            for (int i = 0; i < 80; ++i) p_rec.observe_chances_rb(ch, good_a, 5);
+            RequestSpecCalibration rec_cal, healthy_cal;
+            const float zero_a[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            for (int i = 0; i < 25; ++i) {
+                p_rec.observe_window_rb(ch, zero_a, 2, ds_cost(2), &rec_cal);
+                p_rec.observe_window_rb(ch, good_a, 6, ds_cost(6), &healthy_cal);
+            }
+            const int t_frozen = p_rec.window(ch, 5, &rec_cal);
+            for (int i = 0; i < 400; ++i) {
+                p_rec.observe_window_rb(nullptr, nullptr, 1, ds_cost(1), &rec_cal);
+                if (i % 8 == 0) p_rec.observe_window_rb(ch, good_a, 6, ds_cost(6), &healthy_cal);
+            }
+            const int t_recovered = p_rec.window(ch, 5, &rec_cal);
+            check(t_frozen == 1 && t_recovered > 1 && rec_cal.factor(0) > 0.60,
+                  "no freeze: T == 1 rounds decay calibration smoothly back toward global prior");
+        }
         RequestSpecCalibration shift_cal;
         const float hi5[5] = {0.95f, 0.95f, 0.95f, 0.95f, 0.95f};
         const float lo5[5] = {0.25f, 0.25f, 0.25f, 0.25f, 0.25f};

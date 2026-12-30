@@ -36,8 +36,8 @@
 namespace basalt::spec {
 
 /// Exact Leviathan/Chen conditional acceptance probability alpha = clamp(p(tok) / q(tok), 0, 1) for stochastic
-/// speculative verification (temp > 0). Matches `drawn_pick` in sampler_tail.cuh: non-positive or non-finite
-/// target/draft probabilities yield 0.0f; finite p >= q > 0 yields 1.0f.
+/// speculative verification (temp > 0). Matches `drawn_pick` in sampler_tail.cuh for all finite probabilities;
+/// fails closed to 0.0f on any non-finite or non-positive input.
 inline float acceptance_prob(float p_target, float q_draft) {
     if (!std::isfinite(p_target) || !std::isfinite(q_draft) || p_target <= 0.0f || q_draft <= 0.0f) return 0.0f;
     if (p_target >= q_draft) return 1.0f;
@@ -84,8 +84,23 @@ public:
         observed_tokens_ = 0.0;
     }
 
+    /// True before any verify step has been recorded since construction or last reset().
     bool empty() const { return observed_tokens_ <= 0.0; }
+    /// Cumulative undecayed tokens observed since last reset() (use pos_weight(pos) for decayed effective weight).
     double observed_tokens() const { return observed_tokens_; }
+
+    /// Decay all per-depth statistics by `tokens` generated tokens without adding draft evidence
+    /// (prevents permanent T == 1 calibration freeze by letting weights decay smoothly back to global prior).
+    void decay_tokens(double tokens) {
+        const double dt = (std::isfinite(tokens) && tokens > 0.0) ? tokens : 1.0;
+        const double decay = std::pow(0.5, dt / kHalfLifeTokens);
+        for (int p = 0; p < kMaxPos; ++p) {
+            weight_[(size_t) p] *= decay;
+            obs_acc_[(size_t) p] *= decay;
+            pred_acc_[(size_t) p] *= decay;
+        }
+        observed_tokens_ += dt;
+    }
 
     double pos_weight(int pos) const {
         const int p = std::clamp(pos, 0, kMaxPos - 1);
@@ -123,13 +138,7 @@ public:
     void observe_weighted(const double* pred, const double* alpha, const double* w_prefix, int n,
                           double step_tokens) {
         if (!pred || !alpha || !w_prefix || n <= 0) return;
-        const double dt = (std::isfinite(step_tokens) && step_tokens > 0.0) ? step_tokens : 1.0;
-        const double decay = std::pow(0.5, dt / kHalfLifeTokens);
-        for (int p = 0; p < kMaxPos; ++p) {
-            weight_[(size_t) p] *= decay;
-            obs_acc_[(size_t) p] *= decay;
-            pred_acc_[(size_t) p] *= decay;
-        }
+        decay_tokens(step_tokens);
         for (int i = 0; i < n; ++i) {
             const double w = std::isfinite(w_prefix[i]) ? std::clamp(w_prefix[i], 0.0, 1.0) : 0.0;
             if (w <= 1e-9) continue;
@@ -140,7 +149,6 @@ public:
             obs_acc_[(size_t) p] += w * a;
             pred_acc_[(size_t) p] += w * pr;
         }
-        observed_tokens_ += dt;
     }
 
 private:
@@ -204,7 +212,8 @@ public:
     const EntropyGovernor& entropy_governor() const { return entropy_gov_; }
     EntropyGovernor& entropy_governor() { return entropy_gov_; }
 
-    /// Per-slot calibration table for concurrent multi-slot callers sharing one global DraftPolicy.
+    /// Per-slot calibration table for concurrent multi-slot batch schedulers sharing one global DraftPolicy
+    /// (single-request decode loops instead own a stack-local RequestSpecCalibration directly).
     /// Returns nullptr for out-of-range slot IDs (< 0 or >= kMaxCalSlots).
     RequestSpecCalibration* slot_calibration(int slot_id);
     const RequestSpecCalibration* slot_calibration(int slot_id) const;
@@ -228,6 +237,7 @@ private:
     double base(int t) const;              // a size's cost relative to the scale, measured or inferred
     double base_from(int t, bool lately) const;   // t's base from the other (recent) sizes; < 0 without any
     double mtp_tokens(int t) const;
+    void observe_drafter_outcome(int t, double expected_accepted, double round_ms);
     Pick lookup_over(int t, double rate, int lookup_k, int match) const;   // the lookup window, if it beats `rate` at t
     double drafter_tokens(const float* chance, int t, const RequestSpecCalibration* req_cal = nullptr) const;
 

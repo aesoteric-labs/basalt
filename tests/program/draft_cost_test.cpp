@@ -425,11 +425,12 @@ int main() {
         check(conf_sh[0] > conf_sh[1] && conf_sh[0] >= 5 && conf_sh[1] == 3,
               "two-level batch_confident_shares: widens code slot while keeping prose at kSpecMin");
 
-        // Reset slot 0 and verify it immediately matches fresh slot 2 identically.
+        // Reset slot 0 and verify it immediately matches fresh slot 2 and the 4-arg global-prior overload.
         pol.reset_slot(0);
         const Joint after_reset = basalt::program::serve::calibrated_batch_joint(pol, chs, nd, 5, cals);
-        check(after_reset[0] == after_reset[2],
-              "two-level calibrated_batch_joint: reset_slot returns slot 0 identically to fresh global prior");
+        const Joint global_only = basalt::program::serve::calibrated_batch_joint(pol, chs, nd, 5);
+        check(after_reset[0] == after_reset[2] && after_reset[0] == global_only[0],
+              "two-level calibrated_batch_joint: reset_slot and 4-arg global overload match identically");
     }
 
     std::printf("%s\n", g_fail ? "FAILED" : "draft_cost_test: ok");

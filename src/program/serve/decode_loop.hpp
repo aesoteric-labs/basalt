@@ -35,19 +35,12 @@ Flow Request::decode_loop(B& b) {
     consumed.reserve((size_t) (n + max_new + row_cap));
     for (int64_t i = 0; i < fold_p0; ++i) consumed.push_back((int32_t) ids[(size_t) i]);
     finish = "length";
+    // Single-owner per-request calibration state for this solo decode loop (fresh on entry, reset on exit).
     basalt::spec::RequestSpecCalibration req_cal{};
     struct SpecCalResetGuard {
-        B& backend;
-        int slot_id;
         basalt::spec::RequestSpecCalibration& cal;
-        ~SpecCalResetGuard() {
-            cal.reset();
-            if constexpr (kSpec && requires { backend.reset_spec_calibration(slot_id); }) {
-                backend.reset_spec_calibration(slot_id);
-            }
-        }
-    } const spec_cal_guard{b, slot_b, req_cal};
-    if constexpr (kSpec && requires { b.reset_spec_calibration(slot_b); }) b.reset_spec_calibration(slot_b);
+        ~SpecCalResetGuard() { cal.reset(); }
+    } const spec_cal_guard{req_cal};
     b.decode_state_begin();
     d0 = Clock::now();
     b.decode_stats_begin();
@@ -444,7 +437,10 @@ Flow Request::decode_loop(B& b) {
         if constexpr (kSpec) {
             if (timed_round && !eos && !grammar_dead && !loop_detected) {
                 const int obs_drafts = from_grammar ? n_neural : (T - 1);
-                if (n_survival <= 0 && !from_sfx && obs_drafts > 0) {
+                const bool greedy = req_sp.greedy || req_temperature <= 0.0f;
+                // Only synthesize exact {0, 1} survival for greedy rounds; stochastic rounds without continuous
+                // draft_survival() data keep n_survival == 0 so the backend distinguishes missing RB data from greedy.
+                if (greedy && n_survival <= 0 && !from_sfx && obs_drafts > 0) {
                     n_survival = std::min(obs_drafts, basalt::spec::DraftPolicy::kMaxT - 1);
                     basalt::spec::greedy_acceptance_probs(n_survival, std::min(a, obs_drafts), survival_alpha);
                 } else if (from_grammar && n_survival > n_neural) {
@@ -452,10 +448,10 @@ Flow Request::decode_loop(B& b) {
                 }
                 if constexpr (requires {
                                   b.observe_policy(from_sfx, from_grammar, n_neural, T, a, sfx_match, round0,
-                                                   survival_alpha, n_survival, req_cal, slot_b);
+                                                   survival_alpha, n_survival, req_cal);
                               }) {
                     b.observe_policy(from_sfx, from_grammar, n_neural, T, a, sfx_match, round0,
-                                     survival_alpha, n_survival, req_cal, slot_b);
+                                     survival_alpha, n_survival, req_cal);
                 } else {
                     b.observe_policy(from_sfx, from_grammar, n_neural, T, a, sfx_match, round0);
                 }
