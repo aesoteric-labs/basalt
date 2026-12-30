@@ -18,7 +18,14 @@
 #if defined(_WIN32)
 #include "basalt/platform/win.hpp"
 #else
+#include <chrono>
 #include <unistd.h>
+#if defined(__linux__) && defined(__has_include)
+#if __has_include(<linux/io_uring.h>) && __has_include(<sys/syscall.h>)
+#include <linux/io_uring.h>
+#include <sys/syscall.h>
+#endif
+#endif
 #endif
 using basalt::platform::DirectFile;
 using basalt::platform::Completion;
@@ -490,9 +497,9 @@ static uint8_t pattern_byte(uint64_t off) {
 struct ScopedEnvNoUring {
     std::string prev;
     bool had_prev = false;
-    explicit ScopedEnvNoUring(bool disable) {
+    explicit ScopedEnvNoUring(const char* value) {
         if (const char* p = std::getenv("BASALT_NO_IO_URING")) { had_prev = true; prev = p; }
-        if (disable) ::setenv("BASALT_NO_IO_URING", "1", 1);
+        if (value != nullptr) ::setenv("BASALT_NO_IO_URING", value, 1);
         else ::unsetenv("BASALT_NO_IO_URING");
     }
     ~ScopedEnvNoUring() {
@@ -500,6 +507,16 @@ struct ScopedEnvNoUring {
         else ::unsetenv("BASALT_NO_IO_URING");
     }
 };
+
+static bool kernel_allows_io_uring() {
+#if defined(__linux__) && defined(__NR_io_uring_setup)
+    io_uring_params p;
+    std::memset(&p, 0, sizeof(p));
+    const int fd = (int) ::syscall(__NR_io_uring_setup, 16u, &p);
+    if (fd >= 0) { ::close(fd); return true; }
+#endif
+    return false;
+}
 #endif
 
 static void run_scatter_coalesce_suite(const std::string& path, const std::vector<uint8_t>& ref,
@@ -531,6 +548,9 @@ static void run_scatter_coalesce_suite(const std::string& path, const std::vecto
     };
     check(!f.submit_batch(bad_batch, 2, error), "unaligned batch accepted");
     check(f.wait(&extra, 1, 0) == 0, "rejected batch queued partial work");
+    ReadRequest null_buf_req{0, nullptr, page, 3};
+    check(!f.submit_batch(&null_buf_req, 1, error) && error.find("null buffer") != std::string::npos,
+          "null buffer batch error message");
 
     auto run_batch = [&](const std::vector<ReadRequest>& reqs, const char* label) {
         std::memset(base, 0xCC, kMaxSlots * page);
@@ -626,7 +646,7 @@ static void run_scatter_coalesce_suite(const std::string& path, const std::vecto
 
     f.close();
 
-    // 7. Repeated open/close lifecycle with in-flight close and reopen
+    // 7. Repeated open/close lifecycle with in-flight close, zero post-close writes, and reopen
     for (int cycle = 0; cycle < 16; ++cycle) {
         call_ok(f.open(path, error, cycle % 3 == 0 ? 0 : (cycle % 4) + 1), error, "lifecycle open");
         if (expect_no_uring) check(!f.uses_io_uring(), "lifecycle pread fallback check");
@@ -636,6 +656,14 @@ static void run_scatter_coalesce_suite(const std::string& path, const std::vecto
         call_ok(f.submit_batch(reqs.data(), reqs.size(), error), error, "lifecycle in-flight submit");
         f.close();
         check(!f.is_open() && !f.uses_io_uring(), "lifecycle close state");
+        check(!f.submit_batch(nullptr, 0, error), "empty batch accepted on closed DirectFile");
+        if (cycle == 0) {
+            std::memset(base, 0, 32 * page);
+#if !defined(_WIN32)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+#endif
+            for (size_t b = 0; b < 32 * page; ++b) check(base[b] == 0, "late buffer write after close");
+        }
         call_ok(f.open(path, error, 0), error, "lifecycle reopen");
         check(f.wait(&extra, 1, 0) == 0, "lifecycle stale completion");
         const uint64_t pg = (uint64_t) (cycle % (int) pages);
@@ -664,18 +692,31 @@ static void test_io_uring_and_pread_parity() {
     struct Rm { std::string p; ~Rm() { std::remove(p.c_str()); } } rm{path};
 
 #if !defined(_WIN32)
+    const bool kernel_uring = kernel_allows_io_uring();
     bool uring_active = false;
     {
-        ScopedEnvNoUring env(/*disable=*/false);
+        ScopedEnvNoUring env(nullptr);
         DirectFile probe;
         std::string err;
         call_ok(probe.open(path, err, 0), err, "probe io_uring");
         uring_active = probe.uses_io_uring();
         probe.close();
+        // When the host kernel permits io_uring_setup, DirectFile must actually activate io_uring (not silently regress).
+        if (kernel_uring) check(uring_active, "kernel permits io_uring but DirectFile fell back to pread");
         run_scatter_coalesce_suite(path, ref, pages, tail, /*expect_no_uring=*/false);
     }
+    if (kernel_uring) {
+        for (const char* falsy : {"0", "false", "OFF"}) {
+            ScopedEnvNoUring env(falsy);
+            DirectFile probe;
+            std::string err;
+            call_ok(probe.open(path, err, 0), err, "probe falsy BASALT_NO_IO_URING");
+            check(probe.uses_io_uring(), "falsy BASALT_NO_IO_URING unexpectedly disabled io_uring");
+            probe.close();
+        }
+    }
     {
-        ScopedEnvNoUring env(/*disable=*/true);
+        ScopedEnvNoUring env("1");
         run_scatter_coalesce_suite(path, ref, pages, tail, /*expect_no_uring=*/true);
     }
     std::cout << "direct_file_async: passed scatter/coalesce/fan-out/lifecycle parity (io_uring="
