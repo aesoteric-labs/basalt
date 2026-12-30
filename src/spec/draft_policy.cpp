@@ -341,15 +341,16 @@ double DraftPolicy::chance_rate(float chance) const {
     return (c_ok_[b] + kChancePriorN * c) / (c_n_[b] + kChancePriorN);
 }
 
-double DraftPolicy::chance_rate(int pos, float chance) const {
+double DraftPolicy::chance_rate(int pos, float chance, const RequestSpecCalibration* req_cal) const {
     const int b = chance_bin(chance);
     const int p = std::clamp(pos, 0, kChancePos - 1);
     const double pooled = chance_rate(chance);
-    return (cp_ok_[p][b] + kPosPriorN * pooled) / (cp_n_[p][b] + kPosPriorN);
+    const double global_q = (cp_ok_[p][b] + kPosPriorN * pooled) / (cp_n_[p][b] + kPosPriorN);
+    return req_cal ? req_cal->calibrate(pos, global_q) : global_q;
 }
 
 // each bin's rate at its top edge (a chance of 1 in the last bin) for draft position `pos`
-double DraftPolicy::best_rate(int pos) const {
+double DraftPolicy::best_rate(int pos, const RequestSpecCalibration* req_cal) const {
     const int p = std::clamp(pos, 0, kChancePos - 1);
     double hi = 0.0;
     for (int b = 0; b < kChanceBins; ++b) {
@@ -357,7 +358,26 @@ double DraftPolicy::best_rate(int pos) const {
         const double pooled = (c_ok_[b] + kChancePriorN * top) / (c_n_[b] + kChancePriorN);
         hi = std::max(hi, (cp_ok_[p][b] + kPosPriorN * pooled) / (cp_n_[p][b] + kPosPriorN));
     }
-    return hi;
+    return req_cal ? req_cal->calibrate(pos, hi) : hi;
+}
+
+RequestSpecCalibration* DraftPolicy::slot_calibration(int slot_id) {
+    if (slot_id < 0 || slot_id >= kMaxCalSlots) return nullptr;
+    while (slot_cal_.size() <= (size_t) slot_id) slot_cal_.emplace_back();
+    return &slot_cal_[(size_t) slot_id];
+}
+
+const RequestSpecCalibration* DraftPolicy::slot_calibration(int slot_id) const {
+    if (slot_id < 0 || (size_t) slot_id >= slot_cal_.size()) return nullptr;
+    return &slot_cal_[(size_t) slot_id];
+}
+
+void DraftPolicy::reset_slot(int slot_id) {
+    if (slot_id >= 0 && (size_t) slot_id < slot_cal_.size()) slot_cal_[(size_t) slot_id].reset();
+}
+
+void DraftPolicy::reset_all_slots() {
+    for (RequestSpecCalibration& c : slot_cal_) c.reset();
 }
 
 double DraftPolicy::lookup_rate(int match) const {
@@ -415,17 +435,18 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const 
     return lookup_over(t, mtp_tokens(t) / cost_ms(t), lookup_k, match);
 }
 
-DraftPolicy::Pick DraftPolicy::choose_window(const float* chance, int n, int lookup_k, int match) const {
+DraftPolicy::Pick DraftPolicy::choose_window(const float* chance, int n, int lookup_k, int match,
+                                             const RequestSpecCalibration* req_cal) const {
     Pick p;
-    p.t = window(chance, n);
+    p.t = window(chance, n, req_cal);
     if (lookup_k <= 0) return p;
-    return lookup_over(p.t, drafter_tokens(chance, p.t) / cost_ms(p.t), lookup_k, match);
+    return lookup_over(p.t, drafter_tokens(chance, p.t, req_cal) / cost_ms(p.t), lookup_k, match);
 }
 
-double DraftPolicy::drafter_tokens(const float* chance, int t) const {
+double DraftPolicy::drafter_tokens(const float* chance, int t, const RequestSpecCalibration* req_cal) const {
     double e = 1.0, all = 1.0;
     for (int i = 0; i + 1 < t; ++i) {
-        all *= chance_rate(i, chance[i]);
+        all *= chance_rate(i, chance[i], req_cal);
         e += all;
     }
     return e;
@@ -460,12 +481,12 @@ DraftPolicy::Pick DraftPolicy::lookup_over(int t, double base, int lookup_k, int
     return p;
 }
 
-int DraftPolicy::window(const float* chance, int n) const {
+int DraftPolicy::window(const float* chance, int n, const RequestSpecCalibration* req_cal) const {
     const int most = std::clamp(n + 1, 1, governed_max_t());
     double e = 1.0, all = 1.0, best = 1.0 / cost_ms(1);
     int best_t = 1;
     for (int t = 2; t <= most; ++t) {
-        all *= chance_rate(t - 2, chance[t - 2]);
+        all *= chance_rate(t - 2, chance[t - 2], req_cal);
         e += all;
         const double r = e / cost_ms(t);
         if (r > best) { best = r; best_t = t; }
@@ -474,7 +495,7 @@ int DraftPolicy::window(const float* chance, int n) const {
     // likely accepted, so a guessed or stale cost cannot keep the window from ever growing
     if (best_t < most && unmeasured(best_t + 1)) {
         double joint = 1.0;
-        for (int i = 0; i < best_t; ++i) joint *= chance_rate(i, chance[i]);
+        for (int i = 0; i < best_t; ++i) joint *= chance_rate(i, chance[i], req_cal);
         if (joint >= kProbeChance) ++best_t;
     }
     return best_t;
@@ -482,45 +503,85 @@ int DraftPolicy::window(const float* chance, int n) const {
 
 // window()'s choice with draft j's chance known and the later ones at best_rate(pos): the windows without draft j are
 // priced exactly; one with it wins only above them (E grows with every chance), or by the probe one row past t = j + 1
-bool DraftPolicy::may_verify(const float* chance, int j, int n) const {
+bool DraftPolicy::may_verify(const float* chance, int j, int n, const RequestSpecCalibration* req_cal) const {
     const int most = std::clamp(n + 1, 1, governed_max_t());
     if (j < 0 || j + 2 > most) return false;
     double e = 1.0, all = 1.0, best = 1.0 / cost_ms(1);
     int best_t = 1;
     for (int t = 2; t <= j + 1; ++t) {
-        all *= chance_rate(t - 2, chance[t - 2]);
+        all *= chance_rate(t - 2, chance[t - 2], req_cal);
         e += all;
         const double r = e / cost_ms(t);
         if (r > best) { best = r; best_t = t; }
     }
-    double joint = all * chance_rate(j, chance[j]);
+    double joint = all * chance_rate(j, chance[j], req_cal);
     for (int t = j + 2; t <= most; ++t) {
-        all *= t == j + 2 ? chance_rate(j, chance[j]) : best_rate(t - 2);
+        all *= t == j + 2 ? chance_rate(j, chance[j], req_cal) : best_rate(t - 2, req_cal);
         e += all;
         if (e / cost_ms(t) > best) return true;
     }
     return best_t == j + 1 && unmeasured(j + 2) && joint >= kProbeChance;
 }
 
-void DraftPolicy::observe_window(const float* chance, int t, int accepted, double round_ms) {
-    observe_chances(chance, t, accepted);
+void DraftPolicy::observe_window(const float* chance, int t, int accepted, double round_ms,
+                                 RequestSpecCalibration* req_cal) {
+    observe_chances(chance, t, accepted, req_cal);
     observe(false, t, accepted, 0, round_ms);
 }
 
-void DraftPolicy::observe_chances(const float* chance, int t, int accepted) {
+void DraftPolicy::observe_window_rb(const float* chance, const float* alpha, int t, double round_ms,
+                                    RequestSpecCalibration* req_cal) {
+    const double exp_acc = observe_chances_rb(chance, alpha, t - 1, req_cal);
+    t = std::clamp(t, 1, kMaxT);
+    observe_cost(t, round_ms);
+    const double got = 1.0 + exp_acc;
+    mtp_tok_[t] = mtp_n_[t] > 0 ? (1.0 - kTokAlpha) * mtp_tok_[t] + kTokAlpha * got : got;
+    mtp_n_[t] += 1.0;
+}
+
+void DraftPolicy::observe_chances(const float* chance, int t, int accepted, RequestSpecCalibration* req_cal) {
     if (!chance || t <= 1) return;
-    // drafts 0..accepted-1 were accepted given their prefix and draft `accepted` (if the window had it) was not; the
-    // drafts after it were never tested
-    const int tested = std::min(t - 1, accepted + 1);
-    for (int i = 0; i < tested; ++i) {
+    const int n = std::min(t - 1, kMaxT - 1);
+    float alpha[kMaxT];
+    greedy_acceptance_probs(n, accepted, alpha);
+    (void) observe_chances_rb(chance, alpha, n, req_cal);
+}
+
+double DraftPolicy::observe_chances_rb(const float* chance, const float* alpha, int n_drafts,
+                                       RequestSpecCalibration* req_cal) {
+    if (!chance || !alpha || n_drafts <= 0) return 0.0;
+    const int n = std::min(n_drafts, kMaxT - 1);
+    double pred[kMaxT];
+    double a_clamped[kMaxT];
+    double w_prefix[kMaxT];
+    double prefix = 1.0;
+    double expected_accepted = 0.0;
+    int active = 0;
+    for (int i = 0; i < n; ++i) {
+        if (prefix <= 1e-9) break;
+        const double a = std::isfinite(alpha[i]) ? std::clamp((double) alpha[i], 0.0, 1.0) : 0.0;
+        pred[i] = chance_rate(i, chance[i]);
+        a_clamped[i] = a;
+        w_prefix[i] = prefix;
+        expected_accepted += prefix * a;
+        prefix *= a;
+        active = i + 1;
+    }
+    if (req_cal != nullptr && active > 0) {
+        req_cal->observe_weighted(pred, a_clamped, w_prefix, active, 1.0 + expected_accepted);
+    }
+    for (int i = 0; i < active; ++i) {
         const int b = chance_bin(chance[i]);
         const int p = std::clamp(i, 0, kChancePos - 1);
-        const double hit = i < accepted ? 1.0 : 0.0;
-        c_ok_[b] = kChanceDecay * c_ok_[b] + hit;
-        c_n_[b] = kChanceDecay * c_n_[b] + 1.0;
-        cp_ok_[p][b] = kChanceDecay * cp_ok_[p][b] + hit;
-        cp_n_[p][b] = kChanceDecay * cp_n_[p][b] + 1.0;
+        const double w = w_prefix[i];
+        const double hit = w * a_clamped[i];
+        const double decay = w >= 1.0 ? kChanceDecay : std::pow(kChanceDecay, w);
+        c_ok_[b] = decay * c_ok_[b] + hit;
+        c_n_[b] = decay * c_n_[b] + w;
+        cp_ok_[p][b] = decay * cp_ok_[p][b] + hit;
+        cp_n_[p][b] = decay * cp_n_[p][b] + w;
     }
+    return expected_accepted;
 }
 
 void DraftPolicy::observe_cost(int t, double round_ms) {
