@@ -96,6 +96,8 @@ bool stderr_is_terminal();
 std::string meminfo_path();
 std::string self_cgroup_path();
 std::string cgroup_root();
+/// Path to the NVIDIA kernel driver parameter file on Linux, or empty on platforms without procfs.
+std::string nvidia_driver_params_path();
 
 /// This process's own memory use, for the stall report. Every field is 0 where the OS gives no reading.
 struct ProcessMemory {

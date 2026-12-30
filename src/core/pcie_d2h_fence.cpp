@@ -3,6 +3,7 @@
 
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <algorithm>
 #include <array>
@@ -125,7 +126,10 @@ bool detect_pcie_d2h_fence(const char* params_path, const char* env_override, bo
 }
 
 bool pcie_d2h_fence_enabled() {
-    static const bool enabled = detect_pcie_d2h_fence(kNvidiaDriverParamsPath, std::getenv(kPcieD2hFenceEnvVar));
+    static const bool enabled = [] {
+        const std::string path = basalt::platform::nvidia_driver_params_path();
+        return detect_pcie_d2h_fence(path.c_str(), std::getenv(kPcieD2hFenceEnvVar), !path.empty());
+    }();
     return enabled;
 }
 

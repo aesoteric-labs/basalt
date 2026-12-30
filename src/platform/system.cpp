@@ -235,6 +235,7 @@ void set_stdio_binary() {
 std::string meminfo_path() { return std::string(); }
 std::string self_cgroup_path() { return std::string(); }
 std::string cgroup_root() { return std::string(); }
+std::string nvidia_driver_params_path() { return std::string(); }
 
 ProcessMemory process_memory() {
     ProcessMemory m;
@@ -301,6 +302,7 @@ void set_stdio_binary() {}
 std::string meminfo_path() { return "/proc/meminfo"; }
 std::string self_cgroup_path() { return "/proc/self/cgroup"; }
 std::string cgroup_root() { return "/sys/fs/cgroup"; }
+std::string nvidia_driver_params_path() { return "/proc/driver/nvidia/params"; }
 
 ProcessMemory process_memory() {
     ProcessMemory m;

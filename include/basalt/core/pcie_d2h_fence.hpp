@@ -17,10 +17,9 @@
 namespace basalt::core {
 
 inline constexpr size_t kPcieD2hFenceBytes = 64;
-inline constexpr const char* kNvidiaDriverParamsPath = "/proc/driver/nvidia/params";
 inline constexpr const char* kPcieD2hFenceEnvVar = "BASALT_PCIE_D2H_FENCE";
 
-/// Parses the contents of `/proc/driver/nvidia/params` for `EnablePCIERelaxedOrderingMode`.
+/// Parses the contents of the Linux NVIDIA driver params file for `EnablePCIERelaxedOrderingMode`.
 /// Returns `true` when enabled (non-zero or malformed value on that key), `false` when explicitly `0`,
 /// and `std::nullopt` when the key is absent.
 std::optional<bool> parse_pcie_relaxed_ordering_params(std::string_view text);
@@ -34,18 +33,10 @@ std::optional<bool> parse_pcie_d2h_fence_env(const char* env_value);
 ///   2. On non-Linux (`!is_linux`), returns `false`.
 ///   3. On Linux, reads `params_path`: returns `true` (fail-safe) if unreadable (e.g. restricted container),
 ///      otherwise returns the parsed `EnablePCIERelaxedOrderingMode` value (`false` if key is absent).
-bool detect_pcie_d2h_fence(const char* params_path = kNvidiaDriverParamsPath,
-                           const char* env_override = nullptr,
-                           bool is_linux =
-#if defined(__linux__)
-                               true
-#else
-                               false
-#endif
-);
+bool detect_pcie_d2h_fence(const char* params_path, const char* env_override, bool is_linux);
 
-/// Process-wide cached result of `detect_pcie_d2h_fence` (read once from `/proc/driver/nvidia/params` and
-/// `BASALT_PCIE_D2H_FENCE`).
+/// Process-wide cached result of `detect_pcie_d2h_fence` (read once from the platform's NVIDIA driver params path
+/// and `BASALT_PCIE_D2H_FENCE`).
 bool pcie_d2h_fence_enabled();
 
 /// Eagerly allocates the per-device 64-byte scratch buffer on `device` (or the current device if `< 0`) when
