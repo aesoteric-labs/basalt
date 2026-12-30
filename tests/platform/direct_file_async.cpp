@@ -22,8 +22,10 @@
 #include <unistd.h>
 #if defined(__linux__) && defined(__has_include)
 #if __has_include(<linux/io_uring.h>) && __has_include(<sys/syscall.h>)
+#include <fcntl.h>
 #include <linux/io_uring.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #endif
 #endif
 #endif
@@ -508,14 +510,36 @@ struct ScopedEnvNoUring {
     }
 };
 
-static bool kernel_allows_io_uring() {
-#if defined(__linux__) && defined(__NR_io_uring_setup)
+static bool kernel_allows_io_uring(const std::string& path) {
+#if defined(__linux__) && defined(__NR_io_uring_setup) && defined(__NR_io_uring_register)
     io_uring_params p;
     std::memset(&p, 0, sizeof(p));
-    const int fd = (int) ::syscall(__NR_io_uring_setup, 16u, &p);
-    if (fd >= 0) { ::close(fd); return true; }
-#endif
+    const int rfd = (int) ::syscall(__NR_io_uring_setup, 128u, &p);
+    if (rfd < 0) return false;
+    const int ffd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    bool ok = false;
+    if (ffd >= 0) {
+        int fds[1] = {ffd};
+        if (::syscall(__NR_io_uring_register, rfd, IORING_REGISTER_FILES, fds, 1u) == 0) {
+            const size_t page_sz = (size_t) std::max<long>(4096, ::sysconf(_SC_PAGESIZE));
+            const size_t bytes = (64u * 65536u + page_sz - 1) / page_sz * page_sz;
+            void* buf = nullptr;
+            if (posix_memalign(&buf, page_sz, bytes) == 0 && buf != nullptr) {
+                struct iovec iov{buf, bytes};
+                ok = ::syscall(__NR_io_uring_register, rfd, IORING_REGISTER_BUFFERS, &iov, 1u) == 0;
+                if (ok) (void) ::syscall(__NR_io_uring_register, rfd, IORING_UNREGISTER_BUFFERS, nullptr, 0u);
+                std::free(buf);
+            }
+            (void) ::syscall(__NR_io_uring_register, rfd, IORING_UNREGISTER_FILES, nullptr, 0u);
+        }
+        ::close(ffd);
+    }
+    ::close(rfd);
+    return ok;
+#else
+    (void) path;
     return false;
+#endif
 }
 #endif
 
@@ -644,6 +668,33 @@ static void run_scatter_coalesce_suite(const std::string& path, const std::vecto
         run_batch(reqs, "large multi-lane fan-out batch");
     }
 
+    // 6b. Repeated single submit() parity across adjacent and scattered offsets (production submit() path)
+    {
+        constexpr size_t n_single = 64;
+        std::memset(base, 0xCC, n_single * page);
+        std::vector<uint64_t> offs(n_single);
+        for (size_t i = 0; i < n_single; ++i) {
+            offs[i] = (i < 32 ? (32 + i) : ((i * 19 + 5) % (pages + 2))) * page;
+            call_ok(f.submit(offs[i], base + i * page, page, i, error), error, "single submit parity");
+        }
+        std::vector<bool> seen(n_single, false);
+        size_t got = 0;
+        while (got < n_single) {
+            Completion c[32];
+            const int n = f.wait(c, 32, 10000);
+            check(n > 0, "single submit parity timeout");
+            for (int i = 0; i < n; ++i) {
+                check(c[i].tag < n_single && !seen[c[i].tag] && c[i].ok, "single submit parity completion");
+                seen[c[i].tag] = true; ++got;
+                const uint64_t off = offs[c[i].tag];
+                const uint32_t expect = off >= file_bytes ? 0u : (uint32_t) std::min<uint64_t>(page, file_bytes - off);
+                check(c[i].bytes == expect, "single submit parity bytes");
+                if (expect > 0) check(std::memcmp(base + c[i].tag * page, ref.data() + off, expect) == 0, "single submit data");
+            }
+        }
+        check(f.wait(&extra, 1, 0) == 0, "single submit parity extra completion");
+    }
+
     f.close();
 
     // 7. Repeated open/close lifecycle with in-flight close, zero post-close writes, and reopen
@@ -692,7 +743,7 @@ static void test_io_uring_and_pread_parity() {
     struct Rm { std::string p; ~Rm() { std::remove(p.c_str()); } } rm{path};
 
 #if !defined(_WIN32)
-    const bool kernel_uring = kernel_allows_io_uring();
+    const bool kernel_uring = kernel_allows_io_uring(path);
     bool uring_active = false;
     {
         ScopedEnvNoUring env(nullptr);
