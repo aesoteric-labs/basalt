@@ -35,12 +35,8 @@ Flow Request::decode_loop(B& b) {
     consumed.reserve((size_t) (n + max_new + row_cap));
     for (int64_t i = 0; i < fold_p0; ++i) consumed.push_back((int32_t) ids[(size_t) i]);
     finish = "length";
-    // Single-owner per-request calibration state for this solo decode loop (fresh on entry, reset on exit).
+    // Single-owner per-request calibration state for this solo decode loop.
     basalt::spec::RequestSpecCalibration req_cal{};
-    struct SpecCalResetGuard {
-        basalt::spec::RequestSpecCalibration& cal;
-        ~SpecCalResetGuard() { cal.reset(); }
-    } const spec_cal_guard{req_cal};
     b.decode_state_begin();
     d0 = Clock::now();
     b.decode_stats_begin();
@@ -170,6 +166,7 @@ Flow Request::decode_loop(B& b) {
             if (!script_guard.check_window(
                     runtime_.script_vocab.get(), outv.data(), e0, emit_a, a, max_emit, eos_ids, req_bias,
                     [&](int miss, const std::vector<float>& bias, int32_t& t) {
+                        n_survival = 0;   // unmasked alpha is stale once script guard resamples a row
                         return b.resample_row(miss, p, nullptr, 0, bias.data(), t, runtime_.err);
                     })) {
                 std::printf("ERR %s\n", runtime_.err.empty() ? "the script filter draw failed" : runtime_.err.c_str());
@@ -206,6 +203,7 @@ Flow Request::decode_loop(B& b) {
                 const int miss = gguard->scan(outv.data(), scan_rows, scan_from, first_scan);
                 first_scan = false;
                 if (miss < 0) break;
+                n_survival = 0;   // unmasked alpha is stale once grammar redraws a row
                 int32_t gtok = 0;
                 const basalt::program::grammar::Redraw verdict = gguard->redraw(
                     *g_bias_ptr,

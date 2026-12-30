@@ -214,8 +214,16 @@ void SessionRequest::observe_policy(bool from_sfx, bool from_grammar, int n_neur
         if (from_sfx) {
             rt_.policy->observe(true, T, a, sfx_match, ms);
             req_cal.decay_tokens((double) std::max(1, a + 1));
-        } else if (T > 1 && alpha != nullptr && n_alpha >= T - 1 && (int) window_conf_.size() >= T - 1) {
-            rt_.policy->observe_window_rb(window_conf_.data(), alpha, T, ms, &req_cal);
+        } else if (T > 1 && alpha != nullptr && n_alpha > 0 &&
+                   (int) window_conf_.size() >= std::min(n_alpha, T - 1)) {
+            if (n_alpha >= T - 1 && (int) window_conf_.size() >= T - 1) {
+                rt_.policy->observe_window_rb(window_conf_.data(), alpha, T, ms, &req_cal);
+            } else {
+                // Hybrid suffix-extended window: use continuous RB alpha on the leading neural drafts.
+                const int n_rb = std::min({n_alpha, T - 1, (int) window_conf_.size()});
+                rt_.policy->observe_chances_rb(window_conf_.data(), alpha, n_rb, &req_cal);
+                rt_.policy->observe(false, T, a, 0, ms);
+            }
         } else {
             const float* ch = (T > 1 && (int) window_conf_.size() >= T - 1) ? window_conf_.data() : nullptr;
             rt_.policy->observe_window(ch, T, a, ms, &req_cal);
@@ -223,8 +231,8 @@ void SessionRequest::observe_policy(bool from_sfx, bool from_grammar, int n_neur
     } else {
         rt_.policy->observe_cost(T, ms);
         if (!from_sfx && n_neural > 0 && (int) window_conf_.size() >= n_neural) {
-            if (alpha != nullptr && n_alpha >= n_neural)
-                rt_.policy->observe_chances_rb(window_conf_.data(), alpha, n_neural, &req_cal);
+            if (alpha != nullptr && n_alpha > 0)
+                rt_.policy->observe_chances_rb(window_conf_.data(), alpha, std::min(n_alpha, n_neural), &req_cal);
             else
                 rt_.policy->observe_chances(window_conf_.data(), n_neural + 1, std::min(a, n_neural), &req_cal);
         } else {

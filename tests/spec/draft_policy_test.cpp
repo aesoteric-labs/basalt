@@ -25,7 +25,6 @@
 #include <limits>
 #include <random>
 
-using basalt::spec::acceptance_prob;
 using basalt::spec::DraftPolicy;
 using basalt::spec::EntropyGovernor;
 using basalt::spec::EntropyPolicy;
@@ -35,6 +34,11 @@ using basalt::spec::greedy_acceptance_probs;
 using basalt::spec::RequestSpecCalibration;
 
 namespace {
+float acceptance_prob_ref(float p_target, float q_draft) {
+    if (!std::isfinite(p_target) || !std::isfinite(q_draft) || p_target <= 0.0f || q_draft <= 0.0f) return 0.0f;
+    if (p_target >= q_draft) return 1.0f;
+    return std::clamp(p_target / q_draft, 0.0f, 1.0f);
+}
 int g_fail = 0;
 void check(bool ok, const char* what) {
     std::printf("  %-66s %s\n", what, ok ? "ok" : "FAIL");
@@ -502,14 +506,14 @@ int run_draft_policy_test() {
     {   // Rao-Blackwellized acceptance_prob helpers and fail-closed edge cases
         const float nan = std::numeric_limits<float>::quiet_NaN();
         const float inf = std::numeric_limits<float>::infinity();
-        check(acceptance_prob(0.8f, 0.4f) == 1.0f && acceptance_prob(0.4f, 0.4f) == 1.0f,
+        check(acceptance_prob_ref(0.8f, 0.4f) == 1.0f && acceptance_prob_ref(0.4f, 0.4f) == 1.0f,
               "rb alpha: p >= q > 0 clamps to 1.0");
-        check(std::fabs(acceptance_prob(0.3f, 0.6f) - 0.5f) < 1e-6f,
+        check(std::fabs(acceptance_prob_ref(0.3f, 0.6f) - 0.5f) < 1e-6f,
               "rb alpha: 0 < p < q returns exact p / q");
-        check(acceptance_prob(0.0f, 0.5f) == 0.0f && acceptance_prob(0.5f, 0.0f) == 0.0f &&
-                  acceptance_prob(-0.1f, 0.5f) == 0.0f && acceptance_prob(nan, 0.5f) == 0.0f &&
-                  acceptance_prob(0.5f, nan) == 0.0f && acceptance_prob(inf, 0.5f) == 0.0f &&
-                  acceptance_prob(0.5f, inf) == 0.0f,
+        check(acceptance_prob_ref(0.0f, 0.5f) == 0.0f && acceptance_prob_ref(0.5f, 0.0f) == 0.0f &&
+                  acceptance_prob_ref(-0.1f, 0.5f) == 0.0f && acceptance_prob_ref(nan, 0.5f) == 0.0f &&
+                  acceptance_prob_ref(0.5f, nan) == 0.0f && acceptance_prob_ref(inf, 0.5f) == 0.0f &&
+                  acceptance_prob_ref(0.5f, inf) == 0.0f,
               "rb alpha: non-positive or non-finite p/q fail closed to 0.0");
         float ga[5] = {};
         greedy_acceptance_probs(5, 2, ga);
@@ -598,7 +602,7 @@ int run_draft_policy_test() {
                     const float jitter = (u(rng) - 0.5f) * 0.24f;
                     const float target_alpha = std::clamp(kTrueMean[i] + jitter, 0.05f, 0.98f);
                     const float p = target_alpha * q;
-                    alpha[i] = acceptance_prob(p, q);
+                    alpha[i] = acceptance_prob_ref(p, q);
                     if (alive) {
                         if (u(rng) < alpha[i]) ++accepted;
                         else alive = false;

@@ -782,6 +782,22 @@ void test_batch_rb_and_per_slot_calibration() {
     rt.end_slot(1, "stop");
     CHECK(rt.bs[0].spec_cal.empty() && rt.bs[0].spec_cal.factor(0) == 1.0);
     CHECK(rt.bs[1].spec_cal.empty() && rt.bs[1].spec_cal.factor(0) == 1.0);
+
+    // Non-finite test_alpha through live batch_round() must fail closed cleanly (finite calibration factor in [0, 8]).
+    rt.sessions[0].test_alpha = std::numeric_limits<float>::quiet_NaN();
+    rt.sessions[1].test_alpha = std::numeric_limits<float>::infinity();
+    rt.activate_slot(0, 60, 100);
+    rt.activate_slot(1, 60, 200);
+    for (int r = 0; r < 6; ++r) {
+        CHECK(rt.batch_round());
+        sync_completed_slot_flags(rt);
+    }
+    CHECK(rt.drain_split_pipeline());
+    sync_completed_slot_flags(rt);
+    CHECK(std::isfinite(rt.bs[0].spec_cal.factor(0)) && rt.bs[0].spec_cal.factor(0) >= 0.0);
+    CHECK(std::isfinite(rt.bs[1].spec_cal.factor(0)) && rt.bs[1].spec_cal.factor(0) >= 0.0);
+    rt.end_slot(0, "stop");
+    rt.end_slot(1, "stop");
 }
 
 }  // namespace

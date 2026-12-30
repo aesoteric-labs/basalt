@@ -352,6 +352,23 @@ void dspark_parity_sampling(std::mt19937& rng, std::normal_distribution<float>& 
             win_ok = win_ok && out[(size_t) i] == dr[(size_t) i] && walpha[(size_t) i] >= 0.9999f;
         std::printf("%-22s %s\n", "drawn window V=129280", win_ok ? "5/5 ok" : "FAIL");
         if (!win_ok) ++failures;
+
+        // Also verify drawn_alpha on unsorted (top_k=0, top_p=1.0) and wide (top_k=128) sampler paths.
+        bool wide_ok = true;
+        for (const auto& cfg : std::vector<std::pair<int, float>>{{0, 1.0f}, {128, 0.95f}}) {
+            basalt::kernels::SamplerParams wp = sp;
+            wp.top_k = cfg.first;
+            wp.top_p = cfg.second;
+            wp.min_p = 0.0f;
+            if (!basalt::kernels::sampler_wide_reserve(kV, qs)) { wide_ok = false; break; }
+            basalt::kernels::sample_tokens(d_wlog.p, kRows, kV, nullptr, 0, wp, d_wout.p, qs);
+            check(cudaStreamSynchronize(qs), "wide/unsorted sync");
+            const auto wa = d_walpha.down();
+            for (int i = 0; i < kDsparkBlock; ++i)
+                wide_ok = wide_ok && std::isfinite(wa[(size_t) i]) && wa[(size_t) i] >= 0.0f && wa[(size_t) i] <= 1.0f;
+        }
+        std::printf("%-22s %s\n", "drawn_alpha wide/uns", wide_ok ? "ok" : "FAIL");
+        if (!wide_ok) ++failures;
     }
 }
 

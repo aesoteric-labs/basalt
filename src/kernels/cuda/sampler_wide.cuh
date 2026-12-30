@@ -312,7 +312,8 @@ __global__ void sampler_wide_out_kernel(const unsigned* __restrict__ keys, const
                 if (last_i >= 0) pick_id = irow[last_i];
             }
         }
-    } else if (t < p.n_drawn && p.drawn_alpha != nullptr) {
+    } else if (t < p.n_drawn && p.drafts != nullptr && p.q_ids != nullptr && p.q_p != nullptr &&
+               p.drawn_alpha != nullptr) {
         p.drawn_alpha[t] = 0.0f;
     }
     out[t0 + t] = pick_id;

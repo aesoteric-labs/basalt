@@ -209,6 +209,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         if (!sl.script_guard.check_window(
                 script_vocab.get(), out_.data(), 0, emit_a, a, max_emit, o.eos_ids, sl.bias,
                 [&](int miss, const std::vector<float>& bias, int32_t& t) {
+                    w.n_alpha = 0;   // unmasked alpha is stale once script guard resamples a row
                     const basalt::model::Result r = s.resample_row(miss, nullptr, bias.data(), t);
                     if (!r.ok()) why = r.message;
                     return r.ok();
@@ -250,6 +251,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
             const int miss = sl.guard->scan(out_.data(), scan_rows, scan_from, first_scan);
             first_scan = false;
             if (miss < 0) break;
+            w.n_alpha = 0;   // unmasked alpha is stale once grammar redraws a row
             int32_t y = -1;
             std::string why;
             const basalt::program::grammar::Redraw verdict = sl.guard->redraw(
@@ -455,27 +457,36 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
                 if (w.from_sfx) {
                     bpolicy->observe(true, T, a, w.match, ms);
                     sl.spec_cal.decay_tokens((double) std::max(1, a + 1));
-                } else if (T > 1 && w.n_alpha >= T - 1) {
-                    bpolicy->observe_window_rb(w.chance, w.alpha, T, ms, &sl.spec_cal);
+                } else if (T > 1 && w.n_alpha > 0) {
+                    if (w.n_alpha >= T - 1) {
+                        bpolicy->observe_window_rb(w.chance, w.alpha, T, ms, &sl.spec_cal);
+                    } else {
+                        bpolicy->observe_chances_rb(w.chance, w.alpha, w.n_alpha, &sl.spec_cal);
+                        bpolicy->observe(false, T, a, 0, ms);
+                    }
                 } else {
                     bpolicy->observe_window(w.chance, T, a, ms, &sl.spec_cal);
                 }
             } else {
                 bpolicy->observe_cost(T, ms);
                 if (!w.from_sfx && w.n_neural > 0) {
-                    if (w.n_alpha >= w.n_neural) bpolicy->observe_chances_rb(w.chance, w.alpha, w.n_neural, &sl.spec_cal);
-                    else bpolicy->observe_chances(w.chance, w.n_neural + 1, std::min(a, w.n_neural), &sl.spec_cal);
+                    if (w.n_alpha > 0)
+                        bpolicy->observe_chances_rb(w.chance, w.alpha, std::min(w.n_alpha, w.n_neural), &sl.spec_cal);
+                    else
+                        bpolicy->observe_chances(w.chance, w.n_neural + 1, std::min(a, w.n_neural), &sl.spec_cal);
                 } else {
                     sl.spec_cal.decay_tokens((double) std::max(1, a + 1));
                 }
             }
         } else if (!w.from_sfx) {
             if (!w.from_grammar) {
-                if (T <= 1) sl.spec_cal.decay_tokens(1.0);
-                else if (w.n_alpha >= T - 1) bpolicy->observe_chances_rb(w.chance, w.alpha, T - 1, &sl.spec_cal);
+                if (T <= 1) sl.spec_cal.decay_tokens((double) std::max(1, a + 1));
+                else if (w.n_alpha > 0)
+                    bpolicy->observe_chances_rb(w.chance, w.alpha, std::min(w.n_alpha, T - 1), &sl.spec_cal);
                 else bpolicy->observe_chances(w.chance, T, a, &sl.spec_cal);
             } else if (w.n_neural > 0) {
-                if (w.n_alpha >= w.n_neural) bpolicy->observe_chances_rb(w.chance, w.alpha, w.n_neural, &sl.spec_cal);
+                if (w.n_alpha > 0)
+                    bpolicy->observe_chances_rb(w.chance, w.alpha, std::min(w.n_alpha, w.n_neural), &sl.spec_cal);
                 else bpolicy->observe_chances(w.chance, w.n_neural + 1, std::min(a, w.n_neural), &sl.spec_cal);
             } else {
                 sl.spec_cal.decay_tokens((double) std::max(1, a + 1));

@@ -507,7 +507,7 @@ bool DraftPolicy::may_verify(const float* chance, int j, int n, const RequestSpe
 void DraftPolicy::observe_window(const float* chance, int t, int accepted, double round_ms,
                                  RequestSpecCalibration* req_cal) {
     if (chance && t > 1 && accepted >= 0) observe_chances(chance, t, accepted, req_cal);
-    else if (req_cal != nullptr) req_cal->decay_tokens(1.0);
+    else if (req_cal != nullptr) req_cal->decay_tokens((double) std::max(1, accepted + 1));
     observe(false, t, accepted, 0, round_ms);
 }
 

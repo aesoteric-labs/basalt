@@ -34,15 +34,6 @@
 
 namespace basalt::spec {
 
-/// Exact Leviathan/Chen conditional acceptance probability alpha = clamp(p(tok) / q(tok), 0, 1) for stochastic
-/// speculative verification (temp > 0). Matches `drawn_pick` in sampler_tail.cuh for all finite probabilities;
-/// fails closed to 0.0f on any non-finite or non-positive input.
-inline float acceptance_prob(float p_target, float q_draft) {
-    if (!std::isfinite(p_target) || !std::isfinite(q_draft) || p_target <= 0.0f || q_draft <= 0.0f) return 0.0f;
-    if (p_target >= q_draft) return 1.0f;
-    return std::clamp(p_target / q_draft, 0.0f, 1.0f);
-}
-
 /// Computes exact greedy {0.0f, 1.0f} acceptance indicators for `accepted` accepted drafts in a window of
 /// `n_drafts` drafts: 1.0f for i < accepted, 0.0f for i >= accepted.
 inline void greedy_acceptance_probs(int n_drafts, int accepted, float* alpha_out) {
@@ -96,8 +87,10 @@ public:
         return weight_[(size_t) p];
     }
 
-    /// Multiplicative calibration factor for draft position `pos` (0-based) relative to the global prior.
-    /// Fresh requests return 1.0; unobserved deeper positions inherit the deepest observed shallower factor.
+    /// Hierarchically shrunk relative calibration factor for draft position `pos` (0-based) against the global
+    /// DraftPolicy prior: depth 0 shrinks toward 1.0 via `w / (w + kPriorWeight)`, each deeper observed depth
+    /// shrinks toward its shallower parent factor `factor(pos - 1)`, and unobserved deeper depths inherit the
+    /// deepest observed shallower factor identically (1.0 for a fresh request).
     double factor(int pos) const {
         const int limit = std::clamp(pos, 0, kMaxPos - 1);
         double f = 1.0;
