@@ -125,9 +125,11 @@ structured output gained 4.0% and 15.2%, while prose lost 2.6%.
 ### Direct n-gram row cache
 
 With `--ple-io direct`, `--ple-row-cache N` sets a per-reader limit rounded down to a multiple of eight.
-The index costs eight bytes per slot. Row storage grows in blocks of up to 4096 rows as requests arrive.
-Each group of eight slots evicts its least recently used row. Eviction reuses storage and closing the reader
-releases it. Set the limit to zero to skip caching.
+The cache uses 64-byte-aligned 2-choice 4-way sets (16 bytes per slot) plus a 4-row 8-bit Count-Min Sketch
+TinyLFU admission filter (~8–16 bytes per slot). Row storage grows in blocks of up to 4096 rows as requests
+arrive. When both candidate sets are full, TinyLFU admits a new row only when its estimated frequency is at
+least that of the lowest-priority unpinned victim. Eviction reuses storage and closing the reader releases
+it. Set the limit to zero to skip caching.
 
 ## Drafting
 

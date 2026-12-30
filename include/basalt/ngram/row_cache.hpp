@@ -1,6 +1,7 @@
 // include/basalt/ngram/row_cache.hpp - scan-resistant 2-choice 4-way TinyLFU row cache for n-gram / Engram tables.
 //
-// Each 4-way set occupies a single 64-byte cache line (`alignas(64)`). Every row hashes to two independent candidate
+// Each 4-way set occupies a single 64-byte cache line (`alignas(64)`). Capacity rounds down to a multiple of eight
+// (pairs of 4-way sets) so every non-empty cache has at least two sets. Every row hashes to two independent candidate
 // sets `(s0, s1)`, giving 8 candidate ways across 2 cache lines while keeping each set within one cache line.
 // Admission into a full candidate pair is gated by a 4-row 8-bit saturating conservative-update Count-Min Sketch that
 // halves all counters every `10 * capacity` observations, protecting hot working sets from long cold prefill scans.
@@ -48,30 +49,41 @@ public:
     static constexpr uint32_t kMaxWidth = 1u << 26;   // 64M buckets/row cap (256 MiB max for multi-billion-row caches)
     static constexpr uint64_t kResetFactor = 10;
 
+    static uint32_t width_for(uint64_t capacity) noexcept {
+        if (capacity == 0) return 0;
+        const uint64_t target = capacity <= (UINT64_MAX / 2) ? capacity * 2 : UINT64_MAX;
+        return detail::next_pow2_u32(target, kMinWidth, kMaxWidth);
+    }
+
+    static uint64_t bytes_for(uint64_t capacity) noexcept {
+        return (uint64_t) kRows * (uint64_t) width_for(capacity);
+    }
+
     void init(uint64_t capacity) {
-        observations_ = 0;
-        halvings_ = 0;
         if (capacity == 0) {
             width_ = 0;
             mask_ = 0;
             reset_threshold_ = 0;
+            observations_ = 0;
+            halvings_ = 0;
             table_.clear();
             table_.shrink_to_fit();
             return;
         }
-        const uint64_t target = capacity <= (UINT64_MAX / 2) ? capacity * 2 : UINT64_MAX;
-        width_ = detail::next_pow2_u32(target, kMinWidth, kMaxWidth);
-        mask_ = width_ - 1;
+        const uint32_t next_width = width_for(capacity);
+        std::vector<uint8_t> next_table((size_t) kRows * (size_t) next_width, 0);
+        width_ = next_width;
+        mask_ = next_width - 1;
         reset_threshold_ = capacity <= (UINT64_MAX / kResetFactor) ? capacity * kResetFactor : UINT64_MAX;
-        table_.assign((size_t) kRows * (size_t) width_, 0);
+        observations_ = 0;
+        halvings_ = 0;
+        table_.swap(next_table);
     }
 
     void clear() { init(0); }
 
-    uint32_t width() const noexcept { return width_; }
-    uint64_t observations() const noexcept { return observations_; }
     uint64_t halvings() const noexcept { return halvings_; }
-    uint64_t reset_threshold() const noexcept { return reset_threshold_; }
+    uint64_t bytes() const noexcept { return (uint64_t) table_.size(); }
 
     void prefetch(uint32_t key) const noexcept {
         if (width_ == 0) return;
@@ -147,6 +159,7 @@ private:
 class RowCache {
 public:
     static constexpr uint32_t kWays = 4;
+    static constexpr uint32_t kCapacityGranule = 8;   // 2 candidate 4-way sets per granule
     static constexpr uint32_t kEmpty = 0xFFFFFFFFu;
     static constexpr size_t kBlockRows = 4096;
     static constexpr size_t kPrefetchAhead = 16;
@@ -162,17 +175,32 @@ public:
     static_assert(sizeof(Set) == 64, "RowCache::Set must fit in one 64-byte cache line");
     static_assert(alignof(Set) == 64, "RowCache::Set must be 64-byte aligned");
 
-    void init(uint64_t rows, uint32_t row_bytes = 90) {
-        used_ = 0;
-        clock_ = 0;
-        active_pin_gen_ = 1;
-        width_ = row_bytes;
+    /// Effective capacity (rows) after rounding down to a multiple of `kCapacityGranule` (8).
+    static uint64_t capacity_for(uint64_t rows) noexcept {
         const uint64_t clamped = std::min<uint64_t>(rows, UINT32_MAX);
-        sets_ = row_bytes == 0 ? 0 : clamped / kWays;
-        const uint64_t cap = sets_ * kWays;
-        pow2_sets_ = sets_ > 0 && (sets_ & (sets_ - 1)) == 0;
-        sets_mask_ = pow2_sets_ ? (size_t) (sets_ - 1) : 0;
-        if (sets_ == 0) {
+        return (clamped / kCapacityGranule) * kCapacityGranule;
+    }
+
+    /// Eager host memory (bytes) allocated up front for `rows`: 64-byte sets, Count-Min Sketch, and block directory.
+    static uint64_t eager_bytes_for(uint64_t rows) noexcept {
+        const uint64_t cap = capacity_for(rows);
+        if (cap == 0) return 0;
+        const uint64_t sets = cap / kWays;
+        const uint64_t n_blocks = (cap + kBlockRows - 1) / kBlockRows;
+        return sets * sizeof(Set) + CountMinSketch::bytes_for(cap) + n_blocks * sizeof(std::unique_ptr<uint8_t[]>);
+    }
+
+    /// Re-initializes the cache with strong exception safety: on allocation failure, the prior state is untouched.
+    void init(uint64_t rows, uint32_t row_bytes = 90) {
+        const uint64_t cap = row_bytes == 0 ? 0 : capacity_for(rows);
+        if (cap == 0) {
+            used_ = 0;
+            clock_ = 0;
+            active_pin_gen_ = 1;
+            width_ = row_bytes;
+            sets_ = 0;
+            pow2_sets_ = false;
+            sets_mask_ = 0;
             index_.clear();
             index_.shrink_to_fit();
             blocks_.clear();
@@ -180,18 +208,31 @@ public:
             sketch_.clear();
             return;
         }
-        index_.assign((size_t) sets_, Set{});
-        blocks_.clear();
-        blocks_.resize(((size_t) cap + kBlockRows - 1) / kBlockRows);
-        sketch_.init(cap);
+        const uint64_t next_sets = cap / kWays;
+        std::vector<Set> next_index((size_t) next_sets);
+        std::vector<std::unique_ptr<uint8_t[]>> next_blocks(((size_t) cap + kBlockRows - 1) / kBlockRows);
+        CountMinSketch next_sketch;
+        next_sketch.init(cap);
+
+        index_.swap(next_index);
+        blocks_.swap(next_blocks);
+        sketch_ = std::move(next_sketch);
+        used_ = 0;
+        clock_ = 0;
+        active_pin_gen_ = 1;
+        width_ = row_bytes;
+        sets_ = next_sets;
+        pow2_sets_ = (next_sets & (next_sets - 1)) == 0;
+        sets_mask_ = pow2_sets_ ? (size_t) (next_sets - 1) : 0;
     }
 
     uint64_t capacity() const noexcept { return sets_ * kWays; }
     uint64_t size() const noexcept { return used_; }
     uint64_t set_count() const noexcept { return sets_; }
-    size_t row_width() const noexcept { return width_; }
-    uint32_t sketch_width() const noexcept { return sketch_.width(); }
-    uint64_t sketch_observations() const noexcept { return sketch_.observations(); }
+    uint64_t eager_bytes() const noexcept {
+        return (uint64_t) index_.size() * sizeof(Set) + sketch_.bytes() +
+               (uint64_t) blocks_.size() * sizeof(std::unique_ptr<uint8_t[]>);
+    }
     uint64_t sketch_halvings() const noexcept { return sketch_.halvings(); }
     uint8_t estimate_frequency(uint32_t row) const noexcept { return sketch_.estimate(row); }
     const Set* set_ptr(size_t i) const noexcept { return i < index_.size() ? &index_[i] : nullptr; }
@@ -208,7 +249,7 @@ public:
         if (!sets_ || row == kEmpty) return;
         const auto [s0, s1] = candidate_sets(row);
         platform::prefetch(&index_[s0], /*to_l1=*/false);
-        if (s1 != s0) platform::prefetch(&index_[s1], /*to_l1=*/false);
+        platform::prefetch(&index_[s1], /*to_l1=*/false);
     }
 
     /// Looks up `row`. On hit: increments the sketch, promotes the way to MRU within its set, and optionally pins it.
@@ -290,14 +331,12 @@ private:
         const uint64_t h1 = detail::mix64((uint64_t) row + 0x9E3779B97F4A7C15ull);
         if (pow2_sets_) {
             const size_t s0 = (size_t) (h1 & sets_mask_);
-            if (sets_ <= 1) return {s0, s0};
             const uint64_t h2 = detail::mix64(h1 ^ 0xD6E8FEB86659FD93ull);
             size_t s1 = (size_t) (h2 & sets_mask_);
             if (s1 == s0) s1 = (s0 + 1) & sets_mask_;
             return {s0, s1};
         }
         const size_t s0 = (size_t) (h1 % sets_);
-        if (sets_ <= 1) return {s0, s0};
         const uint64_t h2 = detail::mix64(h1 ^ 0xD6E8FEB86659FD93ull);
         const size_t step = 1 + (size_t) (h2 % (sets_ - 1));
         size_t s1 = s0 + step;
@@ -312,13 +351,11 @@ private:
             if (r == row) { out_set = s0; out_way = w; return true; }
             if (r == kEmpty) break;
         }
-        if (s1 != s0) {
-            const Set& b = index_[s1];
-            for (uint32_t w = 0; w < kWays; ++w) {
-                const uint32_t r = b.row[w];
-                if (r == row) { out_set = s1; out_way = w; return true; }
-                if (r == kEmpty) break;
-            }
+        const Set& b = index_[s1];
+        for (uint32_t w = 0; w < kWays; ++w) {
+            const uint32_t r = b.row[w];
+            if (r == row) { out_set = s1; out_way = w; return true; }
+            if (r == kEmpty) break;
         }
         return false;
     }
@@ -345,7 +382,7 @@ private:
 
     uint32_t next_clock() noexcept {
         if (++clock_ == 0) {
-            // Preserve relative recency order across wraparound (occurs once every 2^31 operations).
+            // Preserve relative recency order across wraparound (first wrap after 2^32 ticks, then every 2^31 ticks).
             for (Set& st : index_) {
                 for (uint32_t w = 0; w < kWays; ++w) {
                     st.stamp[w] = st.row[w] != kEmpty ? (st.stamp[w] >> 1) : 0;
@@ -388,7 +425,7 @@ private:
 
         // Empty way available: pick the less-occupied set (power of two choices).
         const uint32_t occ0 = occupancy(index_[s0]);
-        const uint32_t occ1 = s1 != s0 ? occupancy(index_[s1]) : kWays;
+        const uint32_t occ1 = occupancy(index_[s1]);
         if (occ0 < kWays || occ1 < kWays) {
             const size_t target_set = (occ1 < occ0) ? s1 : s0;
             const uint32_t empty_way = (occ1 < occ0) ? occ1 : occ0;
@@ -413,8 +450,7 @@ private:
         uint32_t pin_stamp = 0xFFFFFFFFu;
 
         const size_t cands[2] = {s0, s1};
-        const size_t n_cands = s1 != s0 ? 2 : 1;
-        for (size_t c = 0; c < n_cands; ++c) {
+        for (size_t c = 0; c < 2; ++c) {
             const size_t cs = cands[c];
             const Set& st = index_[cs];
             for (uint32_t w = 0; w < kWays; ++w) {

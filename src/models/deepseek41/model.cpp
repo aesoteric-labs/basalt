@@ -526,7 +526,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card, bool for_plan) const {
             return prompt_host_.open(*this, 0, sessions(), tiers_.vision, err);
         };
         s.host.bytes = [this] {
-            const uint64_t ple_eager = engram_ ? engram_->ram_bytes() + engram_->cache_capacity() * 8ull : 0;
+            const uint64_t ple_eager = engram_ ? engram_->ram_bytes() + engram_->cache_eager_bytes() : 0;
             return prompt_host_.bytes() + ple_eager;
         };
     }

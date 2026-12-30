@@ -1,7 +1,6 @@
-// tests/ngram/ple_reader_concurrency_test.cpp - CPU test for PleReader's direct mode under concurrent callers:
-// several threads issue and collect window-shaped and prompt-shaped tickets while the worker submits and reaps
-// reads (with the keep-alive and injected delays mixed in). Every row must equal its single-row read and the
-// table's own bytes, every ticket must be collected exactly once, and closing with tickets in flight must return.
+// tests/ngram/ple_reader_concurrency_test.cpp - CPU tests for RowCache (2-choice 4-way TinyLFU, scan resistance,
+// advisory pinning, sketch aging) and PleReader direct mode under concurrent callers (window-shaped and prompt-shaped
+// tickets, keep-alive, injected delays, advisory pin operations, and close-with-inflight).
 #include "basalt/ngram/ple_reader.hpp"
 #include "basalt/ngram/row_cache.hpp"
 
@@ -158,16 +157,24 @@ void test_row_cache_unit() {
         CHECK(disabled.find(0) == nullptr, "0-cap find hit");
         CHECK(!disabled.pin_if_present(0) && !disabled.unpin(0) && !disabled.is_pinned(0), "0-cap pin state");
 
-        disabled.init(3, 90);
-        CHECK(disabled.capacity() == 0 && disabled.size() == 0, "<4-row cache should disable");
+        disabled.init(7, 90);
+        CHECK(disabled.capacity() == 0 && disabled.size() == 0 && disabled.eager_bytes() == 0,
+              "<8-row cache should disable");
+        CHECK(ng::PleReader::cache_capacity_for(7) == 0 && ng::PleReader::estimate_cache_eager_bytes(7) == 0,
+              "static <8-row capacity/eager_bytes should be 0");
     }
 
-    // 2. Correctness, data fidelity across row widths, kEmpty rejection, and power-of-two / non-power-of-two sets.
+    // 2. Correctness, data fidelity across row widths, kEmpty rejection, eager-byte parity, and pow2/non-pow2 sets.
     for (uint32_t rb : {90u, 160u, 176u}) {
-        for (uint64_t cap_req : {8ull, 12ull, 64ull}) {
+        for (uint64_t cap_req : {8ull, 24ull, 64ull}) {
             ng::RowCache cache;
             cache.init(cap_req, rb);
             CHECK(cache.capacity() == cap_req, "rb=%u cap=%llu mismatch", rb, (unsigned long long) cap_req);
+            CHECK(cache.eager_bytes() == ng::RowCache::eager_bytes_for(cap_req),
+                  "eager_bytes=%llu != estimate=%llu", (unsigned long long) cache.eager_bytes(),
+                  (unsigned long long) ng::RowCache::eager_bytes_for(cap_req));
+            CHECK(cache.eager_bytes() == ng::PleReader::estimate_cache_eager_bytes(cap_req),
+                  "PleReader::estimate_cache_eager_bytes mismatch");
             CHECK(reinterpret_cast<uintptr_t>(cache.set_ptr(0)) % 64 == 0, "Set array not 64-byte aligned");
             std::vector<uint8_t> buf(rb);
             expected_row(42, rb, buf.data());
@@ -372,18 +379,20 @@ int run(const std::filesystem::path& dir, uint32_t rb) {
     if (!make_table(path, kRows, rb)) { std::fprintf(stderr, "cannot write %s\n", path.string().c_str()); return 2; }
     std::mt19937_64 rng(7);
 
-    // One set. Touch the oldest row, then insert a ninth. Round-robin would evict the row we touched.
+    // Two 4-way sets (capacity 8): touch row 0 so its TinyLFU frequency/recency beats row 1, then insert row 8.
+    // Row 0 must remain cached while the oldest freq=1 row (row 1) is evicted.
     {
         ng::PleReader rd;
         std::string err;
         CHECK(!rd.open(path.string(), kHeader, kRows, 16, UINT64_MAX, err, rb), "oversized cache accepted");
         CHECK(rd.open(path.string(), kHeader, kRows, 16, 8, err, rb), "open: %s", err.c_str());
+        CHECK(rd.cache_eager_bytes() == ng::PleReader::estimate_cache_eager_bytes(8), "cache_eager_bytes mismatch");
         auto read = [&](uint32_t row, bool hit) {
             const auto before = rd.snapshot().cache_hits;
             std::vector<uint8_t> out(rb);
             auto ticket = rd.issue(&row, 1, out.data());
             CHECK(rd.collect(ticket, err), "collect: %s", err.c_str());
-            rows_match({row}, out.data(), rb, "LRU");
+            rows_match({row}, out.data(), rb, "TinyLFU");
             CHECK(rd.snapshot().cache_hits == before + hit, "unexpected cache status for row %u", row);
         };
         for (uint32_t i = 0; i < 8; ++i) read(i, false);
@@ -393,7 +402,8 @@ int run(const std::filesystem::path& dir, uint32_t rb) {
         read(1, false);
         CHECK(rd.cache_size() == 8, "eviction changed occupancy");
         rd.close();
-        CHECK(rd.cache_size() == 0 && rd.cache_capacity() == 0, "close retained cache entries");
+        CHECK(rd.cache_size() == 0 && rd.cache_capacity() == 0 && rd.cache_eager_bytes() == 0,
+              "close retained cache entries");
     }
 
     // End-to-end PleReader scan resistance + advisory pinning (issue_advisory, pin_rows, unpin_rows, release_advisory_pins).

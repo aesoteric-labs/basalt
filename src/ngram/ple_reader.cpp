@@ -4,7 +4,6 @@
 
 #include "basalt/core/spin_wait.hpp"
 #include "basalt/log.hpp"
-#include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 
@@ -408,7 +407,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     try {
         impl_->cache.init(cache_rows, row_bytes);
     } catch (const std::bad_alloc&) {
-        err = "PleReader: cannot allocate row cache index";
+        err = "PleReader: cannot allocate row cache metadata";
         close();
         return false;
     }
@@ -518,14 +517,7 @@ PleReader::Ticket PleReader::Impl::issue_rows(const uint32_t* rows, size_t n, ui
     Impl& m = *this;
     if (m.ram_mode) {
         const uint32_t rb = m.row_bytes;
-        const size_t pf_init = std::min(n, RowCache::kPrefetchAhead);
-        for (size_t j = 0; j < pf_init; ++j) {
-            if (rows[j] < m.n_rows) platform::prefetch(m.mapped_data + (uint64_t) rows[j] * rb, /*to_l1=*/false);
-        }
         for (size_t i = 0; i < n; ++i) {
-            if (i + RowCache::kPrefetchAhead < n && rows[i + RowCache::kPrefetchAhead] < m.n_rows) {
-                platform::prefetch(m.mapped_data + (uint64_t) rows[i + RowCache::kPrefetchAhead] * rb, /*to_l1=*/false);
-            }
             uint8_t* dst = out_raw + i * rb;
             if (rows[i] >= m.n_rows) std::memset(dst, 0, rb);
             else std::memcpy(dst, m.mapped_data + (uint64_t) rows[i] * rb, rb);
@@ -811,5 +803,8 @@ uint64_t PleReader::cache_size() const {
     std::lock_guard<std::mutex> lock(impl_->mu);
     return impl_->cache.size();
 }
+uint64_t PleReader::cache_eager_bytes() const { return impl_->cache.eager_bytes(); }
+uint64_t PleReader::cache_capacity_for(uint64_t cache_rows) { return RowCache::capacity_for(cache_rows); }
+uint64_t PleReader::estimate_cache_eager_bytes(uint64_t cache_rows) { return RowCache::eager_bytes_for(cache_rows); }
 
 }  // namespace basalt::ngram
