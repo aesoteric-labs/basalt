@@ -98,6 +98,8 @@ struct FakeSplitSession final : basalt::model::ModelSession {
     SharedPipeModel* m = nullptr;
     int slot_id = 0;
     int next_stage = 0;
+    float test_alpha = -1.0f;   // when >= 0, last_draft_alpha() reports this continuous alpha for drawn drafts
+    int last_alpha_n = 0;
     int cur_parity = 0;
     uint32_t busy_mask = 0;
     int pending_draft_n = 0;
@@ -220,6 +222,8 @@ struct FakeSplitSession final : basalt::model::ModelSession {
 
         for (int i = 0; i < n; ++i) {
             const basalt::model::DecodeRequest& r = reqs[i];
+            auto* s = static_cast<FakeSplitSession*>(peers[i]);
+            s->last_alpha_n = (s->test_alpha >= 0.0f && r.drawn_drafts && r.n_tokens > 1) ? (r.n_tokens - 1) : 0;
             if (r.row_tokens) {
                 for (int t = 0; t < r.n_tokens; ++t) r.row_tokens[t] = r.tokens[t] + 1;
             } else if (r.next_token) {
@@ -293,6 +297,13 @@ struct FakeSplitSession final : basalt::model::ModelSession {
         }
         pending_draft_n = 0;
         return {};
+    }
+
+    int last_draft_alpha(float* out, int max_n) const override {
+        if (!out || max_n <= 0 || test_alpha < 0.0f || last_alpha_n <= 0) return 0;
+        const int n = std::min(max_n, last_alpha_n);
+        for (int i = 0; i < n; ++i) out[i] = test_alpha;
+        return n;
     }
 };
 

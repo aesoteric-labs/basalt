@@ -63,10 +63,7 @@ Flow Request::decode_loop(B& b) {
         Host::mark(-1);
         rec = WindowRecord{};   // this window's record, filled at its end
         int T = 1;
-        if constexpr (kSpec) {
-            if constexpr (requires { b.draft_window(req_cal); }) T = b.draft_window(req_cal);
-            else T = b.draft_window();
-        }
+        if constexpr (kSpec) T = b.draft_window(req_cal);
         if (first_window) T = (int) (n - fold_p0);
         const int e0 = first_window ? T - 1 : 0;   // rows before it are prompt tokens: forced, not emitted
         if (ppl != nullptr) {
@@ -75,12 +72,7 @@ Flow Request::decode_loop(B& b) {
         }
         bool from_sfx = false;
         int sfx_match = 0;
-        if constexpr (kSpec) {
-            if constexpr (requires { b.lookup_window(T, from_sfx, sfx_match, req_cal); })
-                b.lookup_window(T, from_sfx, sfx_match, req_cal);
-            else
-                b.lookup_window(T, from_sfx, sfx_match);
-        }
+        if constexpr (kSpec) b.lookup_window(T, from_sfx, sfx_match, req_cal);
         if (ppl_forced) T = (int) std::min<int64_t>(T, ppl->end() - p);   // a lookup window ends at the base's last token too
         const bool timed_round = !first_window;
         const bool first_win = first_window;   // the gap warning's exclusion: the first window of this request (it is cleared below)
@@ -98,12 +90,8 @@ Flow Request::decode_loop(B& b) {
                     const int n_in = T - 1;
                     const int cap = (int) std::min<int64_t>((int64_t) (most - 1), std::max<int64_t>(0, max_new - produced_n - 1));
                     const bool allow_extend = from_sfx || req_sp.greedy || req_temperature <= 0.0f;
-                    const int max_extend_kept = !allow_extend ? 0 : [&] {
-                        if constexpr (requires { b.grammar_extend_limit(n_in, from_sfx, sfx_match, req_cal); })
-                            return b.grammar_extend_limit(n_in, from_sfx, sfx_match, req_cal);
-                        else
-                            return b.grammar_extend_limit(n_in, from_sfx, sfx_match);
-                    }();
+                    const int max_extend_kept =
+                        allow_extend ? b.grammar_extend_limit(n_in, from_sfx, sfx_match, req_cal) : 0;
                     const auto gr = gguard->refine_drafts(window.data() + 1, n_in, cap, b.can_grammar_draft(),
                                                           allow_extend, true, max_extend_kept);
                     if (gr.pruned || gr.added) {
@@ -171,11 +159,9 @@ Flow Request::decode_loop(B& b) {
             if constexpr (kSpec) b.relax_note_forced(a);
         } else if constexpr (kSpec) {
             a = b.accept_drafts(T);
-            if (T > 1 && !from_sfx && !(req_sp.greedy || req_temperature <= 0.0f)) {
-                if constexpr (requires { b.draft_survival(T, a, survival_alpha); }) {
-                    n_survival = std::clamp(b.draft_survival(T, a, survival_alpha), 0,
-                                            std::min(T - 1, basalt::spec::DraftPolicy::kMaxT - 1));
-                }
+            if (T > 1 && !from_sfx) {
+                n_survival = std::clamp(b.draft_survival(T, survival_alpha), 0,
+                                        std::min(T - 1, basalt::spec::DraftPolicy::kMaxT - 1));
             }
         }
         int emit_a = a;   // last row whose pick is emitted (< e0 if grammar hits a dead end on row e0)
@@ -381,16 +367,8 @@ Flow Request::decode_loop(B& b) {
         const Clock::time_point tw2 = Clock::now();
         bool drafted = true;
         if constexpr (kSpec) {
-            if constexpr (requires {
-                              b.draft_next(T, a, e0, TB, from_sfx || from_grammar, hold,
-                                           gguard != nullptr && gguard->on(), will_draft, after_launch, req_cal);
-                          }) {
-                drafted = b.draft_next(T, a, e0, TB, from_sfx || from_grammar, hold,
-                                       gguard != nullptr && gguard->on(), will_draft, after_launch, req_cal);
-            } else {
-                drafted = b.draft_next(T, a, e0, TB, from_sfx || from_grammar, hold,
-                                       gguard != nullptr && gguard->on(), will_draft, after_launch);
-            }
+            drafted = b.draft_next(T, a, e0, TB, from_sfx || from_grammar, hold, gguard != nullptr && gguard->on(),
+                                   will_draft, after_launch, req_cal);
             if (!drafted && b.draft_fatal()) return Flow::error;
         }
         if (!after_ran) after_launch();
@@ -436,25 +414,9 @@ Flow Request::decode_loop(B& b) {
         Host::mark(-1);
         if constexpr (kSpec) {
             if (timed_round && !eos && !grammar_dead && !loop_detected) {
-                const int obs_drafts = from_grammar ? n_neural : (T - 1);
-                const bool greedy = req_sp.greedy || req_temperature <= 0.0f;
-                // Only synthesize exact {0, 1} survival for greedy rounds; stochastic rounds without continuous
-                // draft_survival() data keep n_survival == 0 so the backend distinguishes missing RB data from greedy.
-                if (greedy && n_survival <= 0 && !from_sfx && obs_drafts > 0) {
-                    n_survival = std::min(obs_drafts, basalt::spec::DraftPolicy::kMaxT - 1);
-                    basalt::spec::greedy_acceptance_probs(n_survival, std::min(a, obs_drafts), survival_alpha);
-                } else if (from_grammar && n_survival > n_neural) {
-                    n_survival = std::max(0, n_neural);
-                }
-                if constexpr (requires {
-                                  b.observe_policy(from_sfx, from_grammar, n_neural, T, a, sfx_match, round0,
-                                                   survival_alpha, n_survival, req_cal);
-                              }) {
-                    b.observe_policy(from_sfx, from_grammar, n_neural, T, a, sfx_match, round0,
-                                     survival_alpha, n_survival, req_cal);
-                } else {
-                    b.observe_policy(from_sfx, from_grammar, n_neural, T, a, sfx_match, round0);
-                }
+                if (from_grammar && n_survival > n_neural) n_survival = std::max(0, n_neural);
+                b.observe_policy(from_sfx, from_grammar, n_neural, T, a, sfx_match, round0,
+                                 survival_alpha, n_survival, req_cal);
             }
         }
         Host::mark(Host::kObserve);

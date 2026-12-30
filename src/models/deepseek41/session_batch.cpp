@@ -247,6 +247,7 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
         sp.drafts = nullptr;
         sp.q_ids = nullptr;
         sp.q_p = nullptr;
+        sp.drawn_alpha = nullptr;
         sp.q_n = 0;
         if (certs &&
             kernels::sample_vhead_topp(draw_logits, 1, g_.n_vocab, sp, certs, batch_cert_row0_, am_dev_, st)) {
@@ -264,6 +265,14 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
     if (cudaMemcpyAsync(h_next_, am_dev_, (size_t) h * sizeof(int32_t), cudaMemcpyDeviceToHost, (cudaStream_t) st) != cudaSuccess) {
         err = "the picks' copy failed";
         return nullptr;
+    }
+    if (h > 1 && draw_kernel_ && sampling_.n_drawn > 0 && sampling_.drawn_alpha != nullptr) {
+        if (cudaMemcpyAsync(h_drawn_->alpha, d_drawn_->alpha, (size_t) sampling_.n_drawn * sizeof(float),
+                            cudaMemcpyDeviceToHost, (cudaStream_t) st) != cudaSuccess) {
+            err = "the drawn alpha copy failed";
+            return nullptr;
+        }
+        last_alpha_n_ = sampling_.n_drawn;
     }
     return h_next_;
 }

@@ -391,19 +391,17 @@ int main() {
         const float mid_alpha[5] = {0.65f, 0.60f, 0.55f, 0.52f, 0.50f};
         for (int i = 0; i < 60; ++i) pol.observe_chances_rb(stated, mid_alpha, 5);
 
-        auto* cal_code = pol.slot_calibration(0);
-        auto* cal_prose = pol.slot_calibration(1);
-        auto* cal_fresh = pol.slot_calibration(2);
+        basalt::spec::RequestSpecCalibration cal_code, cal_prose, cal_fresh;
         const float code_a[5] = {0.96f, 0.95f, 0.94f, 0.93f, 0.92f};
         const float prose_a[5] = {0.28f, 0.25f, 0.22f, 0.20f, 0.18f};
         for (int i = 0; i < 30; ++i) {
-            pol.observe_chances_rb(stated, code_a, 5, cal_code);
-            pol.observe_chances_rb(stated, prose_a, 5, cal_prose);
+            pol.observe_chances_rb(stated, code_a, 5, &cal_code);
+            pol.observe_chances_rb(stated, prose_a, 5, &cal_prose);
         }
 
         const std::vector<const float*> chs = {stated, stated, stated};
         const std::vector<int> nd = {5, 5, 5};
-        const std::vector<const basalt::spec::RequestSpecCalibration*> cals = {cal_code, cal_prose, cal_fresh};
+        const std::vector<const basalt::spec::RequestSpecCalibration*> cals = {&cal_code, &cal_prose, &cal_fresh};
         const Joint joint = basalt::program::serve::calibrated_batch_joint(pol, chs, nd, 5, cals);
         check(joint.size() == 3 && joint[0].size() == 5 && joint[1].size() == 5 && joint[2].size() == 5,
               "calibrated_batch_joint: builds 5-draft cumulative survival vectors for all 3 slots");
@@ -425,12 +423,13 @@ int main() {
         check(conf_sh[0] > conf_sh[1] && conf_sh[0] >= 5 && conf_sh[1] == 3,
               "two-level batch_confident_shares: widens code slot while keeping prose at kSpecMin");
 
-        // Reset slot 0 and verify it immediately matches fresh slot 2 and the 4-arg global-prior overload.
-        pol.reset_slot(0);
+        // Reset slot 0 and verify it immediately matches fresh slot 2 and null-calibration fallback identically.
+        cal_code.reset();
         const Joint after_reset = basalt::program::serve::calibrated_batch_joint(pol, chs, nd, 5, cals);
-        const Joint global_only = basalt::program::serve::calibrated_batch_joint(pol, chs, nd, 5);
+        const std::vector<const basalt::spec::RequestSpecCalibration*> null_cals = {nullptr, nullptr, nullptr};
+        const Joint global_only = basalt::program::serve::calibrated_batch_joint(pol, chs, nd, 5, null_cals);
         check(after_reset[0] == after_reset[2] && after_reset[0] == global_only[0],
-              "two-level calibrated_batch_joint: reset_slot and 4-arg global overload match identically");
+              "two-level calibrated_batch_joint: reset and null slot_cal entries match fresh global prior");
     }
 
     std::printf("%s\n", g_fail ? "FAILED" : "draft_cost_test: ok");

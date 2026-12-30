@@ -361,25 +361,6 @@ double DraftPolicy::best_rate(int pos, const RequestSpecCalibration* req_cal) co
     return req_cal ? req_cal->calibrate(pos, hi) : hi;
 }
 
-RequestSpecCalibration* DraftPolicy::slot_calibration(int slot_id) {
-    if (slot_id < 0 || slot_id >= kMaxCalSlots) return nullptr;
-    while (slot_cal_.size() <= (size_t) slot_id) slot_cal_.emplace_back();
-    return &slot_cal_[(size_t) slot_id];
-}
-
-const RequestSpecCalibration* DraftPolicy::slot_calibration(int slot_id) const {
-    if (slot_id < 0 || (size_t) slot_id >= slot_cal_.size()) return nullptr;
-    return &slot_cal_[(size_t) slot_id];
-}
-
-void DraftPolicy::reset_slot(int slot_id) {
-    if (slot_id >= 0 && (size_t) slot_id < slot_cal_.size()) slot_cal_[(size_t) slot_id].reset();
-}
-
-void DraftPolicy::reset_all_slots() {
-    for (RequestSpecCalibration& c : slot_cal_) c.reset();
-}
-
 double DraftPolicy::lookup_rate(int match) const {
     const int b = bucket(match);
     return (ok_[b] + kPriorN * kPriorQ[b]) / (ok_[b] + bad_[b] + kPriorN);
@@ -569,8 +550,9 @@ double DraftPolicy::observe_chances_rb(const float* chance, const float* alpha, 
     if (req_cal != nullptr && active > 0) {
         req_cal->observe_weighted(pred, a_clamped, w_prefix, active, 1.0 + expected_accepted);
     }
-    // Sequential per-position updates preserve exact greedy parity with legacy observe_chances;
-    // per-position bins (cp_ok_/cp_n_) are disjoint across depths i < kChancePos.
+    // Apply sequential per-position updates (exact greedy parity with legacy observe_chances; per-position bins
+    // cp_ok_/cp_n_ are disjoint across depths i < kChancePos, while pooled bins c_ok_/c_n_ decay sequentially when
+    // multiple active depths share a bin in the same round).
     for (int i = 0; i < active; ++i) {
         const int b = chance_bin(chance[i]);
         const int p = std::clamp(i, 0, kChancePos - 1);

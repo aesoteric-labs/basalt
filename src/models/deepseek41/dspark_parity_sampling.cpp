@@ -245,12 +245,16 @@ void dspark_parity_sampling(std::mt19937& rng, std::normal_distribution<float>& 
 
         Dev<float> dp_log(p_row), dq_log(q_row);
         Dev<int32_t> d_draft(1), d_out(1), d_qids(kDsparkQMax);
-        Dev<float> d_qp(kDsparkQMax);
+        Dev<float> d_qp(kDsparkQMax), d_alpha(1);
         Dev<DsparkDrawMeta> d_m(1);
         int32_t* h_pair = nullptr;
+        float* h_alpha = nullptr;
         check(cudaHostAlloc((void**) &h_pair, 2 * sizeof(int32_t), cudaHostAllocPortable), "pair host");
+        check(cudaHostAlloc((void**) &h_alpha, sizeof(float), cudaHostAllocPortable), "alpha host");
         std::map<int32_t, int> counts;
         int accepted = 0;
+        double alpha_sum = 0.0;
+        double max_alpha_err = 0.0;
         for (int n = 0; n < kDraws; ++n) {
             m_q.pos = n;
             check(cudaMemcpyAsync(d_m.p, &m_q, sizeof(m_q), cudaMemcpyHostToDevice, qs), "m_q h2d");
@@ -267,19 +271,31 @@ void dspark_parity_sampling(std::mt19937& rng, std::normal_distribution<float>& 
             sp.drafts = d_draft.p;
             sp.q_ids = d_qids.p;
             sp.q_p = d_qp.p;
+            sp.drawn_alpha = d_alpha.p;
             sp.q_n = kDsparkQMax;
             sp.n_drawn = 1;
             basalt::kernels::sample_tokens(dp_log.p, 1, kSV, nullptr, 0, sp, d_out.p, qs);
             check(cudaMemcpyAsync(h_pair + 0, d_draft.p, sizeof(int32_t), cudaMemcpyDeviceToHost, qs), "draft d2h");
             check(cudaMemcpyAsync(h_pair + 1, d_out.p, sizeof(int32_t), cudaMemcpyDeviceToHost, qs), "out d2h");
+            check(cudaMemcpyAsync(h_alpha, d_alpha.p, sizeof(float), cudaMemcpyDeviceToHost, qs), "alpha d2h");
             check(cudaStreamSynchronize(qs), "draw sync");
             if (h_pair[0] == h_pair[1]) ++accepted;
             ++counts[h_pair[1]];
+            alpha_sum += (double) *h_alpha;
+            const auto pit = p_map.find(h_pair[0]);
+            const auto qit = q_map.find(h_pair[0]);
+            const double pv = pit != p_map.end() ? pit->second : 0.0;
+            const double qv = qit != q_map.end() ? qit->second : 0.0;
+            const double expected_a = (pv > 0.0 && qv > 0.0) ? std::min(1.0, pv / qv) : 0.0;
+            max_alpha_err = std::max(max_alpha_err, std::fabs((double) *h_alpha - expected_a));
         }
+        cudaFreeHost(h_alpha);
         cudaFreeHost(h_pair);
         const double alpha_emp = (double) accepted / (double) kDraws;
+        const double alpha_rb_mean = alpha_sum / (double) kDraws;
         const double alpha_se = std::sqrt(alpha_theory * (1.0 - alpha_theory) / (double) kDraws);
-        bool dist_ok = std::fabs(alpha_emp - alpha_theory) < 4.5 * alpha_se;
+        bool dist_ok = std::fabs(alpha_emp - alpha_theory) < 4.5 * alpha_se &&
+                       std::fabs(alpha_rb_mean - alpha_theory) < 4.5 * alpha_se && max_alpha_err < 1e-4;
         double max_z = 0.0;
         for (const auto& [tok, cnt] : counts) {
             if (p_map.find(tok) == p_map.end()) dist_ok = false;   // zero mass outside target support
@@ -291,8 +307,8 @@ void dspark_parity_sampling(std::mt19937& rng, std::normal_distribution<float>& 
             max_z = std::max(max_z, z);
             if (z > 4.5) dist_ok = false;
         }
-        std::printf("%-22s alpha %.4f (theory %.4f) max_z %.2f  %s\n", "drawn_drafts lossless", alpha_emp,
-                    alpha_theory, max_z, dist_ok ? "ok" : "FAIL");
+        std::printf("%-22s alpha %.4f rb %.4f (theory %.4f, max_err %.2e) max_z %.2f  %s\n", "drawn_drafts lossless",
+                    alpha_emp, alpha_rb_mean, alpha_theory, max_alpha_err, max_z, dist_ok ? "ok" : "FAIL");
         if (!dist_ok) ++failures;
     }
 
@@ -304,7 +320,7 @@ void dspark_parity_sampling(std::mt19937& rng, std::normal_distribution<float>& 
         for (float& v : win_logits) v = 2.0f * nd(rng);
         Dev<float> d_wlog(win_logits);
         Dev<int32_t> d_drafts(kDsparkBlock), d_wout(kRows), d_wqids((size_t) kDsparkBlock * kDsparkQMax);
-        Dev<float> d_wqp((size_t) kDsparkBlock * kDsparkQMax);
+        Dev<float> d_wqp((size_t) kDsparkBlock * kDsparkQMax), d_walpha(kDsparkBlock);
         const DsparkDrawMeta wm{500, 314159ull, 64, 1, 0.7f, 0.95f, 0.05f};
         check(basalt::core::device_copy(ds_meta.p, &wm, sizeof(wm), cudaMemcpyHostToDevice), "wm h2d");
         for (int i = 0; i < kDsparkBlock; ++i) {
@@ -323,14 +339,17 @@ void dspark_parity_sampling(std::mt19937& rng, std::normal_distribution<float>& 
         sp.drafts = d_drafts.p;
         sp.q_ids = d_wqids.p;
         sp.q_p = d_wqp.p;
+        sp.drawn_alpha = d_walpha.p;
         sp.q_n = kDsparkQMax;
         sp.n_drawn = kDsparkBlock;
         basalt::kernels::sample_tokens(d_wlog.p, kRows, kV, nullptr, 0, sp, d_wout.p, qs);
         check(cudaStreamSynchronize(qs), "window sync");
         const auto dr = d_drafts.down();
         const auto out = d_wout.down();
+        const auto walpha = d_walpha.down();
         bool win_ok = out[(size_t) kDsparkBlock] >= 0 && out[(size_t) kDsparkBlock] < kV;
-        for (int i = 0; i < kDsparkBlock; ++i) win_ok = win_ok && out[(size_t) i] == dr[(size_t) i];
+        for (int i = 0; i < kDsparkBlock; ++i)
+            win_ok = win_ok && out[(size_t) i] == dr[(size_t) i] && walpha[(size_t) i] >= 0.9999f;
         std::printf("%-22s %s\n", "drawn window V=129280", win_ok ? "5/5 ok" : "FAIL");
         if (!win_ok) ++failures;
     }

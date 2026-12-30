@@ -27,10 +27,10 @@ void SessionRequest::decode_stats_begin() {
     }
 }
 
-int SessionRequest::draft_window() {
+int SessionRequest::draft_window(const basalt::spec::RequestSpecCalibration& req_cal) {
     if (n_draft_ > 0 && conf_[0] > 1.5f)
         return (int) std::max<int64_t>(1, std::min<int64_t>(n_draft_ + 1, most_rows()));
-    const int T = rt_.policy->window(conf_.data(), n_draft_);
+    const int T = rt_.policy->window(conf_.data(), n_draft_, &req_cal);
     return (int) std::max<int64_t>(1, std::min<int64_t>(T, most_rows()));
 }
 
@@ -43,7 +43,8 @@ int64_t SessionRequest::most_rows() const {
 
 // a lookup proposal takes the window when its first token is the drafter's (or the drafter has none) and the policy
 // expects more tokens per ms from it
-void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
+void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match,
+                                   const basalt::spec::RequestSpecCalibration& req_cal) {
     if (!rt_.sfx || first_window || (ppl != nullptr && req_ppl_force == 0)) return;
     const int64_t room = most_rows();
     const int neural = (int) std::min<int64_t>(max_window(), room);
@@ -70,8 +71,9 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
     const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
     if (k <= 0 || (n_draft_ > 0 && sbuf_[0] != drafts_[0] && !allow_override)) return;
-    const basalt::spec::DraftPolicy::Pick pk = is_tree ? rt_.policy->choose(T, k, sfx_match)
-                                                    : rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match);
+    const basalt::spec::DraftPolicy::Pick pk =
+        is_tree ? rt_.policy->choose(T, k, sfx_match)
+                : rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match, &req_cal);
     if (pk.lookup) {
         T = std::min(pk.t, most);
         from_sfx = true;
@@ -84,11 +86,13 @@ void SessionRequest::fill_drafts(int T, bool from_sfx) {
     grammar_mutated_ = false;
 }
 
-int SessionRequest::grammar_extend_limit(int n_in, bool from_sfx, int sfx_match) const {
+int SessionRequest::grammar_extend_limit(int n_in, bool from_sfx, int sfx_match,
+                                         const basalt::spec::RequestSpecCalibration& req_cal) const {
     int lim = 0;
     double joint = 1.0;
     for (; lim < n_in; ++lim) {
-        joint *= from_sfx ? rt_.policy->lookup_rate(sfx_match) : rt_.policy->chance_rate(lim, conf_[(size_t) lim]);
+        joint *= from_sfx ? rt_.policy->lookup_rate(sfx_match)
+                          : rt_.policy->chance_rate(lim, conf_[(size_t) lim], &req_cal);
         if (joint < 0.60) break;
     }
     return lim;
@@ -155,6 +159,11 @@ int SessionRequest::accept_drafts(int T) {
     return a;
 }
 
+int SessionRequest::draft_survival(int T, float* alpha_out) const {
+    if (T <= 1 || !alpha_out || !own_drafts_ || tree_acc_ >= 0 || ppl != nullptr) return 0;
+    return rt_.session().last_draft_alpha(alpha_out, std::min(T - 1, basalt::spec::DraftPolicy::kMaxT - 1));
+}
+
 bool SessionRequest::resample_row(int row, int64_t, const uint32_t* allow_mask, size_t, const float* bias, int32_t& tok, std::string& e) {
     const basalt::model::Result r = rt_.session().resample_row(row, allow_mask, bias, tok);
     if (!r.ok()) e = r.message;
@@ -195,17 +204,32 @@ void SessionRequest::window_timing(int T, int a, bool from_sfx, Clock::time_poin
     std::fputc('\n', draft_log_);
 }
 
-void SessionRequest::observe_policy(bool from_sfx, bool from_grammar, int n_neural, int T, int a, int sfx_match, Clock::time_point round0) {
+void SessionRequest::observe_policy(bool from_sfx, bool from_grammar, int n_neural, int T, int a, int sfx_match,
+                                    Clock::time_point round0, const float* alpha, int n_alpha,
+                                    basalt::spec::RequestSpecCalibration& req_cal) {
     if (ppl != nullptr) return;   // a quality gate's windows are forced, not drafted
     const basalt::model::ModelSession& s = rt_.session();
     const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - round0).count() - s.window_capture_ms();
     if (!from_grammar) {
-        if (from_sfx) rt_.policy->observe(true, T, a, sfx_match, ms);
-        else rt_.policy->observe_window(window_conf_.data(), T, a, ms);
+        if (from_sfx) {
+            rt_.policy->observe(true, T, a, sfx_match, ms);
+            req_cal.decay_tokens((double) std::max(1, a + 1));
+        } else if (T > 1 && alpha != nullptr && n_alpha >= T - 1 && (int) window_conf_.size() >= T - 1) {
+            rt_.policy->observe_window_rb(window_conf_.data(), alpha, T, ms, &req_cal);
+        } else {
+            const float* ch = (T > 1 && (int) window_conf_.size() >= T - 1) ? window_conf_.data() : nullptr;
+            rt_.policy->observe_window(ch, T, a, ms, &req_cal);
+        }
     } else {
         rt_.policy->observe_cost(T, ms);
-        if (!from_sfx && n_neural > 0 && (int) window_conf_.size() >= n_neural)
-            rt_.policy->observe_chances(window_conf_.data(), n_neural + 1, std::min(a, n_neural));
+        if (!from_sfx && n_neural > 0 && (int) window_conf_.size() >= n_neural) {
+            if (alpha != nullptr && n_alpha >= n_neural)
+                rt_.policy->observe_chances_rb(window_conf_.data(), alpha, n_neural, &req_cal);
+            else
+                rt_.policy->observe_chances(window_conf_.data(), n_neural + 1, std::min(a, n_neural), &req_cal);
+        } else {
+            req_cal.decay_tokens((double) std::max(1, a + 1));
+        }
     }
 }
 

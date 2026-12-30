@@ -31,7 +31,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <deque>
 
 namespace basalt::spec {
 
@@ -42,16 +41,6 @@ inline float acceptance_prob(float p_target, float q_draft) {
     if (!std::isfinite(p_target) || !std::isfinite(q_draft) || p_target <= 0.0f || q_draft <= 0.0f) return 0.0f;
     if (p_target >= q_draft) return 1.0f;
     return std::clamp(p_target / q_draft, 0.0f, 1.0f);
-}
-
-/// Computes exact conditional acceptance probabilities alpha_i = min(1, p_i / q_i) into `alpha_out[0..n)`.
-inline void compute_acceptance_probs(const float* p_target, const float* q_draft, int n, float* alpha_out) {
-    if (!alpha_out || n <= 0) return;
-    for (int i = 0; i < n; ++i) {
-        const float p = p_target ? p_target[i] : 0.0f;
-        const float q = q_draft ? q_draft[i] : 0.0f;
-        alpha_out[i] = acceptance_prob(p, q);
-    }
 }
 
 /// Computes exact greedy {0.0f, 1.0f} acceptance indicators for `accepted` accepted drafts in a window of
@@ -162,7 +151,6 @@ class DraftPolicy {
 public:
     static constexpr int kMaxT = 32;
     static constexpr int kBuckets = 4;
-    static constexpr int kMaxCalSlots = 256;
 
     /// `timed` false: round times are not read, every round costs the prior shape of its size, so the picks follow the
     /// drafts' outcomes alone (the same tokens give the same windows on every run). `off_card_share` in [0, 1] blends the
@@ -212,14 +200,6 @@ public:
     const EntropyGovernor& entropy_governor() const { return entropy_gov_; }
     EntropyGovernor& entropy_governor() { return entropy_gov_; }
 
-    /// Per-slot calibration table for concurrent multi-slot batch schedulers sharing one global DraftPolicy
-    /// (single-request decode loops instead own a stack-local RequestSpecCalibration directly).
-    /// Returns nullptr for out-of-range slot IDs (< 0 or >= kMaxCalSlots).
-    RequestSpecCalibration* slot_calibration(int slot_id);
-    const RequestSpecCalibration* slot_calibration(int slot_id) const;
-    void reset_slot(int slot_id);
-    void reset_all_slots();
-
     double lookup_rate(int match) const;   // current q for a match length
     double chance_rate(float chance) const;   // current pooled q for a draft stated at `chance`
     /// Position-calibrated q for draft `pos` (0-based), optionally refined by per-request `req_cal`.
@@ -253,7 +233,6 @@ private:
     std::array<double, kBuckets> ok_{}, bad_{};            // lookup drafts accepted / windows cut short, decayed
     std::array<double, kChanceBins> c_ok_{}, c_n_{};       // drafter drafts accepted / tested, by stated chance, decayed
     std::array<std::array<double, kChanceBins>, kChancePos> cp_ok_{}, cp_n_{};   // per-position counts, shrunk to pooled
-    std::deque<RequestSpecCalibration> slot_cal_{};        // pointer-stable per-slot level-2 calibration states
     EntropyGovernor entropy_gov_{};                        // lossless entropy/fork draft-depth governor
 };
 

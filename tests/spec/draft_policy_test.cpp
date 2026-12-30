@@ -26,7 +26,6 @@
 #include <random>
 
 using basalt::spec::acceptance_prob;
-using basalt::spec::compute_acceptance_probs;
 using basalt::spec::DraftPolicy;
 using basalt::spec::EntropyGovernor;
 using basalt::spec::EntropyPolicy;
@@ -512,12 +511,6 @@ int run_draft_policy_test() {
                   acceptance_prob(0.5f, nan) == 0.0f && acceptance_prob(inf, 0.5f) == 0.0f &&
                   acceptance_prob(0.5f, inf) == 0.0f,
               "rb alpha: non-positive or non-finite p/q fail closed to 0.0");
-        const float pt[4] = {0.9f, 0.3f, 0.0f, 0.5f};
-        const float qd[4] = {0.5f, 0.6f, 0.4f, 0.0f};
-        float out_a[4] = {};
-        compute_acceptance_probs(pt, qd, 4, out_a);
-        check(out_a[0] == 1.0f && std::fabs(out_a[1] - 0.5f) < 1e-6f && out_a[2] == 0.0f && out_a[3] == 0.0f,
-              "rb alpha: compute_acceptance_probs vectorizes min(1, p/q)");
         float ga[5] = {};
         greedy_acceptance_probs(5, 2, ga);
         check(ga[0] == 1.0f && ga[1] == 1.0f && ga[2] == 0.0f && ga[3] == 0.0f && ga[4] == 0.0f,
@@ -653,14 +646,10 @@ int run_draft_policy_test() {
         const float mid_alpha[5] = {0.65f, 0.65f, 0.65f, 0.65f, 0.65f};
         for (int i = 0; i < 60; ++i) shared.observe_chances_rb(ch, mid_alpha, 5);
 
-        RequestSpecCalibration* cal_a = shared.slot_calibration(0);   // high-acceptance code
-        RequestSpecCalibration* cal_b = shared.slot_calibration(1);   // low-acceptance high-temp prose
-        RequestSpecCalibration* cal_c = shared.slot_calibration(2);   // fresh slot
-        check(cal_a != nullptr && cal_b != nullptr && cal_c != nullptr &&
-                  shared.slot_calibration(-1) == nullptr &&
-                  shared.slot_calibration(DraftPolicy::kMaxCalSlots) == nullptr,
-              "slot cal: valid slots allocate cleanly and out-of-range ids return null");
-        check(cal_c->empty() && shared.chance_rate(0, 0.78f, cal_c) == shared.chance_rate(0, 0.78f),
+        RequestSpecCalibration cal_a;   // high-acceptance code slot
+        RequestSpecCalibration cal_b;   // low-acceptance high-temp prose slot
+        RequestSpecCalibration cal_c;   // fresh slot
+        check(cal_c.empty() && shared.chance_rate(0, 0.78f, &cal_c) == shared.chance_rate(0, 0.78f),
               "slot cal: fresh slot starts identically at the global prior");
 
         // Smooth shrinkage check: a single extreme step on a fresh slot must not jump wildly to 0 or 1.
@@ -676,14 +665,14 @@ int run_draft_policy_test() {
         const float code_a[5] = {0.95f, 0.94f, 0.93f, 0.92f, 0.90f};
         const float prose_a[5] = {0.30f, 0.28f, 0.25f, 0.22f, 0.20f};
         for (int s = 0; s < 35; ++s) {
-            shared.observe_chances_rb(ch, code_a, 5, cal_a);
-            shared.observe_chances_rb(ch, prose_a, 5, cal_b);
+            shared.observe_chances_rb(ch, code_a, 5, &cal_a);
+            shared.observe_chances_rb(ch, prose_a, 5, &cal_b);
         }
-        const double ra0 = shared.chance_rate(0, 0.78f, cal_a);
-        const double rb0 = shared.chance_rate(0, 0.78f, cal_b);
-        const double rc0 = shared.chance_rate(0, 0.78f, cal_c);
-        const int wa = shared.window(ch, 5, cal_a);
-        const int wb = shared.window(ch, 5, cal_b);
+        const double ra0 = shared.chance_rate(0, 0.78f, &cal_a);
+        const double rb0 = shared.chance_rate(0, 0.78f, &cal_b);
+        const double rc0 = shared.chance_rate(0, 0.78f, &cal_c);
+        const int wa = shared.window(ch, 5, &cal_a);
+        const int wb = shared.window(ch, 5, &cal_b);
         check(ra0 > 0.86 && rb0 < 0.42 && rc0 > rb0 + 0.15 && rc0 < ra0 - 0.15 &&
                   rc0 == shared.chance_rate(0, 0.78f),
               "slot cal: Slot A (code) and Slot B (prose) diverge while fresh Slot C stays at global prior");
@@ -691,12 +680,10 @@ int run_draft_policy_test() {
               "slot cal: per-request calibration widens code window and narrows prose window");
 
         // Slot reset clears state cleanly so a reused slot starts back at the global prior.
-        shared.reset_slot(0);
-        check(cal_a->empty() && cal_a->factor(0) == 1.0 &&
-                  shared.chance_rate(0, 0.78f, cal_a) == shared.chance_rate(0, 0.78f),
-              "slot cal: reset_slot restores fresh global-prior state cleanly");
-        shared.reset_slot(-1);
-        shared.reset_slot(DraftPolicy::kMaxCalSlots + 5);
+        cal_a.reset();
+        check(cal_a.empty() && cal_a.factor(0) == 1.0 &&
+                  shared.chance_rate(0, 0.78f, &cal_a) == shared.chance_rate(0, 0.78f),
+              "slot cal: reset restores fresh global-prior state cleanly");
     }
     {   // Unobserved deeper draft positions inherit deepest observed shallower calibration factor (not 1.0)
         // and exponential ~128-token half-life adapts cleanly across mid-request regime shifts.

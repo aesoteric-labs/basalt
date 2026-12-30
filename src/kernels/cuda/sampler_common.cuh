@@ -42,5 +42,10 @@ __device__ __forceinline__ float masked_logit(const float* l, int v, const Sampl
     return p.logit_bias ? l[v] + p.logit_bias[v] : l[v];
 }
 
+__device__ __forceinline__ float drawn_accept_alpha(double pd, double qd) {
+    if (!(pd > 0.0) || !(qd > 0.0) || !isfinite(pd) || !isfinite(qd)) return 0.0f;
+    return pd >= qd ? 1.0f : (float) fmin(pd / qd, 1.0);
+}
+
 }  // namespace
 }  // namespace basalt::kernels

@@ -729,6 +729,61 @@ void test_spin_wait_cv_and_handoff() {
     }
 }
 
+void test_batch_rb_and_per_slot_calibration() {
+    // End-to-end Runtime::batch_round() + slot_window_{begin,accept,end} + last_draft_alpha + BSlot::spec_cal:
+    // Slot 0 receives high continuous alpha (0.96, code regime) while Slot 1 receives low continuous alpha (0.25,
+    // prose regime) and Slot 2 stays fresh. Verify live batch rounds separate their per-slot calibration factors
+    // and end_slot()/drop_slot() resets spec_cal cleanly.
+    SharedPipeModel mdl;
+    mdl.n_stages = 2;
+    mdl.draft_stage = 1;
+    mdl.stage_delay_us = [](int, int) { return 0; };
+    mdl.draft_delay_us = [](int) { return 0; };
+
+    basalt::program::CommonOptions opts{};
+    basalt::core::ModelFile mf{};
+    std::string err_s;
+    int64_t nv = 32000;
+    std::optional<basalt::program::grammar::PackVocab> pv{};
+    TestSplitRuntime rt(mdl, 3, opts, mf, err_s, nv, pv);
+    // Warm global bpolicy prior to ~0.60 at stated confidence 0.95 so Slot 0 adapts upward and Slot 1 adapts downward.
+    const float warm_ch[5] = {0.95f, 0.95f, 0.95f, 0.95f, 0.95f};
+    const float warm_a[5] = {0.60f, 0.60f, 0.60f, 0.60f, 0.60f};
+    for (int i = 0; i < 60; ++i) rt.bpolicy->observe_chances_rb(warm_ch, warm_a, 5);
+
+    rt.sessions[0].test_alpha = 0.96f;
+    rt.sessions[1].test_alpha = 0.25f;
+    rt.slot_sampling[0].greedy = false;
+    rt.slot_sampling[0].temperature = 0.8f;
+    rt.slot_sampling[0].draw_drafts = true;
+    rt.slot_sampling[1].greedy = false;
+    rt.slot_sampling[1].temperature = 0.8f;
+    rt.slot_sampling[1].draw_drafts = true;
+
+    rt.activate_slot(0, 400, 100);
+    rt.activate_slot(1, 400, 200);
+    CHECK(rt.bs[0].spec_cal.empty() && rt.bs[1].spec_cal.empty() && rt.bs[2].spec_cal.empty());
+
+    for (int r = 0; r < 25; ++r) {
+        CHECK(rt.batch_round());
+        sync_completed_slot_flags(rt);
+    }
+    CHECK(rt.drain_split_pipeline());
+    sync_completed_slot_flags(rt);
+
+    const double f0 = rt.bs[0].spec_cal.factor(0);
+    const double f1 = rt.bs[1].spec_cal.factor(0);
+    const double f2 = rt.bs[2].spec_cal.factor(0);
+    CHECK(!rt.bs[0].spec_cal.empty() && !rt.bs[1].spec_cal.empty() && rt.bs[2].spec_cal.empty());
+    CHECK(f0 > 1.15 && f1 < 0.70 && f2 == 1.0);
+
+    // Finishing slots must reset BSlot::spec_cal cleanly for the next request.
+    rt.end_slot(0, "stop");
+    rt.end_slot(1, "stop");
+    CHECK(rt.bs[0].spec_cal.empty() && rt.bs[0].spec_cal.factor(0) == 1.0);
+    CHECK(rt.bs[1].spec_cal.empty() && rt.bs[1].spec_cal.factor(0) == 1.0);
+}
+
 }  // namespace
 
 int main() {
@@ -741,6 +796,7 @@ int main() {
     test_zero_drain_commands_and_stats_tick();
     test_session_runtime_kv_and_ripe_idle_drains();
     test_spin_wait_cv_and_handoff();
+    test_batch_rb_and_per_slot_calibration();
     if (g_fail) {
         std::printf("split_pipe_test: %d failure(s)\n", g_fail);
         return 1;

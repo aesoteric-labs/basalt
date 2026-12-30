@@ -75,15 +75,18 @@ bool Runtime::batch_round() {
         confident = false;
         const BSlot& s0 = bs[(size_t) slots_in[0]];
         if (use_draft_cost(slot_session(slots_in[0]), total_act)) {
-            // the draft rows the windows' cost model prices best, taken in order of their chance
+            // the draft rows the windows' cost model prices best, taken in order of their calibrated chance
             const int most = std::max(1, slot_session(slots_in[0]).max_window());
-            std::vector<std::vector<double>> joint(slots_in.size());
+            std::vector<const float*> chs(slots_in.size());
+            std::vector<int> nds(slots_in.size());
+            std::vector<const basalt::spec::RequestSpecCalibration*> cals(slots_in.size());
             for (int i = 0; i < n_local; ++i) {
                 const BSlot& sl = bs[(size_t) slots_in[(size_t) i]];
-                double all = 1.0;
-                for (int k = 0; k < std::min(sl.n_dr, most - 1); ++k)
-                    joint[(size_t) i].push_back(all *= bpolicy->chance_rate(k, sl.dprob[k]));
+                chs[(size_t) i] = sl.dprob;
+                nds[(size_t) i] = sl.n_dr;
+                cals[(size_t) i] = &sl.spec_cal;
             }
+            const std::vector<std::vector<double>> joint = calibrated_batch_joint(*bpolicy, chs, nds, most - 1, cals);
             const std::vector<int> share = dcost.shares(joint, most, cap);
             per_slot_cap = most;
             for (int i = 0; i < n_local; ++i) {
@@ -125,13 +128,17 @@ bool Runtime::batch_round() {
         } else {
             confident = total_act > 1;
             if (confident) per_slot_cap = std::min(cap, kSpecMax + 1);
-            std::vector<std::vector<double>> joint(slots_in.size());
+            std::vector<const float*> chs(slots_in.size());
+            std::vector<int> nds(slots_in.size());
+            std::vector<const basalt::spec::RequestSpecCalibration*> cals(slots_in.size());
             for (int i = 0; i < n_local; ++i) {
                 const BSlot& sl = bs[(size_t) slots_in[(size_t) i]];
-                double all = 1.0;
-                const int max_k = std::min(sl.n_dr, std::max(0, per_slot_cap - 1));
-                for (int k = 0; k < max_k; ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(k, sl.dprob[k]));
+                chs[(size_t) i] = sl.dprob;
+                nds[(size_t) i] = sl.n_dr;
+                cals[(size_t) i] = &sl.spec_cal;
             }
+            const std::vector<std::vector<double>> joint =
+                calibrated_batch_joint(*bpolicy, chs, nds, std::max(0, per_slot_cap - 1), cals);
             const std::vector<int> share =
                 confident ? batch_confident_shares(joint, (int) bs.size(), cap, total_act) : batch_shares(joint, cap);
             for (int i = 0; i < n_local; ++i) {

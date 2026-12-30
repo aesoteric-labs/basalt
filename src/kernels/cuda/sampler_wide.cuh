@@ -266,6 +266,7 @@ __global__ void sampler_wide_out_kernel(const unsigned* __restrict__ keys, const
         for (int j = 0; j < qn; ++j)
             if (qi[j] == d) { qd = (double) qp[j]; break; }
         const double pd = (r.dpos < r.n_keep) ? (er[r.dpos] / r.total2) : 0.0;
+        if (p.drawn_alpha != nullptr) p.drawn_alpha[t] = drawn_accept_alpha(pd, qd);
         const float keep = philox_uniform(p.seed, row_counter(p, t), kPhiloxKeep);
         if (qd > 0.0 && r.dpos < r.n_keep && (pd >= qd || (double) keep * qd < pd)) {
             pick_id = irow[r.dpos];
@@ -311,6 +312,8 @@ __global__ void sampler_wide_out_kernel(const unsigned* __restrict__ keys, const
                 if (last_i >= 0) pick_id = irow[last_i];
             }
         }
+    } else if (t < p.n_drawn && p.drawn_alpha != nullptr) {
+        p.drawn_alpha[t] = 0.0f;
     }
     out[t0 + t] = pick_id;
     if (qprob != nullptr && t0 + t < nq)
@@ -460,6 +463,7 @@ void sample_wide(const float* logits, int n_tokens, int n_vocab, const int* hist
             pr.drafts = p.drafts + t0;
             pr.q_ids = p.q_ids + (size_t) t0 * p.q_n;
             pr.q_p = p.q_p + (size_t) t0 * p.q_n;
+            if (p.drawn_alpha != nullptr) pr.drawn_alpha = p.drawn_alpha + t0;
         }
         sampler_wide_keys_kernel<<<dim3((unsigned) nb, (unsigned) R), kWideKeyThreads, 0, cs>>>(
             logits + (size_t) t0 * n_vocab, n_vocab, hist ? history + (size_t) t0 * history_len : nullptr, history_len,

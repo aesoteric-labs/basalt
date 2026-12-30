@@ -81,6 +81,7 @@ struct SamplerParams {
     const int* drafts = nullptr;
     const int* q_ids = nullptr;
     const float* q_p = nullptr;
+    float* drawn_alpha = nullptr;  // optional device array [n_drawn]: written with min(1, p(d)/q(d)) for rows t < n_drawn
     int q_n = 0;
     int n_drawn = 0;
 };
@@ -90,7 +91,8 @@ struct SamplerParams {
 inline bool sampler_rows_batchable(const SamplerParams& p) {
     return !p.greedy && p.temperature > 0.0f && p.penalty_last_n <= 0 && p.think_temperature < 0.0f &&
            p.logit_bias == nullptr && p.allow_mask == nullptr && p.top_ids == nullptr && p.n_top == 0 &&
-           p.drafts == nullptr && p.q_ids == nullptr && p.q_p == nullptr && p.n_drawn == 0 && !p.draw_drafts &&
+           p.drafts == nullptr && p.q_ids == nullptr && p.q_p == nullptr && p.drawn_alpha == nullptr &&
+           p.n_drawn == 0 && !p.draw_drafts &&
            p.xtc_prob <= 0.0f && p.row_offsets == nullptr;
 }
 
