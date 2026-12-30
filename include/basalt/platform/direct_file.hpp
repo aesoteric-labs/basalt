@@ -61,6 +61,8 @@ public:
     bool uses_io_uring() const;
     uint64_t size() const;
     static constexpr uint32_t alignment() { return 4096; }
+    /// Maximum contiguous byte span coalesced into one fixed-buffer read by `submit_batch` on Linux `io_uring`.
+    static constexpr uint32_t max_coalesce_bytes() { return 65536; }
 
     /// Queue one read. Returns false (and sets `err`) if the request could not be queued; a queued request
     /// always produces exactly one completion.

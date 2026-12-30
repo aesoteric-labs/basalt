@@ -649,10 +649,10 @@ PleReader::Ticket PleReader::Impl::issue_rows(const uint32_t* rows, size_t n, ui
     const size_t pages = start.size();
     start.push_back((uint32_t) parts.size());
     // Scatter reads in a deterministic pseudo-random order over the request so a drive is not stalled by one ascending
-    // sweep. When DirectFile coalesces adjacent pages in `submit_batch` (up to 64 KiB), keep contiguous runs within a
-    // 64 KiB window grouped together so large requests still coalesce across `max_inflight` batch boundaries while
-    // scattering distinct windows across the table.
-    constexpr uint64_t kCoalesceWindow = 65536;
+    // sweep. When DirectFile coalesces adjacent pages in `submit_batch` (up to `DirectFile::max_coalesce_bytes()`),
+    // keep contiguous runs within one coalescing window grouped together on a best-effort basis within each ticket's
+    // planned batches while scattering distinct windows across the table.
+    constexpr uint64_t kCoalesceWindow = DirectFile::max_coalesce_bytes();
     struct PageGroup {
         uint32_t begin;
         uint32_t end;
@@ -850,6 +850,13 @@ void PleReader::rearm_keepalive() {
         if (m.keep_us > 0) m.last_issue_us = now_us();
     }
     m.cv_work.notify_all();
+}
+
+bool PleReader::keepalive_active() const {
+    Impl& m = *impl_;
+    if (m.ram_mode) return false;
+    std::lock_guard<std::mutex> lk(m.mu);
+    return m.keep_us > 0;
 }
 
 void PleReader::set_injected_delay_us(double delay_us) {

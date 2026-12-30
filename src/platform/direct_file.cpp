@@ -411,7 +411,8 @@ namespace {
 
 constexpr uint32_t kUringDepth = 128;
 constexpr uint32_t kUringStagingSlots = 64;
-constexpr uint32_t kUringMaxCoalesce = 65536;    // 64 KiB fixed staging slot
+constexpr uint32_t kUringMaxCoalesce = DirectFile::max_coalesce_bytes();
+constexpr uint32_t kUringSubmitBurst = 4;        // cap SQEs per enter so blk_plug flushes promptly
 constexpr size_t kUringMultiLaneMinOps = 8;
 constexpr uint32_t kUringMaxTransientRetries = 64;
 
@@ -436,38 +437,37 @@ int default_uring_lanes(int workers) {
 }
 
 struct CoalescedOp {
-    uint64_t offset = 0;
-    uint32_t length = 0;
-    bool use_fixed = true;
-    std::vector<Pending> frags;
+    uint64_t offset = 0; uint32_t length = 0; bool use_fixed = true;
+    Pending first{}; std::vector<Pending> extra;   // empty for single-fragment ops (zero heap alloc)
+    template <typename Fn> void each(Fn&& fn) const { fn(first); for (const Pending& p : extra) fn(p); }
 };
 
 void coalesce_pending(std::vector<Pending>& raw, std::vector<CoalescedOp>& out) {
     if (raw.empty()) return;
-    std::vector<Pending> small;
-    small.reserve(raw.size());
+    size_t n_small = 0;
     for (const Pending& p : raw) {
-        if (p.length > kUringMaxCoalesce) out.push_back(CoalescedOp{p.offset, p.length, false, {p}});
-        else small.push_back(p);
+        if (p.length > kUringMaxCoalesce) out.push_back(CoalescedOp{p.offset, p.length, false, p, {}});
+        else raw[n_small++] = p;
     }
-    if (small.empty()) return;
-    if (small.size() > 1)
-        std::sort(small.begin(), small.end(), [](const Pending& a, const Pending& b) {
+    raw.resize(n_small);
+    if (raw.empty()) return;
+    if (raw.size() > 1)
+        std::sort(raw.begin(), raw.end(), [](const Pending& a, const Pending& b) {
             return a.offset != b.offset ? a.offset < b.offset : a.length < b.length;
         });
     const size_t small_begin = out.size();
-    for (const Pending& p : small) {
+    for (const Pending& p : raw) {
         if (out.size() > small_begin) {
             CoalescedOp& cur = out.back();
             const uint64_t cur_end = cur.offset + cur.length;
             const uint64_t merged_end = std::max(cur_end, p.offset + p.length);
             if (p.offset <= cur_end && merged_end - cur.offset <= kUringMaxCoalesce) {
                 cur.length = (uint32_t) (merged_end - cur.offset);
-                cur.frags.push_back(p);
+                cur.extra.push_back(p);
                 continue;
             }
         }
-        out.push_back(CoalescedOp{p.offset, p.length, true, {p}});
+        out.push_back(CoalescedOp{p.offset, p.length, true, p, {}});
     }
 }
 
@@ -583,8 +583,7 @@ struct UringLane {
         auto fail_ops = [&](uint32_t err, bool stopping) {
             for (; next_op < local_ops.size(); ++next_op)
                 if (!stopping)
-                    for (const Pending& p : local_ops[next_op].frags)
-                        batch_done.push_back(Completion{p.tag, 0, false, err});
+                    local_ops[next_op].each([&](const Pending& p) { batch_done.push_back(Completion{p.tag, 0, false, err}); });
         };
         auto pull_inbox = [&](bool block) -> bool {
             std::list<std::vector<CoalescedOp>> batches;
@@ -612,7 +611,7 @@ struct UringLane {
                 sqe.addr = (uint64_t) (uintptr_t) (staging_buf + (size_t) slot_idx * kUringMaxCoalesce + slot.done);
                 sqe.len = slot.op.length - slot.done; sqe.buf_index = 0;
             } else {
-                slot.iov.iov_base = static_cast<uint8_t*>(slot.op.frags[0].buffer) + slot.done;
+                slot.iov.iov_base = static_cast<uint8_t*>(slot.op.first.buffer) + slot.done;
                 slot.iov.iov_len = slot.op.length - slot.done;
                 sqe.opcode = IORING_OP_READV; sqe.addr = (uint64_t) (uintptr_t) &slot.iov; sqe.len = 1;
             }
@@ -622,18 +621,18 @@ struct UringLane {
             UringSlot& slot = slots[slot_idx];
             if (!stopping) {
                 if (!ok) {
-                    for (const Pending& p : slot.op.frags) batch_done.push_back(Completion{p.tag, 0, false, os_error});
+                    slot.op.each([&](const Pending& p) { batch_done.push_back(Completion{p.tag, 0, false, os_error}); });
                 } else if (slot.op.use_fixed) {
                     const uint8_t* src = staging_buf + (size_t) slot_idx * kUringMaxCoalesce;
-                    for (const Pending& p : slot.op.frags) {
+                    slot.op.each([&](const Pending& p) {
                         const uint64_t rel = p.offset - slot.op.offset;
                         const uint32_t avail = rel < slot.done ? std::min<uint32_t>(p.length, slot.done - (uint32_t) rel) : 0u;
                         if (avail > 0) std::memcpy(p.buffer, src + rel, avail);
                         batch_done.push_back(Completion{p.tag, avail, true, 0});
-                    }
-                } else { batch_done.push_back(Completion{slot.op.frags[0].tag, slot.done, true, 0}); }
+                    });
+                } else { batch_done.push_back(Completion{slot.op.first.tag, slot.done, true, 0}); }
             }
-            slot.op.frags.clear(); slot.active = slot.force_async = false; slot.done = slot.retries = 0;
+            slot.op.extra.clear(); slot.active = slot.force_async = false; slot.done = slot.retries = 0;
             free_slots.push_back(slot_idx);
         };
         auto reap_cqes = [&](bool stopping) -> uint32_t {
@@ -682,7 +681,7 @@ struct UringLane {
                     for (uint32_t s : retry_slots) complete_slot(s, true, 0, true);
                     retry_slots.clear();
                 } else {
-                    uint32_t sq_avail = sq_entries - (local_sq_tail - __atomic_load_n(sq_head, __ATOMIC_ACQUIRE));
+                    uint32_t sq_avail = std::min<uint32_t>(kUringSubmitBurst, sq_entries - (local_sq_tail - __atomic_load_n(sq_head, __ATOMIC_ACQUIRE)));
                     while (sq_avail > 0 && !retry_slots.empty()) { prep_sqe(retry_slots.back()); retry_slots.pop_back(); --sq_avail; }
                     while (sq_avail > 0 && next_op < local_ops.size() && !free_slots.empty()) {
                         const uint32_t s = free_slots.back(); free_slots.pop_back();
@@ -716,8 +715,8 @@ struct UringLane {
                         for (uint32_t s = 0; s < max_inflight; ++s) {
                             if (!slots[s].active) continue;
                             if (!stopping)
-                                for (const Pending& p : slots[s].op.frags) batch_done.push_back(Completion{p.tag, 0, false, broken_err});
-                            slots[s].op.frags.clear(); slots[s].active = false;
+                                slots[s].op.each([&](const Pending& p) { batch_done.push_back(Completion{p.tag, 0, false, broken_err}); });
+                            slots[s].op.extra.clear(); slots[s].active = false;
                         }
                         retry_slots.clear(); free_slots.clear(); fail_ops(broken_err, stopping);
                         inflight = 0; break;
@@ -805,16 +804,15 @@ struct DirectFile::Impl {
         if (ops.empty() || lanes.empty()) return;
         const size_t nl = lanes.size();
         const size_t active = (ops.size() < kUringMultiLaneMinOps || nl == 1) ? 1u : std::min(nl, std::max<size_t>(2, ops.size() / 4));
-        const size_t base = ops.size() / active, rem = ops.size() % active;
         const size_t start = rr_lane.fetch_add((uint32_t) active, std::memory_order_relaxed) % nl;
         // Allocate all list nodes and shard vectors up front; list::splice under each lane lock is noexcept (atomic).
         std::vector<std::list<std::vector<CoalescedOp>>> shards(active);
-        for (size_t i = 0, pos = 0; i < active; ++i) {
-            const size_t take = base + (i < rem ? 1 : 0);
-            if (take == 0) continue;
-            std::vector<CoalescedOp> v; v.reserve(take);
-            for (size_t k = 0; k < take; ++k) v.push_back(std::move(ops[pos + k]));
-            shards[i].push_back(std::move(v)); pos += take;
+        if (active == 1) { shards[0].push_back(std::move(ops)); }
+        else {
+            std::vector<std::vector<CoalescedOp>> vecs(active);
+            for (size_t i = 0; i < active; ++i) vecs[i].reserve(ops.size() / active + 1);
+            for (size_t k = 0; k < ops.size(); ++k) vecs[k % active].push_back(std::move(ops[k]));
+            for (size_t i = 0; i < active; ++i) if (!vecs[i].empty()) shards[i].push_back(std::move(vecs[i]));
         }
         for (size_t i = 0; i < active; ++i) {
             if (shards[i].empty()) continue;

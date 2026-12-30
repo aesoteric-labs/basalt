@@ -376,7 +376,7 @@ void test_row_cache_unit() {
     }
 }
 
-void test_submit_batch_parity_and_rollback(const std::filesystem::path& path, uint32_t rb) {
+bool test_submit_batch_parity_and_rollback(const std::filesystem::path& path, uint32_t rb) {
     // 1. Verify PleReader::uses_io_uring() matches DirectFile::uses_io_uring() and respects BASALT_NO_IO_URING=1.
     bool probe_uring = false;
     {
@@ -620,9 +620,13 @@ void test_submit_batch_parity_and_rollback(const std::filesystem::path& path, ui
 
         rd.set_injected_submit_fail(true);
         rd.set_keepalive(1.0, 5.0);
-        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        const auto ka_wait0 = std::chrono::steady_clock::now();
+        while (rd.keepalive_active() &&
+               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ka_wait0).count() < 5000.0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(!rd.keepalive_active(), "keep-alive did not disable itself after submit_batch failure");
         rd.set_injected_submit_fail(false);
-        std::this_thread::sleep_for(std::chrono::milliseconds(40));
         std::vector<uint32_t> rows = {1, 200, 400, 600, 800, 1000, 1200, 1400};
         std::vector<uint8_t> out(rows.size() * rb, 0xCC);
         const auto tk = rd.issue(rows.data(), rows.size(), out.data());
@@ -637,12 +641,13 @@ void test_submit_batch_parity_and_rollback(const std::filesystem::path& path, ui
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         CHECK(close_ms < 5000.0, "keepalive rollback close took %.0f ms", close_ms);
     }
+    return probe_uring;
 }
 
 int run(const std::filesystem::path& dir, uint32_t rb) {
     const std::filesystem::path path = dir / ("table_" + std::to_string(rb) + ".bin");
     if (!make_table(path, kRows, rb)) { std::fprintf(stderr, "cannot write %s\n", path.string().c_str()); return 2; }
-    test_submit_batch_parity_and_rollback(path, rb);
+    const bool uring_active = test_submit_batch_parity_and_rollback(path, rb);
     std::mt19937_64 rng(7);
 
     // Two 4-way sets (capacity 8): touch row 0 so its TinyLFU frequency/recency beats row 1, then insert row 8.
@@ -841,8 +846,8 @@ int run(const std::filesystem::path& dir, uint32_t rb) {
         rows_match(rows, out.data(), rb, "after reopen");
     }
     std::filesystem::remove(path);
-    std::printf("ple_reader concurrency (row_bytes=%u): %llu tickets, %s\n", rb, (unsigned long long) total,
-                g_fail ? "FAILED" : "OK");
+    std::printf("ple_reader concurrency (row_bytes=%u, io_uring=%s): %llu tickets, %s\n", rb,
+                uring_active ? "active" : "fallback", (unsigned long long) total, g_fail ? "FAILED" : "OK");
     return g_fail ? 1 : 0;
 }
 
