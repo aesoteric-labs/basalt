@@ -445,7 +445,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
         impl_->keepalive_reqs.reserve(1);
         impl_->cache.init(cache_rows, row_bytes);
     } catch (const std::bad_alloc&) {
-        err = "PleReader: cannot allocate row cache metadata";
+        err = "PleReader: cannot allocate reader state";
         close();
         return false;
     }
@@ -590,6 +590,7 @@ PleReader::Ticket PleReader::Impl::issue_rows(const uint32_t* rows, size_t n, ui
     const bool rearm = m.keep_us > 0 && (m.last_issue_us <= 0 || now - m.last_issue_us > m.keep_window_us);
     m.last_issue_us = now;
     const uint32_t rb = m.row_bytes;
+    const bool coalescing = m.coalescing;
     const size_t pf_init = std::min(n, RowCache::kPrefetchAhead);
     for (size_t j = 0; j < pf_init; ++j) {
         if (rows[j] < m.n_rows) m.cache.prefetch_lookup(rows[j]);
@@ -660,7 +661,7 @@ PleReader::Ticket PleReader::Impl::issue_rows(const uint32_t* rows, size_t n, ui
     groups.reserve(pages);
     for (uint32_t p = 0; p < (uint32_t) pages;) {
         uint32_t q = p + 1;
-        if (m.coalescing) {
+        if (coalescing) {
             const uint64_t base = parts[start[p]].page;
             uint64_t prev = base;
             while (q < (uint32_t) pages) {

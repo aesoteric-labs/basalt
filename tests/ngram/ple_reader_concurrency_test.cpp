@@ -391,7 +391,11 @@ void test_submit_batch_parity_and_rollback(const std::filesystem::path& path, ui
     const bool expect_no_uring = no_uring_env != nullptr && std::strcmp(no_uring_env, "1") == 0;
     if (expect_no_uring) CHECK(!probe_uring, "BASALT_NO_IO_URING=1 did not disable io_uring on DirectFile");
 
-    auto count_unique_pages = [&](const std::vector<uint32_t>& rows) -> uint64_t {
+    // 2. Batched multi-page parity: adjacent 64 KiB+ coalescable runs, EOF partial-page tail, >kBatch (1024) page
+    //    flush with multi-page groups, scattered pages, split rows, duplicates, and out-of-range rows via both
+    //    issue() and issue_advisory(), with exact stats accounting across inflight={1, 16, 64}.
+    const uint64_t file_bytes = kHeader + (uint64_t) kRows * rb;
+    auto expected_page_bytes = [&](const std::vector<uint32_t>& rows) -> std::pair<uint64_t, uint64_t> {
         std::set<uint64_t> pgs;
         for (uint32_t r : rows) {
             if (r >= kRows) continue;
@@ -400,13 +404,14 @@ void test_submit_batch_parity_and_rollback(const std::filesystem::path& path, ui
             pgs.insert(p0);
             if (at + rb > p0 + ng::PAGE) pgs.insert(p0 + ng::PAGE);
         }
-        return (uint64_t) pgs.size();
+        uint64_t total_bytes = 0;
+        for (uint64_t pg : pgs) total_bytes += std::min<uint64_t>(ng::PAGE, file_bytes - pg);
+        return {(uint64_t) pgs.size(), total_bytes};
     };
 
-    // 2. Batched multi-page parity: adjacent 64 KiB+ coalescable runs, scattered pages, split rows, duplicates,
-    //    and out-of-range rows via both issue() and issue_advisory(), with exact stats accounting.
-    for (uint32_t inflight : {16u, 64u}) {
+    for (uint32_t inflight : {1u, 16u, 64u}) {
         for (uint64_t cache : {0ull, 4096ull}) {
+            if (inflight == 1u && cache != 0ull) continue;
             ng::PleReader rd;
             std::string err;
             CHECK(rd.open(path.string(), kHeader, kRows, inflight, cache, err, rb), "batch open: %s", err.c_str());
@@ -424,17 +429,57 @@ void test_submit_batch_parity_and_rollback(const std::filesystem::path& path, ui
                 CHECK(rd.collect(tk, err), "contig collect: %s", err.c_str());
                 rows_match(contig, contig_out.data(), rb, "contig 64KiB+ run");
                 if (cache == 0) {
-                    const uint64_t want_pages = count_unique_pages(contig);
+                    const auto [want_pages, want_bytes] = expected_page_bytes(contig);
                     const auto st = rd.snapshot();
                     CHECK(st.requests == contig.size(), "contig requests=%llu want=%zu",
                           (unsigned long long) st.requests, contig.size());
                     CHECK(st.reads == want_pages, "contig reads=%llu want=%llu", (unsigned long long) st.reads,
                           (unsigned long long) want_pages);
-                    CHECK(st.bytes == want_pages * ng::PAGE, "contig bytes=%llu want=%llu",
-                          (unsigned long long) st.bytes, (unsigned long long) (want_pages * ng::PAGE));
+                    CHECK(st.bytes == want_bytes, "contig bytes=%llu want=%llu",
+                          (unsigned long long) st.bytes, (unsigned long long) want_bytes);
                     CHECK(st.read_us.size() == want_pages, "contig latency ring=%zu want=%llu", st.read_us.size(),
                           (unsigned long long) want_pages);
                 }
+            }
+
+            // Contiguous run ending at the final partial EOF page (coalesced short-EOF fragment splitting).
+            {
+                const uint32_t tail_rows = (uint32_t) ((32u * 1024u) / rb + 4u);
+                std::vector<uint32_t> eof_run(tail_rows);
+                for (uint32_t i = 0; i < tail_rows; ++i) eof_run[i] = kRows - tail_rows + i;
+                std::vector<uint8_t> eof_out(eof_run.size() * rb, 0xCC);
+                rd.reset_stats();
+                const auto tk = rd.issue(eof_run.data(), eof_run.size(), eof_out.data());
+                CHECK(rd.collect(tk, err), "eof tail collect: %s", err.c_str());
+                rows_match(eof_run, eof_out.data(), rb, "coalesced EOF tail");
+                if (cache == 0) {
+                    const auto [want_pages, want_bytes] = expected_page_bytes(eof_run);
+                    const auto st = rd.snapshot();
+                    CHECK(st.reads == want_pages && st.bytes == want_bytes,
+                          "eof tail stats: reads=%llu/%llu bytes=%llu/%llu", (unsigned long long) st.reads,
+                          (unsigned long long) want_pages, (unsigned long long) st.bytes,
+                          (unsigned long long) want_bytes);
+                }
+            }
+
+            // Multi-batch (> kBatch = 1024 unique pages) with multi-page 64 KiB groups to cover kBatch overshoot flush.
+            if (inflight == 64u && cache == 0) {
+                std::vector<uint32_t> big;
+                const uint32_t step = (uint32_t) std::max<uint32_t>(1u, ng::PAGE / rb);
+                for (uint32_t g = 0; g < 80; ++g) {
+                    const uint32_t base = g * 3000u;
+                    for (uint32_t p = 0; p < 16; ++p) big.push_back(base + p * step);
+                }
+                std::vector<uint8_t> big_out(big.size() * rb, 0xCC);
+                rd.reset_stats();
+                const auto tk = rd.issue(big.data(), big.size(), big_out.data());
+                CHECK(rd.collect(tk, err), "multi-kBatch collect: %s", err.c_str());
+                rows_match(big, big_out.data(), rb, "multi-kBatch grouped");
+                const auto [want_pages, want_bytes] = expected_page_bytes(big);
+                const auto st = rd.snapshot();
+                CHECK(want_pages > 1024u && st.reads == want_pages && st.bytes == want_bytes,
+                      "multi-kBatch stats: reads=%llu/%llu bytes=%llu/%llu", (unsigned long long) st.reads,
+                      (unsigned long long) want_pages, (unsigned long long) st.bytes, (unsigned long long) want_bytes);
             }
 
             // Mixed batch: scattered + exact 64 KiB run + split cross-page rows + duplicates + out-of-range rows.
@@ -553,7 +598,7 @@ void test_submit_batch_parity_and_rollback(const std::filesystem::path& path, ui
         const auto tb = rd.issue(b.data(), b.size(), ob.data());
         std::string ea, eb;
         CHECK(!rd.collect(tb, eb) && !eb.empty(), "inflight rollback: Ticket B unexpectedly succeeded");
-        (void) rd.collect(ta, ea);   // must unblock cleanly once Ticket A's in-flight completions drain
+        CHECK(!rd.collect(ta, ea) && !ea.empty(), "inflight rollback: Ticket A did not propagate sticky error");
         const auto t0 = std::chrono::steady_clock::now();
         rd.close();
         const double close_ms =
@@ -562,13 +607,20 @@ void test_submit_batch_parity_and_rollback(const std::filesystem::path& path, ui
     }
 
     // 5. Keep-alive submit_batch failure disables keep-alive without failing the reader or leaking its slot.
+    //    Uses max_inflight=1 and warms up the worker first so a leaked slot would immediately wedge the follow-up read.
     {
         ng::PleReader rd;
         std::string err;
-        CHECK(rd.open(path.string(), kHeader, kRows, 16, 0, err, rb), "keepalive rollback open: %s", err.c_str());
+        CHECK(rd.open(path.string(), kHeader, kRows, 1, 0, err, rb), "keepalive rollback open: %s", err.c_str());
+        const uint32_t warm_row = 0;
+        std::vector<uint8_t> warm_out(rb, 0xCC);
+        const auto tw = rd.issue(&warm_row, 1, warm_out.data());
+        CHECK(rd.collect(tw, err), "keepalive warmup collect: %s", err.c_str());
+        rd.reset_stats();
+
         rd.set_injected_submit_fail(true);
-        rd.set_keepalive(5.0, 5.0);
-        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        rd.set_keepalive(1.0, 5.0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
         rd.set_injected_submit_fail(false);
         std::this_thread::sleep_for(std::chrono::milliseconds(40));
         std::vector<uint32_t> rows = {1, 200, 400, 600, 800, 1000, 1200, 1400};
@@ -579,7 +631,11 @@ void test_submit_batch_parity_and_rollback(const std::filesystem::path& path, ui
         const auto st = rd.snapshot();
         CHECK(st.keepalive_reads == 0 && st.reads > 0, "keepalive rollback stats: ka=%llu reads=%llu",
               (unsigned long long) st.keepalive_reads, (unsigned long long) st.reads);
+        const auto t0 = std::chrono::steady_clock::now();
         rd.close();
+        const double close_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(close_ms < 5000.0, "keepalive rollback close took %.0f ms", close_ms);
     }
 }
 
