@@ -514,6 +514,11 @@ basalt_embed_manifest(ple_reader_concurrency_test)
 basalt_cpu_test(NAME ple_reader_concurrency_test COMMAND ple_reader_concurrency_test)
 # The test runs four callers itself; keep other CPU tests from competing with them, especially the close latency check.
 set_tests_properties(ple_reader_concurrency_test PROPERTIES TIMEOUT 120 PROCESSORS 4)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+basalt_cpu_test(NAME ple_reader_concurrency_pread_test COMMAND ple_reader_concurrency_test)
+set_tests_properties(ple_reader_concurrency_pread_test PROPERTIES TIMEOUT 120 PROCESSORS 4
+                     ENVIRONMENT "BASALT_NO_IO_URING=1")
+endif()
 
 # A stdlib mirror of the serving core's split-pipeline teardown ordering: the real pipe is TU-local and
 # SessionRuntime needs a loaded model plus two cards, so the test re-creates the ownership graph itself.

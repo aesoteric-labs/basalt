@@ -72,6 +72,8 @@ public:
     bool is_open() const;
     /// Whether file reads bypass the OS page cache (`O_DIRECT` / `FILE_FLAG_NO_BUFFERING`); false in RAM or buffered mode.
     bool bypasses_cache() const;
+    /// Whether file reads are served by Linux `io_uring` lanes (false in RAM mode, when closed, or on fallback).
+    bool uses_io_uring() const;
     /// Bytes of the table `open_ram` reads from memory (0 in direct mode or when closed).
     uint64_t ram_bytes() const;
 
@@ -111,6 +113,9 @@ public:
     /// Fault injection for tests: every read completes no earlier than
     /// `delay_us` after it was issued. 0 disables.
     void set_injected_delay_us(double delay_us);
+
+    /// Fault injection for tests: force `DirectFile::submit_batch` to reject queued batches atomically.
+    void set_injected_submit_fail(bool enable);
 
     /// Read with no ticket in flight (the worker updates these while reads are outstanding; with the keep-alive
     /// on it may also be counting a keep-alive read - `snapshot` takes a consistent copy).

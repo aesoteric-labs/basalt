@@ -75,6 +75,7 @@ struct PleReader::Impl {
     DirectFile file;
     const uint8_t* mapped_data = nullptr;   // RAM mode: the table, which the opener keeps in memory
     bool ram_mode = false;
+    bool coalescing = false;                // true when DirectFile coalesces adjacent pages in submit_batch
     uint64_t table_offset = 0;
     uint64_t n_rows = 0;
     uint32_t row_bytes = ROW_BYTES;
@@ -90,6 +91,7 @@ struct PleReader::Impl {
     ReaderStats stats;
     size_t ring_pos = 0;
     double delay_us = 0;
+    bool inject_submit_fail = false;
     std::string error;
     // the keep-alive (`set_keepalive`), steady-clock microseconds; `keep_us` 0 = off
     double keep_us = 0;
@@ -104,12 +106,10 @@ struct PleReader::Impl {
     std::condition_variable cv_done;      // collectors: a ticket may have completed
     std::atomic<uint64_t> done_gen{0};    // bumped with every cv_done signal, for collectors that spin
     std::thread worker;
-    struct Sent {
-        uint32_t slot;
-        bool ok;
-        double submit_us;
-    };
-    std::vector<Sent> sending;            // the worker's batch of slots being submitted
+    std::vector<uint32_t> batch_slots;                  // worker scratch: row slots in the current submit_batch
+    std::vector<platform::ReadRequest> batch_reqs;      // worker scratch: row requests for DirectFile::submit_batch
+    std::vector<uint32_t> keepalive_slots;              // worker scratch: keep-alive slot(s) in the current submit
+    std::vector<platform::ReadRequest> keepalive_reqs;  // worker scratch: keep-alive request(s)
 
     uint8_t* slot_buf(uint32_t s) { return slab + (size_t) s * PAGE; }
     /// Tells collectors that a ticket may have completed or the reader failed (`mu` held or not).
@@ -133,55 +133,88 @@ struct PleReader::Impl {
         else stats.read_us[ring_pos++ % LATENCY_RING] = (float) us;
     }
 
-    /// Moves queued jobs into free slots and submits them, holding `lk` (on `mu`) only to take the slots and to
-    /// account for the outcome. After a read that cannot go out the reader fails and takes no more work; a
-    /// keep-alive read that cannot go out only turns the keep-alive off.
+    /// Moves queued jobs into free slots and submits them via `DirectFile::submit_batch`, holding `lk` (on `mu`) only
+    /// to take the slots and account for the outcome. `DirectFile::submit_batch` is atomic: either every request in a
+    /// batch is enqueued or none is. After a row batch cannot go out, all of its slots and queued jobs roll back and
+    /// the reader fails; a keep-alive read that cannot go out only turns the keep-alive off.
     void submit_queued(std::unique_lock<std::mutex>& lk) {
-        sending.clear();
+        batch_slots.clear();
+        batch_reqs.clear();
+        keepalive_slots.clear();
+        keepalive_reqs.clear();
         while (!queue.empty() && !free_slots.empty()) {
             const uint32_t s = free_slots.back();
             free_slots.pop_back();
             inflight[s] = std::move(queue.front());
             queue.pop_front();
-            sending.push_back(Sent{s, false, 0.0});
-        }
-        if (sending.empty()) return;
-        lk.unlock();
-        std::string serr;
-        bool row_failed = false;
-        for (Sent& x : sending) {
-            if (row_failed) break;                 // the rest stay unsent
-            Job& j = inflight[x.slot];
-            j.issued_us = now_us();
-            std::string kerr;
-            x.ok = file.submit(j.offset, slot_buf(x.slot), PAGE, x.slot, j.keepalive ? kerr : serr);
-            x.submit_us = now_us() - j.issued_us;
-            if (!x.ok && !j.keepalive) row_failed = true;
-        }
-        lk.lock();
-        for (const Sent& x : sending) {
-            Job& j = inflight[x.slot];
-            if (x.ok) {
-                last_read_us = std::max(last_read_us, j.issued_us);
-                if (!j.keepalive) {                // a keep-alive read counts when it completes (`finish`)
-                    stats.submit_us += x.submit_us;
-                    ++stats.reads;
-                }
-                continue;
-            }
-            if (j.keepalive) {                     // no more of them: the SSD may sleep as before
-                keep_us = 0;
-                j.keepalive = false;
+            const Job& j = inflight[s];
+            const platform::ReadRequest req{j.offset, slot_buf(s), PAGE, (uint64_t) s};
+            if (j.keepalive) {
+                keepalive_slots.push_back(s);
+                keepalive_reqs.push_back(req);
             } else {
-                j.uses.clear();
-                auto it = tickets.find(j.ticket);
-                if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
+                batch_slots.push_back(s);
+                batch_reqs.push_back(req);
             }
-            free_slots.push_back(x.slot);
         }
-        sending.clear();
-        if (row_failed) {
-            if (error.empty()) error = serr.empty() ? "PleReader: submit failed" : serr;
+        if (batch_slots.empty() && keepalive_slots.empty()) return;
+        const bool fail_submit = inject_submit_fail;
+        lk.unlock();
+
+        std::string serr;
+        bool row_ok = true;
+        double row_issued_us = 0.0;
+        double row_submit_us = 0.0;
+        if (!batch_reqs.empty()) {
+            row_issued_us = now_us();
+            for (uint32_t s : batch_slots) inflight[s].issued_us = row_issued_us;
+            if (fail_submit) batch_reqs.back().offset |= 1u;
+            row_ok = file.submit_batch(batch_reqs.data(), batch_reqs.size(), serr);
+            row_submit_us = now_us() - row_issued_us;
+        }
+        bool keepalive_ok = true;
+        double keepalive_issued_us = 0.0;
+        if (row_ok && !keepalive_reqs.empty()) {
+            keepalive_issued_us = now_us();
+            for (uint32_t s : keepalive_slots) inflight[s].issued_us = keepalive_issued_us;
+            if (fail_submit) keepalive_reqs.back().offset |= 1u;
+            std::string kerr;
+            keepalive_ok = file.submit_batch(keepalive_reqs.data(), keepalive_reqs.size(), kerr);
+        }
+
+        lk.lock();
+        if (!batch_slots.empty()) {
+            if (row_ok) {
+                last_read_us = std::max(last_read_us, row_issued_us);
+                stats.submit_us += row_submit_us;
+                stats.reads += (uint64_t) batch_slots.size();
+            } else {
+                for (uint32_t s : batch_slots) {
+                    Job& j = inflight[s];
+                    j.uses.clear();
+                    auto it = tickets.find(j.ticket);
+                    if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
+                    free_slots.push_back(s);
+                }
+            }
+        }
+        if (!keepalive_slots.empty()) {
+            if (row_ok && keepalive_ok) {
+                last_read_us = std::max(last_read_us, keepalive_issued_us);
+            } else {
+                if (row_ok) keep_us = 0;           // no more of them: the SSD may sleep as before
+                for (uint32_t s : keepalive_slots) {
+                    inflight[s].keepalive = false;
+                    free_slots.push_back(s);
+                }
+            }
+        }
+        batch_slots.clear();
+        batch_reqs.clear();
+        keepalive_slots.clear();
+        keepalive_reqs.clear();
+        if (!row_ok) {
+            if (error.empty()) error = serr.empty() ? "PleReader: submit_batch failed" : serr;
             cancel_queued();
             signal_done();
         }
@@ -398,19 +431,25 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     }
     impl_->table_offset = table_offset;
     impl_->n_rows = n_rows;
-    impl_->max_inflight = max_inflight;
+    impl_->coalescing = impl_->file.uses_io_uring();
     impl_->slab = (uint8_t*) DirectFile::alloc_aligned((size_t) max_inflight * PAGE);
     if (impl_->slab == nullptr) { err = "PleReader: cannot allocate read buffers"; close(); return false; }
-    impl_->inflight.assign(max_inflight, Job{});
-    impl_->free_slots.clear();
-    for (uint32_t s = max_inflight; s-- > 0;) impl_->free_slots.push_back(s);
     try {
+        impl_->inflight.assign(max_inflight, Job{});
+        impl_->free_slots.clear();
+        impl_->free_slots.reserve(max_inflight);
+        for (uint32_t s = max_inflight; s-- > 0;) impl_->free_slots.push_back(s);
+        impl_->batch_slots.reserve(max_inflight);
+        impl_->batch_reqs.reserve(max_inflight);
+        impl_->keepalive_slots.reserve(1);
+        impl_->keepalive_reqs.reserve(1);
         impl_->cache.init(cache_rows, row_bytes);
     } catch (const std::bad_alloc&) {
         err = "PleReader: cannot allocate row cache metadata";
         close();
         return false;
     }
+    impl_->max_inflight = max_inflight;
     impl_->error.clear();
     impl_->keep_us = 0;
     impl_->last_issue_us = impl_->last_read_us = 0;
@@ -475,6 +514,7 @@ void PleReader::close() {
     m.file.close();
     m.mapped_data = nullptr;
     m.ram_mode = false;
+    m.coalescing = false;
     m.n_rows = 0;
     DirectFile::free_aligned(m.slab);
     m.slab = nullptr;
@@ -483,15 +523,21 @@ void PleReader::close() {
     m.delayed.clear();
     m.inflight.clear();
     m.free_slots.clear();
+    m.batch_slots.clear();
+    m.batch_reqs.clear();
+    m.keepalive_slots.clear();
+    m.keepalive_reqs.clear();
     m.max_inflight = 0;   // a later open that fails before its reads are set up has none to drain
     m.cache.init(0);
     m.stop = false;
+    m.inject_submit_fail = false;
     m.keep_us = 0;
     m.last_issue_us = m.last_read_us = 0;
 }
 
 bool PleReader::is_open() const { return impl_->ram_mode || impl_->file.is_open(); }
 bool PleReader::bypasses_cache() const { return !impl_->ram_mode && impl_->file.bypasses_cache(); }
+bool PleReader::uses_io_uring() const { return !impl_->ram_mode && impl_->file.uses_io_uring(); }
 uint32_t PleReader::row_bytes() const { return impl_->row_bytes; }
 uint64_t PleReader::ram_bytes() const { return impl_->ram_mode ? impl_->n_rows * (uint64_t) impl_->row_bytes : 0; }
 
@@ -601,24 +647,45 @@ PleReader::Ticket PleReader::Impl::issue_rows(const uint32_t* rows, size_t n, ui
         if (i == 0 || parts[i].page != parts[i - 1].page) start.push_back((uint32_t) i);
     const size_t pages = start.size();
     start.push_back((uint32_t) parts.size());
-    // The reads go out in a pseudo-random order over the whole request: a drive serves scattered pages faster
-    // than one ascending sweep, and two adjacent pages read together stall each other. The order depends only
-    // on the page count (fixed-seed Fisher-Yates); every row still lands at its own `dst`.
-    std::vector<uint32_t> order(pages);
-    for (size_t i = 0; i < pages; ++i) order[i] = (uint32_t) i;
+    // Scatter reads in a deterministic pseudo-random order over the request so a drive is not stalled by one ascending
+    // sweep. When DirectFile coalesces adjacent pages in `submit_batch` (up to 64 KiB), keep contiguous runs within a
+    // 64 KiB window grouped together so large requests still coalesce across `max_inflight` batch boundaries while
+    // scattering distinct windows across the table.
+    constexpr uint64_t kCoalesceWindow = 65536;
+    struct PageGroup {
+        uint32_t begin;
+        uint32_t end;
+    };
+    std::vector<PageGroup> groups;
+    groups.reserve(pages);
+    for (uint32_t p = 0; p < (uint32_t) pages;) {
+        uint32_t q = p + 1;
+        if (m.coalescing) {
+            const uint64_t base = parts[start[p]].page;
+            uint64_t prev = base;
+            while (q < (uint32_t) pages) {
+                const uint64_t pg = parts[start[q]].page;
+                if (pg != prev + PAGE || pg - base + PAGE > kCoalesceWindow) break;
+                prev = pg;
+                ++q;
+            }
+        }
+        groups.push_back(PageGroup{p, q});
+        p = q;
+    }
     uint64_t seed = 0x9E3779B97F4A7C15ull;
-    for (size_t i = pages; i > 1; --i) {
+    for (size_t i = groups.size(); i > 1; --i) {
         seed += 0x9E3779B97F4A7C15ull;
         uint64_t z = seed;
         z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
         z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
         z ^= z >> 31;
-        std::swap(order[i - 1], order[(size_t) (z % i)]);
+        std::swap(groups[i - 1], groups[(size_t) (z % i)]);
     }
     // Planned reads go to the worker in batches while the rest are planned, so the drive starts at once.
     constexpr size_t kBatch = 1024;
     std::vector<Job> jobs;
-    jobs.reserve(std::min(pages, kBatch));
+    jobs.reserve(std::min(pages, kBatch + kCoalesceWindow / PAGE));
     bool first_batch = true;
     const uint64_t dedup = parts.size() - pages;
     auto flush = [&](bool last) {
@@ -646,16 +713,18 @@ PleReader::Ticket PleReader::Impl::issue_rows(const uint32_t* rows, size_t n, ui
             m.signal_done();
         }
     };
-    for (size_t p = 0; p < pages; ++p) {
-        if (jobs.size() == kBatch) flush(false);
-        const uint32_t a = start[order[p]], b = start[order[p] + 1];
-        Job j;
-        j.ticket = id;
-        j.offset = parts[a].page;
-        j.advisory = advisory;
-        j.uses.reserve(b - a);
-        for (uint32_t i = a; i < b; ++i) j.uses.push_back(parts[i].use);
-        jobs.push_back(std::move(j));
+    for (const PageGroup& g : groups) {
+        if (jobs.size() >= kBatch) flush(false);
+        for (uint32_t p = g.begin; p < g.end; ++p) {
+            const uint32_t a = start[p], b = start[p + 1];
+            Job j;
+            j.ticket = id;
+            j.offset = parts[a].page;
+            j.advisory = advisory;
+            j.uses.reserve(b - a);
+            for (uint32_t i = a; i < b; ++i) j.uses.push_back(parts[i].use);
+            jobs.push_back(std::move(j));
+        }
     }
     flush(true);
     return PleReader::Ticket{id};
@@ -785,6 +854,10 @@ void PleReader::rearm_keepalive() {
 void PleReader::set_injected_delay_us(double delay_us) {
     std::lock_guard<std::mutex> lk(impl_->mu);
     impl_->delay_us = delay_us < 0 ? 0 : delay_us;
+}
+void PleReader::set_injected_submit_fail(bool enable) {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->inject_submit_fail = enable;
 }
 const ReaderStats& PleReader::stats() const { return impl_->stats; }
 ReaderStats PleReader::snapshot() const {
