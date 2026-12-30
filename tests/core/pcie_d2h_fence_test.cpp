@@ -105,7 +105,9 @@ void test_detect_and_env_override() {
     check(detect_pcie_d2h_fence(p_on.c_str(), "bogus", /*is_linux=*/true) == true,
           "unrecognized env falls through to RO=1");
 
-    // Safe no-ops on null/zero inputs (CPU-safe with no GPU required)
+    // Safe no-ops on null/zero inputs and idempotent cached query (CPU-safe with no GPU required)
+    check(basalt::core::pcie_d2h_fence_enabled() == basalt::core::pcie_d2h_fence_enabled(),
+          "pcie_d2h_fence_enabled() is idempotent");
     check(basalt::core::flush_d2h_tail(nullptr, 64, nullptr) == cudaSuccess, "flush_d2h_tail(nullptr, 64) -> cudaSuccess");
     const uint64_t word = 0;
     check(basalt::core::flush_d2h_tail(&word, 0, nullptr) == cudaSuccess, "flush_d2h_tail(&word, 0) -> cudaSuccess");

@@ -66,6 +66,8 @@ bool host_range_pinned(const void* p) {
 bool checkpoint_copy_out(const std::vector<SaveSegment>& segments, cudaStream_t stream, std::string& error) {
     if (!validate_segments(segments, error)) return false;
     bool queued = false;
+    const uint8_t* last_host = nullptr;
+    size_t last_bytes = 0;
     for (const SaveSegment& s : segments) {
         size_t at = 0;
         for (const DeviceRegion& r : s.regions) {
@@ -75,7 +77,15 @@ bool checkpoint_copy_out(const std::vector<SaveSegment>& segments, cudaStream_t 
                 return fail(error, "copy out", e);
             }
             queued = true;
+            last_host = s.host + at;
+            last_bytes = r.bytes;
             at += r.bytes;
+        }
+    }
+    if (last_host != nullptr) {
+        if (const cudaError_t e = flush_d2h_tail(last_host, last_bytes, stream); e != cudaSuccess) {
+            (void) cudaStreamSynchronize(stream);
+            return fail(error, "copy out", e);
         }
     }
     if (const cudaError_t e = cudaStreamSynchronize(stream); e != cudaSuccess) return fail(error, "synchronize", e);
@@ -179,6 +189,7 @@ bool CheckpointDeferral::reserve(size_t bytes, std::string& error) {
     }
     e = cudaMalloc((void**) &spare_, bytes);
     if (e == cudaSuccess) e = cudaHostAlloc((void**) &bounce_, kBounceBytes, cudaHostAllocPortable);
+    if (e == cudaSuccess) e = warm_pcie_d2h_fence(device_);
     if (e != cudaSuccess) {
         release();
         (void) cudaGetLastError();   // the caller only warns: this failure must not stay the thread's last error for the next launch check

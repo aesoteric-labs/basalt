@@ -15,6 +15,17 @@ target_link_libraries(pcie_d2h_fence_test PRIVATE core ${_gpu_runtime_target})
 basalt_embed_manifest(pcie_d2h_fence_test)
 basalt_cpu_test(NAME pcie_d2h_fence_test COMMAND pcie_d2h_fence_test)
 set_tests_properties(pcie_d2h_fence_test PROPERTIES TIMEOUT 60)
+if(NOT WIN32)
+  add_executable(pcie_d2h_fence_wrap_test tests/core/pcie_d2h_fence_wrap_test.cpp src/core/pcie_d2h_fence.cpp)
+  target_include_directories(pcie_d2h_fence_wrap_test PRIVATE include ${_gpu_include_directories})
+  target_link_libraries(pcie_d2h_fence_wrap_test PRIVATE platform warnings ${_gpu_runtime_target})
+  target_link_options(pcie_d2h_fence_wrap_test PRIVATE
+    -Wl,--wrap=cudaGetDevice -Wl,--wrap=cudaSetDevice -Wl,--wrap=cudaGetLastError
+    -Wl,--wrap=cudaStreamIsCapturing -Wl,--wrap=cudaMalloc -Wl,--wrap=cudaHostAlloc
+    -Wl,--wrap=cudaPointerGetAttributes -Wl,--wrap=cudaMemcpyAsync)
+  basalt_cpu_test(NAME pcie_d2h_fence_wrap_test COMMAND pcie_d2h_fence_wrap_test)
+  set_tests_properties(pcie_d2h_fence_wrap_test PROPERTIES ENVIRONMENT "BASALT_PCIE_D2H_FENCE=1" TIMEOUT 60)
+endif()
 # an integrated GPU's free memory from the host's available memory (CPU only).
 add_executable(gpu_mem_info_test tests/core/gpu_mem_info_test.cpp)
 target_link_libraries(gpu_mem_info_test PRIVATE core ${_gpu_runtime_target})

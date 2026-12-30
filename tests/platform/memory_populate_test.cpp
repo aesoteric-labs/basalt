@@ -175,6 +175,31 @@ int populate_read_chunk_cases() {
         expect(rec.touched_total == buf.size(), "parallel fallback touched every byte of the buffer");
     }
 
+    // 6. Pre-cached kernel-unsupported path (madvise_fn == nullptr) still runs parallel page-stride touches.
+    {
+        struct Rec {
+            std::mutex mu;
+            uint64_t touched_total = 0;
+            int slices = 0;
+        } rec;
+        std::vector<uint8_t> buf(256ull << 10, 0x5Au);
+        PopulateHooks hooks;
+        hooks.ctx = &rec;
+        hooks.chunk_bytes = 16ull << 10;
+        hooks.page_size = 4096;
+        hooks.madvise_fn = nullptr;
+        hooks.touch_fn = [](const void*, uint64_t bytes, uint64_t, void* ctx) {
+            auto* r = static_cast<Rec*>(ctx);
+            std::lock_guard<std::mutex> lk(r->mu);
+            r->touched_total += bytes;
+            ++r->slices;
+        };
+        const PopulateStatus st = populate_read_with(buf.data(), buf.size(), /*max_threads=*/4, hooks);
+        expect(st == PopulateStatus::Unsupported, "null madvise_fn -> Unsupported");
+        expect(rec.touched_total == buf.size() && rec.slices >= 2,
+               "null madvise_fn executes parallel multi-slice fallback");
+    }
+
     std::printf("populate_read_chunk: %s\n", fail ? "WRONG" : "OK");
     return fail;
 }

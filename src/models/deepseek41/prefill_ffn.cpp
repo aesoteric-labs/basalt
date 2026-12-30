@@ -211,7 +211,8 @@ bool PrefillFfnImpl::init(std::string& err) {
          cudaEventCreateWithFlags(&ids_ev_in_, cudaEventDisableTiming) == cudaSuccess &&
          cudaEventCreateWithFlags(&ids_ev_out_, cudaEventDisableTiming) == cudaSuccess &&
          cudaEventCreateWithFlags(&x_f16_ev_, cudaEventDisableTiming) == cudaSuccess &&
-         cudaEventCreateWithFlags(&cpu_hrows_done_ev_, cudaEventDisableTiming) == cudaSuccess;
+         cudaEventCreateWithFlags(&cpu_hrows_done_ev_, cudaEventDisableTiming) == cudaSuccess &&
+         core::warm_pcie_d2h_fence(device_) == cudaSuccess;
     if (!ok) {
         err = "out of memory for the prefill expert buffers";
         return false;

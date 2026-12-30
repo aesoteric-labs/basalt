@@ -1,5 +1,6 @@
 // src/core/peer_experts_run.cpp - peer experts: planning, launching and the fetched-expert path.
 #include "peer_experts_internal.hpp"
+#include "basalt/core/pcie_d2h_fence.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
@@ -533,8 +534,9 @@ bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout
             launched_direct_ = true;
             return true;
         }
-        return ck(cudaMemcpyAsync(h_out_, d_out_, (size_t) rows * n_embd_ * sizeof(float), cudaMemcpyDeviceToHost, s),
-                  "results", err);
+        const size_t out_bytes = (size_t) rows * n_embd_ * sizeof(float);
+        return ck(cudaMemcpyAsync(h_out_, d_out_, out_bytes, cudaMemcpyDeviceToHost, s), "results", err) &&
+               ck(flush_d2h_tail(h_out_, out_bytes, s), "results fence", err);
     }
     if (!ck(cudaMemcpyAsync(d_x_, direct ? x : h_x_, (size_t) (n_tok * n_embd_) * sizeof(float), cudaMemcpyHostToDevice, s), "input", err) ||
         !ck(cudaMemcpyAsync(d_meta_, h_meta_, offsetof(Meta, vec_off), cudaMemcpyHostToDevice, s), "plan", err))
@@ -560,8 +562,9 @@ bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout
         launched_direct_ = true;
         return true;
     }
-    return ck(cudaMemcpyAsync(h_out_, d_out_, (size_t) rows * n_embd_ * sizeof(float), cudaMemcpyDeviceToHost, s),
-              "results", err);
+    const size_t out_bytes = (size_t) rows * n_embd_ * sizeof(float);
+    return ck(cudaMemcpyAsync(h_out_, d_out_, out_bytes, cudaMemcpyDeviceToHost, s), "results", err) &&
+           ck(flush_d2h_tail(h_out_, out_bytes, s), "results fence", err);
 }
 
 }  // namespace basalt::core

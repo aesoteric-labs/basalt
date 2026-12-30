@@ -446,8 +446,14 @@ bool Engine::xq_round() {
                           (long long) xq.size(), (long long) n_noplace, (long long) n_novictim,
                           (long long) n_nomargin);
     if (!xq.empty()) {
-        if (last_evict_dst != nullptr)
-            (void) basalt::core::flush_d2h_tail(last_evict_dst, last_evict_bytes, adapt_stream);
+        if (last_evict_dst != nullptr) {
+            if (const cudaError_t fe = basalt::core::flush_d2h_tail(last_evict_dst, last_evict_bytes, adapt_stream);
+                fe != cudaSuccess) {
+                basalt::log::error("basalt serve", "an eviction fence failed: %s", cudaGetErrorString(fe));
+                rollback_xq();
+                return false;
+            }
+        }
         cudaEventRecord(adapt_ev, adapt_stream);
         xq_stage = 1;
     }

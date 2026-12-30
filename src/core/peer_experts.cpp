@@ -213,6 +213,7 @@ bool PeerExperts::prepare(int device, ExpertSource& src, int64_t n_layers, int64
         ck(cudaMalloc((void**) &d_q8_, (size_t) g_cap * act_row_bytes(n_embd)), "activations", err) &&
         ck(cudaMalloc(&d_scratch_, scratch), "scratch", err);
     if (!alloc_ok) { close(); return false; }
+    if (!ck(warm_pcie_d2h_fence(device), "d2h fence", err)) { close(); return false; }
     if (!preload_kernels(err)) { close(); return false; }
     return true;
 }
@@ -236,6 +237,7 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
     for (cudaEvent_t& e : marks_) made = made && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess;
     const bool ok =
         ck(made ? cudaSuccess : cudaErrorMemoryAllocation, "exchange marks", err) &&
+        ck(warm_pcie_d2h_fence(device), "d2h fence", err) &&
         ck(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream", err) &&
         ck(cudaStreamCreateWithFlags(&refill_, cudaStreamNonBlocking), "read stream", err) &&
         ck(rows ? cudaHostGetDevicePointer((void**) &rows_map_, rows, 0) : cudaSuccess, "mapped rows", err) &&
