@@ -3,6 +3,7 @@
 
 #include "basalt/core/host_plan.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/pcie_d2h_fence.hpp"
 
 #include <algorithm>
 
@@ -51,6 +52,7 @@ bool StagedCopy::init(int src_dev, int dst_dev, size_t piece_bytes, std::string&
         const OnDevice on(src_dev_);
         ok = ok && cudaStreamCreateWithFlags(&src_stream_, cudaStreamNonBlocking) == cudaSuccess;
         for (int b = 0; ok && b < kBufs; ++b) ok = cudaEventCreateWithFlags(&d2h_[b], cudaEventDisableTiming) == cudaSuccess;
+        ok = ok && warm_pcie_d2h_fence(src_dev_) == cudaSuccess;
     }
     {
         const OnDevice on(dst_dev_);
@@ -90,6 +92,7 @@ bool StagedCopy::copy(void* dst, const void* src, uint64_t bytes, std::string& e
             {
                 const OnDevice on(src_dev_);
                 ok = cudaMemcpyAsync(dst, src, (size_t) bytes, cudaMemcpyDeviceToHost, src_stream_) == cudaSuccess &&
+                     flush_d2h_tail(dst, (size_t) bytes, src_stream_) == cudaSuccess &&
                      cudaEventRecord(d2h_[b], src_stream_) == cudaSuccess;
             }
             const OnDevice on(dst_dev_);
@@ -109,6 +112,7 @@ bool StagedCopy::copy(void* dst, const void* src, uint64_t bytes, std::string& e
             const OnDevice on(src_dev_);
             if (live_[b]) ok = cudaStreamWaitEvent(src_stream_, h2d_[b], 0) == cudaSuccess;   // the buffer's last upload
             ok = ok && cudaMemcpyAsync(buf_[b], (const uint8_t*) src + at, n, cudaMemcpyDeviceToHost, src_stream_) == cudaSuccess &&
+                 flush_d2h_tail(buf_[b], n, src_stream_) == cudaSuccess &&
                  cudaEventRecord(d2h_[b], src_stream_) == cudaSuccess;
         }
         {
@@ -148,6 +152,8 @@ bool StagedCopy::copy_2d(void* dst, size_t dst_pitch, const void* src, size_t sr
                 const OnDevice on(src_dev_);
                 ok = cudaMemcpy2DAsync(dst, dst_pitch, src, src_pitch, width, rows, cudaMemcpyDeviceToHost,
                                        src_stream_) == cudaSuccess &&
+                     // For strided 2D dst, pass contiguous row-0 `width` (<= dst_pitch) so the <=64 B read stays in bounds.
+                     flush_d2h_tail(dst, width, src_stream_) == cudaSuccess &&
                      cudaEventRecord(d2h_[b], src_stream_) == cudaSuccess;
             }
             const OnDevice on(dst_dev_);
@@ -176,6 +182,7 @@ bool StagedCopy::copy_2d(void* dst, size_t dst_pitch, const void* src, size_t sr
                             ? cudaMemcpyAsync(buf_[b], sp, n * width, cudaMemcpyDeviceToHost, src_stream_)
                             : cudaMemcpy2DAsync(buf_[b], width, sp, src_pitch, width, n, cudaMemcpyDeviceToHost,
                                                 src_stream_)) == cudaSuccess &&
+                 flush_d2h_tail(buf_[b], n * width, src_stream_) == cudaSuccess &&
                  cudaEventRecord(d2h_[b], src_stream_) == cudaSuccess;
         }
         {

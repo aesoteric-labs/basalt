@@ -2,6 +2,7 @@
 #include "basalt/core/checkpoint_transfer.hpp"
 
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/pcie_d2h_fence.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/region_copy.hpp"
 
@@ -65,6 +66,8 @@ bool host_range_pinned(const void* p) {
 bool checkpoint_copy_out(const std::vector<SaveSegment>& segments, cudaStream_t stream, std::string& error) {
     if (!validate_segments(segments, error)) return false;
     bool queued = false;
+    const uint8_t* last_host = nullptr;
+    size_t last_bytes = 0;
     for (const SaveSegment& s : segments) {
         size_t at = 0;
         for (const DeviceRegion& r : s.regions) {
@@ -74,7 +77,15 @@ bool checkpoint_copy_out(const std::vector<SaveSegment>& segments, cudaStream_t 
                 return fail(error, "copy out", e);
             }
             queued = true;
+            last_host = s.host + at;
+            last_bytes = r.bytes;
             at += r.bytes;
+        }
+    }
+    if (last_host != nullptr) {
+        if (const cudaError_t e = flush_d2h_tail(last_host, last_bytes, stream); e != cudaSuccess) {
+            (void) cudaStreamSynchronize(stream);
+            return fail(error, "copy out", e);
         }
     }
     if (const cudaError_t e = cudaStreamSynchronize(stream); e != cudaSuccess) return fail(error, "synchronize", e);
@@ -178,6 +189,7 @@ bool CheckpointDeferral::reserve(size_t bytes, std::string& error) {
     }
     e = cudaMalloc((void**) &spare_, bytes);
     if (e == cudaSuccess) e = cudaHostAlloc((void**) &bounce_, kBounceBytes, cudaHostAllocPortable);
+    if (e == cudaSuccess) e = warm_pcie_d2h_fence(device_);
     if (e != cudaSuccess) {
         release();
         (void) cudaGetLastError();   // the caller only warns: this failure must not stay the thread's last error for the next launch check
@@ -228,6 +240,8 @@ bool CheckpointDeferral::save(const std::vector<SaveSegment>& segments, cudaStre
     }
     // one host copy per segment; a segment on ordinary memory goes through the bounce buffer and is copied on at finish()
     size_t from = 0, bounced = 0;
+    const uint8_t* last_to = nullptr;
+    size_t last_n = 0;
     tail_.clear();
     for (const SaveSegment& s : segments) {
         const size_t n = s.bytes();
@@ -243,7 +257,16 @@ bool CheckpointDeferral::save(const std::vector<SaveSegment>& segments, cudaStre
             tail_.clear();
             return fail(error, "copy out", e);
         }
+        last_to = to;
+        last_n = n;
         from += n;
+    }
+    if (last_to != nullptr) {
+        if (e = flush_d2h_tail(last_to, last_n, stream_); e != cudaSuccess) {
+            (void) cudaStreamSynchronize(stream_);
+            tail_.clear();
+            return fail(error, "copy out", e);
+        }
     }
     if (e = cudaEventRecord(landed_, stream_); e != cudaSuccess) {
         (void) cudaStreamSynchronize(stream_);

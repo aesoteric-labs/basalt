@@ -2,6 +2,7 @@
 #include "peer_experts_internal.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
+#include "basalt/core/pcie_d2h_fence.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/window_clock.hpp"
 
@@ -212,6 +213,7 @@ bool PeerExperts::prepare(int device, ExpertSource& src, int64_t n_layers, int64
         ck(cudaMalloc((void**) &d_q8_, (size_t) g_cap * act_row_bytes(n_embd)), "activations", err) &&
         ck(cudaMalloc(&d_scratch_, scratch), "scratch", err);
     if (!alloc_ok) { close(); return false; }
+    if (!ck(warm_pcie_d2h_fence(device), "d2h fence", err)) { close(); return false; }
     if (!preload_kernels(err)) { close(); return false; }
     return true;
 }
@@ -235,6 +237,7 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
     for (cudaEvent_t& e : marks_) made = made && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess;
     const bool ok =
         ck(made ? cudaSuccess : cudaErrorMemoryAllocation, "exchange marks", err) &&
+        ck(warm_pcie_d2h_fence(device), "d2h fence", err) &&
         ck(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream", err) &&
         ck(cudaStreamCreateWithFlags(&refill_, cudaStreamNonBlocking), "read stream", err) &&
         ck(rows ? cudaHostGetDevicePointer((void**) &rows_map_, rows, 0) : cudaSuccess, "mapped rows", err) &&
@@ -499,6 +502,8 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         // exclusive: a victim without a RAM place is copied into a free one first (it stays resident and computing
         // meanwhile); one that has a place already (a slot reassigned from the primary) needs no copy.  Either way
         // the slot is refilled at apply_pending, once the copy has landed
+        const uint8_t* last_evict_dst = nullptr;
+        size_t last_evict_bytes = 0;
         for (const Swap& s : swaps) {
             const int32_t slot = res_[(size_t) (s.layer * n_expert_ + s.out)];
             if (slot < 0 || !fsrc_->has_resident(s.layer, s.in)) continue;
@@ -506,14 +511,19 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
             if (!fsrc_->has_resident(s.layer, s.out)) {
                 uint8_t* dst = fsrc_->spare_take(s.layer, off);
                 if (dst == nullptr) continue;
-                if (!ck(cudaMemcpyAsync(dst, cache_.device_slot(slot), (size_t) lay.blob_bytes(s.layer),
+                const size_t nbytes = (size_t) lay.blob_bytes(s.layer);
+                if (!ck(cudaMemcpyAsync(dst, cache_.device_slot(slot), nbytes,
                                         cudaMemcpyDeviceToHost, refill_), "evict", err)) {
                     fsrc_->spare_return(s.layer, off);
                     return false;
                 }
+                last_evict_dst = dst;
+                last_evict_bytes = nbytes;
             }
             evicting_.push_back({s.layer, s.in, s.out, slot, off});
         }
+        if (last_evict_dst != nullptr && !ck(flush_d2h_tail(last_evict_dst, last_evict_bytes, refill_), "evict fence", err))
+            return false;
         return evicting_.empty() || ck(cudaEventRecord(evict_ev_, refill_), "evict event", err);
     }
     for (const Swap& s : swaps) {

@@ -9,6 +9,7 @@
 #include "basalt/core/exact_slots.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/pcie_d2h_fence.hpp"
 
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/route_report.hpp"
@@ -564,7 +565,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         cudaEventCreateWithFlags(&gap_ev_, cudaEventDisableTiming) != cudaSuccess ||
         cudaStreamCreateWithFlags(&copy_stream_, cudaStreamNonBlocking) != cudaSuccess ||
         cudaStreamCreateWithFlags(&out_stream_, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaStreamCreateWithPriority(&fetch_stream_, cudaStreamNonBlocking, hi_prio) != cudaSuccess) {
+        cudaStreamCreateWithPriority(&fetch_stream_, cudaStreamNonBlocking, hi_prio) != cudaSuccess ||
+        warm_pcie_d2h_fence() != cudaSuccess) {
         err = s_.name + ": cannot create the promotion stream";
         return false;
     }

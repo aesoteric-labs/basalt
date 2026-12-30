@@ -65,13 +65,6 @@ void advise_willneed(int fd, uint64_t offset, uint64_t bytes) {
     // view of the same file gets the prefetch from the overload above.
     (void) fd; (void) offset; (void) bytes;
 }
-
-PopulateStatus populate_read(const void* p, uint64_t bytes, unsigned max_threads) {
-    (void) max_threads;
-    if (p == nullptr || bytes == 0) return PopulateStatus::Populated;
-    advise_willneed(p, bytes);
-    return PopulateStatus::Fallback;
-}
 #else
 namespace {
 constexpr uint64_t kAdviseStep = 128ull << 10;
@@ -97,20 +90,47 @@ void advise_willneed(int fd, uint64_t offset, uint64_t bytes) {
     for (uint64_t at = 0; at < bytes; at += kAdviseStep)
         (void) posix_fadvise(fd, (off_t) (offset + at), (off_t) std::min(kAdviseStep, bytes - at), POSIX_FADV_WILLNEED);
 }
+#endif
 
-PopulateStatus populate_read(const void* p, uint64_t bytes, unsigned max_threads) {
-    if (p == nullptr || bytes == 0) return PopulateStatus::Populated;
-#if defined(MADV_POPULATE_READ)
-    static std::atomic<bool> populate_supported{true};
-    if (!populate_supported.load(std::memory_order_relaxed)) {
-        advise_willneed(p, bytes);
-        return PopulateStatus::Unsupported;
+namespace {
+
+void volatile_touch_pages(const void* base, uint64_t bytes, uint64_t page_size) {
+    if (base == nullptr || bytes == 0) return;
+    const uintptr_t step = page_size > 0 ? (uintptr_t) page_size : (uintptr_t) 4096;
+    const uintptr_t lo = (uintptr_t) base;
+    if (bytes > UINTPTR_MAX - lo) return;
+    const uintptr_t hi = lo + (uintptr_t) bytes;
+    uint64_t sink = 0;
+    for (uintptr_t a = lo;; a += step) {
+        sink += *reinterpret_cast<const volatile uint8_t*>(a);
+        if (hi - a <= step) break;
     }
-    const long ps = sysconf(_SC_PAGE_SIZE);
-    const uintptr_t pg = ps > 0 ? (uintptr_t) ps : (uintptr_t) 4096;
+    // Touch the final byte so an unaligned range crossing one more page boundary faults its tail page too.
+    sink += *reinterpret_cast<const volatile uint8_t*>(hi - 1);
+    std::atomic_signal_fence(std::memory_order_relaxed);
+    (void) sink;
+}
+
+bool populate_err_kernel_unsupported(int err) {
+    if (err == ENOSYS) return true;
+#if defined(EOPNOTSUPP)
+    if (err == EOPNOTSUPP) return true;
+#endif
+    return false;
+}
+
+bool populate_err_unsupported(int err) {
+    return populate_err_kernel_unsupported(err) || err == EINVAL || err == EPERM;
+}
+
+}  // namespace
+
+PopulateStatus populate_read_with(const void* p, uint64_t bytes, unsigned max_threads, const PopulateHooks& hooks) {
+    if (p == nullptr || bytes == 0) return PopulateStatus::Populated;
+    const uint64_t detected_pg = hooks.page_size > 0 ? hooks.page_size : system_page_size();
+    const uintptr_t pg = detected_pg > 0 ? (uintptr_t) detected_pg : (uintptr_t) 4096;
     const uintptr_t addr = (uintptr_t) p;
     if (bytes > UINTPTR_MAX - addr) {
-        advise_willneed(p, bytes);
         return PopulateStatus::Fallback;
     }
     const uintptr_t start = addr & ~(pg - 1);
@@ -118,40 +138,69 @@ PopulateStatus populate_read(const void* p, uint64_t bytes, unsigned max_threads
     const uint64_t total = (uint64_t) (end - start);
     if (total == 0) return PopulateStatus::Populated;
 
-    constexpr uint64_t kParallelMinBytes = 16ull << 20;
-    constexpr uint64_t kMinChunkBytes = 8ull << 20;
+    auto touch_range = [&](uintptr_t lo, uintptr_t hi) {
+        const uintptr_t touch_lo = std::max(lo, addr);
+        const uintptr_t touch_hi = std::min(hi, end);
+        if (touch_hi <= touch_lo) return;
+        const uint64_t len = (uint64_t) (touch_hi - touch_lo);
+        if (hooks.touch_fn != nullptr) hooks.touch_fn((const void*) touch_lo, len, (uint64_t) pg, hooks.ctx);
+        else volatile_touch_pages((const void*) touch_lo, len, (uint64_t) pg);
+    };
+
+    const uint64_t raw_chunk = hooks.chunk_bytes > 0 ? hooks.chunk_bytes : kPopulateChunkBytes;
+    const uint64_t chunk_step =
+        raw_chunk > UINT64_MAX - (uint64_t) (pg - 1)
+            ? (raw_chunk & ~(uint64_t) (pg - 1))
+            : std::max<uint64_t>((uint64_t) pg, (raw_chunk + (uint64_t) pg - 1) & ~(uint64_t) (pg - 1));
+    const int max_retries = hooks.max_eintr_retries > 0 ? hooks.max_eintr_retries : 0;
+
+    const uint64_t parallel_min = std::min<uint64_t>(16ull << 20, chunk_step <= UINT64_MAX / 2 ? chunk_step * 2 : UINT64_MAX);
+    const uint64_t min_slice = std::min<uint64_t>(8ull << 20, chunk_step);
     constexpr unsigned kDefaultMaxThreads = 8;
 
     unsigned n_threads = 1;
-    if (total >= kParallelMinBytes && max_threads != 1) {
+    if (total >= parallel_min && max_threads != 1) {
         const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
         const unsigned cap = max_threads > 0 ? max_threads : kDefaultMaxThreads;
-        const uint64_t max_chunks = std::max<uint64_t>(1, total / kMinChunkBytes);
-        n_threads = (unsigned) std::min<uint64_t>({(uint64_t) cap, (uint64_t) hw, max_chunks});
+        const uint64_t max_slices = std::max<uint64_t>(1, total / min_slice);
+        n_threads = (unsigned) std::min<uint64_t>({(uint64_t) cap, (uint64_t) hw, max_slices});
     }
 
-    std::atomic<bool> unsupported{false};
+    std::atomic<bool> unsupported{hooks.madvise_fn == nullptr};
     std::atomic<bool> failed{false};
     std::atomic<int> first_err{0};
 
     auto run_slice = [&](uintptr_t lo, uintptr_t hi) {
-        if (hi <= lo) return;
-        if (!populate_supported.load(std::memory_order_relaxed)) {
-            advise_willneed((const void*) lo, (uint64_t) (hi - lo));
-            unsupported.store(true, std::memory_order_relaxed);
+        if (hooks.madvise_fn == nullptr) {
+            touch_range(lo, hi);
             return;
         }
-        if (madvise((void*) lo, (size_t) (hi - lo), MADV_POPULATE_READ) == 0) return;
-        const int err = errno;
-        if (err == EINVAL || err == ENOSYS || err == EOPNOTSUPP) {
-            populate_supported.store(false, std::memory_order_relaxed);
-            unsupported.store(true, std::memory_order_relaxed);
-        } else {
+        for (uintptr_t cur = lo; cur < hi;) {
+            if (unsupported.load(std::memory_order_relaxed)) {
+                touch_range(cur, hi);
+                return;
+            }
+            const size_t chunk = (size_t) std::min<uint64_t>(chunk_step, (uint64_t) (hi - cur));
+            int err = 0;
+            for (int attempt = 0; attempt <= max_retries; ++attempt) {
+                err = hooks.madvise_fn((void*) cur, chunk, hooks.ctx);
+                if (err == 0 || err != EINTR) break;
+            }
+            if (err == 0) {
+                cur += chunk;
+                continue;
+            }
+            if (populate_err_unsupported(err)) {
+                unsupported.store(true, std::memory_order_relaxed);
+                touch_range(cur, hi);
+                return;
+            }
             int expected = 0;
             first_err.compare_exchange_strong(expected, err, std::memory_order_relaxed);
             failed.store(true, std::memory_order_relaxed);
+            if (!hooks.touch_fn) advise_willneed((const void*) cur, (uint64_t) (hi - cur));
+            return;
         }
-        advise_willneed((const void*) lo, (uint64_t) (hi - lo));
     };
 
     if (n_threads <= 1) {
@@ -179,10 +228,50 @@ PopulateStatus populate_read(const void* p, uint64_t bytes, unsigned max_threads
         return PopulateStatus::Fallback;
     }
     return PopulateStatus::Populated;
-#else
+}
+
+#if defined(_WIN32)
+PopulateStatus populate_read(const void* p, uint64_t bytes, unsigned max_threads) {
     (void) max_threads;
+    if (p == nullptr || bytes == 0) return PopulateStatus::Populated;
     advise_willneed(p, bytes);
-    return PopulateStatus::Unsupported;
+    return PopulateStatus::Fallback;
+}
+#else
+PopulateStatus populate_read(const void* p, uint64_t bytes, unsigned max_threads) {
+    if (p == nullptr || bytes == 0) return PopulateStatus::Populated;
+    const uint64_t detected_pg = system_page_size();
+    const uint64_t pg = detected_pg > 0 ? detected_pg : 4096ull;
+#if defined(MADV_POPULATE_READ)
+    // Only cache kernel-level lack of support (ENOSYS/EOPNOTSUPP) process-wide; per-VMA EINVAL/EPERM falls back
+    // cleanly for this mapping without permanently disabling MADV_POPULATE_READ for future mappings.
+    static std::atomic<bool> kernel_populate_supported{true};
+    PopulateHooks hooks;
+    hooks.chunk_bytes = kPopulateChunkBytes;
+    hooks.page_size = pg;
+    hooks.max_eintr_retries = 64;
+    if (!kernel_populate_supported.load(std::memory_order_relaxed)) {
+        advise_willneed(p, bytes);
+        hooks.madvise_fn = nullptr;
+        return populate_read_with(p, bytes, max_threads, hooks);
+    }
+    hooks.ctx = &kernel_populate_supported;
+    hooks.madvise_fn = [](void* addr, size_t len, void* ctx) -> int {
+        if (madvise(addr, len, MADV_POPULATE_READ) == 0) return 0;
+        const int err = errno;
+        if (populate_err_kernel_unsupported(err)) {
+            static_cast<std::atomic<bool>*>(ctx)->store(false, std::memory_order_relaxed);
+        }
+        return err;
+    };
+    return populate_read_with(p, bytes, max_threads, hooks);
+#else
+    advise_willneed(p, bytes);
+    PopulateHooks hooks;
+    hooks.chunk_bytes = kPopulateChunkBytes;
+    hooks.page_size = pg;
+    hooks.madvise_fn = nullptr;
+    return populate_read_with(p, bytes, max_threads, hooks);
 #endif
 }
 #endif
