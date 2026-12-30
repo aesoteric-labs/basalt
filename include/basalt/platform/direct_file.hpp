@@ -1,8 +1,9 @@
 // include/basalt/platform/direct_file.hpp - unbuffered asynchronous file reads.
 //
-// The n-gram table (26.8 GiB) stays on the SSD and out of the process's memory. A memory map cannot promise that;
-// a positional read can. Linux reads it with O_DIRECT preads issued from a thread pool (submit only queues), so
-// many reads are in flight and the OS file cache never holds it. Windows reads the same file with overlapped reads
+// The n-gram table (26.8 GiB) stays on the SSD and out of the process's memory. A memory map cannot promise that; a
+// positional read can. Linux serves reads through multi-lane io_uring rings with registered files and fixed aligned
+// staging buffers (coalescing adjacent 4 KiB-aligned reads up to 64 KiB) and falls back automatically to an O_DIRECT
+// pread thread pool when io_uring is unavailable or disabled. Windows reads the same file with overlapped reads
 // completed through an I/O completion port, with FILE_FLAG_NO_BUFFERING unless `open` is told the file is mapped
 // elsewhere; the queue of reads is the same either way.
 //
@@ -10,10 +11,18 @@
 // Reads past end of file return the bytes that exist; `Completion::bytes` says how many.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
 namespace basalt::platform {
+
+struct ReadRequest {
+    uint64_t offset = 0;
+    void* buffer = nullptr;
+    uint32_t length = 0;
+    uint64_t tag = 0;
+};
 
 struct Completion {
     uint64_t tag = 0;      ///< the caller's tag from `submit`
@@ -32,9 +41,11 @@ public:
     DirectFile(const DirectFile&) = delete;
     DirectFile& operator=(const DirectFile&) = delete;
 
-    /// `workers` is 0 for the platform default, or 1..256 issuing threads. On Linux, if the file system rejects
-    /// `O_DIRECT` with `EINVAL` (such as `tmpfs`, `FUSE`, or some `ZFS`/`overlayfs` mounts), `open` falls back to
-    /// buffered reads and `bypasses_cache()` returns false.
+    /// `workers` is 0 for the platform default, or 1..256. On Linux `io_uring`, `workers == 0` picks
+    /// `min(4, max(2, hw_threads / 4))` parked lanes and explicit values use `min(workers, 8)` lanes (each ring holds
+    /// up to 64 in-flight ops); the `pread` fallback uses `workers == 0 ? 256 : workers` issuing threads. On Linux, if
+    /// the file system rejects `O_DIRECT` with `EINVAL` (such as `tmpfs`, `FUSE`, or some `ZFS`/`overlayfs` mounts),
+    /// `open` falls back to buffered reads and `bypasses_cache()` returns false.
     /// `mapped_elsewhere`: the process also maps the file or reads it through the file cache. Windows then reads it
     /// through the file cache too, because NTFS runs the unbuffered reads of a file that has a mapped view or cached
     /// reads one at a time; Linux still prefers `O_DIRECT` when the file system supports it.
@@ -46,12 +57,19 @@ public:
     /// Whether the open file is read around the file cache. False for `mapped_elsewhere` on Windows, or when Linux
     /// fell back to buffered reads after `O_DIRECT` returned `EINVAL`.
     bool bypasses_cache() const;
+    /// Whether the open file is served by Linux `io_uring` lanes (false on Windows, non-Linux, or `pread` fallback).
+    bool uses_io_uring() const;
     uint64_t size() const;
     static constexpr uint32_t alignment() { return 4096; }
 
     /// Queue one read. Returns false (and sets `err`) if the request could not be queued; a queued request
     /// always produces exactly one completion.
     bool submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err);
+
+    /// Queue a batch of reads atomically. Requires an open file and validates every entry before queueing any; an empty
+    /// batch on an open file succeeds immediately. On Linux `io_uring`, adjacent 4 KiB-aligned reads coalesce up to
+    /// 64 KiB and fan out across lanes when the coalesced count warrants multiple lanes.
+    bool submit_batch(const ReadRequest* reqs, size_t count, std::string& err);
 
     /// Wait for up to `max` completions; returns how many were written to `out`. `timeout_ms` < 0 waits
     /// forever; 0 polls. A `wake()` shows up as one completion with tag `WAKE_TAG`.

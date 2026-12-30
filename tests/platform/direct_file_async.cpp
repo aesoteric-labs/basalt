@@ -1,6 +1,7 @@
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/mapped_file.hpp"
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -17,10 +18,20 @@
 #if defined(_WIN32)
 #include "basalt/platform/win.hpp"
 #else
+#include <chrono>
 #include <unistd.h>
+#if defined(__linux__) && defined(__has_include)
+#if __has_include(<linux/io_uring.h>) && __has_include(<sys/syscall.h>)
+#include <fcntl.h>
+#include <linux/io_uring.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#endif
+#endif
 #endif
 using basalt::platform::DirectFile;
 using basalt::platform::Completion;
+using basalt::platform::ReadRequest;
 
 static void check(bool ok, const char* why) { if (!ok) throw std::runtime_error(why); }
 struct FileCloser { void operator()(std::FILE* f) const { std::fclose(f); } };
@@ -480,6 +491,292 @@ static void test_failed_read_names_error() {
     f.close();
 }
 
+static uint8_t pattern_byte(uint64_t off) {
+    return (uint8_t) (((off * 131ull) ^ (off >> 8) ^ (off >> 16) ^ 0x5Aull) & 0xFFu);
+}
+
+#if !defined(_WIN32)
+struct ScopedEnvNoUring {
+    std::string prev;
+    bool had_prev = false;
+    explicit ScopedEnvNoUring(const char* value) {
+        if (const char* p = std::getenv("BASALT_NO_IO_URING")) { had_prev = true; prev = p; }
+        if (value != nullptr) ::setenv("BASALT_NO_IO_URING", value, 1);
+        else ::unsetenv("BASALT_NO_IO_URING");
+    }
+    ~ScopedEnvNoUring() {
+        if (had_prev) ::setenv("BASALT_NO_IO_URING", prev.c_str(), 1);
+        else ::unsetenv("BASALT_NO_IO_URING");
+    }
+};
+
+static bool kernel_allows_io_uring(const std::string& path) {
+#if defined(__linux__) && defined(__NR_io_uring_setup) && defined(__NR_io_uring_register)
+    io_uring_params p;
+    std::memset(&p, 0, sizeof(p));
+    const int rfd = (int) ::syscall(__NR_io_uring_setup, 128u, &p);
+    if (rfd < 0) return false;
+    const int ffd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    bool ok = false;
+    if (ffd >= 0) {
+        int fds[1] = {ffd};
+        if (::syscall(__NR_io_uring_register, rfd, IORING_REGISTER_FILES, fds, 1u) == 0) {
+            const size_t page_sz = (size_t) std::max<long>(4096, ::sysconf(_SC_PAGESIZE));
+            const size_t bytes = (64u * 65536u + page_sz - 1) / page_sz * page_sz;
+            void* buf = nullptr;
+            if (posix_memalign(&buf, page_sz, bytes) == 0 && buf != nullptr) {
+                struct iovec iov{buf, bytes};
+                ok = ::syscall(__NR_io_uring_register, rfd, IORING_REGISTER_BUFFERS, &iov, 1u) == 0;
+                if (ok) (void) ::syscall(__NR_io_uring_register, rfd, IORING_UNREGISTER_BUFFERS, nullptr, 0u);
+                std::free(buf);
+            }
+            (void) ::syscall(__NR_io_uring_register, rfd, IORING_UNREGISTER_FILES, nullptr, 0u);
+        }
+        ::close(ffd);
+    }
+    ::close(rfd);
+    return ok;
+#else
+    (void) path;
+    return false;
+#endif
+}
+#endif
+
+static void run_scatter_coalesce_suite(const std::string& path, const std::vector<uint8_t>& ref,
+                                       unsigned pages, uint32_t tail, bool expect_no_uring) {
+    const uint32_t page = DirectFile::alignment();
+    const uint64_t file_bytes = (uint64_t) pages * page + tail;
+    DirectFile f;
+    std::string error;
+    call_ok(f.open(path, error, 0), error, "suite open");
+    check(f.size() == file_bytes, "suite size mismatch");
+    if (expect_no_uring) check(!f.uses_io_uring(), "BASALT_NO_IO_URING=1 failed to force pread fallback");
+
+    // Empty batch succeeds and produces no completions; unaligned batch fails atomically without queueing.
+    call_ok(f.submit_batch(nullptr, 0, error), error, "empty batch");
+    Completion extra;
+    check(f.wait(&extra, 1, 0) == 0, "empty batch produced a completion");
+
+    constexpr size_t kMaxSlots = 440;
+    struct BufGuard {
+        void* p = nullptr;
+        ~BufGuard() { DirectFile::free_aligned(p); }
+    } buf{DirectFile::alloc_aligned(kMaxSlots * page)};
+    check(buf.p != nullptr, "suite buffer allocation");
+    auto* base = static_cast<uint8_t*>(buf.p);
+
+    ReadRequest bad_batch[2] = {
+        {0, base, page, 1},
+        {1, base + page, page, 2},   // unaligned offset
+    };
+    check(!f.submit_batch(bad_batch, 2, error), "unaligned batch accepted");
+    check(f.wait(&extra, 1, 0) == 0, "rejected batch queued partial work");
+    ReadRequest null_buf_req{0, nullptr, page, 3};
+    check(!f.submit_batch(&null_buf_req, 1, error) && error.find("null buffer") != std::string::npos,
+          "null buffer batch error message");
+
+    auto run_batch = [&](const std::vector<ReadRequest>& reqs, const char* label) {
+        std::memset(base, 0xCC, kMaxSlots * page);
+        call_ok(f.submit_batch(reqs.data(), reqs.size(), error), error, label);
+        std::vector<bool> seen(reqs.size(), false);
+        size_t got = 0;
+        while (got < reqs.size()) {
+            Completion c[64];
+            const int n = f.wait(c, 64, 10000);
+            check(n > 0, label);
+            for (int i = 0; i < n; ++i) {
+                check(c[i].tag < reqs.size() && !seen[c[i].tag], label);
+                seen[c[i].tag] = true;
+                ++got;
+                check(c[i].ok, label);
+                const ReadRequest& r = reqs[c[i].tag];
+                const uint32_t expect_bytes =
+                    r.offset >= file_bytes ? 0u : (uint32_t) std::min<uint64_t>(r.length, file_bytes - r.offset);
+                check(c[i].bytes == expect_bytes, label);
+                if (expect_bytes > 0)
+                    check(std::memcmp(r.buffer, ref.data() + r.offset, expect_bytes) == 0, label);
+            }
+        }
+        check(f.wait(&extra, 1, 0) == 0, label);
+    };
+
+    // 1. Random scattered 4 KiB offsets
+    {
+        std::vector<ReadRequest> reqs;
+        uint64_t rng = 0x123456789ABCDEF1ull;
+        for (size_t i = 0; i < 64; ++i) {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            reqs.push_back(ReadRequest{(rng % pages) * page, base + i * page, page, i});
+        }
+        run_batch(reqs, "random scattered 4 KiB batch");
+    }
+
+    // 2. Exact 64 KiB coalescing run submitted in scrambled order
+    {
+        std::vector<ReadRequest> reqs;
+        for (size_t i = 0; i < 16; ++i) {
+            const size_t p = (i * 7 + 3) % 16;
+            reqs.push_back(ReadRequest{(16 + p) * page, base + i * page, page, i});
+        }
+        run_batch(reqs, "64 KiB coalesced run");
+    }
+
+    // 3. Cross-boundary run > 64 KiB (25 contiguous pages = 100 KiB -> splits across 64 KiB)
+    {
+        std::vector<ReadRequest> reqs;
+        for (size_t i = 0; i < 25; ++i)
+            reqs.push_back(ReadRequest{(40 + (24 - i)) * page, base + i * page, page, i});
+        run_batch(reqs, "cross-boundary >64 KiB run");
+    }
+
+    // 4. Duplicate offsets and overlapping ranges
+    {
+        std::vector<ReadRequest> reqs;
+        for (size_t i = 0; i < 4; ++i) reqs.push_back(ReadRequest{5 * page, base + i * page, page, i});
+        reqs.push_back(ReadRequest{10 * page, base + 4 * page, 2 * page, 4});
+        reqs.push_back(ReadRequest{11 * page, base + 6 * page, 2 * page, 5});
+        reqs.push_back(ReadRequest{10 * page, base + 8 * page, page, 6});
+        run_batch(reqs, "duplicate and overlapping offsets");
+    }
+
+    // 5. EOF / short-read / past-EOF coalesced run straddling EOF
+    {
+        std::vector<ReadRequest> reqs;
+        for (size_t i = 0; i < 6; ++i)
+            reqs.push_back(ReadRequest{(pages - 3 + i) * page, base + i * page, page, i});
+        run_batch(reqs, "EOF and past-EOF coalesced run");
+    }
+
+    // 6. Large multi-lane fan-out (>256 fragments) including >64 KiB single read (128 KiB)
+    {
+        std::vector<ReadRequest> reqs;
+        size_t slot = 0;
+        // Two 128 KiB reads (32 pages each) exercising the direct READV path alongside fixed buffers
+        reqs.push_back(ReadRequest{0, base + slot * page, 32 * page, reqs.size()}); slot += 32;
+        reqs.push_back(ReadRequest{32 * page, base + slot * page, 32 * page, reqs.size()}); slot += 32;
+        // 320 scattered + adjacent 4 KiB fragments (total 322 requests > 256)
+        uint64_t rng = 0xCAFEBABE1337BEEFull;
+        for (size_t i = 0; i < 320; ++i) {
+            uint64_t pg = 0;
+            if (i < 64) pg = i;                         // contiguous 256 KiB -> four 64 KiB coalesced ops
+            else if (i < 80) pg = 7;                    // 16 duplicates
+            else { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; pg = rng % (pages + 2); }
+            reqs.push_back(ReadRequest{pg * page, base + slot * page, page, reqs.size()});
+            ++slot;
+        }
+        run_batch(reqs, "large multi-lane fan-out batch");
+    }
+
+    // 6b. Repeated single submit() parity across adjacent and scattered offsets (production submit() path)
+    {
+        constexpr size_t n_single = 64;
+        std::memset(base, 0xCC, n_single * page);
+        std::vector<uint64_t> offs(n_single);
+        for (size_t i = 0; i < n_single; ++i) {
+            offs[i] = (i < 32 ? (32 + i) : ((i * 19 + 5) % (pages + 2))) * page;
+            call_ok(f.submit(offs[i], base + i * page, page, i, error), error, "single submit parity");
+        }
+        std::vector<bool> seen(n_single, false);
+        size_t got = 0;
+        while (got < n_single) {
+            Completion c[32];
+            const int n = f.wait(c, 32, 10000);
+            check(n > 0, "single submit parity timeout");
+            for (int i = 0; i < n; ++i) {
+                check(c[i].tag < n_single && !seen[c[i].tag] && c[i].ok, "single submit parity completion");
+                seen[c[i].tag] = true; ++got;
+                const uint64_t off = offs[c[i].tag];
+                const uint32_t expect = off >= file_bytes ? 0u : (uint32_t) std::min<uint64_t>(page, file_bytes - off);
+                check(c[i].bytes == expect, "single submit parity bytes");
+                if (expect > 0) check(std::memcmp(base + c[i].tag * page, ref.data() + off, expect) == 0, "single submit data");
+            }
+        }
+        check(f.wait(&extra, 1, 0) == 0, "single submit parity extra completion");
+    }
+
+    f.close();
+
+    // 7. Repeated open/close lifecycle with in-flight close, zero post-close writes, and reopen
+    for (int cycle = 0; cycle < 16; ++cycle) {
+        call_ok(f.open(path, error, cycle % 3 == 0 ? 0 : (cycle % 4) + 1), error, "lifecycle open");
+        if (expect_no_uring) check(!f.uses_io_uring(), "lifecycle pread fallback check");
+        std::vector<ReadRequest> reqs;
+        for (size_t i = 0; i < 32; ++i)
+            reqs.push_back(ReadRequest{((size_t) (cycle * 3 + (int) i) % pages) * page, base + i * page, page, i});
+        call_ok(f.submit_batch(reqs.data(), reqs.size(), error), error, "lifecycle in-flight submit");
+        f.close();
+        check(!f.is_open() && !f.uses_io_uring(), "lifecycle close state");
+        check(!f.submit_batch(nullptr, 0, error), "empty batch accepted on closed DirectFile");
+        if (cycle == 0) {
+            std::memset(base, 0, 32 * page);
+#if !defined(_WIN32)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+#endif
+            for (size_t b = 0; b < 32 * page; ++b) check(base[b] == 0, "late buffer write after close");
+        }
+        call_ok(f.open(path, error, 0), error, "lifecycle reopen");
+        check(f.wait(&extra, 1, 0) == 0, "lifecycle stale completion");
+        const uint64_t pg = (uint64_t) (cycle % (int) pages);
+        std::memset(base, 0, page);
+        call_ok(f.submit(pg * page, base, page, 777, error), error, "lifecycle post-reopen submit");
+        Completion c;
+        check(f.wait(&c, 1, 5000) == 1 && c.ok && c.tag == 777 && c.bytes == page, "lifecycle post-reopen wait");
+        check(std::memcmp(base, ref.data() + pg * page, page) == 0, "lifecycle post-reopen data");
+        f.close();
+    }
+}
+
+static void test_io_uring_and_pread_parity() {
+    const uint32_t page = DirectFile::alignment();
+    constexpr unsigned pages = 128;
+    constexpr uint32_t tail = 777;
+    const uint64_t total = (uint64_t) pages * page + tail;
+    const std::string path = temp_path();
+    std::vector<uint8_t> ref(total);
+    for (uint64_t i = 0; i < total; ++i) ref[i] = pattern_byte(i);
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(ref.data()), (std::streamsize) ref.size());
+        check((bool) out, "cannot write parity fixture");
+    }
+    struct Rm { std::string p; ~Rm() { std::remove(p.c_str()); } } rm{path};
+
+#if !defined(_WIN32)
+    const bool kernel_uring = kernel_allows_io_uring(path);
+    bool uring_active = false;
+    {
+        ScopedEnvNoUring env(nullptr);
+        DirectFile probe;
+        std::string err;
+        call_ok(probe.open(path, err, 0), err, "probe io_uring");
+        uring_active = probe.uses_io_uring();
+        probe.close();
+        // When the host kernel permits io_uring_setup, DirectFile must actually activate io_uring (not silently regress).
+        if (kernel_uring) check(uring_active, "kernel permits io_uring but DirectFile fell back to pread");
+        run_scatter_coalesce_suite(path, ref, pages, tail, /*expect_no_uring=*/false);
+    }
+    if (kernel_uring) {
+        for (const char* falsy : {"0", "false", "OFF"}) {
+            ScopedEnvNoUring env(falsy);
+            DirectFile probe;
+            std::string err;
+            call_ok(probe.open(path, err, 0), err, "probe falsy BASALT_NO_IO_URING");
+            check(probe.uses_io_uring(), "falsy BASALT_NO_IO_URING unexpectedly disabled io_uring");
+            probe.close();
+        }
+    }
+    {
+        ScopedEnvNoUring env("1");
+        run_scatter_coalesce_suite(path, ref, pages, tail, /*expect_no_uring=*/true);
+    }
+    std::cout << "direct_file_async: passed scatter/coalesce/fan-out/lifecycle parity (io_uring="
+              << (uring_active ? "active" : "fallback") << " + BASALT_NO_IO_URING=1)\n";
+#else
+    run_scatter_coalesce_suite(path, ref, pages, tail, /*expect_no_uring=*/true);
+#endif
+}
+
 int main() {
     const std::string name = temp_path();
     void* memory = DirectFile::alloc_aligned(4096 * 18);
@@ -523,6 +820,7 @@ int main() {
         test_bounded_opens();
         test_mapped_elsewhere();
         test_failed_read_names_error();
+        test_io_uring_and_pread_parity();
 #if defined(_WIN32)
         test_unbuffered_descriptor();
         test_close_with_reads_in_flight();
