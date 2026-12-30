@@ -9,9 +9,9 @@
 //     ...                                           // embedding, layer 0
 //     reader.collect(t);                            // before layer 1 reads the rows
 //
-// `issue` also serves prefill: pass all 16 x N rows of a chunk; pages are deduplicated, read one page per request
-// in a scattered order and kept at most `max_inflight` deep, so a chunk's reads can run while the previous chunk
-// computes.
+// `issue` also serves prefill: pass all 16 x N rows of a chunk; pages are deduplicated, submitted in batches
+// (coalesced up to `DirectFile::max_coalesce_bytes()` on Linux `io_uring`) and kept at most `max_inflight` deep, so a
+// chunk's reads can run while the previous chunk computes.
 //
 // The cache uses 64-byte-aligned 2-choice 4-way sets with a 4-row 8-bit Count-Min Sketch TinyLFU admission filter,
 // allocating row data in blocks of up to 4096 slots on demand. Capacity rounds down to a multiple of eight. Zero
@@ -33,7 +33,7 @@ struct ReaderStats {
     uint64_t requests = 0;        ///< rows asked for
     uint64_t cache_hits = 0;      ///< rows served from the row cache
     uint64_t dedup_rows = 0;      ///< rows that shared a page already being read in the same ticket
-    uint64_t reads = 0;           ///< SSD read requests issued
+    uint64_t reads = 0;           ///< 4 KiB page reads submitted (before backend coalescing)
     uint64_t bytes = 0;           ///< bytes read from the SSD
     double wait_us = 0;           ///< time `collect` spent blocked
     double submit_us = 0;         ///< time spent inside the read submission call (non-zero = it blocks)
@@ -72,6 +72,8 @@ public:
     bool is_open() const;
     /// Whether file reads bypass the OS page cache (`O_DIRECT` / `FILE_FLAG_NO_BUFFERING`); false in RAM or buffered mode.
     bool bypasses_cache() const;
+    /// Whether file reads are served by Linux `io_uring` lanes (false in RAM mode, when closed, or on fallback).
+    bool uses_io_uring() const;
     /// Bytes of the table `open_ram` reads from memory (0 in direct mode or when closed).
     uint64_t ram_bytes() const;
 
@@ -108,9 +110,15 @@ public:
     /// the window from `set_keepalive` still finds the SSD awake at the first request.
     void rearm_keepalive();
 
+    /// Whether periodic keep-alive probing is currently enabled (false when off, in RAM mode, or disabled after error).
+    bool keepalive_active() const;
+
     /// Fault injection for tests: every read completes no earlier than
     /// `delay_us` after it was issued. 0 disables.
     void set_injected_delay_us(double delay_us);
+
+    /// Fault injection for tests: force `DirectFile::submit_batch` to reject queued batches atomically.
+    void set_injected_submit_fail(bool enable);
 
     /// Read with no ticket in flight (the worker updates these while reads are outstanding; with the keep-alive
     /// on it may also be counting a keep-alive read - `snapshot` takes a consistent copy).
