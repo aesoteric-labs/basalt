@@ -4,10 +4,17 @@
 # working-set lock of a host region (CPU only).
 add_executable(platform_memory_test
   tests/platform/memory_test.cpp
-  tests/platform/memory_thp_test.cpp)
+  tests/platform/memory_thp_test.cpp
+  tests/platform/memory_populate_test.cpp)
 target_link_libraries(platform_memory_test PRIVATE core ${_gpu_runtime_target})
 basalt_embed_manifest(platform_memory_test)
 basalt_cpu_test(NAME platform_memory_test COMMAND platform_memory_test)
+# PCIe Relaxed-Ordering (RO=1) D2H tail fence detection & param parser (CPU only).
+add_executable(pcie_d2h_fence_test tests/core/pcie_d2h_fence_test.cpp)
+target_link_libraries(pcie_d2h_fence_test PRIVATE core ${_gpu_runtime_target})
+basalt_embed_manifest(pcie_d2h_fence_test)
+basalt_cpu_test(NAME pcie_d2h_fence_test COMMAND pcie_d2h_fence_test)
+set_tests_properties(pcie_d2h_fence_test PROPERTIES TIMEOUT 60)
 # an integrated GPU's free memory from the host's available memory (CPU only).
 add_executable(gpu_mem_info_test tests/core/gpu_mem_info_test.cpp)
 target_link_libraries(gpu_mem_info_test PRIVATE core ${_gpu_runtime_target})

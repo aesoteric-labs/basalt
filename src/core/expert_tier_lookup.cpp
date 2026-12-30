@@ -3,6 +3,7 @@
 #include "basalt/core/expert_tier.hpp"
 
 #include "basalt/core/dma_batch.hpp"
+#include "basalt/core/pcie_d2h_fence.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/log.hpp"
 #include "expert_tier_internal.hpp"
@@ -713,7 +714,10 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
         if (out_event) *out_event = ev;
         return slot;
     }
-    if (home) pieces(home_dst, dst, home_bytes, cudaMemcpyDeviceToHost);
+    if (home) {
+        pieces(home_dst, dst, home_bytes, cudaMemcpyDeviceToHost);
+        (void) flush_d2h_tail(home_dst, (size_t) home_bytes, stream);
+    }
     pieces(dst, src, bytes, cudaMemcpyHostToDevice);
     cudaEventRecord(events_[(size_t) ev], stream);
     pending_.push_back({layer, e, slot, ev, home ? o : -1, place});
@@ -776,8 +780,10 @@ void ExpertTier::issue(int layer, int pieces, bool swaps_only) {
     // the pieces in do not wait for them, nor they for the copies in.
     const auto out = [&](Queued& q) {   // the home q replaces, out to RAM, and the event behind it
         if (!q.home_to || q.home_off >= q.home_bytes) return;
-        cudaMemcpyAsync(q.home_to + q.home_off, q.dst + q.home_off, q.home_bytes - q.home_off, cudaMemcpyDeviceToHost, out_stream_);
+        const size_t n = (size_t) (q.home_bytes - q.home_off);
+        cudaMemcpyAsync(q.home_to + q.home_off, q.dst + q.home_off, n, cudaMemcpyDeviceToHost, out_stream_);
         cudaMemsetAsync(q.dst + q.home_off, 0, 4, out_stream_);   // out already; the pieces in overwrite it
+        (void) flush_d2h_tail(q.home_to + q.home_off, n, out_stream_);
         q.home_off = q.home_bytes;
         cudaEventRecord(out_events_[(size_t) q.p.event], out_stream_);
     };

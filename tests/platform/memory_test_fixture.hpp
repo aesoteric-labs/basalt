@@ -11,4 +11,5 @@ int thp_defrag_cases();
 int thp_budget_cases();
 int collapse_cases();
 int working_set_ledger_cases();
+int populate_read_chunk_cases();
 }  // namespace memory_test

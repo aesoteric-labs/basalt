@@ -1,4 +1,5 @@
 // src/models/qwen4exp/serve/tiers.cpp - tiers operations for the persistent engine.
+#include "basalt/core/pcie_d2h_fence.hpp"
 #include "basalt/models/qwen4exp/serve/usage_counts.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "engine.hpp"
@@ -348,6 +349,8 @@ bool Engine::xq_round() {
         xq_taken_.assign(host_res.size(), 0);
         for (const Swap& s : swaps) xq_taken_[(size_t) s.lout * g.n_expert + s.out] = 1;
     }
+    const uint8_t* last_evict_dst = nullptr;
+    size_t last_evict_bytes = 0;
     auto plan = [&](Swap s) -> bool {
         // an expert only the peer holds is copied from its VRAM; it needs a RAM place for the one it replaces
         const bool p2p = peer_excl && peer.has(s.layer, s.in) && !src.has_resident(s.layer, s.in);
@@ -389,6 +392,8 @@ bool Engine::xq_round() {
                 return false;
             }
             if (timing) adapt_out_bytes.fetch_add(bytes, std::memory_order_relaxed);
+            last_evict_dst = dst;
+            last_evict_bytes = bytes;
         }
         if (p2p) peer.hold(s.layer, s.in);
         xq.push_back({s.layer, s.in, s.out, s.lout, slot, off, xchg,
@@ -441,6 +446,8 @@ bool Engine::xq_round() {
                           (long long) xq.size(), (long long) n_noplace, (long long) n_novictim,
                           (long long) n_nomargin);
     if (!xq.empty()) {
+        if (last_evict_dst != nullptr)
+            (void) basalt::core::flush_d2h_tail(last_evict_dst, last_evict_bytes, adapt_stream);
         cudaEventRecord(adapt_ev, adapt_stream);
         xq_stage = 1;
     }

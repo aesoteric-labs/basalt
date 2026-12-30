@@ -408,12 +408,36 @@ void advise_willneed(int fd, uint64_t offset, uint64_t bytes);
 /// Outcome of `populate_read`:
 ///   - `Populated`: page tables were synchronously populated for reading.
 ///   - `Fallback`: fell back to asynchronous read-ahead / demand paging (e.g., Windows or transient OS refusal).
-///   - `Unsupported`: kernel or platform lacks `MADV_POPULATE_READ`; fell back to `advise_willneed`.
+///   - `Unsupported`: kernel or platform lacks `MADV_POPULATE_READ`; fell back to page-stride volatile reads.
 enum class PopulateStatus { Populated, Fallback, Unsupported };
 
+/// Maximum span passed to a single `madvise(..., MADV_POPULATE_READ)` call (64 MiB), bounding `mmap_lock` hold time
+/// on multi-GiB mappings.
+inline constexpr uint64_t kPopulateChunkBytes = 64ull << 20;
+
+/// Injectable hooks for `populate_read_with` (used by `populate_read` and CPU unit tests).
+/// `madvise_fn(addr, len, ctx)` returns `0` on success or a positive `errno` (e.g. `EINTR`, `ENOSYS`, `EINVAL`,
+/// `EPERM`). On `EINTR`, each chunk is retried up to `max_eintr_retries` times. On unsupported/permission errors
+/// (`EINVAL`, `ENOSYS`, `EPERM`, `EOPNOTSUPP`), falls back to `touch_fn` (or page-stride volatile reads when null)
+/// over the remaining span.
+struct PopulateHooks {
+    using MadviseFn = int (*)(void* addr, size_t len, void* ctx);
+    using TouchFn = void (*)(const void* base, uint64_t bytes, uint64_t page_size, void* ctx);
+    MadviseFn madvise_fn = nullptr;
+    TouchFn touch_fn = nullptr;
+    void* ctx = nullptr;
+    uint64_t chunk_bytes = kPopulateChunkBytes;
+    uint64_t page_size = 0;   ///< 0 = query `system_page_size()` (fallback 4096)
+    int max_eintr_retries = 64;
+};
+
+/// Chunked `MADV_POPULATE_READ` driver with `EINTR` retry and page-stride volatile read fallback.
+PopulateStatus populate_read_with(const void* p, uint64_t bytes, unsigned max_threads, const PopulateHooks& hooks);
+
 /// Pre-faults page table entries for reading across `[p, p + bytes)`, using parallel worker threads for large ranges.
-/// On Linux 5.14+ (`MADV_POPULATE_READ`), synchronously populates page tables in page-aligned slices and falls back
-/// cleanly to `advise_willneed` on older kernels or non-Linux platforms. `max_threads == 0` picks a bounded default.
+/// On Linux 5.14+ (`MADV_POPULATE_READ`), synchronously populates page tables in 64 MiB page-aligned chunks with
+/// `EINTR` retry and falls back cleanly to page-stride volatile reads on `EINVAL`/`ENOSYS`/`EPERM`/`EOPNOTSUPP`.
+/// `max_threads == 0` picks a bounded default.
 PopulateStatus populate_read(const void* p, uint64_t bytes, unsigned max_threads = 0);
 
 }  // namespace basalt::platform

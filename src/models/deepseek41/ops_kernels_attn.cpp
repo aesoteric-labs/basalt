@@ -1,5 +1,6 @@
 // src/models/deepseek41/ops_kernels_attn.cpp - KernelOps attention: compressor arguments, attention rows and the tier check.
 #include "models/deepseek41/ops_kernels_internal.hpp"
+#include "basalt/core/pcie_d2h_fence.hpp"
 #include "basalt/kernels/pdl.hpp"
 
 namespace basalt::models::deepseek41 {
@@ -891,6 +892,7 @@ bool KernelOps::ensure_tier(std::string& err) {
     // Initialize the whole-stage doorbell eagerly during single-threaded model load: calling cudaHostAlloc /
     // cudaMalloc / kernel preloads lazily on one SplitPipe stage while another stage spins in ds41_dev_moe_miss_wait
     // deadlocks inside the CUDA runtime memory-management lock.
+    (void) core::warm_pcie_d2h_fence(dev_);
     if (sc_->dev_moe_ready) ensure_stage_doorbell();
     shared = {std::move(t), h_x_, h_rows_};
     stage_guard.active = false;
@@ -904,10 +906,13 @@ void KernelOps::stage_rows(int T, const float* x, void* stream) {
         stage_rows_q8_1(x, d_x_host_, ex_xq_, T, g_.n_embd, stream);
         return;
     }
-    if (const cudaError_t e = cudaMemcpyAsync(h_x_, x, (size_t) T * (size_t) g_.n_embd * sizeof(float),
+    const size_t bytes = (size_t) T * (size_t) g_.n_embd * sizeof(float);
+    if (const cudaError_t e = cudaMemcpyAsync(h_x_, x, bytes,
                                               cudaMemcpyDeviceToHost, (cudaStream_t) stream);
         e != cudaSuccess) {
         basalt::log::error("basalt deepseek41", "stage_rows: cudaMemcpyAsync D2H failed: %s", cudaGetErrorString(e));
+    } else if (const cudaError_t fe = core::flush_d2h_tail(h_x_, bytes, (cudaStream_t) stream); fe != cudaSuccess) {
+        basalt::log::error("basalt deepseek41", "stage_rows: flush_d2h_tail failed: %s", cudaGetErrorString(fe));
     }
     if (ex_xq_) kernels::quantize_q8_1_rows(x, T, g_.n_embd, ex_xq_, stream);
     if (ex_xf32_) kernels::exl3_copy_rows(x, (float*) ex_xf32_, (int64_t) T * g_.n_embd, stream);

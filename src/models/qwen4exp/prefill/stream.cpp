@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/pcie_d2h_fence.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
@@ -23,6 +24,11 @@ bool Prefill::Run::Chunk::publish_route(int64_t layer) {
     if (cudaMemcpyAsync(route_snapshot.counts + offset, m.hist + offset, stride * sizeof(uint32_t),
                         cudaMemcpyDeviceToHost, cs) != cudaSuccess) {
         err = "prefill: could not read routing counts";
+        return false;
+    }
+    if (basalt::core::flush_d2h_tail(route_snapshot.counts + offset, stride * sizeof(uint32_t), cs) != cudaSuccess) {
+        cudaStreamSynchronize(cs);  // the copy still owns the host row until it finishes
+        err = "prefill: could not fence routing counts";
         return false;
     }
     if (cudaEventRecord(route_snapshot.ready[(size_t) layer], cs) != cudaSuccess) {

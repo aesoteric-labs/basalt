@@ -2,6 +2,7 @@
 #include "basalt/core/checkpoint_transfer.hpp"
 
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/pcie_d2h_fence.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/region_copy.hpp"
 
@@ -228,6 +229,8 @@ bool CheckpointDeferral::save(const std::vector<SaveSegment>& segments, cudaStre
     }
     // one host copy per segment; a segment on ordinary memory goes through the bounce buffer and is copied on at finish()
     size_t from = 0, bounced = 0;
+    const uint8_t* last_to = nullptr;
+    size_t last_n = 0;
     tail_.clear();
     for (const SaveSegment& s : segments) {
         const size_t n = s.bytes();
@@ -243,7 +246,16 @@ bool CheckpointDeferral::save(const std::vector<SaveSegment>& segments, cudaStre
             tail_.clear();
             return fail(error, "copy out", e);
         }
+        last_to = to;
+        last_n = n;
         from += n;
+    }
+    if (last_to != nullptr) {
+        if (e = flush_d2h_tail(last_to, last_n, stream_); e != cudaSuccess) {
+            (void) cudaStreamSynchronize(stream_);
+            tail_.clear();
+            return fail(error, "copy out", e);
+        }
     }
     if (e = cudaEventRecord(landed_, stream_); e != cudaSuccess) {
         (void) cudaStreamSynchronize(stream_);

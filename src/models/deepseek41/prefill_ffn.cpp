@@ -1,5 +1,6 @@
 // src/models/deepseek41/prefill_ffn.cpp - PrefillFfnImpl setup, the routed and shared experts' main path and the dense matvec.
 #include "models/deepseek41/prefill_ffn_internal.hpp"
+#include "basalt/core/pcie_d2h_fence.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -410,7 +411,9 @@ void PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
     ids_x_f16_ready_ = false;
     cudaEventRecord(ids_ev_in_, st);
     cudaStreamWaitEvent(ids_st_, ids_ev_in_, 0);
-    cudaMemcpyAsync(h_ids_, ids, (size_t) T * (size_t) g_.n_used * 4, cudaMemcpyDeviceToHost, ids_st_);
+    const size_t ids_bytes = (size_t) T * (size_t) g_.n_used * sizeof(int32_t);
+    cudaMemcpyAsync(h_ids_, ids, ids_bytes, cudaMemcpyDeviceToHost, ids_st_);
+    (void) core::flush_d2h_tail(h_ids_, ids_bytes, ids_st_);
     cudaEventRecord(ids_ev_out_, ids_st_);
     if (x && has_stq_ && x_f16_ && T >= 64 && layer_is_exl3(m_.pack().experts[(size_t) il]) &&
         stq_peer_for(il - tier_lo_) != nullptr) {
