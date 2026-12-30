@@ -13,8 +13,9 @@
 // in a scattered order and kept at most `max_inflight` deep, so a chunk's reads can run while the previous chunk
 // computes.
 //
-// The cache allocates eight bytes of index per slot up front and row data in blocks of up to 4096 slots on demand.
-// Each set evicts its least recently used row. Capacity rounds down to a multiple of eight. Zero disables it.
+// The cache uses 64-byte-aligned 2-choice 4-way sets with a 4-row 8-bit Count-Min Sketch TinyLFU admission filter,
+// allocating row data in blocks of up to 4096 slots on demand. Capacity rounds down to a multiple of eight. Zero
+// disables it.
 #pragma once
 
 #include "basalt/platform/direct_file.hpp"
@@ -77,6 +78,17 @@ public:
     /// Start fetching `n` rows; row i's raw bytes land at `out_raw + row_bytes * i`. `out_raw` must stay valid
     /// until `collect` returns. Out-of-range rows produce zero bytes (the mmap path's behaviour).
     Ticket issue(const uint32_t* rows, size_t n, uint8_t* out_raw);
+    /// Like `issue`, but advisory-pins cache hits and admits fetched misses with advisory pin protection so
+    /// concurrent scans cannot evict lookahead rows before the target layer consumes them. In RAM mode (`open_ram`),
+    /// behaves identically to `issue`.
+    Ticket issue_advisory(const uint32_t* rows, size_t n, uint8_t* out_raw);
+
+    /// Advisory-pin any rows of `rows[0..n)` currently resident in the row cache. Returns the count pinned (0 in RAM mode).
+    size_t pin_rows(const uint32_t* rows, size_t n);
+    /// Clear advisory pin protection on `rows[0..n)` (no-op in RAM mode).
+    void unpin_rows(const uint32_t* rows, size_t n);
+    /// Release all active advisory pins in O(1) by advancing the pin generation (no-op in RAM mode).
+    void release_advisory_pins();
 
     /// Block until every row of the ticket is in `out_raw`. Returns false on an I/O error (message in `err`).
     bool collect(Ticket t, std::string& err);
@@ -107,6 +119,11 @@ public:
     void reset_stats();
     uint64_t cache_capacity() const;
     uint64_t cache_size() const;
+    /// Eager host memory (bytes) held by the row cache's tag sets, sketch, and block directory (0 when disabled or in RAM mode).
+    uint64_t cache_eager_bytes() const;
+    /// Effective row-cache capacity and eager metadata footprint (bytes) for a requested `cache_rows`.
+    static uint64_t cache_capacity_for(uint64_t cache_rows);
+    static uint64_t estimate_cache_eager_bytes(uint64_t cache_rows);
 
 private:
     struct Impl;

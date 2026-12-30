@@ -82,8 +82,9 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         if (req.ple_io == "ram") {
             p.host.ple = m.pack_.engram.rows * (uint64_t) m.pack_.engram.row_bytes;
         } else {
-            const uint64_t rows = (uint64_t) (req.ple_row_cache / 8u) * 8ull;   // 8-way RowCache capacity
-            p.host.ple = rows * ((uint64_t) m.pack_.engram.row_bytes + 8ull);   // lazy blocks + 8B index entry
+            const uint64_t rows = ngram::PleReader::cache_capacity_for((uint64_t) req.ple_row_cache);
+            p.host.ple = rows * (uint64_t) m.pack_.engram.row_bytes +
+                         ngram::PleReader::estimate_cache_eager_bytes((uint64_t) req.ple_row_cache);
         }
         p.host.ple_mode = req.ple_io.empty() ? "direct" : req.ple_io;
     }

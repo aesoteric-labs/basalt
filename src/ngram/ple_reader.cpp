@@ -1,5 +1,6 @@
 // src/ngram/ple_reader.cpp - see include/basalt/ngram/ple_reader.hpp.
 #include "basalt/ngram/ple_reader.hpp"
+#include "basalt/ngram/row_cache.hpp"
 
 #include "basalt/core/spin_wait.hpp"
 #include "basalt/log.hpp"
@@ -38,66 +39,7 @@ double ReaderStats::percentile(double q) const {
 namespace {
 
 constexpr size_t LATENCY_RING = 65536;
-constexpr uint32_t WAYS = 8;
-constexpr uint32_t EMPTY = 0xFFFFFFFFu;
 constexpr double COLLECT_SPIN_US = 2000;   // how long `collect` spins before it sleeps on the condition variable
-
-/// Eight-way LRU. Each set keeps the most recent tag first. Slots never move.
-struct RowCache {
-    struct Entry { uint32_t row = EMPTY, slot = 0; };
-    static constexpr size_t block_rows = 4096;
-    std::vector<Entry> index;
-    std::vector<std::unique_ptr<uint8_t[]>> blocks;
-    size_t width = 0;
-
-    uint64_t sets = 0;
-    uint64_t used = 0;
-
-    void init(uint64_t rows, uint32_t rb = ROW_BYTES) {
-        sets = rows / WAYS;
-        used = 0;
-        const size_t capacity = sets * WAYS;
-        width = rb;
-        index = std::vector<Entry>(capacity);
-        blocks = decltype(blocks)((capacity + block_rows - 1) / block_rows);
-    }
-    uint8_t* address(uint32_t slot) {
-        return blocks[slot / block_rows].get() + (slot % block_rows) * width;
-    }
-    // Only the index is eager. Allocate packed blocks as new slots fill, not one block per hash bucket.
-    // A miss already has the bytes in the caller's buffer, so a failed allocation can skip caching.
-    // All lookups and insertions hold the reader mutex.
-    uint8_t* touch(uint32_t row, const uint8_t* src) {
-        if (!sets) return nullptr;
-        const uint64_t x = row * 0x9E3779B97F4A7C15ull;
-        const size_t set = (x ^ (x >> 29)) % sets;
-        Entry* first = index.data() + set * WAYS;
-        size_t i = 0;
-        while (i < WAYS && first[i].row != row && first[i].row != EMPTY) ++i;
-        const bool hit = i < WAYS && first[i].row == row;
-        if (i == WAYS) --i;
-        uint32_t slot = first[i].slot;
-        if (!hit) {
-            if (!src) return nullptr;
-            if (first[i].row == EMPTY) {
-                slot = uint32_t(used);
-                const size_t b = slot / block_rows;
-                if (!blocks[b]) {
-                    const size_t count = std::min(block_rows, index.size() - b * block_rows);
-                    blocks[b].reset(new(std::nothrow) uint8_t[count * width]);
-                    if (!blocks[b]) return nullptr;
-                }
-                ++used;
-            }
-            std::memcpy(address(slot), src, width);
-        }
-        for (; i; --i) first[i] = first[i - 1];
-        first[0] = {row, slot};
-        return address(slot);
-    }
-    const uint8_t* find(uint32_t row) { return touch(row, nullptr); }
-    void insert(uint32_t row, const uint8_t* bytes) { touch(row, bytes); }
-};
 
 struct Use {
     uint32_t row;
@@ -112,10 +54,12 @@ struct Job {
     std::vector<Use> uses;
     double issued_us = 0;
     bool keepalive = false;// no rows and no ticket: it only keeps the SSD awake (`set_keepalive`)
+    bool advisory = false; // admit completed rows with advisory pin protection
 };
 
 struct TicketState {
     uint32_t pending = 0;  // jobs not yet completed
+    bool advisory = false; // admit split rows with advisory pin protection on collect
     std::vector<std::pair<uint32_t, uint8_t*>> split;  // rows read in two parts: cached from `dst` on collect
 };
 
@@ -305,9 +249,21 @@ struct PleReader::Impl {
                 return false;
             }
         }
-        for (const Use& u : j.uses) {
+        const size_t n_uses = j.uses.size();
+        const size_t pf_init = std::min(n_uses, RowCache::kPrefetchAhead);
+        for (size_t k = 0; k < pf_init; ++k) {
+            if (j.uses[k].bytes == row_bytes) cache.prefetch_lookup(j.uses[k].row);
+        }
+        for (size_t i = 0; i < n_uses; ++i) {
+            if (i + RowCache::kPrefetchAhead < n_uses && j.uses[i + RowCache::kPrefetchAhead].bytes == row_bytes) {
+                cache.prefetch_lookup(j.uses[i + RowCache::kPrefetchAhead].row);
+            }
+            const Use& u = j.uses[i];
             std::memcpy(u.dst, buf + u.in_page, u.bytes);
-            if (u.bytes == row_bytes) cache.insert(u.row, buf + u.in_page);
+            if (u.bytes == row_bytes) {
+                if (j.advisory) cache.insert_advisory(u.row, buf + u.in_page);
+                else cache.insert(u.row, buf + u.in_page);
+            }
         }
         auto it = tickets.find(j.ticket);
         if (it != tickets.end() && it->second.pending > 0) --it->second.pending;
@@ -416,6 +372,7 @@ struct PleReader::Impl {
         }
     }
 
+    PleReader::Ticket issue_rows(const uint32_t* rows, size_t n, uint8_t* out_raw, bool advisory);
 };
 
 PleReader::PleReader() : impl_(new Impl) {}
@@ -450,7 +407,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     try {
         impl_->cache.init(cache_rows, row_bytes);
     } catch (const std::bad_alloc&) {
-        err = "PleReader: cannot allocate row cache index";
+        err = "PleReader: cannot allocate row cache metadata";
         close();
         return false;
     }
@@ -556,8 +513,8 @@ void prefetch_mapped_rows(const uint8_t* base, uint64_t n_rows, uint32_t row_byt
     if (m > 0) platform::advise_willneed(addrs, sizes, m);
 }
 
-PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_raw) {
-    Impl& m = *impl_;
+PleReader::Ticket PleReader::Impl::issue_rows(const uint32_t* rows, size_t n, uint8_t* out_raw, bool advisory) {
+    Impl& m = *this;
     if (m.ram_mode) {
         const uint32_t rb = m.row_bytes;
         for (size_t i = 0; i < n; ++i) {
@@ -570,7 +527,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         if (m.next_ticket == 0) m.next_ticket = 1;
         m.stats.requests += n;
         m.tickets[id].pending = 0;
-        return Ticket{id};
+        return PleReader::Ticket{id};
     }
     // A row the cache misses, by the page it starts on.
     struct Miss {
@@ -587,14 +544,21 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     const bool rearm = m.keep_us > 0 && (m.last_issue_us <= 0 || now - m.last_issue_us > m.keep_window_us);
     m.last_issue_us = now;
     const uint32_t rb = m.row_bytes;
+    const size_t pf_init = std::min(n, RowCache::kPrefetchAhead);
+    for (size_t j = 0; j < pf_init; ++j) {
+        if (rows[j] < m.n_rows) m.cache.prefetch_lookup(rows[j]);
+    }
     for (size_t i = 0; i < n; ++i) {
+        if (i + RowCache::kPrefetchAhead < n && rows[i + RowCache::kPrefetchAhead] < m.n_rows) {
+            m.cache.prefetch_lookup(rows[i + RowCache::kPrefetchAhead]);
+        }
         uint8_t* dst = out_raw + i * rb;
         ++m.stats.requests;
         if (rows[i] >= m.n_rows) {
             std::memset(dst, 0, rb);
             continue;
         }
-        if (const uint8_t* hit = m.cache.find(rows[i])) {
+        if (const uint8_t* hit = m.cache.find(rows[i], /*pin=*/advisory)) {
             std::memcpy(dst, hit, rb);
             ++m.stats.cache_hits;
             continue;
@@ -607,10 +571,11 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         m.tickets[id].pending = 0;
         lk.unlock();
         if (rearm) m.cv_work.notify_one();   // the keep-alive had lapsed: start it again
-        return Ticket{id};
+        return PleReader::Ticket{id};
     }
     // the ticket is known before its reads are planned; it completes once every page it counts is read
     m.tickets[id].pending = 1;
+    m.tickets[id].advisory = advisory;
     lk.unlock();
     // Expand every missed row into its 1 (or 2, when straddling a 4 KiB boundary) page slices, then sort and group
     // by page offset so any second page of a straddling row coalesces with rows starting on that same page.
@@ -661,6 +626,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         TicketState& ts = m.tickets[id];
         if (first_batch) {
             ts.pending = (uint32_t) pages;
+            ts.advisory = advisory;
             ts.split = std::move(split);
             m.stats.dedup_rows += dedup;
         }
@@ -686,12 +652,62 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         Job j;
         j.ticket = id;
         j.offset = parts[a].page;
+        j.advisory = advisory;
         j.uses.reserve(b - a);
         for (uint32_t i = a; i < b; ++i) j.uses.push_back(parts[i].use);
         jobs.push_back(std::move(j));
     }
     flush(true);
-    return Ticket{id};
+    return PleReader::Ticket{id};
+}
+
+PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_raw) {
+    return impl_->issue_rows(rows, n, out_raw, /*advisory=*/false);
+}
+
+PleReader::Ticket PleReader::issue_advisory(const uint32_t* rows, size_t n, uint8_t* out_raw) {
+    return impl_->issue_rows(rows, n, out_raw, /*advisory=*/true);
+}
+
+size_t PleReader::pin_rows(const uint32_t* rows, size_t n) {
+    Impl& m = *impl_;
+    if (m.ram_mode || rows == nullptr || n == 0) return 0;
+    std::lock_guard<std::mutex> lk(m.mu);
+    const size_t pf_init = std::min(n, RowCache::kPrefetchAhead);
+    for (size_t j = 0; j < pf_init; ++j) {
+        if (rows[j] < m.n_rows) m.cache.prefetch_sets(rows[j]);
+    }
+    size_t pinned = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (i + RowCache::kPrefetchAhead < n && rows[i + RowCache::kPrefetchAhead] < m.n_rows) {
+            m.cache.prefetch_sets(rows[i + RowCache::kPrefetchAhead]);
+        }
+        if (rows[i] < m.n_rows && m.cache.pin_if_present(rows[i])) ++pinned;
+    }
+    return pinned;
+}
+
+void PleReader::unpin_rows(const uint32_t* rows, size_t n) {
+    Impl& m = *impl_;
+    if (m.ram_mode || rows == nullptr || n == 0) return;
+    std::lock_guard<std::mutex> lk(m.mu);
+    const size_t pf_init = std::min(n, RowCache::kPrefetchAhead);
+    for (size_t j = 0; j < pf_init; ++j) {
+        if (rows[j] < m.n_rows) m.cache.prefetch_sets(rows[j]);
+    }
+    for (size_t i = 0; i < n; ++i) {
+        if (i + RowCache::kPrefetchAhead < n && rows[i + RowCache::kPrefetchAhead] < m.n_rows) {
+            m.cache.prefetch_sets(rows[i + RowCache::kPrefetchAhead]);
+        }
+        if (rows[i] < m.n_rows) m.cache.unpin(rows[i]);
+    }
+}
+
+void PleReader::release_advisory_pins() {
+    Impl& m = *impl_;
+    if (m.ram_mode) return;
+    std::lock_guard<std::mutex> lk(m.mu);
+    m.cache.advance_pin_generation();
 }
 
 bool PleReader::ready(Ticket t) const {
@@ -730,7 +746,14 @@ bool PleReader::collect(Ticket t, std::string& err) {
         m.tickets.erase(it);
         return false;
     }
-    for (const auto& [row, dst] : it->second.split) m.cache.insert(row, dst);
+    const auto& sp = it->second.split;
+    const size_t pf_init = std::min(sp.size(), RowCache::kPrefetchAhead);
+    for (size_t k = 0; k < pf_init; ++k) m.cache.prefetch_lookup(sp[k].first);
+    for (size_t i = 0; i < sp.size(); ++i) {
+        if (i + RowCache::kPrefetchAhead < sp.size()) m.cache.prefetch_lookup(sp[i + RowCache::kPrefetchAhead].first);
+        if (it->second.advisory) m.cache.insert_advisory(sp[i].first, sp[i].second);
+        else m.cache.insert(sp[i].first, sp[i].second);
+    }
     m.stats.wait_us += now_us() - start;
     m.tickets.erase(it);
     return true;
@@ -775,10 +798,13 @@ void PleReader::reset_stats() {
     m.stats = ReaderStats{};
     m.ring_pos = 0;
 }
-uint64_t PleReader::cache_capacity() const { return impl_->cache.sets * WAYS; }
+uint64_t PleReader::cache_capacity() const { return impl_->cache.capacity(); }
 uint64_t PleReader::cache_size() const {
     std::lock_guard<std::mutex> lock(impl_->mu);
-    return impl_->cache.used;
+    return impl_->cache.size();
 }
+uint64_t PleReader::cache_eager_bytes() const { return impl_->cache.eager_bytes(); }
+uint64_t PleReader::cache_capacity_for(uint64_t cache_rows) { return RowCache::capacity_for(cache_rows); }
+uint64_t PleReader::estimate_cache_eager_bytes(uint64_t cache_rows) { return RowCache::eager_bytes_for(cache_rows); }
 
 }  // namespace basalt::ngram
