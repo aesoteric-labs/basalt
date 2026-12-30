@@ -612,10 +612,15 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     }
     if (T > 1) {
         DS_CUDA(cudaMemcpyAsync(h_next_, am_dev_, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
+        if (draw_kernel_ && sampling_.n_drawn > 0 && sampling_.drawn_alpha != nullptr) {
+            DS_CUDA(cudaMemcpyAsync(h_drawn_->alpha, d_drawn_->alpha, (size_t) sampling_.n_drawn * sizeof(float),
+                                    cudaMemcpyDeviceToHost, stream_));
+        }
         if (logits_out) DS_CUDA(cudaMemcpyAsync(logits_out, logits_, (size_t) T * g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, stream_));
         DS_CUDA(core::window_sync::host_sync(stream_));
         for (int c = 0; c < nc_; ++c) op_[(size_t) c]->harvest_dev_moe_hits();
         if (used_vhead_topp && !resolve_vhead_topp_fallback(T, false)) return false;
+        if (draw_kernel_ && sampling_.n_drawn > 0 && sampling_.drawn_alpha != nullptr) last_alpha_n_ = sampling_.n_drawn;
         std::copy(h_next_, h_next_ + T, next);
         return true;
     }

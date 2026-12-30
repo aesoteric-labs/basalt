@@ -21,6 +21,8 @@ struct SlotWin {
     int match = 0;
     std::vector<int32_t> win, out, history;
     float chance[basalt::spec::DraftPolicy::kMaxT] = {};
+    float alpha[basalt::spec::DraftPolicy::kMaxT] = {};   // continuous acceptance probabilities min(1, p/q) for drawn drafts
+    int n_alpha = 0;
     Clock::time_point round0, tw0, tw1;
     basalt::model::DecodeRequest d;
     // set by slot_window_accept: the accepted drafts, the rows the slot keeps, the tokens' line, the finish reason, the

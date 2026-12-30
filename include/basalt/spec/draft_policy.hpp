@@ -28,9 +28,117 @@
 
 #include "basalt/spec/entropy_governor.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 
 namespace basalt::spec {
+
+/// Computes exact greedy {0.0f, 1.0f} acceptance indicators for `accepted` accepted drafts in a window of
+/// `n_drafts` drafts: 1.0f for i < accepted, 0.0f for i >= accepted.
+inline void greedy_acceptance_probs(int n_drafts, int accepted, float* alpha_out) {
+    if (!alpha_out || n_drafts <= 0) return;
+    const int a = std::clamp(accepted, 0, n_drafts);
+    for (int i = 0; i < n_drafts; ++i) alpha_out[i] = i < a ? 1.0f : 0.0f;
+}
+
+/// Lightweight per-request speculative acceptance calibration state (level 2 of two-level calibration).
+/// Tracks exponentially decayed (~128-token half-life) observed vs. global-prior predicted acceptance at each
+/// draft depth, shrunk smoothly toward the global prior (1.0 at depth 0, and hierarchically toward the deepest
+/// observed shallower depth at deeper positions) via pseudo-count weight `kPriorWeight`.
+///
+/// New or reset requests start immediately at factor 1.0 (the global DraftPolicy prior) and adapt rapidly to
+/// their own regime (e.g. strict JSON/code vs. high-temp prose) without polluting sibling concurrent slots.
+/// Unobserved deeper positions inherit the deepest observed shallower calibration factor rather than 1.0.
+class RequestSpecCalibration {
+public:
+    static constexpr int kMaxPos = 8;
+    static constexpr double kHalfLifeTokens = 128.0;
+    static constexpr double kPriorWeight = 6.0;
+    static constexpr double kMaxFactor = 8.0;
+
+    void reset() {
+        weight_.fill(0.0);
+        obs_acc_.fill(0.0);
+        pred_acc_.fill(0.0);
+        observed_tokens_ = 0.0;
+    }
+
+    /// True before any verify step has been recorded since construction or last reset().
+    bool empty() const { return observed_tokens_ <= 0.0; }
+    /// Cumulative undecayed tokens observed since last reset() (use pos_weight(pos) for decayed effective weight).
+    double observed_tokens() const { return observed_tokens_; }
+
+    /// Decay all per-depth statistics by `tokens` generated tokens without adding draft evidence
+    /// (prevents permanent T == 1 calibration freeze by letting weights decay smoothly back to global prior).
+    void decay_tokens(double tokens) {
+        const double dt = (std::isfinite(tokens) && tokens > 0.0) ? tokens : 1.0;
+        const double decay = std::pow(0.5, dt / kHalfLifeTokens);
+        for (int p = 0; p < kMaxPos; ++p) {
+            weight_[(size_t) p] *= decay;
+            obs_acc_[(size_t) p] *= decay;
+            pred_acc_[(size_t) p] *= decay;
+        }
+        observed_tokens_ += dt;
+    }
+
+    double pos_weight(int pos) const {
+        const int p = std::clamp(pos, 0, kMaxPos - 1);
+        return weight_[(size_t) p];
+    }
+
+    /// Hierarchically shrunk relative calibration factor for draft position `pos` (0-based) against the global
+    /// DraftPolicy prior: depth 0 shrinks toward 1.0 via `w / (w + kPriorWeight)`, each deeper observed depth
+    /// shrinks toward its shallower parent factor `factor(pos - 1)`, and unobserved deeper depths inherit the
+    /// deepest observed shallower factor identically (1.0 for a fresh request).
+    double factor(int pos) const {
+        const int limit = std::clamp(pos, 0, kMaxPos - 1);
+        double f = 1.0;
+        for (int p = 0; p <= limit; ++p) {
+            const double w = weight_[(size_t) p];
+            if (w > 1e-9) {
+                const double mean_pred = std::max(pred_acc_[(size_t) p] / w, 1e-4);
+                const double mean_obs = std::clamp(obs_acc_[(size_t) p] / w, 0.0, 1.0);
+                const double raw_factor = std::clamp(mean_obs / mean_pred, 0.0, kMaxFactor);
+                const double shrink = w / (w + kPriorWeight);
+                f = f + shrink * (raw_factor - f);
+            }
+        }
+        return f;
+    }
+
+    /// Calibrated acceptance rate at draft position `pos` given global prior rate `global_rate`.
+    double calibrate(int pos, double global_rate) const {
+        const double g = std::isfinite(global_rate) ? std::clamp(global_rate, 0.0, 1.0) : 0.0;
+        return std::clamp(g * factor(pos), 0.0, 1.0);
+    }
+
+    /// Update from Rao-Blackwellized prefix-weighted observations at draft positions 0..n-1.
+    /// `pred[i]` is the pre-update global prior rate, `alpha[i]` is conditional acceptance probability in [0, 1],
+    /// `w_prefix[i]` is prefix survival weight prod_{k<i} alpha_k, and `step_tokens` (>= 1) is the expected
+    /// tokens committed in this verify step (driving the 128-token exponential half-life decay).
+    void observe_weighted(const double* pred, const double* alpha, const double* w_prefix, int n,
+                          double step_tokens) {
+        if (!pred || !alpha || !w_prefix || n <= 0) return;
+        decay_tokens(step_tokens);
+        for (int i = 0; i < n; ++i) {
+            const double w = std::isfinite(w_prefix[i]) ? std::clamp(w_prefix[i], 0.0, 1.0) : 0.0;
+            if (w <= 1e-9) continue;
+            const int p = std::clamp(i, 0, kMaxPos - 1);
+            const double a = std::isfinite(alpha[i]) ? std::clamp(alpha[i], 0.0, 1.0) : 0.0;
+            const double pr = std::isfinite(pred[i]) ? std::clamp(pred[i], 0.0, 1.0) : 0.0;
+            weight_[(size_t) p] += w;
+            obs_acc_[(size_t) p] += w * a;
+            pred_acc_[(size_t) p] += w * pr;
+        }
+    }
+
+private:
+    std::array<double, kMaxPos> weight_{};
+    std::array<double, kMaxPos> obs_acc_{};
+    std::array<double, kMaxPos> pred_acc_{};
+    double observed_tokens_ = 0.0;
+};
 
 class DraftPolicy {
 public:
@@ -52,18 +160,28 @@ public:
     void observe(bool lookup, int t, int accepted, int match, double round_ms);
 
     /// A drafter with stated chances: the window (1 + up to `n` drafts) with the most expected tokens per ms.
-    int window(const float* chance, int n) const;
+    int window(const float* chance, int n, const RequestSpecCalibration* req_cal = nullptr) const;
     /// Whether window(chance, n) can hold draft `j` (from 0) when only the chances of drafts 0..j are known: the later
     /// ones are taken at the best rate a stated chance can have. False means every window of those drafts leaves draft j
     /// out, so a drafter that makes its drafts in turn can stop before it.
-    bool may_verify(const float* chance, int j, int n) const;
+    bool may_verify(const float* chance, int j, int n, const RequestSpecCalibration* req_cal = nullptr) const;
     /// The same drafter's window against a lookup proposal of `lookup_k` tokens behind a match of `match`: the lookup
     /// window when its expected tokens per ms beat the drafter's best by the margin.
-    Pick choose_window(const float* chance, int n, int lookup_k, int match) const;
+    Pick choose_window(const float* chance, int n, int lookup_k, int match,
+                       const RequestSpecCalibration* req_cal = nullptr) const;
     /// After such a window: the chances of its t - 1 drafts, the drafts accepted, and the round's time.
-    void observe_window(const float* chance, int t, int accepted, double round_ms);
+    void observe_window(const float* chance, int t, int accepted, double round_ms,
+                        RequestSpecCalibration* req_cal = nullptr);
+    /// Rao-Blackwellized variant of observe_window using continuous conditional acceptance probabilities
+    /// `alpha[0..t-2]` (min(1, p/q) for temp > 0, or exact {0, 1} for greedy temp == 0).
+    void observe_window_rb(const float* chance, const float* alpha, int t, double round_ms,
+                           RequestSpecCalibration* req_cal = nullptr);
     /// A window whose time is not its own (a batch's): only what its drafts' chances turned out to be worth.
-    void observe_chances(const float* chance, int t, int accepted);
+    void observe_chances(const float* chance, int t, int accepted, RequestSpecCalibration* req_cal = nullptr);
+    /// Rao-Blackwellized acceptance update using continuous conditional acceptance probabilities `alpha[0..n_drafts)`
+    /// and exact prefix survival weights w_i = prod_{k<i} alpha_k. Returns expected accepted drafts sum(w_i * alpha_i).
+    double observe_chances_rb(const float* chance, const float* alpha, int n_drafts,
+                              RequestSpecCalibration* req_cal = nullptr);
     /// Only the round's time for window size `t` (e.g. a grammar-modified window whose drafts were not all the drafter's).
     void observe_cost(int t, double round_ms);
     /// Update the embedded entropy draft governor from a target or drafter concentration signal; returns governed K.
@@ -77,22 +195,24 @@ public:
 
     double lookup_rate(int match) const;   // current q for a match length
     double chance_rate(float chance) const;   // current pooled q for a draft stated at `chance`
-    double chance_rate(int pos, float chance) const;   // position-calibrated q for draft `pos` (0-based)
+    /// Position-calibrated q for draft `pos` (0-based), optionally refined by per-request `req_cal`.
+    double chance_rate(int pos, float chance, const RequestSpecCalibration* req_cal = nullptr) const;
     double cost_ms(int t) const;           // measured or scaled round time of a window of t tokens
 
 private:
     static constexpr int kChanceBins = 9;
-    static constexpr int kChancePos = 8;
+    static constexpr int kChancePos = RequestSpecCalibration::kMaxPos;
     static int bucket(int match);
     static int chance_bin(float chance);
-    double best_rate(int pos) const;       // the highest q any stated chance gets at draft position `pos`
+    double best_rate(int pos, const RequestSpecCalibration* req_cal = nullptr) const;
     bool unmeasured(int t) const;          // a size measured too few times, or too long ago, to trust its cost
     bool recent(int t) const;              // measured within the last rounds
     double base(int t) const;              // a size's cost relative to the scale, measured or inferred
     double base_from(int t, bool lately) const;   // t's base from the other (recent) sizes; < 0 without any
     double mtp_tokens(int t) const;
+    void observe_drafter_outcome(int t, double expected_accepted, double round_ms);
     Pick lookup_over(int t, double rate, int lookup_k, int match) const;   // the lookup window, if it beats `rate` at t
-    double drafter_tokens(const float* chance, int t) const;               // expected tokens of a drafter window of t
+    double drafter_tokens(const float* chance, int t, const RequestSpecCalibration* req_cal = nullptr) const;
 
     int max_t_;
     double margin_;

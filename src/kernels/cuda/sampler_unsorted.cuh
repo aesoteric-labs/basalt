@@ -245,6 +245,7 @@ __device__ void unsorted_pick_row_dev(const float* __restrict__ logits, int n_vo
                                : 0.0f;
             }
             if (!(total > 0.0) || !isfinite(total)) {
+                if (t < p.n_drawn && p.drawn_alpha != nullptr) p.drawn_alpha[t] = 0.0f;
                 out[t] = glast >= 0 ? glast : 0;
                 sh_done_early = 1;
             } else if (t < p.n_drawn && p.drafts != nullptr && p.q_ids != nullptr && p.q_p != nullptr && p.q_n > 0) {
@@ -257,6 +258,7 @@ __device__ void unsorted_pick_row_dev(const float* __restrict__ logits, int n_vo
                     if (qi[j] == d) { qd = (double) qp[j]; break; }
                 const float sd = unsorted_eval_one(l, n_vocab, hrow, hlen, d, p);
                 const double pd = (sd > ninf && sd >= sh_thresh) ? (exp((double) (sd * inv_t) - (double) smx) / total) : 0.0;
+                if (p.drawn_alpha != nullptr) p.drawn_alpha[t] = drawn_accept_alpha(pd, qd);
                 const float keep = philox_uniform(p.seed, row_counter(p, t), kPhiloxKeep);
                 if (qd > 0.0 && (pd >= qd || (double) keep * qd < pd)) {
                     out[t] = d;

@@ -951,4 +951,24 @@ inline int split_pipeline_ring_groups_count(int total_slots, int n_stages, const
     return best_k;
 }
 
+/// Build per-slot cumulative survival vectors `joint[i][k]` for `DraftCost::shares` and `batch_confident_shares`
+/// from a global policy and per-slot calibration states `slot_cal[i]` (entries may be null for global prior).
+template <class Policy, class ReqCal>
+inline std::vector<std::vector<double>> calibrated_batch_joint(
+    const Policy& policy, const std::vector<const float*>& chances, const std::vector<int>& n_drafts,
+    int max_drafts, const std::vector<const ReqCal*>& slot_cal) {
+    const size_t n = std::min(chances.size(), n_drafts.size());
+    std::vector<std::vector<double>> joint(n);
+    if (max_drafts <= 0) return joint;
+    for (size_t i = 0; i < n; ++i) {
+        if (!chances[i] || n_drafts[i] <= 0) continue;
+        const ReqCal* cal = i < slot_cal.size() ? slot_cal[i] : nullptr;
+        const int lim = std::min(n_drafts[i], max_drafts);
+        joint[i].reserve((size_t) lim);
+        double all = 1.0;
+        for (int k = 0; k < lim; ++k) joint[i].push_back(all *= policy.chance_rate(k, chances[i][k], cal));
+    }
+    return joint;
+}
+
 }  // namespace basalt::program::serve

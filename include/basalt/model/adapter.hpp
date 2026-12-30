@@ -400,6 +400,10 @@ public:
     /// session that makes its drafts in turn may stop before the first draft `need` rules out (when set): no window
     /// would verify it, so only its time is at stake.
     virtual Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) { (void) ids; (void) conf; (void) max_n; (void) n; (void) need; return {Status::NotImplemented, "this model has no drafter"}; }
+    /// Exact conditional acceptance probabilities alpha_i = min(1, p_i/q_i) in [0, 1] from the last stochastic
+    /// drawn-draft verify window; copies up to `max_n` floats into `out` and returns the count written (0 for greedy,
+    /// seeded, or non-drawn-draft windows).
+    virtual int last_draft_alpha(float* out, int max_n) const { (void) out; (void) max_n; return 0; }
     /// Rows row0..row0+n of the last decoded window: picks[t]'s log probability and the row's `top` likeliest tokens,
     /// kernels::kLogprobStride floats a row to the host `out` (basalt/kernels/logprobs.hpp).
     virtual Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) { (void) row0; (void) n; (void) picks; (void) top; (void) out; return {Status::NotImplemented, "this model keeps no logits"}; }

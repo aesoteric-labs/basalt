@@ -222,13 +222,14 @@ public:
     int max_window() const { return rt_.session().max_window(); }
     int max_lookup_window() const { return rt_.session().max_lookup_window(); }
     int max_verify_window() const { return std::max({1, rt_.session().max_window(), rt_.session().max_verify_window()}); }
-    int draft_window();
+    int draft_window(const basalt::spec::RequestSpecCalibration& req_cal);
     int64_t most_rows() const;
-    void lookup_window(int& T, bool& from_sfx, int& sfx_match);
+    void lookup_window(int& T, bool& from_sfx, int& sfx_match, const basalt::spec::RequestSpecCalibration& req_cal);
     void fill_drafts(int T, bool from_sfx);
     bool window_held() const { return false; }
     bool is_tree_draft() const { return n_draft_ > 0 && conf_[0] > 1.5f; }
-    int grammar_extend_limit(int n_in, bool from_sfx, int sfx_match) const;
+    int grammar_extend_limit(int n_in, bool from_sfx, int sfx_match,
+                             const basalt::spec::RequestSpecCalibration& req_cal) const;
     // Sessions returning copy_drafts() == false are pruning-only under grammars by design (no forced appends).
     bool can_grammar_draft() const { return rt_.session().copy_drafts(); }
     void note_grammar_draft(bool pruned, bool added);
@@ -244,6 +245,7 @@ public:
     const char* window_error() const { return error_.c_str(); }
     void relax_note_forced(int) {}
     int accept_drafts(int T);
+    int draft_survival(int T, float* alpha_out) const;
     int tree_acc_ = -1;
     bool grammar_mutated_ = false;
     bool resample_row(int row, int64_t, const uint32_t* allow_mask, size_t, const float* bias, int32_t& tok, std::string& e);
@@ -261,7 +263,8 @@ public:
     void count_round() {}
     // The next window's drafts start before this window's tokens go out, which run in their shadow.
     template <class After>
-    bool draft_next(int T, int a, int e0, int, bool, bool, bool grammar_window, bool will_draft, After& after_launch) {
+    bool draft_next(int T, int a, int e0, int, bool, bool, bool grammar_window, bool will_draft, After& after_launch,
+                    const basalt::spec::RequestSpecCalibration& req_cal) {
         n_draft_ = 0;
         hybrid_drafts_ = false;
         if (!will_draft || max_window() < 2 || ppl != nullptr) return true;
@@ -294,7 +297,9 @@ public:
         if (!hooked) after_launch();
         // room for every draft the session makes (a block drafter may make more than asked, the policy picks); a draft
         // no window can hold need not be made, but a lookup proposal is matched against the first
-        const auto need = [this](const float* c, int j, int m) { return (j == 0 && rt_.sfx) || rt_.policy->may_verify(c, j, m); };
+        const auto need = [this, &req_cal](const float* c, int j, int m) {
+            return (j == 0 && rt_.sfx) || rt_.policy->may_verify(c, j, m, &req_cal);
+        };
         if (basalt::model::Result r = rt_.session().draft_end(drafts_.data(), conf_.data(), max_window() - 1, n_draft_, need); !r.ok()) {
             runtime_.err = r.message;
             return false;
@@ -322,7 +327,9 @@ public:
     void window_timing(int T, int a, bool from_sfx, Clock::time_point round0, Clock::time_point tw0, Clock::time_point tw1, Clock::time_point tw2);
     bool window_parts(basalt::core::WindowParts& p) const { return rt_.session().window_parts(p); }
     bool window_cold() const { return rt_.session().window_cold(); }
-    void observe_policy(bool from_sfx, bool from_grammar, int n_neural, int T, int a, int sfx_match, Clock::time_point round0);
+    void observe_policy(bool from_sfx, bool from_grammar, int n_neural, int T, int a, int sfx_match,
+                        Clock::time_point round0, const float* alpha, int n_alpha,
+                        basalt::spec::RequestSpecCalibration& req_cal);
     void mark_after_window() {}
     void mark_loop_end() {
         if (ppl == nullptr && !batch_first) rt_.prefault_during_decode((int64_t) consumed.size(), rt_.active_slot());

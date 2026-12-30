@@ -22,6 +22,7 @@ namespace basalt::program::serve {
 void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     BSlot& sl = bs[(size_t) b];
     basalt::model::ModelSession& s = slot_session(b);
+    w.n_alpha = 0;
     w.reading = !sl.pend.empty();
     if (w.reading) {   // forced rows as the solo request reads them (SessionRequest::read_windows): the anchor and the next ones
         w.T = folded_prompt_rows(sl.p, (int64_t) sl.pend.size(), sl.pend_check, s.max_window());
@@ -51,7 +52,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     const int most = std::min(base_most, limit);
     const int own = s.own_window(sl.dprob, sl.n_dr);
     const bool is_tree = sl.n_dr > 0 && sl.dprob[0] > 1.5f;
-    w.T = std::max(1, std::min(is_tree ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : bpolicy->window(sl.dprob, sl.n_dr), most));
+    w.T = std::max(1, std::min(is_tree ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : bpolicy->window(sl.dprob, sl.n_dr, &sl.spec_cal), most));
     w.from_sfx = false;
     w.from_grammar = false;
     w.n_neural = 0;
@@ -78,8 +79,10 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
             w.match = sl.sfx->last_match();
             const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
             if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0] || allow_override)) {
-                const basalt::spec::DraftPolicy::Pick pk = own > 0 || is_tree ? bpolicy->choose(w.T, k, w.match)
-                                                               : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match);
+                const basalt::spec::DraftPolicy::Pick pk =
+                    own > 0 || is_tree ? bpolicy->choose(w.T, k, w.match)
+                                       : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match,
+                                                                &sl.spec_cal);
                 if (pk.lookup) {
                     w.T = std::min(pk.t, sfx_most);
                     w.from_sfx = true;
@@ -104,7 +107,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
             double joint = 1.0;
             for (; max_extend_kept < n_in; ++max_extend_kept) {
                 joint *= w.from_sfx ? bpolicy->lookup_rate(w.match)
-                                    : bpolicy->chance_rate(max_extend_kept, w.chance[max_extend_kept]);
+                                    : bpolicy->chance_rate(max_extend_kept, w.chance[max_extend_kept], &sl.spec_cal);
                 if (joint < 0.60) break;
             }
         }
@@ -194,6 +197,9 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     int a = 0;
     if (w.tree_acc >= 0) a = w.tree_acc;
     else while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
+    w.n_alpha = (!w.from_sfx && T > 1 && w.d.drawn_drafts && w.tree_acc < 0)
+                    ? s.last_draft_alpha(w.alpha, std::min(T - 1, basalt::spec::DraftPolicy::kMaxT - 1))
+                    : 0;
     const int64_t ctx = slot_context(b);
     int emit_a = a;   // last row whose pick is emitted (-1 if grammar hits a dead end on row 0)
     if (sl.script_guard.on && script_vocab) {
@@ -203,6 +209,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         if (!sl.script_guard.check_window(
                 script_vocab.get(), out_.data(), 0, emit_a, a, max_emit, o.eos_ids, sl.bias,
                 [&](int miss, const std::vector<float>& bias, int32_t& t) {
+                    w.n_alpha = 0;   // unmasked alpha is stale once script guard resamples a row
                     const basalt::model::Result r = s.resample_row(miss, nullptr, bias.data(), t);
                     if (!r.ok()) why = r.message;
                     return r.ok();
@@ -244,6 +251,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
             const int miss = sl.guard->scan(out_.data(), scan_rows, scan_from, first_scan);
             first_scan = false;
             if (miss < 0) break;
+            w.n_alpha = 0;   // unmasked alpha is stale once grammar redraws a row
             int32_t y = -1;
             std::string why;
             const basalt::program::grammar::Redraw verdict = sl.guard->redraw(
@@ -413,7 +421,9 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     basalt::core::progress_beat();
     if (w.drafting) {
         const int max_n = std::min(s.max_window() - 1, (int) std::size(sl.dr));
-        const auto need = [&](const float* c, int j, int m) { return (j == 0 && sl.sfx) || w.confident || bpolicy->may_verify(c, j, m); };
+        const auto need = [&](const float* c, int j, int m) {
+            return (j == 0 && sl.sfx) || w.confident || bpolicy->may_verify(c, j, m, &sl.spec_cal);
+        };
         const Clock::time_point draft0 = Clock::now();
         if (const basalt::model::Result r = s.draft_end(sl.dr, sl.dprob, max_n, sl.n_dr, need); !r.ok()) {
             std::printf("ERR %s\n", r.message.c_str());
@@ -444,15 +454,45 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         if (w.solo || !w.drafting) {
             const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() - s.window_capture_ms();
             if (!w.from_grammar) {
-                if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms);
-                else bpolicy->observe_window(w.chance, T, a, ms);
+                if (w.from_sfx) {
+                    bpolicy->observe(true, T, a, w.match, ms);
+                    sl.spec_cal.decay_tokens((double) std::max(1, a + 1));
+                } else if (T > 1 && w.n_alpha > 0) {
+                    if (w.n_alpha >= T - 1) {
+                        bpolicy->observe_window_rb(w.chance, w.alpha, T, ms, &sl.spec_cal);
+                    } else {
+                        bpolicy->observe_chances_rb(w.chance, w.alpha, w.n_alpha, &sl.spec_cal);
+                        bpolicy->observe(false, T, a, 0, ms);
+                    }
+                } else {
+                    bpolicy->observe_window(w.chance, T, a, ms, &sl.spec_cal);
+                }
             } else {
                 bpolicy->observe_cost(T, ms);
-                if (!w.from_sfx && w.n_neural > 0) bpolicy->observe_chances(w.chance, w.n_neural + 1, std::min(a, w.n_neural));
+                if (!w.from_sfx && w.n_neural > 0) {
+                    if (w.n_alpha > 0)
+                        bpolicy->observe_chances_rb(w.chance, w.alpha, std::min(w.n_alpha, w.n_neural), &sl.spec_cal);
+                    else
+                        bpolicy->observe_chances(w.chance, w.n_neural + 1, std::min(a, w.n_neural), &sl.spec_cal);
+                } else {
+                    sl.spec_cal.decay_tokens((double) std::max(1, a + 1));
+                }
             }
         } else if (!w.from_sfx) {
-            if (!w.from_grammar) bpolicy->observe_chances(w.chance, T, a);
-            else if (w.n_neural > 0) bpolicy->observe_chances(w.chance, w.n_neural + 1, std::min(a, w.n_neural));
+            if (!w.from_grammar) {
+                if (T <= 1) sl.spec_cal.decay_tokens((double) std::max(1, a + 1));
+                else if (w.n_alpha > 0)
+                    bpolicy->observe_chances_rb(w.chance, w.alpha, std::min(w.n_alpha, T - 1), &sl.spec_cal);
+                else bpolicy->observe_chances(w.chance, T, a, &sl.spec_cal);
+            } else if (w.n_neural > 0) {
+                if (w.n_alpha > 0)
+                    bpolicy->observe_chances_rb(w.chance, w.alpha, std::min(w.n_alpha, w.n_neural), &sl.spec_cal);
+                else bpolicy->observe_chances(w.chance, w.n_neural + 1, std::min(a, w.n_neural), &sl.spec_cal);
+            } else {
+                sl.spec_cal.decay_tokens((double) std::max(1, a + 1));
+            }
+        } else {
+            sl.spec_cal.decay_tokens((double) std::max(1, a + 1));
         }
     }
     if (!basalt::core::diagnostics().draft_log.empty()) {
@@ -523,6 +563,7 @@ void Runtime::end_slot(int b, const char* fin) {
     sl.idle_busy = busy_now();
     sl.idle_wall = Clock::now();
     sl.guard.reset();
+    sl.spec_cal.reset();
     sl.decode_timing.reset();
 }
 
@@ -532,6 +573,7 @@ void Runtime::drop_slot(int b) {
     sl.imgs.clear();
     sl.checks.clear();
     sl.scope.clear();
+    sl.spec_cal.reset();
     sl.last_used_ns = 0;
     sl.no_store = false;
     slot_session(b).kv_trim(0);

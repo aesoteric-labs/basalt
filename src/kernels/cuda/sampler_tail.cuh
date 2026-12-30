@@ -66,6 +66,7 @@ __device__ int drawn_pick(const int* ids, Prob prob, int n, const SamplerParams&
     for (int i = 0; i < n; ++i)
         if (ids[i] == d) { pd = prob(i); break; }
     const double qd = q_of(d);
+    if (p.drawn_alpha != nullptr) p.drawn_alpha[t] = drawn_accept_alpha(pd, qd);
     const float keep = philox_uniform(p.seed, row_counter(p, t), kPhiloxKeep);
     if (qd > 0.0 && (pd >= qd || (double) keep * qd < pd)) return d;
     double mass = 0.0;
@@ -326,10 +327,14 @@ __device__ void sampled_tail_warp(int* sel_ids, float* sel_logit, int k, const S
             cum += ex[i];
             if ((double) u < cum) { pick = sel_ids[i]; pi = i; break; }
         }
-        if (t < p.n_drawn && n_keep > 0) {
-            pick = drawn_pick(sel_ids, [&](int i) { return ex[i]; }, n_keep, p, t, pick);
-            for (int i = 0; i < n_keep; ++i)
-                if (sel_ids[i] == pick) { pi = i; break; }
+        if (t < p.n_drawn) {
+            if (n_keep > 0) {
+                pick = drawn_pick(sel_ids, [&](int i) { return ex[i]; }, n_keep, p, t, pick);
+                for (int i = 0; i < n_keep; ++i)
+                    if (sel_ids[i] == pick) { pi = i; break; }
+            } else if (p.drawn_alpha != nullptr) {
+                p.drawn_alpha[t] = 0.0f;
+            }
         }
         out[t] = pick;
         if constexpr (kProb) *prob_out = n_keep > 0 ? (float) ex[pi] : 1.0f;

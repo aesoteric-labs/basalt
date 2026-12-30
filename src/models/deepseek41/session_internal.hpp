@@ -209,6 +209,12 @@ public:
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count) override;
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) override;
+    int last_draft_alpha(float* out, int max_n) const override {
+        if (!out || max_n <= 0 || !h_drawn_ || last_alpha_n_ <= 0) return 0;
+        const int n = std::min(max_n, last_alpha_n_);
+        std::copy(h_drawn_->alpha, h_drawn_->alpha + n, out);
+        return n;
+    }
     model::Result decode_kept(ModelSession* const* sessions, const int* kept, int n) override;
 
     // The lossy routing flags apply to decode windows only, solo and batched alike: prompts route as the model does (each
@@ -696,10 +702,12 @@ private:
         int32_t ids[kDsparkBlock];
         int32_t q_ids[kDsparkBlock * kDsparkQMax];
         float q_p[kDsparkBlock * kDsparkQMax];
+        float alpha[kDsparkBlock];
     };
     kernels::SamplerParams sampling_{};
     bool has_sampling_ = false, draw_kernel_ = false;
     int history_len_ = 0;
+    int last_alpha_n_ = 0;
     core::HeadDraws draws_;          // the request's bias and the requests on the head rows, on the head card
     int32_t* d_hist_ = nullptr;
     DrawnPack* h_drawn_ = nullptr;   // pinned staging for drawn drafts (per session, uploaded to head_ on sample stream)

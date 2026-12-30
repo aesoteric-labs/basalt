@@ -191,6 +191,7 @@ __device__ __forceinline__ void vhead_topp_tail_warp(VheadTopPTailShared& ts, co
                 if (qi[j] == v) { ts.qpos[j] = i; break; }
         }
         const double pd = dpos < n_keep ? ts.e[dpos] / total2 : 0.0;
+        if (p.drawn_alpha != nullptr) p.drawn_alpha[t] = drawn_accept_alpha(pd, qd);
         const float keep = philox_uniform(p.seed, row_counter(p, t), kPhiloxKeep);
         if (qd > 0.0 && dpos < n_keep && (pd >= qd || (double) keep * qd < pd)) {
             pick_id = ts.id[dpos];

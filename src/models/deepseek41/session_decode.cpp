@@ -314,11 +314,13 @@ bool Session::enqueue_vhead_topp_fallback(int n_rows, bool single_row, cudaStrea
             sp.drafts = sp.drafts + r;
             sp.q_ids = sp.q_ids + (size_t) r * sp.q_n;
             sp.q_p = sp.q_p + (size_t) r * sp.q_n;
+            if (sp.drawn_alpha) sp.drawn_alpha = sp.drawn_alpha + r;
         } else {
             sp.n_drawn = 0;
             sp.drafts = nullptr;
             sp.q_ids = nullptr;
             sp.q_p = nullptr;
+            sp.drawn_alpha = nullptr;
             sp.q_n = 0;
         }
         const int* hist = history_len_ > 0 ? d_hist_ + (size_t) r * history_len_ : nullptr;
@@ -327,6 +329,13 @@ bool Session::enqueue_vhead_topp_fallback(int n_rows, bool single_row, cudaStrea
         if (cudaMemcpyAsync(h_next_ + r, am_dev_ + r, sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess) {
             err = "deepseek41: exact top-p fallback pick copy failed";
             return false;
+        }
+        if (sp.n_drawn > 0 && sp.drawn_alpha != nullptr && h_drawn_ != nullptr && d_drawn_ != nullptr) {
+            if (cudaMemcpyAsync(h_drawn_->alpha + r, d_drawn_->alpha + r, sizeof(float), cudaMemcpyDeviceToHost, st) !=
+                cudaSuccess) {
+                err = "deepseek41: exact top-p fallback alpha copy failed";
+                return false;
+            }
         }
     }
     return true;
@@ -353,6 +362,7 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
     sp.drafts = nullptr;
     sp.q_ids = nullptr;
     sp.q_p = nullptr;
+    sp.drawn_alpha = nullptr;
     sp.q_n = 0;
     if (!draws_.redraw(head_rows(), row, sp, allow_mask, bias, false, am_dev_, h_next_, e)) return {model::Status::Error, e};
     token = *h_next_;
@@ -396,10 +406,12 @@ bool Session::prepare_draw(const model::DecodeRequest& r, std::string& err) {
         sampling_.greedy = true;
     }
     has_sampling_ = true;
+    last_alpha_n_ = 0;
     sampling_.n_drawn = 0;
     sampling_.drafts = nullptr;
     sampling_.q_ids = nullptr;
     sampling_.q_p = nullptr;
+    sampling_.drawn_alpha = nullptr;
     sampling_.q_n = 0;
     sampling_.logit_bias = draws_.bias();
     const int src_len = r.history != nullptr && r.history_len > 0 ? r.history_len : 0;
@@ -444,6 +456,7 @@ bool Session::prepare_draw(const model::DecodeRequest& r, std::string& err) {
         }
         for (int i = 0; i < drawn_n; ++i) {
             h_drawn_->ids[i] = last_drawn_.token[i];
+            h_drawn_->alpha[i] = 0.0f;
             std::memcpy(h_drawn_->q_ids + (size_t) i * kDsparkQMax, last_drawn_.q_ids[i],
                         (size_t) kDsparkQMax * sizeof(int32_t));
             std::memcpy(h_drawn_->q_p + (size_t) i * kDsparkQMax, last_drawn_.q_p[i],
@@ -452,6 +465,7 @@ bool Session::prepare_draw(const model::DecodeRequest& r, std::string& err) {
         sampling_.drafts = d_drawn_->ids;
         sampling_.q_ids = d_drawn_->q_ids;
         sampling_.q_p = d_drawn_->q_p;
+        sampling_.drawn_alpha = d_drawn_->alpha;
         sampling_.q_n = kDsparkQMax;
         sampling_.n_drawn = drawn_n;
     }
