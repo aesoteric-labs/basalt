@@ -856,7 +856,7 @@ bool PleReader::keepalive_active() const {
     Impl& m = *impl_;
     if (m.ram_mode) return false;
     std::lock_guard<std::mutex> lk(m.mu);
-    return m.keep_us > 0;
+    return m.keep_us > 0 && m.error.empty();
 }
 
 void PleReader::set_injected_delay_us(double delay_us) {

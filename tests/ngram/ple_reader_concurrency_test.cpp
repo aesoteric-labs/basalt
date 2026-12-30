@@ -534,6 +534,8 @@ bool test_submit_batch_parity_and_rollback(const std::filesystem::path& path, ui
         ng::PleReader rd;
         std::string err;
         CHECK(rd.open(path.string(), kHeader, kRows, 16, 0, err, rb), "rollback open: %s", err.c_str());
+        rd.set_keepalive(50.0, 5.0);
+        CHECK(rd.keepalive_active(), "keep-alive should report active before failure");
         rd.set_injected_submit_fail(true);
 
         std::vector<uint32_t> bulk(400);
@@ -550,6 +552,7 @@ bool test_submit_batch_parity_and_rollback(const std::filesystem::path& path, ui
         CHECK(!rd.collect(t1, e1) && !e1.empty(), "rollback bulk ticket unexpectedly succeeded");
         CHECK(!rd.collect(t2, e2) && !e2.empty(), "rollback small ticket unexpectedly succeeded");
         CHECK(!rd.collect(t3, e3) && !e3.empty(), "rollback advisory ticket unexpectedly succeeded");
+        CHECK(!rd.keepalive_active(), "keep-alive should report inactive after sticky row error");
         const auto st = rd.snapshot();
         CHECK(st.reads == 0 && st.bytes == 0, "failed submit_batch counted reads=%llu bytes=%llu",
               (unsigned long long) st.reads, (unsigned long long) st.bytes);
