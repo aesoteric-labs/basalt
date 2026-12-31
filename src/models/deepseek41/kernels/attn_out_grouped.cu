@@ -304,7 +304,7 @@ void launch(const void* wo_a, const void* xq, float* oa, kernels::Q81Fm* oa_q8, 
 constexpr int kQ80B = 34;       // Q8_0 block: fp16 scale + 32 int8 codes
 constexpr int kQ81B = 36;       // Q8_1 block: half2 (d, d * sum) + 32 int8 codes
 constexpr int kSbA = 8 * kQ80B; // 272 B = 17 x 16B (16B-aligned, odd bank stride in SMEM)
-constexpr int kSbB = 8 * kQ81B; // 288 B = 18 x 16B (16B-aligned)
+[[maybe_unused]] constexpr int kSbB = 8 * kQ81B; // 288 B = 18 x 16B (16B-aligned)
 constexpr int kSbBStride = 304; // 19 x 16B (16B-aligned, odd bank stride in SMEM)
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800

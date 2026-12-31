@@ -371,7 +371,24 @@ hc_partial_decode_3mix_kernel(const float* x, const float* __restrict__ fn, int 
 }
 
 __device__ __forceinline__ void hc_cp16(void* dst, const void* src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src));
+#else
+    *reinterpret_cast<float4*>(dst) = *reinterpret_cast<const float4*>(src);
+#endif
+}
+
+__device__ __forceinline__ void hc_cp_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
+}
+
+template <int N>
+__device__ __forceinline__ void hc_cp_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory");
+#endif
 }
 
 // 2D-tiled mHC partials: 3-stage cp.async FP32 GEMM (BT x 24) + fused sum-of-squares per split.
@@ -416,7 +433,7 @@ hc_partial_tiled_kernel(const float* x, const float* __restrict__ fn, int flat, 
     const int preload = min(ST - 1, n_stages);
     for (int stg = 0; stg < preload; ++stg) {
         issue_stage(stg, stg);
-        asm volatile("cp.async.commit_group;" ::: "memory");
+        hc_cp_commit();
     }
 
     float acc[RT][RN] = {};
@@ -424,14 +441,14 @@ hc_partial_tiled_kernel(const float* x, const float* __restrict__ fn, int flat, 
     for (int stg = 0; stg < n_stages; ++stg) {
         const int cur = stg % ST;
         const int rem_after = min(ST - 2, (n_stages - 1) - stg);
-        if (rem_after == 1) asm volatile("cp.async.wait_group 1;" ::: "memory");
-        else asm volatile("cp.async.wait_group 0;" ::: "memory");
+        if (rem_after == 1) hc_cp_wait<1>();
+        else hc_cp_wait<0>();
         __syncthreads();
 
         if (stg + (ST - 1) < n_stages) {
             const int nxt = (stg + ST - 1) % ST;
             issue_stage(nxt, stg + ST - 1);
-            asm volatile("cp.async.commit_group;" ::: "memory");
+            hc_cp_commit();
         }
 
 #pragma unroll

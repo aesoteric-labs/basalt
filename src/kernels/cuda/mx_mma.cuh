@@ -45,8 +45,14 @@ __device__ __forceinline__ void s8x4_half2(uint32_t w, uint32_t& lo, uint32_t& h
 
 /// Two int8 (the low 16 bits, the lower byte the lower half) as a bf16 pair, exactly (|v| <= 128 has 8 bits).
 __device__ __forceinline__ uint32_t s8x2_bf16x2(uint32_t w) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    const uint32_t lo = __float_as_uint((float) (int8_t) (w & 0xFFu)) >> 16;
+    const uint32_t hi = __float_as_uint((float) (int8_t) (w >> 8)) >> 16;
+    return lo | (hi << 16);
+#else
     const __nv_bfloat162 b = __floats2bfloat162_rn((float) (int8_t) (w & 0xFFu), (float) (int8_t) (w >> 8));
     return *reinterpret_cast<const uint32_t*>(&b);
+#endif
 }
 
 /// Two E4M3 codes (the low 16 bits) as an f16 pair, exactly.

@@ -1,5 +1,6 @@
 // src/models/deepseek41/session.cpp - Session construction, card setup, the drafter, the split hand-offs and the carried feature slots.
 #include "models/deepseek41/session_internal.hpp"
+#include "basalt/core/cuda_cc.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -454,6 +455,17 @@ bool Session::init_card(int card, std::string& err) {
 // model, or the device --drafter-device names when it gives one.
 bool Session::init_drafter(std::string& err) {
     if (!m_.tiers().draft) return true;
+    const auto check_drafter_cc = [&](int dev) -> bool {
+        int ma = 0, mi = 0;
+        if (cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && ma > 0 &&
+            !core::cuda_cc_is_ours(ma, mi)) {
+            err = "deepseek41: drafter GPU " + std::to_string(dev) + " is sm_" + std::to_string(ma) +
+                  std::to_string(mi) + "; the drafter runs on " + core::cuda_cc_name() + " cards";
+            return false;
+        }
+        return true;
+    };
     if (!m_.tiers().dfly_model.empty()) {
         if (nc_ > 2) {
             err = "deepseek41: --dfly-model is not supported with 3+ split compute cards (L20..27 window rings and indexer selections are not on the head card)";
@@ -461,6 +473,7 @@ bool Session::init_drafter(std::string& err) {
         }
         drafter_card_ = head_;
         drafter_dev_ = m_.card_device(head_);
+        if (!check_drafter_cc(drafter_dev_)) return false;
         core::OnDevice here(drafter_dev_);
         dfly_ = m_.shared_dfly().lock();
         if (!dfly_) {
@@ -490,6 +503,7 @@ bool Session::init_drafter(std::string& err) {
     } else {
         drafter_dev_ = m_.card_device(drafter_card_);
     }
+    if (!check_drafter_cc(drafter_dev_)) return false;
     core::OnDevice here(drafter_dev_);
     drafter_ = m_.shared_drafter().lock();
     if (!drafter_) {

@@ -195,21 +195,35 @@ int main() {
         CHECK(replicated_kv_source(20, 40) == -1);
         CHECK(replicated_kv_source(24, 40) == 20);
 
-        // split_compute_count: 3 homogeneous/near-equal GPUs -> 3 compute stages; strongly asymmetric 3rd card -> 2 + peer
+        // split_compute_count: up to 4 homogeneous/near-equal GPUs -> 3-4 compute stages; interior sm_75 compute
+        // stages allowed when allow_turing_stage=true (never head card); strongly asymmetric trailing cards -> peer store
         const SplitCardInfo a6000{48 * GiB, 768.0, 8, 6};
+        const SplitCardInfo rtx8000{48 * GiB, 672.0, 7, 5};
         const SplitCardInfo rtx5090{32 * GiB, 1792.0, 12, 0};
         const SplitCardInfo rtx5060ti{16 * GiB, 448.0, 12, 0};
         const SplitCardInfo ada4090{24 * GiB, 1008.0, 8, 9};
         CHECK(split_compute_count({a6000}) == 1);
         CHECK(split_compute_count({a6000, a6000}) == 2);
         CHECK(split_compute_count({a6000, a6000, a6000}) == 3);
-        CHECK(split_compute_count({a6000, a6000, a6000, a6000}) == 3);   // 4th card becomes shared peer store
+        CHECK(split_compute_count({a6000, a6000, a6000, a6000}) == 4);
+        CHECK(split_compute_count({a6000, a6000, a6000, a6000, a6000}) == 4);   // 5th card becomes shared peer store
+        CHECK(split_compute_count({a6000, rtx8000, a6000, a6000}, false, 0, true) == 4);
+        CHECK(split_compute_count({a6000, a6000, rtx8000, a6000}, false, 0, true) == 4);
+        CHECK(split_compute_count({a6000, rtx8000, a6000}, false, 0, true) == 3);
+        CHECK(split_compute_count({a6000, a6000, a6000, rtx8000}, false, 0, true) == 3);   // trailing sm_75 stays peer store
+        // Never promote an sm_75 card at index 1 into the head card of a 2-stage fallback:
+        CHECK(split_compute_count({a6000, rtx8000, a6000, a6000}, false, 0, false) == 0);
+        CHECK(split_compute_count({a6000, rtx8000, a6000, a6000}, /*diag_same=*/false, 20, true) == 0);
+        CHECK(split_compute_count({a6000, rtx8000, a6000, a6000}, /*diag_same=*/true, 0, true) == 0);
+        CHECK(split_compute_count({rtx5090, rtx8000, rtx5090}, false, 0, true) == 0);      // 672*2 < 1792 -> refuse, never head sm_75
+        CHECK(split_compute_count({a6000, a6000, rtx8000, a6000}, /*diag_same=*/false, 20, true) == 2);  // card 1 is main-arch -> safe 2-stage
         CHECK(split_compute_count({a6000, a6000, a6000}, /*diag_same=*/true, 0) == 2);
         CHECK(split_compute_count({a6000, a6000, a6000}, /*diag_same=*/false, 20) == 2);
         CHECK(split_compute_count({rtx5090, rtx5090, rtx5060ti}) == 2);  // <50% BW -> 2+peer fallback
         CHECK(split_compute_count({rtx5090, rtx5090, ada4090}) == 2);    // mismatched CC -> 2+peer fallback
         const SplitCardInfo small_mem{16 * GiB, 768.0, 8, 6};
         CHECK(split_compute_count({a6000, a6000, small_mem}) == 2);      // <50% VRAM -> 2+peer fallback
+        CHECK(split_compute_count({a6000, a6000, a6000, small_mem}) == 3);  // 4th <50% VRAM -> 3 compute + 1 peer
         const SplitCardInfo mid_mem{32 * GiB, 768.0, 8, 6};
         CHECK(split_compute_count({a6000, a6000, mid_mem}) == 3);        // >=50% VRAM -> 3 compute stages
 
@@ -303,17 +317,47 @@ int main() {
                   snapped == std::vector<int>({0, 20}));
 
             // 4-stage split with head + VRAM DSpark balances to 8|12|12|8 ({0, 8, 20, 32}, bottleneck 12.0);
-            // PCIe-spilled 8/128 shifts further to 8|12|16|4 ({0, 8, 20, 36}, bottleneck 16.0 < 18.0).
+            // PCIe-spilled 8/128 shifts further to 14|10|12|4 ({0, 14, 24, 36}, bottleneck 14.0 < 16.0).
             SplitStageBalance bal4{};
             bal4.active = true;
             bal4.extra_layers[3] = kHeadStageLayerWeight + dspark_stage_layer_weight(128, 128);
             CHECK(snap_split_cuts(40, 4, {0, 8, 14, 28}, always_fits, snapped, true, &bal4) &&
                   snapped == std::vector<int>({0, 8, 20, 32}));
+            // Asymmetric 4-stage split with an interior sm_75 stage (672 vs 768 GB/s):
+            // {0, 8, 20, 32} (8|12|12|8+4) keeps L20 on stage 2; stage 2 at 672 GB/s allows index cuts past 20 too.
+            SplitStageBalance bal4_turing = bal4;
+            bal4_turing.bw[0] = 768.0;
+            bal4_turing.bw[1] = 672.0;
+            bal4_turing.bw[2] = 768.0;
+            bal4_turing.bw[3] = 768.0;
+            CHECK(snap_split_cuts(40, 4, {0, 10, 20, 30}, always_fits, snapped, true, &bal4_turing) &&
+                  snapped == std::vector<int>({0, 8, 20, 32}));
+            // When Stage 2 is the slower card and Stage 1 is capped at <= 14 layers while Stage 2 is capped at <= 8,
+            // 4-stage snapping can use kIndexCuts (> 20) for cut[2] (e.g. {0, 14, 24, 32}: 14|10|8|8).
+            const auto cap_stage2_8 = [](const std::vector<int>& c) { return (c[3] - c[2]) <= 8; };
+            CHECK(snap_split_cuts(40, 4, {0, 14, 24, 32}, cap_stage2_8, snapped, true, nullptr) &&
+                  snapped == std::vector<int>({0, 14, 24, 32}));
+            CHECK(replicated_kv_source(24, 32) == 20 && replicated_kv_source(32, 40) == 20);
             SplitStageBalance bal4_pcie{};
             bal4_pcie.active = true;
             bal4_pcie.extra_layers[3] = kHeadStageLayerWeight + dspark_stage_layer_weight(8, 128);
             CHECK(snap_split_cuts(40, 4, {0, 8, 14, 28}, always_fits, snapped, true, &bal4_pcie) &&
-                  snapped == std::vector<int>({0, 8, 20, 36}));
+                  snapped == std::vector<int>({0, 14, 24, 36}));
+
+            // choose_drafter_card_n respects card_eligible (never places drafter on an ineligible sm_75 stage even if
+            // that stage has the most free VRAM).
+            {
+                const uint64_t r4[4] = {20 * GiB, 48 * GiB, 20 * GiB, 20 * GiB};
+                const uint64_t b4[4] = {14 * GiB, 4 * GiB, 14 * GiB, 14 * GiB};
+                const uint64_t es4[4] = {100 * M, 100 * M, 100 * M, 100 * M};
+                const int sl4[4] = {10, 10, 10, 10};
+                const bool elig4[4] = {true, false, true, true};
+                CHECK(choose_drafter_card_n(4, r4, b4, es4, sl4, 4 * GiB, 4 * GiB, false, 8, UINT64_MAX, nullptr,
+                                            nullptr) == 1);
+                const int picked = choose_drafter_card_n(4, r4, b4, es4, sl4, 4 * GiB, 4 * GiB, false, 8, UINT64_MAX,
+                                                         nullptr, elig4);
+                CHECK(picked != 1 && (picked == 0 || picked == 2 || picked == 3));
+            }
 
             // Closed-loop per-candidate stage-aware DSpark sizing vs naive pre-snap heuristic:
             // Note: planner `room - raw_dense - reserve` is a close estimate of runtime `free_vram` (within a few MiB
@@ -442,7 +486,7 @@ int main() {
             verify_closed_loop(3, 40, {0, 14, 28}, {0, 14, 32}, true);       // 3x40 GiB -> 14|18|8, 128/128 budgeted
             verify_closed_loop(3, 32, {0, 14, 28}, {0, 14, 32}, false);      // 3x32 GiB -> 14|18|8, partial LRU budgeted
             verify_closed_loop(3, 24, {0, 14, 28}, {0, 14, 32}, false);      // 3x24 GiB -> 14|18|8, 8/128 budgeted
-            verify_closed_loop(4, 24, {0, 8, 14, 28}, {0, 8, 20, 36}, true); // 4x24 GiB -> 8|12|16|4, 128/128 budgeted
+            verify_closed_loop(4, 24, {0, 8, 14, 28}, {0, 14, 24, 36}, true); // 4x24 GiB -> 14|10|12|4, 128/128 budgeted
 
             // 2-GPU non-head drafter Card 0 vs Card 1 head: Card 0 has no global_bytes and sizes from its own room.
             const DsparkStageSizing c0_64 = dspark_vram_for_stage(psz, -1, 61 * GiB, 20 * kLayerExp, false);

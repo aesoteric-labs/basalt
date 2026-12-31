@@ -107,8 +107,8 @@ int main(int argc, char** argv) {
     check(model::adapter_names().size() == built, "registering twice keeps one adapter per name");
     if (const model::ModelAdapter* ds = model::find_adapter("deepseek41")) {
         const program::GpuModes gm = ds->gpu_modes();
-        check(gm.peer >= 2 && gm.split >= 3 && gm.peer_ada && gm.split_peer && gm.peer_turing,
-              "deepseek41 declares peer, split+peer, peer_ada and peer_turing");
+        check(gm.peer >= 2 && gm.split >= 4 && gm.peer_ada && gm.split_peer && gm.peer_turing && gm.split_turing,
+              "deepseek41 declares peer, split+peer, peer_ada, peer_turing and split_turing");
         model::Started started;
         check(ds->start({}, started).status == model::Status::Error, "deepseek41 start without a path is an error");
         const auto o = ds->make_options();
@@ -158,7 +158,8 @@ int main(int argc, char** argv) {
     };
     if (const model::ModelAdapter* q = model::find_adapter("qwen4exp")) {
         const program::GpuModes qm = q->gpu_modes();
-        check(!qm.split_peer && !qm.peer_turing, "qwen4exp does not declare split_peer or peer_turing");
+        check(!qm.split_peer && !qm.peer_turing && !qm.split_turing,
+              "qwen4exp does not declare split_peer, peer_turing or split_turing");
         const auto o = q->make_options();
         o->spec_given = true;
         o->spec = 1;

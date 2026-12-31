@@ -116,7 +116,7 @@ __global__ void compress_batch_dev_kernel(const float* ckv, const float* csc, co
 
 // Device-indirect batched index-key writer: identical arithmetic to index_key_kernel, routing each closed row to its
 // segment's comp_ik buffer via seg_comp_ik[row_seg[t]].
-#if BASALT_CUDA_CC >= 90
+#if BASALT_CUDA_CC >= 90 && !defined(BASALT_PEER_TURING)
 __global__ void __cluster_dims__(kKeyBlocks, 1, 1) __launch_bounds__(32 * kKeyRows)
 #else
 __global__ void __launch_bounds__(32 * kKeyRows)
@@ -138,7 +138,7 @@ index_key_batch_dev_kernel(const float* comp_pre, const int32_t* row_of, const i
     for (int i = threadIdx.x; i < kLatent; i += blockDim.x) x[i] = comp_pre[(size_t) t * kLatent + i];
     __syncthreads();
     const int warp = threadIdx.x >> 5;
-#if BASALT_CUDA_CC >= 90
+#if BASALT_CUDA_CC >= 90 && !defined(BASALT_PEER_TURING)
     cg::cluster_group cl = cg::this_cluster();
     const int rank = (int) cl.block_rank();
     __shared__ float part[kKeyRows];

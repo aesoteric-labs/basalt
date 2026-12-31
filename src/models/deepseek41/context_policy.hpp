@@ -94,25 +94,56 @@ struct SplitCardInfo {
 };
 
 /// Decides how many leading cards act as compute stages in `--gpu-mode split` (remaining cards become shared peer stores).
-/// Uses 3 compute stages for 3+ homogeneous/near-equal cards (e.g. 3x RTX A6000 -> 14|14|12), falling back to 2 compute
-/// stages (+ peers) when the 3rd card is strongly asymmetric (<50% VRAM or <50% bandwidth of cards 0..1, or mismatched CC)
-/// or when `--diag-gpu-same` / `--diag-gpu-cut` constrains the split to 2 stages.
-inline int split_compute_count(const std::vector<SplitCardInfo>& cards, bool diag_same = false, int diag_cut = 0) {
-    if (cards.size() <= 2) return (int) cards.size();
-    if (diag_same || diag_cut > 0) return 2;
+/// Selects the largest `nc` in `2..min(cards.size(), kMaxSplitCards)` whose head card (`nc - 1`) matches card 0's
+/// compute capability, whose interior cards (`1..nc - 2`) match card 0's compute capability (or are sm_75 when
+/// `allow_turing_stage` is true), and whose cards all keep >= 50% of the reference main-arch VRAM and bandwidth.
+/// Falls back to 2 stages when `--diag-gpu-same` / `--diag-gpu-cut` constrains the split, provided card 1 matches
+/// card 0's compute capability; returns 0 if no valid split count keeps the head card on card 0's architecture.
+inline int split_compute_count(const std::vector<SplitCardInfo>& cards, bool diag_same = false, int diag_cut = 0,
+                               bool allow_turing_stage =
+#if defined(BASALT_PEER_TURING)
+                                   true
+#else
+                                   false
+#endif
+) {
+    if (cards.size() <= 1) return (int) cards.size();
     const SplitCardInfo& c0 = cards[0];
-    const SplitCardInfo& c1 = cards[1];
-    const SplitCardInfo& c2 = cards[2];
-    if (c0.cc_major > 0 && c2.cc_major > 0 && (c2.cc_major != c0.cc_major || c2.cc_minor != c0.cc_minor)) return 2;
-    if (c0.mem_bytes > 0 && c1.mem_bytes > 0 && c2.mem_bytes > 0) {
-        const uint64_t ref_mem = std::min(c0.mem_bytes, c1.mem_bytes);
-        if (c2.mem_bytes * 2 < ref_mem) return 2;
+    const auto same_cc = [&](const SplitCardInfo& c) {
+        return c0.cc_major == 0 || c.cc_major == 0 || (c.cc_major == c0.cc_major && c.cc_minor == c0.cc_minor);
+    };
+    if (cards.size() == 2) return same_cc(cards[1]) ? 2 : 0;
+    if (diag_same || diag_cut > 0) return same_cc(cards[1]) ? 2 : 0;
+    const auto is_turing = [](const SplitCardInfo& c) { return c.cc_major == 7 && c.cc_minor == 5; };
+    const int max_nc = std::min((int) cards.size(), kMaxSplitCards);
+    for (int nc = max_nc; nc >= 3; --nc) {
+        if (!same_cc(cards[(size_t) (nc - 1)])) continue;   // head card is never an older architecture
+        bool cc_ok = true;
+        for (int k = 1; k < nc - 1; ++k) {
+            if (!same_cc(cards[(size_t) k]) && !(allow_turing_stage && is_turing(cards[(size_t) k]))) {
+                cc_ok = false;
+                break;
+            }
+        }
+        if (!cc_ok) continue;
+        // Reference VRAM and bandwidth from the first two main-arch compute cards (matching 3-stage behavior).
+        uint64_t ref_mem = c0.mem_bytes;
+        double ref_bw = c0.mem_gbps;
+        for (int k = 1; k < nc; ++k) {
+            if (!same_cc(cards[(size_t) k])) continue;
+            if (ref_mem > 0 && cards[(size_t) k].mem_bytes > 0) ref_mem = std::min(ref_mem, cards[(size_t) k].mem_bytes);
+            if (ref_bw > 0.0 && cards[(size_t) k].mem_gbps > 0.0) ref_bw = std::min(ref_bw, cards[(size_t) k].mem_gbps);
+            break;
+        }
+        bool hw_ok = true;
+        for (int k = 1; k < nc; ++k) {
+            const SplitCardInfo& ck = cards[(size_t) k];
+            if (ref_mem > 0 && ck.mem_bytes > 0 && ck.mem_bytes * 2 < ref_mem) { hw_ok = false; break; }
+            if (ref_bw > 0.0 && ck.mem_gbps > 0.0 && ck.mem_gbps * 2.0 < ref_bw) { hw_ok = false; break; }
+        }
+        if (hw_ok) return nc;
     }
-    if (c0.mem_gbps > 0.0 && c1.mem_gbps > 0.0 && c2.mem_gbps > 0.0) {
-        const double ref_bw = std::min(c0.mem_gbps, c1.mem_gbps);
-        if (c2.mem_gbps * 2.0 < ref_bw) return 2;
-    }
-    return 3;
+    return same_cc(cards[1]) ? 2 : 0;
 }
 
 /// Effective main-layer equivalents added to a split stage when scoring multi-stage compute balance:
@@ -176,9 +207,9 @@ inline double split_cut_stage_loads(int n_layers, int nc, const std::vector<int>
 /// Snaps `wanted` stage start layers (`wanted.size() == nc`, `wanted[0] == 0`) to valid boundaries for `nc` stages
 /// (`2 <= nc <= kMaxSplitCards`):
 /// - `nc == 2`: `first[1]` in `split_cuts(n_layers)` (zero KV replication, identical to 2-card behavior).
-/// - `nc >= 3`: `first[1..nc-2]` in `split_cuts(n_layers)` (clean KV boundaries, keeping L20 on stage `nc - 2` or earlier)
-///   and `first[nc-1]` in `index_cuts(n_layers)` (zero `ids_` traffic; `first[nc-1] > 20` replicates only ratio-1 L20 KV + `cand_`,
-///   e.g. `14 | 14 | 12` on 40 layers -> `{0, 14, 28}`).
+/// - `nc >= 3`: `first[1]` in `split_cuts(n_layers)` (clean KV boundary) and `first[2..nc-1]` in `index_cuts(n_layers)`
+///   (zero `ids_` traffic; any cut > 20 replicates only ratio-1 L20 KV + `cand_`, e.g. `14 | 14 | 12` -> `{0, 14, 28}`
+///   for 3 stages and `8 | 12 | 12 | 8` -> `{0, 8, 20, 32}` for 4 stages).
 /// When `balance` is active, ranks valid candidates by minimax effective stage load (including head and drafter
 /// compute weights) and load variance before L1 distance to `wanted`; otherwise minimizes L1 distance to `wanted`.
 /// Returns true with `out` populated for the best-ranked cut that satisfies `fits(first)` (strictly respecting
@@ -198,7 +229,7 @@ inline bool snap_split_cuts(int n_layers, int nc, const std::vector<int>& wanted
             candidates.push_back(cur);
             return;
         }
-        const std::vector<int>& pool = (nc >= 3 && k == nc - 1) ? idx_c : kv_c;
+        const std::vector<int>& pool = (nc >= 3 && k >= 2) ? idx_c : kv_c;
         for (int b : pool) {
             if (b <= min_l) continue;
             cur[(size_t) k] = b;
@@ -305,19 +336,24 @@ inline int choose_drafter_card(const uint64_t room[2], const uint64_t base_no_dr
 /// (especially when `stage_layers[head]` is smaller than earlier stages, e.g. `14 | 14 | 12` where `12L + head + draft ~= 14.1L`).
 /// When `drafter_on_card` is non-null, candidate `cand` is priced with `drafter_on_card[cand]` (each card's own
 /// post-snap DSpark footprint) instead of the scalar `drafter_on_head` / `drafter_on_other` pair.
+/// When `card_eligible` is non-null, only cards with `card_eligible[c] == true` are considered for the drafter.
 inline int choose_drafter_card_n(int nc, const uint64_t* room, const uint64_t* base_no_drafter,
                                  const uint64_t* expert_slot_bytes, const int* stage_layers,
                                  uint64_t drafter_on_head, uint64_t drafter_on_other, bool same_device,
                                  uint64_t expert_floor = 8, uint64_t max_expert_slots = UINT64_MAX,
-                                 const uint64_t* drafter_on_card = nullptr) {
+                                 const uint64_t* drafter_on_card = nullptr,
+                                 const bool* card_eligible = nullptr) {
     if (nc <= 1) return 0;
     const auto card_dsp = [&](int cand) -> uint64_t {
         if (drafter_on_card) return drafter_on_card[cand];
         return cand == nc - 1 ? drafter_on_head : drafter_on_other;
     };
-    if (nc == 2)
+    if (nc == 2) {
+        if (card_eligible && !card_eligible[0] && card_eligible[1]) return 1;
+        if (card_eligible && !card_eligible[1] && card_eligible[0]) return 0;
         return choose_drafter_card(room, base_no_drafter, expert_slot_bytes, card_dsp(1), card_dsp(0),
                                    same_device, expert_floor, max_expert_slots);
+    }
     const int head = nc - 1;
     if (same_device || card_dsp(head) == 0) return head;
     const auto need_on = [&](int cand, int k) -> uint64_t {
@@ -326,6 +362,7 @@ inline int choose_drafter_card_n(int nc, const uint64_t* room, const uint64_t* b
         return b;
     };
     const auto fits = [&](int cand) -> bool {
+        if (card_eligible && !card_eligible[cand]) return false;
         for (int k = 0; k < nc; ++k)
             if (need_on(cand, k) > room[k]) return false;
         return true;

@@ -59,6 +59,61 @@ constexpr int kGemmM = 64, kGemmN = 64, kGemmK = 32, kGemmLd = kGemmK + 8, kGemm
 // (24 bits) so the product keeps fp32 accuracy; the weights are exact bf16.
 __global__ void __launch_bounds__(128) gemm_bf16_kernel(const uint16_t* __restrict__ w, const float* __restrict__ x,
                                                         int T, int in, int out, float* __restrict__ y) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    constexpr int kTileK = 16;
+    __shared__ __align__(16) float xs[kGemmM][kTileK + 4];
+    __shared__ __align__(16) float ws[kGemmN][kTileK + 4];
+    const int tid = threadIdx.x;
+    const int m0 = blockIdx.y * kGemmM, n0 = blockIdx.x * kGemmN;
+    const int tr = tid >> 4, tc = tid & 15;   // 8 x 16 threads -> 8 x 4 tile per thread (64 x 64)
+    const int lr = tid >> 1, lc = (tid & 1) * 8;
+    float acc[8][4] = {};
+    for (int k0 = 0; k0 < in; k0 += kTileK) {
+        const int xm = m0 + lr;
+        float4 x0 = make_float4(0.f, 0.f, 0.f, 0.f), x1 = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (xm < T) {
+            x0 = *reinterpret_cast<const float4*>(x + (size_t) xm * in + k0 + lc);
+            x1 = *reinterpret_cast<const float4*>(x + (size_t) xm * in + k0 + lc + 4);
+        }
+        *reinterpret_cast<float4*>(&xs[lr][lc]) = x0;
+        *reinterpret_cast<float4*>(&xs[lr][lc + 4]) = x1;
+        const int wn = n0 + lr;
+        uint4 wv = make_uint4(0u, 0u, 0u, 0u);
+        if (wn < out) wv = *reinterpret_cast<const uint4*>(w + (size_t) wn * in + k0 + lc);
+        ws[lr][lc + 0] = bf16_to_f32((uint16_t) (wv.x & 0xffffu));
+        ws[lr][lc + 1] = bf16_to_f32((uint16_t) (wv.x >> 16));
+        ws[lr][lc + 2] = bf16_to_f32((uint16_t) (wv.y & 0xffffu));
+        ws[lr][lc + 3] = bf16_to_f32((uint16_t) (wv.y >> 16));
+        ws[lr][lc + 4] = bf16_to_f32((uint16_t) (wv.z & 0xffffu));
+        ws[lr][lc + 5] = bf16_to_f32((uint16_t) (wv.z >> 16));
+        ws[lr][lc + 6] = bf16_to_f32((uint16_t) (wv.w & 0xffffu));
+        ws[lr][lc + 7] = bf16_to_f32((uint16_t) (wv.w >> 16));
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < kTileK; ++kk) {
+            float av[8], bv[4];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) av[i] = xs[tr * 8 + i][kk];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) bv[j] = ws[tc * 4 + j][kk];
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] = fmaf(av[i], bv[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int m = m0 + tr * 8 + i;
+        if (m >= T) break;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int n = n0 + tc * 4 + j;
+            if (n < out) y[(size_t) m * out + n] = acc[i][j];
+        }
+    }
+#else
     __shared__ __align__(128) __nv_bfloat16 xh[kGemmM * kGemmLd];
     __shared__ __align__(128) __nv_bfloat16 xl[kGemmM * kGemmLd];
     __shared__ __align__(128) __nv_bfloat16 xm[kGemmM * kGemmLd];
@@ -129,6 +184,7 @@ __global__ void __launch_bounds__(128) gemm_bf16_kernel(const uint16_t* __restri
         for (int c = lane; c < kGemmN; c += 32)
             if (n0 + c < out) y[(size_t) m * out + n0 + c] = cs[(16 * warp + r) * kGemmCLd + c];
     }
+#endif
 }
 
 // The 32-column index projection uses two warps per 16 tokens.
@@ -184,6 +240,9 @@ __device__ __forceinline__ void index_weights_stage(const uint16_t* __restrict__
             if (m < T) y[(size_t) m * 32 + n] = acc[u][i];
         }
     }
+#elif defined(__CUDA_ARCH__)
+    // Caller (`index_weights_kernel`) is single-warp; pass explicit per-block scratch pointers from the kernel.
+    (void) w; (void) x; (void) T; (void) in; (void) y; (void) tile; (void) lane;
 #else
     (void) w; (void) x; (void) T; (void) in; (void) y; (void) tile; (void) lane;
 #endif
@@ -191,7 +250,53 @@ __device__ __forceinline__ void index_weights_stage(const uint16_t* __restrict__
 
 __global__ void __launch_bounds__(32) index_weights_kernel(const uint16_t* __restrict__ w, const float* __restrict__ x,
                                                           int T, int in, float* __restrict__ y) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    __shared__ __align__(16) float sx[16][20];
+    __shared__ __align__(16) float sw[16][20];
+    const int tile = (int) blockIdx.x, lane = (int) threadIdx.x;
+    const int m0 = (tile >> 1) * 16;
+    const int n0 = (tile & 1) * 16;
+    const int r0 = lane >> 2, c0 = lane & 3;
+    const int lr = lane >> 1, lc = (lane & 1) * 8;
+    float acc[2][4] = {};
+    for (int k = 0; k < in; k += 16) {
+        const int xm = min(m0 + lr, T - 1);
+        *reinterpret_cast<float4*>(&sx[lr][lc]) = *reinterpret_cast<const float4*>(x + (size_t) xm * in + k + lc);
+        *reinterpret_cast<float4*>(&sx[lr][lc + 4]) =
+            *reinterpret_cast<const float4*>(x + (size_t) xm * in + k + lc + 4);
+        const uint4 wv = *reinterpret_cast<const uint4*>(w + (size_t) (n0 + lr) * in + k + lc);
+        sw[lr][lc + 0] = bf16_to_f32((uint16_t) (wv.x & 0xffffu));
+        sw[lr][lc + 1] = bf16_to_f32((uint16_t) (wv.x >> 16));
+        sw[lr][lc + 2] = bf16_to_f32((uint16_t) (wv.y & 0xffffu));
+        sw[lr][lc + 3] = bf16_to_f32((uint16_t) (wv.y >> 16));
+        sw[lr][lc + 4] = bf16_to_f32((uint16_t) (wv.z & 0xffffu));
+        sw[lr][lc + 5] = bf16_to_f32((uint16_t) (wv.z >> 16));
+        sw[lr][lc + 6] = bf16_to_f32((uint16_t) (wv.w & 0xffffu));
+        sw[lr][lc + 7] = bf16_to_f32((uint16_t) (wv.w >> 16));
+        __syncwarp();
+#pragma unroll
+        for (int kk = 0; kk < 16; ++kk) {
+            const float a0 = sx[r0][kk], a1 = sx[r0 + 8][kk];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float b = sw[c0 * 4 + j][kk];
+                acc[0][j] = fmaf(a0, b, acc[0][j]);
+                acc[1][j] = fmaf(a1, b, acc[1][j]);
+            }
+        }
+        __syncwarp();
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int m = m0 + r0 + 8 * i;
+        if (m < T) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) y[(size_t) m * 32 + n0 + c0 * 4 + j] = acc[i][j];
+        }
+    }
+#else
     index_weights_stage(w, x, T, in, y, blockIdx.x, threadIdx.x);
+#endif
 }
 
 // A row of blockDim.x 16-byte words per block.
@@ -311,29 +416,26 @@ int device_sms() {
 template <int kTok>
 void launch_idx_score_tc(dim3 g, cudaStream_t s, const float* iq, const float* iw, const int32_t* pos, int n_tokens,
                          const uint8_t* ik, int n_comp, int ratio, float w_scale, float* scores) {
-    constexpr size_t kSmem = tc_smem_bytes<kTok>();
-    static_assert(kSmem <= 49152, "MXFP4 indexer smem fits in default 48 KB dynamic shared memory");
-    kernels::launch_pdl(idx_score_tc_kernel<kTok>, g, dim3(kTok * 64), kSmem, s, iq, iw, pos, n_tokens, ik, n_comp,
-                        ratio, w_scale, scores);
+    static_assert(tc_smem_bytes<kTok>() <= 49152, "MXFP4 indexer smem fits in default 48 KB dynamic shared memory");
+    kernels::launch_pdl(idx_score_tc_kernel<kTok>, g, dim3(kTok * 64), tc_smem_bytes_dev<kTok>(), s, iq, iw, pos,
+                        n_tokens, ik, n_comp, ratio, w_scale, scores);
 }
 
 template <int kTok>
 void launch_idx_score_l2_shared_batch_tc(dim3 g, cudaStream_t s, const float* iq, const float* iw, const int32_t* qpos,
                                          int ratio, int block_size, float w_scale, uint8_t* union_ws, float* scores,
                                          const L2BatchDesc& desc) {
-    constexpr size_t kSmem = tc_smem_bytes<kTok>();
-    static_assert(kSmem <= 49152, "MXFP4 L2 shared indexer smem fits in default 48 KB dynamic shared memory");
-    kernels::launch_pdl(idx_score_l2_shared_batch_tc_kernel<kTok>, g, dim3(kTok * 64), kSmem, s, iq, iw, qpos, ratio,
-                        block_size, w_scale, union_ws, scores, desc);
+    static_assert(tc_smem_bytes<kTok>() <= 49152, "MXFP4 L2 shared indexer smem fits in default 48 KB dynamic shared memory");
+    kernels::launch_pdl(idx_score_l2_shared_batch_tc_kernel<kTok>, g, dim3(kTok * 64), tc_smem_bytes_dev<kTok>(), s,
+                        iq, iw, qpos, ratio, block_size, w_scale, union_ws, scores, desc);
 }
 
 template <int kTok>
 void launch_idx_score_seg_batch_tc(dim3 g, cudaStream_t s, const float* iq, const float* iw, const int32_t* qpos,
                                    int ratio, float w_scale, float* scores, const SegScoreDesc& desc) {
-    constexpr size_t kSmem = tc_smem_bytes<kTok>();
-    static_assert(kSmem <= 49152, "MXFP4 batched indexer smem fits in default 48 KB dynamic shared memory");
-    kernels::launch_pdl(idx_score_seg_batch_tc_kernel<kTok>, g, dim3(kTok * 64), kSmem, s, iq, iw, qpos, ratio,
-                        w_scale, scores, desc);
+    static_assert(tc_smem_bytes<kTok>() <= 49152, "MXFP4 batched indexer smem fits in default 48 KB dynamic shared memory");
+    kernels::launch_pdl(idx_score_seg_batch_tc_kernel<kTok>, g, dim3(kTok * 64), tc_smem_bytes_dev<kTok>(), s, iq, iw,
+                        qpos, ratio, w_scale, scores, desc);
 }
 
 void run_level2_tc(const IndexerArgs& a, const float* iq, const float* iw, const int32_t* pos, int n_tokens,
@@ -388,8 +490,8 @@ void run_level2_tc(const IndexerArgs& a, const float* iq, const float* iw, const
     const int n_tiles = (max_cand + kTcRows - 1) / kTcRows;
     const int target = std::max(kL2Blocks, (6 * device_sms()) / n_tokens);
     const dim3 g(std::max(1, std::min(n_tiles, target)), n_tokens);
-    kernels::launch_pdl(idx_score_l2_tc_kernel, g, dim3(kL2Threads), kL2Smem, s, iq, iw, pos, a.comp_ik, a.n_comp,
-                        a.ratio, a.block_size, a.cand_ids, a.cand_n, w_scale, scores);
+    kernels::launch_pdl(idx_score_l2_tc_kernel, g, dim3(kL2Threads), l2_smem_bytes_dev(), s, iq, iw, pos, a.comp_ik,
+                        a.n_comp, a.ratio, a.block_size, a.cand_ids, a.cand_n, w_scale, scores);
     check_launch("idx_score_l2_tc");
     kernels::launch_pdl(topk_l2_kernel, dim3(n_tokens), dim3(kTopkThreads), 0, s, scores, a.n_comp, kTopK, a.out_ids,
                         kTopK, a.out_n, pos, a.ratio, a.block_size, a.cand_ids, a.cand_n);

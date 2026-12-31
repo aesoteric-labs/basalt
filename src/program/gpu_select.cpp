@@ -211,9 +211,9 @@ std::string peer_build_flag(const GpuCard& g) {
 
 // The main GPU runs the model's full decode/prefill kernels — this build's target compute capability only.
 bool gpu_main_supported(const GpuCard& c) { return c.cc_major == 0 || core::cuda_cc_is_ours(c.cc_major, c.cc_minor); }
-// sm_89 (Ada, -DPEER_ADA=ON), sm_86 / sm_80 (Ampere, -DPEER_AMPERE=ON), and sm_75 (Turing, -DPEER_TURING=ON,
-// STQ/EXL3 routed experts only) are the older architectures the peer kernels can be compiled for; a peer card of any
-// other older arch, or one whose option is off, is rejected here rather than failing later with 'no kernel image'.
+// sm_89 (Ada, -DPEER_ADA=ON), sm_86 / sm_80 (Ampere, -DPEER_AMPERE=ON), and sm_75 (Turing, -DPEER_TURING=ON)
+// are the older architectures the peer kernels can be compiled for; a peer card of any other older arch, or one
+// whose option is off, is rejected here rather than failing later with 'no kernel image'.
 bool gpu_peer_supported(const GpuCard& c) {
     if (c.cc_major == 0 || core::cuda_cc_is_ours(c.cc_major, c.cc_minor)) return true;
 #if defined(BASALT_PEER_ADA)
@@ -227,6 +227,65 @@ bool gpu_peer_supported(const GpuCard& c) {
 #endif
     return false;
 }
+
+bool gpu_turing_stage_supported(const GpuCard& c) {
+#if defined(BASALT_PEER_TURING)
+    return c.cc_major == 7 && c.cc_minor == 5;
+#else
+    (void) c;
+    return false;
+#endif
+}
+
+namespace {
+
+constexpr size_t kMaxSplitStages = 4;
+
+enum class SplitCardRole { Main, InteriorTuring, TrailingPeer, Invalid };
+
+// Classifies card `idx` (`idx >= 1`) in a split-mode card list so `choose_gpus` and `check_gpu_modes` enforce the
+// exact same placement contract:
+// - Main-arch cards are always valid compute stages.
+// - An sm_75 card is an interior non-head compute stage only when a main-arch card follows it within the compute
+//   stage window (`0..min(count, kMaxSplitStages)-1`), so it can never become the head card.
+// - A trailing older card is a shared peer store only when no main-arch card follows it and at least two main-arch
+//   compute cards precede it (`idx >= 2`).
+SplitCardRole split_card_role(const std::vector<GpuCard>& visible, const std::vector<int>& cards, size_t idx) {
+    const int k = cards[idx];
+    if (k < 0 || (size_t) k >= visible.size()) return SplitCardRole::Main;
+    const GpuCard& g = visible[(size_t) k];
+    if (gpu_main_supported(g)) return SplitCardRole::Main;
+    const size_t stage_limit = std::min(cards.size(), kMaxSplitStages);
+    bool has_main_after_in_stages = false;
+    for (size_t j = idx + 1; j < stage_limit; ++j) {
+        const int kj = cards[j];
+        if (kj >= 0 && (size_t) kj < visible.size() && gpu_main_supported(visible[(size_t) kj])) {
+            has_main_after_in_stages = true;
+            break;
+        }
+    }
+    if (idx < stage_limit - 1 && has_main_after_in_stages && g.cc_major == 7 && g.cc_minor == 5)
+        return SplitCardRole::InteriorTuring;
+    bool has_main_after_any = has_main_after_in_stages;
+    for (size_t j = std::max(idx + 1, stage_limit); !has_main_after_any && j < cards.size(); ++j) {
+        const int kj = cards[j];
+        if (kj >= 0 && (size_t) kj < visible.size() && gpu_main_supported(visible[(size_t) kj])) {
+            has_main_after_any = true;
+            break;
+        }
+    }
+    if (idx >= 2 && !has_main_after_any) {
+        size_t main_before = 0;
+        for (size_t j = 0; j < idx; ++j) {
+            const int kj = cards[j];
+            if (kj >= 0 && (size_t) kj < visible.size() && gpu_main_supported(visible[(size_t) kj])) ++main_before;
+        }
+        if (main_before >= 2) return SplitCardRole::TrailingPeer;
+    }
+    return SplitCardRole::Invalid;
+}
+
+}  // namespace
 
 std::string gpu_label(const std::vector<GpuCard>& visible, int index) {
     std::string s = "GPU " + std::to_string(index);
@@ -307,8 +366,9 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
     }
     // the cards after the main one: a peer takes this build's capability, or an older architecture the build was
     // told to cover (sm_89 with -DPEER_ADA=ON, sm_86/sm_80 with -DPEER_AMPERE=ON, sm_75 with -DPEER_TURING=ON);
-    // split needs at least two compute cards of this capability first (cards 0 and 1), while trailing cards (idx >= 2)
-    // may be supported peer cards when the model supports split+peer; tensor takes this capability only.
+    // split takes this capability on card 0 and at least one later card (the head card), allows interior sm_75
+    // compute stages when -DPEER_TURING=ON (before a later main-arch card), and allows trailing supported peer cards
+    // (idx >= 2) when the model supports split+peer; tensor takes this capability only.
     for (size_t idx = 1; known && idx < count; ++idx) {
         const GpuCard& g = visible[(size_t) c.cards[idx]];
         const std::string who = gpu_label(visible, c.cards[idx]);
@@ -318,8 +378,13 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
                 return refuse("gpu-mode peer: " + who + " is " + arch_name(g) +
                               (!flag.empty() ? "; peer takes " + arch_name(g) + " in a " + flag + " build"
                                              : "; peer runs on " + core::cuda_cc_name() + " cards"));
-        } else if (mode == GpuMode::Split && idx >= 2 && gpu_peer_supported(g)) {
-            continue;
+        } else if (mode == GpuMode::Split) {
+            const SplitCardRole role = split_card_role(visible, c.cards, idx);
+            if (role == SplitCardRole::Main) continue;
+            if (role == SplitCardRole::InteriorTuring && gpu_turing_stage_supported(g)) continue;
+            if (role == SplitCardRole::TrailingPeer && gpu_peer_supported(g)) continue;
+            return refuse("gpu-mode " + mode_text + ": " + who + " is " + arch_name(g) + "; split and tensor run on " + core::cuda_cc_name() + " cards" +
+                          (!flag.empty() ? " (peer takes " + arch_name(g) + " in a " + flag + " build)" : std::string()));
         } else if (!gpu_main_supported(g)) {
             return refuse("gpu-mode " + mode_text + ": " + who + " is " + arch_name(g) + "; split and tensor run on " + core::cuda_cc_name() + " cards" +
                           (!flag.empty() ? " (peer takes " + arch_name(g) + " in a " + flag + " build)" : std::string()));
@@ -362,7 +427,10 @@ std::string check_gpu_modes(const GpuChoice& c, const std::string& model, const 
                 return "gpu-mode peer: " + gpu_label(visible, k) + " is " + arch_name(g) + "; " + model +
                        " runs peer on " + core::cuda_cc_name() + " cards";
         } else if (c.mode == GpuMode::Split) {
-            if (i < 2 || !m.split_peer || !peer_arch_ok(g)) {
+            const SplitCardRole role = split_card_role(visible, c.cards, i);
+            const bool turing_interior_ok = role == SplitCardRole::InteriorTuring && m.split_turing;
+            const bool trailing_peer_ok = role == SplitCardRole::TrailingPeer && m.split_peer && peer_arch_ok(g);
+            if (!turing_interior_ok && !trailing_peer_ok) {
                 const std::string flag = peer_build_flag(g);
                 const std::string hint = (m.peer > 0 && peer_arch_ok(g) && !flag.empty())
                                              ? " (peer takes " + arch_name(g) + " in a " + flag + " build)"

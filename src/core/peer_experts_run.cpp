@@ -226,12 +226,11 @@ bool same_kernels(const basalt::kernels::NativeExpertLayout& a, const basalt::ke
 
 bool PeerExperts::reject_non_stq_on_older_peer(std::string& err) const {
     if (cc_major_ == 0 || cc_major_ >= 8) return false;
-    if (cc_major_ == 7 && cc_minor_ == 5) {
-        err = "peer experts: peer card is sm_75: -DPEER_TURING=ON supports STQ/EXL3 routed experts only";
-        return true;
-    }
+#if defined(BASALT_PEER_TURING)
+    if (cc_major_ == 7 && cc_minor_ == 5) return false;
+#endif
     err = "peer experts: peer card is sm_" + std::to_string(cc_major_) + std::to_string(cc_minor_) +
-          ": peer kernels require sm_80+ (or sm_75 for STQ/EXL3 with -DPEER_TURING=ON)";
+          ": peer kernels require sm_80+ (or sm_75 with -DPEER_TURING=ON)";
     return true;
 }
 
@@ -250,6 +249,10 @@ bool PeerExperts::preload_layouts(const std::vector<kernels::NativeExpertLayout>
             continue;
         }
         if (reject_non_stq_on_older_peer(err)) return false;
+        if (cc_major_ == 7 && cc_minor_ == 5 && (L.gu_type == 46 || L.up_type == 46 || L.d_type == 46)) {
+            err = "peer experts: peer card is sm_75: MXFP8 routed experts require sm_80+";
+            return false;
+        }
         bool seen = false;
         for (const auto& o : preloaded) seen = seen || same_kernels(o, L);
         if (seen) continue;
