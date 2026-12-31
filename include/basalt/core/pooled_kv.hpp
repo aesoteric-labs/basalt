@@ -67,6 +67,8 @@ public:
     /// A cache of `per_cell` bytes a position over `cells` positions, reserved on the current device and backed on demand;
     /// its fixed address (null with `err` when the range cannot be reserved).
     void* add(uint64_t per_cell, int64_t cells, std::string& err);
+    /// Same as `add`, using caller-supplied VMM operations (for CPU tests without a GPU).
+    void* add_with_ops(uint64_t per_cell, int64_t cells, const ElasticVmmOps* ops, std::string& err);
     /// Caches of `per_cell[i]` bytes a position over `cells` positions in one range, a position's cells side by side (each
     /// at a 16-byte offset): cache i's cell p at at[i] + p * stride. The range maps whole allocation granules as the
     /// conversation grows, so a sequence's cells cost one granule of every stride x granule positions, not a granule of
@@ -83,17 +85,36 @@ public:
     bool back(int64_t positions, SharedKvPool& shared, void* stream, bool& refused, std::string& err, uint64_t keep_free = 0);
     /// Every cache past `positions` given back to `shared` (the device is synchronised first: ElasticArray::trim).
     void trim(int64_t positions, SharedKvPool& shared);
+    /// Shares the first `positions` positions from `src` into this session's caches using Copy-on-Write physical page
+    /// sharing for all full immutable granules and a single-page copy for any partial boundary granule. When
+    /// `immutable_positions >= 0`, only granules completely inside `[0, immutable_positions)` are shared read-only (the
+    /// remaining tail up to `positions` is copied privately so an active `src` may keep appending). Rolls back cleanly
+    /// on refusal/error.
+    bool share_prefix(const PooledKv& src, int64_t positions, SharedKvPool& shared, void* stream, bool& refused,
+                      std::string& err, uint64_t keep_free = 0, int64_t immutable_positions = -1);
+    /// Splits any Copy-on-Write shared pages overlapping `[from_pos, to_pos)` before a write or overwrite.
+    /// O(1) no-op when no page is shared.
+    bool ensure_writable(int64_t from_pos, int64_t to_pos, SharedKvPool& shared, void* stream, bool& refused,
+                         std::string& err, uint64_t keep_free = 0);
     bool empty() const { return arrays_.empty(); }
     int64_t backed() const { return backed_; }
-    /// True when `positions` already fits inside the currently mapped pages with zero new allocation/growth.
-    bool fits_backed(int64_t positions) const {
-        if (arrays_.empty() || positions <= backed_) return true;
+    /// True when `positions` already fits inside the currently mapped pages with zero new allocation/growth and (when
+    /// `write_from >= 0`) no shared page overlapping `[write_from, positions)` needs a CoW split.
+    bool fits_backed(int64_t positions, int64_t write_from = -1) const {
+        if (arrays_.empty()) return true;
+        if (write_from >= 0 && has_shared_in_range(write_from, positions)) return false;
+        if (positions <= backed_) return true;
         return backed_ > 0 && usable() && growth(positions) == 0;
     }
     /// Advances logical `backed_` within already-mapped pages (no-op unless `fits_backed(positions)` holds).
     void advance_within_backed(int64_t positions) {
         if (positions > backed_ && fits_backed(positions)) backed_ = positions;
     }
+    bool any_shared() const;
+    bool has_shared_in_range(int64_t from_pos, int64_t to_pos) const;
+    uint64_t shared_bytes() const;
+    size_t array_count() const { return arrays_.size(); }
+    const ElasticArray* array_at(size_t i) const { return i < arrays_.size() ? arrays_[i].get() : nullptr; }
     /// The device bytes the caches map now.
     uint64_t backing() const;
     /// ... of them the per-position caches (the fixed regions left out).

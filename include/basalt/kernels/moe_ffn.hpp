@@ -75,6 +75,10 @@ size_t tile_row_bytes(int64_t n_embd);
 /// `src` to `dst` (the plan block of a host-planned share; null with 0: none). Every pointer may be mapped host memory.
 void rows_xh(const NativeExpertLayout& L, const float* x, int rows, uint16_t* xh, const void* src, void* dst, int n_words,
              void* stream);
+/// Row-compacted variant of rows_xh: converts only `*active_count` rows (<= max_rows) gathered via `active_tok` into
+/// contiguous rows `xh[0..*active_count)` while copying `n_words` words from `src` to `dst`.
+void rows_xh_active(const NativeExpertLayout& L, const float* x, int max_rows, uint16_t* xh, const void* src, void* dst,
+                    int n_words, const int32_t* active_tok, const int32_t* active_count, void* stream);
 /// gate_up_tile / down_tile for a layout `tile_layout_ok` accepts, on rows already in xh: h [entry][n_ff] then y
 /// [pair][n_embd] (FP32, at the plan's dst). `n_expert` bounds the groups; p.pairs the entries (the grid's size: a plan
 /// whose counts are read on the device may hold fewer).

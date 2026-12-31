@@ -1,9 +1,10 @@
-// src/core/peer_experts_run.cpp - peer experts: planning, launching and the fetched-expert path.
+// src/core/peer_experts_run.cpp - peer experts: planning, row compaction, on-peer weighted reduction, and launches.
 #include "peer_experts_internal.hpp"
 #include "basalt/core/pcie_d2h_fence.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/core/peer_plan.hpp"
 #include "basalt/core/window_clock.hpp"
 
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -53,57 +54,152 @@ void tile_experts(const basalt::kernels::NativeExpertLayout& L, int n_expert, co
     moe::down_layout(L, n_expert, p, static_cast<const uint16_t*>(scratch), out, s);
 }
 
+void copy_reduce_plan(Meta& dst, const PeerActivePlan& ap, bool linear_dst = false) {
+    for (int m = 0; m <= ap.n_active; ++m) dst.reduce_start[m] = ap.reduce_start[(size_t) m];
+    for (int m = 0; m < ap.n_active; ++m) dst.reduce_dst[m] = linear_dst ? m : ap.reduce_dst[(size_t) m];
+    const int total = (int) ap.reduce_src.size();
+    for (int r = 0; r < total; ++r) {
+        dst.reduce_src[r] = ap.reduce_src[(size_t) r];
+        dst.reduce_w[r] = ap.reduce_w[(size_t) r];
+    }
+}
+
+/// Copies only the active FP32 rows from host `src` to device `dst` (staging through pinned `h_stage` when given).
+bool copy_active_fp32_runs(float* dst, const float* src, float* h_stage, const int32_t* active_tok, int n_active,
+                           int64_t n_embd, cudaStream_t s, std::string& err) {
+    if (h_stage != nullptr) {
+        const size_t row_bytes = (size_t) n_embd * sizeof(float);
+        for (int i = 0; i < n_active; ++i)
+            std::memcpy(h_stage + (size_t) i * (size_t) n_embd, src + (size_t) active_tok[i] * (size_t) n_embd,
+                        row_bytes);
+        return ck(cudaMemcpyAsync(dst, h_stage, (size_t) n_active * row_bytes, cudaMemcpyHostToDevice, s),
+                  "compacted input", err);
+    }
+    for (int i = 0; i < n_active;) {
+        int j = i + 1;
+        while (j < n_active && active_tok[j] == active_tok[j - 1] + 1) ++j;
+        const size_t cnt = (size_t) (j - i);
+        const size_t bytes = cnt * (size_t) n_embd * sizeof(float);
+        if (!ck(cudaMemcpyAsync(dst + (size_t) i * (size_t) n_embd,
+                                src + (size_t) active_tok[i] * (size_t) n_embd, bytes, cudaMemcpyHostToDevice, s),
+                "compacted input", err))
+            return false;
+        i = j;
+    }
+    return true;
+}
+
 }  // namespace
 
-bool PeerExperts::plan(int64_t layer, const int32_t* ids, int64_t n_tok, int64_t k, const int32_t* kind, int& groups,
-                       int& rows, std::string& err) {
+bool PeerExperts::plan(int64_t layer, const int32_t* ids, int64_t n_tok, int64_t k, const int32_t* kind,
+                       const float* weights, const int32_t* reduce_dst, int& groups, int& rows, int& active_tok,
+                       std::string& err) {
     row_of_.clear();
     plan_experts_.clear();
-    groups = rows = 0;
-    const int64_t n = n_tok * k;
-    bool ok = n <= g_cap;
-    if (!ok) err = "peer experts: window too large";
+    fplan_experts_.clear();
+    groups = rows = active_tok = 0;
+    fetched_groups_ = fetched_rows_ = fetched_reduce_toks_ = 0;
     Meta& m = *(Meta*) h_meta_;
-    // distinct experts in routing order; each one's entries become compact rows
-    for (int64_t i = 0; ok && kind && i < n; ++i) {
-        if (kind[i] != 2) continue;
-        bool seen = false;
-        for (int64_t j = 0; j < i; ++j)
-            if (kind[j] == 2 && ids[j] == ids[i]) { seen = true; break; }
-        if (seen) continue;
-        const int32_t slot = res_[(size_t) (layer * n_expert_ + ids[i])];
+    std::memset(m.count, 0, sizeof(m.count));
+    m.start[0] = 0;
+
+    PeerActivePlan ap;
+    if (!build_peer_active_plan(ids, n_tok, k, kind, weights, reduce_dst, ap, err, g_cap)) return false;
+
+    if (layer < 0 || layer >= n_layers_) {
+        err = "peer experts: layer out of range";
+        std::memset(m.count, 0, sizeof(m.count));
+        return false;
+    }
+    for (int g = 0; g < ap.res_groups; ++g) {
+        const int32_t eid = ap.res_experts[(size_t) g];
+        if (eid < 0 || eid >= n_expert_) {
+            err = "peer experts: expert id out of range";
+            std::memset(m.count, 0, sizeof(m.count));
+            return false;
+        }
+        const int32_t slot = res_[(size_t) (layer * n_expert_ + eid)];
         if (slot < 0) {
             err = "peer experts: an entry was planned for the peer but is not resident";
-            ok = false;
-            groups = rows = 0;
-            row_of_.clear();
-            plan_experts_.clear();
-            break;
+            std::memset(m.count, 0, sizeof(m.count));
+            return false;
         }
-        m.ptr[groups] = (unsigned long long) cache_.device_slot(slot);
-        m.start[groups] = rows;
-        plan_experts_.push_back(ids[i]);
-        for (int64_t j = i; j < n; ++j)
-            if (kind[j] == 2 && ids[j] == ids[i]) {
-                m.dst[rows] = rows;
-                m.tok[rows] = (int32_t) (j / k);
-                m.out_row[rows] = (int32_t) j;
-                row_of_.push_back((int32_t) j);
-                ++rows;
-            }
-        ++groups;
+        m.ptr[g] = (unsigned long long) cache_.device_slot(slot);
+        m.start[g] = ap.res_start[(size_t) g];
     }
-    m.start[groups] = rows;
-    m.count[0] = groups;
-    m.count[1] = rows;
+    m.start[ap.res_groups] = ap.res_rows;
+    for (int r = 0; r < ap.res_rows; ++r) {
+        m.dst[r] = ap.res_dst[(size_t) r];
+        m.tok[r] = ap.res_tok[(size_t) r];
+        m.out_row[r] = ap.res_out_row[(size_t) r];
+    }
+    for (int a = 0; a < ap.n_active; ++a) m.active_tok[a] = ap.active_tok[(size_t) a];
+
+    if (ap.fetch_rows > 0) {
+        if (!h_fplan_) {
+            err = "peer experts: fetched entries planned without open_scratch";
+            std::memset(m.count, 0, sizeof(m.count));
+            return false;
+        }
+        Meta& fm = *(Meta*) h_fplan_;
+        std::memset(fm.count, 0, sizeof(fm.count));
+        for (int g = 0; g < ap.fetch_groups; ++g) {
+            const int32_t eid = ap.fetch_experts[(size_t) g];
+            int s = 0;
+            while (s < scratch_used_ && scratch_[(size_t) s] != eid) ++s;
+            if (s == scratch_used_) {
+                err = "peer experts: an entry was planned in a scratch slot that holds no such expert";
+                std::memset(m.count, 0, sizeof(m.count));
+                return false;
+            }
+            fm.ptr[g] = (unsigned long long) scratch_ptr_[(size_t) s];
+            fm.start[g] = ap.fetch_start[(size_t) g];
+        }
+        fm.start[ap.fetch_groups] = ap.fetch_rows;
+        for (int r = 0; r < ap.fetch_rows; ++r) {
+            fm.dst[r] = ap.fetch_dst[(size_t) r];
+            fm.tok[r] = ap.fetch_tok[(size_t) r];
+            fm.out_row[r] = ap.fetch_out_row[(size_t) r];
+        }
+        fm.count[0] = ap.fetch_groups;
+        fm.count[1] = ap.fetch_rows;
+        fm.count[2] = ap.n_active;
+        fm.count[3] = ap.reduce ? 0 : ap.fetch_rows;
+        fm.count[4] = ap.reduce ? ap.n_active : 0;
+        if (ap.reduce) copy_reduce_plan(fm, ap);
+        fplan_experts_ = std::move(ap.fetch_experts);
+        fetched_groups_ = ap.fetch_groups;
+        fetched_rows_ = ap.fetch_rows;
+        fetched_reduce_toks_ = ap.reduce ? ap.n_active : 0;
+        experts_ += ap.fetch_groups;
+        entries_ += ap.fetch_rows;
+    }
+
+    m.count[0] = ap.res_groups;
+    m.count[1] = ap.res_rows;
+    m.count[2] = ap.n_active;
+    if (ap.reduce) {
+        m.count[3] = 0;
+        m.count[4] = ap.fetch_rows == 0 ? ap.n_active : 0;
+        if (ap.fetch_rows == 0) copy_reduce_plan(m, ap);
+        row_of_ = ap.reduce_dst;
+    } else {
+        m.count[3] = ap.res_rows;
+        m.count[4] = 0;
+        row_of_ = ap.res_out_row;
+    }
+    plan_experts_ = std::move(ap.res_experts);
+    groups = ap.res_groups;
+    rows = ap.res_rows;
+    active_tok = ap.n_active;
     experts_ += groups;
     entries_ += rows;
-    return ok;
+    return true;
 }
 
 bool PeerExperts::launch_stq_v8(int64_t layer, void* h_meta, const void* meta_map, void* d_meta,
                                 const std::vector<int32_t>& experts, int groups, int rows, cudaStream_t s,
-                                std::string& err, float* out_override) {
+                                std::string& err, float* out_override, bool emit_scatter, int reduce_toks) {
     if (groups <= 0 || rows <= 0) return true;
     if (armed_L_.gate_softcap > 0.f || armed_L_.up_softcap > 0.f || armed_L_.gelu) {
         err = "peer experts: STQ/EXL3 peer dispatch does not support GELU or SwiGLU softcaps";
@@ -190,15 +286,22 @@ bool PeerExperts::launch_stq_v8(int64_t layer, void* h_meta, const void* meta_ma
     basalt::kernels::exl3_expert_grouped_v8(n_embd_, n_ff_, dm->ptr, dm->start, dm->count, dm->dst, dm->tok,
                                             dm->vec_off, dm->dn_off, dm->gu_idx, gu_b, n_gu, dm->d_idx, d_b, n_d,
                                             rows, d_x_, d_scratch_, d_out_, s, armed_L_.swiglu_limit, max_rows);
-    if (out_override != nullptr) {
-        try {
-            basalt::kernels::scatter_rows_f32(d_out_, out_override, dm->out_row, rows, n_embd_, s);
-        } catch (const std::exception& e) {
-            err = std::string("peer experts: scatter: ") + e.what();
-            return false;
+    float* dst = out_override != nullptr ? out_override : scatter_dst();
+    if (dst == nullptr) return true;
+    if (reduce_toks > 0) {
+        basalt::kernels::reduce_weighted_rows_f32(d_out_, dst, dm->reduce_start, dm->reduce_src, dm->reduce_w,
+                                                  dm->reduce_dst, reduce_toks, n_embd_, s);
+    } else if (emit_scatter) {
+        if (out_override != nullptr) {
+            try {
+                basalt::kernels::scatter_rows_f32(d_out_, out_override, dm->out_row, rows, n_embd_, s);
+            } catch (const std::exception& e) {
+                err = std::string("peer experts: scatter: ") + e.what();
+                return false;
+            }
+        } else {
+            basalt::kernels::scatter_rows_f32(d_out_, dst, dm->out_row, rows, n_embd_, s, dm->count + 3);
         }
-    } else if (float* dst = scatter_dst(); dst != nullptr) {
-        basalt::kernels::scatter_rows_f32(d_out_, dst, dm->out_row, rows, n_embd_, s, dm->count + 1);
     }
     return true;
 }
@@ -225,28 +328,29 @@ bool PeerExperts::preload_layouts(const std::vector<kernels::NativeExpertLayout>
         bool seen = false;
         for (const auto& o : preloaded) seen = seen || same_kernels(o, L);
         if (seen) continue;
-        // the empty plan the warmups run over: the count word is 0, so no entries run, but the first launch of
-        // these kernels on this device must not wait for a graph or concurrent SplitPipe wait_word beside it
         int32_t* none = nullptr;
         if (!ck(cudaMalloc(&none, 256), "preload plan", err)) return false;
         if (!ck(cudaMemsetAsync(none, 0, 256, s), "preload plan", err)) { cudaFree(none); return false; }
-        const bool dep_prev = basalt::kernels::native_grouped_set_dependents(false);   // the plain images: the peer launches run plain
+        const bool dep_prev = basalt::kernels::native_grouped_set_dependents(false);
         if (tile_layer(L)) {
-            basalt::kernels::PdlScope peer_plain(false);   // peer tile launches stay plain, whatever scope the caller runs in
+            basalt::kernels::PdlScope peer_plain(false);
             basalt::kernels::moe::rows_xh(L, d_x_, 1, (uint16_t*) d_q8_, nullptr, nullptr, 0, s);
+            basalt::kernels::moe::rows_xh_active(L, d_x_, 1, (uint16_t*) d_q8_, nullptr, nullptr, 0, none, none, s);
             const basalt::kernels::moe::TilePlan w{(const unsigned long long*) none, none, none, none, none, 1};
             basalt::kernels::moe::warm_layout(L, (int) n_expert_, w, (uint16_t*) d_q8_, (uint16_t*) d_scratch_, d_out_, s);
         } else {
             basalt::kernels::quantize_q8_1_rows_copy(d_x_, 1, n_embd_, d_q8_, nullptr, nullptr, 0, s);
+            basalt::kernels::quantize_q8_1_active_rows_copy(d_x_, 1, n_embd_, d_q8_, nullptr, nullptr, 0, none, none, s);
+            basalt::kernels::copy_q8_1_active_rows_copy(d_q8_, 1, n_embd_, d_q8_, nullptr, nullptr, 0, none, none, s);
             basalt::kernels::quantize_q8_1_rows(d_x_, 1, n_embd_, d_q8_, s);
             basalt::kernels::native_expert_grouped(L, (const unsigned long long*) none, none, none, none, none, 1, 1, d_q8_,
                                                    d_scratch_, d_out_, s, 1);
-            basalt::kernels::native_grouped_set_mma_hint(true);   // and the tensor-core gate/up image, where it applies
+            basalt::kernels::native_grouped_set_mma_hint(true);
             basalt::kernels::native_expert_grouped(L, (const unsigned long long*) none, none, none, none, none, 1, 1, d_q8_,
                                                    d_scratch_, d_out_, s, 1);
             basalt::kernels::native_grouped_set_mma_hint(false);
             basalt::kernels::native_expert_grouped(L, (const unsigned long long*) none, none, none, none, none, 1, 160, d_q8_,
-                                                   d_scratch_, d_out_, s, 1);   // and the stream-wide images (160 = kStreamWide in iq_kernels.cu)
+                                                   d_scratch_, d_out_, s, 1);
         }
         basalt::kernels::native_grouped_set_dependents(dep_prev);
         cudaFree(none);
@@ -261,12 +365,15 @@ bool PeerExperts::preload_layouts(const std::vector<kernels::NativeExpertLayout>
         dst = dev_out;
     }
     if (n_embd_ % 4 == 0) {
-        if (dst == nullptr) dst = d_out_;   // the direct path has no host destination at open: warm the scatter on a self-copy
+        if (dst == nullptr) dst = d_out_;
         int32_t* idx = nullptr;
-        if (!ck(cudaMalloc(&idx, 2 * sizeof(int32_t)), "preload scatter", err)) return false;
-        if (!ck(cudaMemsetAsync(idx, 0, 2 * sizeof(int32_t), s), "preload scatter", err)) { cudaFree(idx); return false; }
+        if (!ck(cudaMalloc(&idx, 16 * sizeof(int32_t)), "preload scatter", err)) return false;
+        if (!ck(cudaMemsetAsync(idx, 0, 16 * sizeof(int32_t), s), "preload scatter", err)) { cudaFree(idx); return false; }
         basalt::kernels::scatter_rows_f32(d_out_, dst, idx, 1, n_embd_, s);
         basalt::kernels::scatter_rows_f32(d_out_, dst, idx, 1, n_embd_, s, idx + 1);
+        basalt::kernels::gather_rows_f32(d_x_, d_x_, idx, 1, n_embd_, s, idx + 1);
+        basalt::kernels::reduce_weighted_rows_f32(d_out_, dst, idx, idx, reinterpret_cast<const float*>(idx), idx, 1,
+                                                  n_embd_, s, idx + 1);
         cudaFree(idx);
     }
     return ck(cudaStreamSynchronize(s), "peer kernel preload", err);
@@ -295,10 +402,10 @@ bool PeerExperts::preload_kernels(std::string& err) {
 bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,
                       std::string& err) {
     if (armed_ && !raise(0, nullptr, nullptr, err)) return false;
-    if (queued_ && !idle(err)) return false;   // the last share has read its plan and its scratch slots
+    if (queued_ && !idle(err)) return false;
     scratch_used_ = 0;
     scratch_off_ = 0;
-    fetched_groups_ = fetched_rows_ = 0;
+    fetched_groups_ = fetched_rows_ = fetched_reduce_toks_ = 0;
     const int64_t cap = n_tok * k;
     if (cap <= 0 || cap > g_cap) { err = "peer experts: window too large"; return false; }
     On on(device_);
@@ -324,41 +431,46 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
     }
     armed_stq_ = false;
     Meta* dm = (Meta*) d_meta_;
-    // a lazy module load of a kernel queued behind the word would wait for the card, and the card for the word: a
-    // layout's kernels first run once over an empty plan (mapped words left 0)
+    const Meta* hm_map = (const Meta*) meta_map_;
     if (std::none_of(loaded_.begin(), loaded_.end(), [&](const kernels::NativeExpertLayout& o) { return same_kernels(o, L); })) {
         const int32_t* none = (const int32_t*) (go_map_ + 8);
         if (tile_layer(L)) {
-            basalt::kernels::PdlScope peer_plain(false);   // peer tile launches stay plain, like the grouped ones below
-            basalt::kernels::moe::rows_xh(L, x_map_, 1, (uint16_t*) d_q8_, nullptr, nullptr, 0, s);
+            basalt::kernels::PdlScope peer_plain(false);
+            basalt::kernels::moe::rows_xh_active(L, x_map_, 1, (uint16_t*) d_q8_, nullptr, nullptr, 0, none, none, s);
             const basalt::kernels::moe::TilePlan w{dm->ptr, none, none, dm->dst, dm->tok, 1};
             basalt::kernels::moe::warm_layout(L, (int) n_expert_, w, (uint16_t*) d_q8_, (uint16_t*) d_scratch_, d_out_, s);
         } else {
-            basalt::kernels::quantize_q8_1_rows_copy(x_map_, 1, n_embd_, d_q8_, nullptr, nullptr, 0, s);
+            basalt::kernels::quantize_q8_1_active_rows_copy(x_map_, 1, n_embd_, d_q8_, nullptr, nullptr, 0, none, none, s);
             const bool dep_prev = basalt::kernels::native_grouped_set_dependents(false);
             basalt::kernels::native_expert_grouped(L, dm->ptr, none, none, dm->dst, dm->tok, 1, 1, d_q8_, d_scratch_, d_out_, s, 1);
             basalt::kernels::native_grouped_set_dependents(dep_prev);
         }
-        if (float* dst = scatter_dst(); dst != nullptr)
+        if (float* dst = scatter_dst(); dst != nullptr) {
             basalt::kernels::scatter_rows_f32(d_out_, dst, dm->out_row, 1, n_embd_, s, none);
+            basalt::kernels::reduce_weighted_rows_f32(d_out_, dst, dm->reduce_start, dm->reduce_src, dm->reduce_w,
+                                                      dm->reduce_dst, 1, n_embd_, s, none);
+        }
         loaded_.push_back(L);
     }
-    // x (pinned, portable, mapped) and the plan are read where they are by the quantize launch, so the share never
-    // waits behind a slot copy on the card's copy engines; the grouped kernels and the scatter read the counts
     basalt::kernels::wait_word(go_map_, ++go_seq_, s);
     if (tile_layer(L)) {
         basalt::kernels::PdlScope peer_plain(false);
-        basalt::kernels::moe::rows_xh(L, x_map_, (int) n_tok, (uint16_t*) d_q8_, meta_map_, d_meta_, kBaseMetaWords, s);
+        basalt::kernels::moe::rows_xh_active(L, x_map_, (int) n_tok, (uint16_t*) d_q8_, meta_map_, d_meta_,
+                                             kBaseMetaWords, hm_map->active_tok, hm_map->count + 2, s);
         tile_experts(L, (int) n_expert_, dm, (int) cap, d_q8_, d_scratch_, d_out_, s);
     } else {
-        basalt::kernels::quantize_q8_1_rows_copy(x_map_, n_tok, n_embd_, d_q8_, meta_map_, d_meta_, kBaseMetaWords, s);
-        const bool dep_prev = basalt::kernels::native_grouped_set_dependents(false);   // plain launches: dependents never complete on this stream while the graph runs
+        basalt::kernels::quantize_q8_1_active_rows_copy(x_map_, n_tok, n_embd_, d_q8_, meta_map_, d_meta_,
+                                                        kBaseMetaWords, hm_map->active_tok, hm_map->count + 2, s);
+        const bool dep_prev = basalt::kernels::native_grouped_set_dependents(false);
         basalt::kernels::native_expert_grouped(L, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, cap, cap, d_q8_, d_scratch_,
                                                d_out_, s, std::min(cap, std::max<int64_t>(1, grid_groups)));
         basalt::kernels::native_grouped_set_dependents(dep_prev);
     }
-    if (float* dst = scatter_dst(); dst != nullptr)
-        basalt::kernels::scatter_rows_f32(d_out_, dst, dm->out_row, cap, n_embd_, s, dm->count + 1);
+    if (float* dst = scatter_dst(); dst != nullptr) {
+        basalt::kernels::scatter_rows_f32(d_out_, dst, dm->out_row, cap, n_embd_, s, dm->count + 3);
+        basalt::kernels::reduce_weighted_rows_f32(d_out_, dst, dm->reduce_start, dm->reduce_src, dm->reduce_w,
+                                                  dm->reduce_dst, n_tok, n_embd_, s, dm->count + 4);
+    }
     armed_ = queued_ = true;
     armed_tok_ = n_tok;
     armed_k_ = k;
@@ -366,26 +478,87 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
     return true;
 }
 
-bool PeerExperts::raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err) {
+bool PeerExperts::arm_q8(const kernels::NativeExpertLayout& L, const void* x_q8, int64_t n_tok, int64_t k,
+                         int64_t grid_groups, std::string& err) {
+    if (armed_ && !raise(0, nullptr, nullptr, err)) return false;
+    if (queued_ && !idle(err)) return false;
+    scratch_used_ = 0;
+    scratch_off_ = 0;
+    fetched_groups_ = fetched_rows_ = fetched_reduce_toks_ = 0;
+    const int64_t cap = n_tok * k;
+    if (cap <= 0 || cap > g_cap) { err = "peer experts: window too large"; return false; }
+    On on(device_);
+    if (is_exl3_family(L.gu_type) || (L.gu_type <= 0 && has_stq_layers_) || tile_layer(L)) {
+        err = "peer experts: arm_q8 supports Q8_1 grouped formats only";
+        return false;
+    }
+    const cudaStream_t s = stream_;
+    if (x_q8 != x_q8_host_) {
+        if (!ck(cudaHostGetDevicePointer((void**) &x_q8_map_, const_cast<void*>(x_q8), 0), "mapped q8 activations", err))
+            return false;
+        x_q8_host_ = x_q8;
+    }
+    armed_stq_ = false;
+    Meta* dm = (Meta*) d_meta_;
+    const Meta* hm_map = (const Meta*) meta_map_;
+    if (std::none_of(loaded_.begin(), loaded_.end(), [&](const kernels::NativeExpertLayout& o) { return same_kernels(o, L); })) {
+        const int32_t* none = (const int32_t*) (go_map_ + 8);
+        basalt::kernels::copy_q8_1_active_rows_copy(x_q8_map_, 1, n_embd_, d_q8_, nullptr, nullptr, 0, none, none, s);
+        const bool dep_prev = basalt::kernels::native_grouped_set_dependents(false);
+        basalt::kernels::native_expert_grouped(L, dm->ptr, none, none, dm->dst, dm->tok, 1, 1, d_q8_, d_scratch_, d_out_, s, 1);
+        basalt::kernels::native_grouped_set_dependents(dep_prev);
+        if (float* dst = scatter_dst(); dst != nullptr) {
+            basalt::kernels::scatter_rows_f32(d_out_, dst, dm->out_row, 1, n_embd_, s, none);
+            basalt::kernels::reduce_weighted_rows_f32(d_out_, dst, dm->reduce_start, dm->reduce_src, dm->reduce_w,
+                                                      dm->reduce_dst, 1, n_embd_, s, none);
+        }
+        loaded_.push_back(L);
+    }
+    basalt::kernels::wait_word(go_map_, ++go_seq_, s);
+    basalt::kernels::copy_q8_1_active_rows_copy(x_q8_map_, n_tok, n_embd_, d_q8_, meta_map_, d_meta_, kBaseMetaWords,
+                                                hm_map->active_tok, hm_map->count + 2, s);
+    const bool dep_prev = basalt::kernels::native_grouped_set_dependents(false);
+    basalt::kernels::native_expert_grouped(L, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, cap, cap, d_q8_, d_scratch_,
+                                           d_out_, s, std::min(cap, std::max<int64_t>(1, grid_groups)));
+    basalt::kernels::native_grouped_set_dependents(dep_prev);
+    if (float* dst = scatter_dst(); dst != nullptr) {
+        basalt::kernels::scatter_rows_f32(d_out_, dst, dm->out_row, cap, n_embd_, s, dm->count + 3);
+        basalt::kernels::reduce_weighted_rows_f32(d_out_, dst, dm->reduce_start, dm->reduce_src, dm->reduce_w,
+                                                  dm->reduce_dst, n_tok, n_embd_, s, dm->count + 4);
+    }
+    armed_ = queued_ = true;
+    armed_tok_ = n_tok;
+    armed_k_ = k;
+    armed_L_ = L;
+    return true;
+}
+
+bool PeerExperts::raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err, const float* weights,
+                        const int32_t* reduce_dst) {
     if (!armed_) return true;
-    int groups = 0, rows = 0;
-    bool ok = plan(layer, ids, armed_tok_, armed_k_, kind, groups, rows, err);
-    if (ok && scratch_used_ > 0) ok = plan_fetched(ids, armed_tok_ * armed_k_, kind, err);
+    int groups = 0, rows = 0, active_tok = 0;
+    const bool ok = plan(layer, ids, armed_tok_, armed_k_, kind, weights, reduce_dst, groups, rows, active_tok, err);
     armed_ = false;
     armed_layer_ = layer;
-    launched_rows_ = rows;
+    armed_reduce_ = (weights != nullptr);
+    armed_active_tok_ = active_tok;
+    launched_rows_ = armed_reduce_ ? active_tok : rows;
     launched_direct_ = true;
     if (armed_stq_) {
         if (!ok) return false;
-        if (groups == 0 && fetched_rows_ == 0) return true;
+        if (active_tok == 0) return true;
         On on(device_);
-        basalt::kernels::exl3_copy_rows(x_map_, d_x_, armed_tok_ * n_embd_, stream_);
+        std::atomic_thread_fence(std::memory_order_release);
+        const Meta* hm_map = (const Meta*) meta_map_;
+        basalt::kernels::gather_rows_f32(x_map_, d_x_, hm_map->active_tok, active_tok, n_embd_, stream_);
         queued_ = true;
-        if (groups > 0 && !launch_stq_v8(layer, h_meta_, meta_map_, d_meta_, plan_experts_, groups, rows, stream_, err))
+        if (groups > 0 && !launch_stq_v8(layer, h_meta_, meta_map_, d_meta_, plan_experts_, groups, rows, stream_, err,
+                                         nullptr, /*emit_scatter=*/!armed_reduce_,
+                                         /*reduce_toks=*/(armed_reduce_ && fetched_rows_ == 0) ? active_tok : 0))
             return false;
         return true;
     }
-    std::atomic_thread_fence(std::memory_order_release);   // the plan before the word
+    std::atomic_thread_fence(std::memory_order_release);
     *(volatile uint32_t*) go_ = go_seq_;
     return ok;
 }
@@ -399,12 +572,10 @@ bool PeerExperts::open_scratch(int n, uint64_t bytes, std::string& err) {
                     ck(cudaHostAlloc(&h_fplan_, sizeof(Meta), cudaHostAllocPortable | cudaHostAllocMapped), "fetched plan staging", err) &&
                     ck(cudaHostGetDevicePointer(&fplan_map_, h_fplan_, 0), "mapped fetched plan", err) &&
                     ck(cudaMalloc(&d_fplan_, sizeof(Meta)), "fetched plan", err);
-    if (!ok) return false;   // no slot to fetch into; close() frees what was taken
+    if (!ok) return false;
     scratch_bytes_ = stride;
     scratch_total_bytes_ = stride * (uint64_t) n;
     scratch_off_ = 0;
-    // Flat packing fits more experts into the same buffer than the old stride-per-slot scheme; the metadata vectors
-    // keep room for every fetch that can fit, capped so Meta::ptr[kMetaMax] never overflows.
     const int cap = std::min<int>((int) kMetaMax, std::max<int>(n, 2 * n));
     scratch_.assign((size_t) cap, -1);
     scratch_ptr_.assign((size_t) cap, nullptr);
@@ -441,55 +612,18 @@ bool PeerExperts::fetch_busy() const {
     return scratch_used_ > 0 && fetch_ev_ != nullptr && cudaEventQuery(fetch_ev_) == cudaErrorNotReady;
 }
 
-bool PeerExperts::plan_fetched(const int32_t* ids, int64_t n, const int32_t* kind, std::string& err) {
-    Meta& m = *(Meta*) h_fplan_;
-    fplan_experts_.clear();
-    int groups = 0, rows = 0;
-    for (int64_t i = 0; kind && i < n; ++i) {
-        if (kind[i] != 3) continue;
-        bool seen = false;
-        for (int64_t j = 0; j < i && !seen; ++j) seen = kind[j] == 3 && ids[j] == ids[i];
-        if (seen) continue;
-        int s = 0;
-        while (s < scratch_used_ && scratch_[(size_t) s] != ids[i]) ++s;
-        if (s == scratch_used_) {
-            err = "peer experts: an entry was planned in a scratch slot that holds no such expert";
-            fplan_experts_.clear();
-            return false;
-        }
-        m.ptr[groups] = (unsigned long long) scratch_ptr_[(size_t) s];
-        m.start[groups] = rows;
-        fplan_experts_.push_back(ids[i]);
-        for (int64_t j = i; j < n; ++j)
-            if (kind[j] == 3 && ids[j] == ids[i]) {
-                m.dst[rows] = rows;
-                m.tok[rows] = (int32_t) (j / armed_k_);
-                m.out_row[rows] = (int32_t) j;
-                ++rows;
-            }
-        ++groups;
-    }
-    m.start[groups] = rows;
-    m.count[0] = groups;
-    m.count[1] = rows;
-    experts_ += groups;
-    entries_ += rows;
-    fetched_groups_ = groups;
-    fetched_rows_ = rows;
-    return true;
-}
-
 bool PeerExperts::run_fetched(std::string& err) {
     if (fetched_rows_ == 0) return true;
     On on(device_);
     const cudaStream_t s = stream_;
     if (!ck(cudaStreamWaitEvent(s, fetch_ev_, 0), "fetched experts", err)) return false;
     if (armed_stq_) {
-        if (!launch_stq_v8(armed_layer_, h_fplan_, fplan_map_, d_fplan_, fplan_experts_, fetched_groups_, fetched_rows_, s, err))
+        if (!launch_stq_v8(armed_layer_, h_fplan_, fplan_map_, d_fplan_, fplan_experts_, fetched_groups_, fetched_rows_,
+                           s, err, nullptr, /*emit_scatter=*/!armed_reduce_,
+                           /*reduce_toks=*/armed_reduce_ ? fetched_reduce_toks_ : 0))
             return false;
     } else {
         Meta* dm = (Meta*) d_fplan_;
-        // the plan alone (no rows to quantize: the share left its activations on the card), read where it is
         if (tile_layer(armed_L_)) {
             basalt::kernels::PdlScope peer_plain(false);
             basalt::kernels::moe::rows_xh(armed_L_, nullptr, 0, nullptr, fplan_map_, d_fplan_, kBaseMetaWords, s);
@@ -501,68 +635,103 @@ bool PeerExperts::run_fetched(std::string& err) {
                                                    d_q8_, d_scratch_, d_out_, s, fetched_groups_);
             basalt::kernels::native_grouped_set_dependents(dep_prev);
         }
-        if (float* dst = scatter_dst(); dst != nullptr)
-            basalt::kernels::scatter_rows_f32(d_out_, dst, dm->out_row, fetched_rows_, n_embd_, s, dm->count + 1);
+        if (float* dst = scatter_dst(); dst != nullptr) {
+            if (armed_reduce_) {
+                basalt::kernels::reduce_weighted_rows_f32(d_out_, dst, dm->reduce_start, dm->reduce_src, dm->reduce_w,
+                                                          dm->reduce_dst, fetched_reduce_toks_, n_embd_, s,
+                                                          dm->count + 4);
+            } else {
+                basalt::kernels::scatter_rows_f32(d_out_, dst, dm->out_row, fetched_rows_, n_embd_, s, dm->count + 3);
+            }
+        }
     }
-    launched_rows_ += fetched_rows_;
+    launched_rows_ += armed_reduce_ ? 0 : fetched_rows_;
     queued_ = true;
-    fetched_groups_ = fetched_rows_ = 0;
+    fetched_groups_ = fetched_rows_ = fetched_reduce_toks_ = 0;
     return true;
 }
 
 bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout& L, const float* x, const int32_t* ids,
-                                int64_t n_tok, int64_t k, const int32_t* kind, std::string& err, float* out) {
+                                int64_t n_tok, int64_t k, const int32_t* kind, std::string& err, float* out,
+                                const float* weights, const int32_t* reduce_dst) {
     const bool direct = out != nullptr;
+    const bool reduce = weights != nullptr;
     launched_direct_ = false;
     launched_rows_ = 0;
-    int groups = 0, rows = 0;
-    if (!plan(layer, ids, n_tok, k, kind, groups, rows, err)) return false;
-    if (groups == 0) return true;
-    launched_rows_ = rows;
+    int groups = 0, rows = 0, active_tok = 0;
+    if (!plan(layer, ids, n_tok, k, kind, weights, reduce_dst, groups, rows, active_tok, err)) return false;
+    if (groups == 0 || active_tok == 0) return true;
+    Meta* hm = (Meta*) h_meta_;
+    // Non-direct reduction writes compact rows 0..active_tok-1 into d_x_ -> D2H h_out_ -> finish() copies to row_of_[m].
+    if (reduce && !direct) {
+        for (int m = 0; m < active_tok; ++m) hm->reduce_dst[m] = m;
+    }
+    launched_rows_ = reduce ? active_tok : rows;
     On on(device_);
     const cudaStream_t s = stream_;
-    // direct: x is the verifier's pinned (portable) doorbell row block - copied from where it is
-    if (!direct) std::memcpy(h_x_, x, (size_t) (n_tok * n_embd_) * sizeof(float));
     if (is_exl3_family(L.gu_type) || (L.gu_type <= 0 && is_stq_layer(layer))) {
         armed_L_ = L;
         if (!ensure_stq_scratch(err)) return false;
-        if (!ck(cudaMemcpyAsync(d_x_, direct ? x : h_x_, (size_t) (n_tok * n_embd_) * sizeof(float), cudaMemcpyHostToDevice, s), "input", err))
+        if (!copy_active_fp32_runs(d_x_, x, direct ? nullptr : h_x_, hm->active_tok, active_tok, n_embd_, s, err))
             return false;
-        if (!launch_stq_v8(layer, h_meta_, nullptr, d_meta_, plan_experts_, groups, rows, s, err, direct ? out : nullptr))
+        float* stq_out = direct ? out : (reduce ? d_x_ : nullptr);
+        if (!launch_stq_v8(layer, h_meta_, nullptr, d_meta_, plan_experts_, groups, rows, s, err, stq_out,
+                           /*emit_scatter=*/direct && !reduce, /*reduce_toks=*/reduce ? active_tok : 0))
             return false;
         if (direct) {
             launched_direct_ = true;
             return true;
         }
-        const size_t out_bytes = (size_t) rows * n_embd_ * sizeof(float);
-        return ck(cudaMemcpyAsync(h_out_, d_out_, out_bytes, cudaMemcpyDeviceToHost, s), "results", err) &&
+        const size_t out_bytes = (size_t) launched_rows_ * (size_t) n_embd_ * sizeof(float);
+        return ck(cudaMemcpyAsync(h_out_, reduce ? d_x_ : d_out_, out_bytes, cudaMemcpyDeviceToHost, s), "results", err) &&
                ck(flush_d2h_tail(h_out_, out_bytes, s), "results fence", err);
     }
-    if (!ck(cudaMemcpyAsync(d_x_, direct ? x : h_x_, (size_t) (n_tok * n_embd_) * sizeof(float), cudaMemcpyHostToDevice, s), "input", err) ||
-        !ck(cudaMemcpyAsync(d_meta_, h_meta_, offsetof(Meta, vec_off), cudaMemcpyHostToDevice, s), "plan", err))
-        return false;
     Meta* dm = (Meta*) d_meta_;
+    if (!ck(cudaMemcpyAsync(d_meta_, h_meta_, offsetof(Meta, vec_off), cudaMemcpyHostToDevice, s), "plan", err))
+        return false;
     if (tile_layer(L)) {
+        if (!copy_active_fp32_runs(d_x_, x, direct ? nullptr : h_x_, hm->active_tok, active_tok, n_embd_, s, err))
+            return false;
         basalt::kernels::PdlScope peer_plain(false);
-        basalt::kernels::moe::rows_xh(L, d_x_, (int) n_tok, (uint16_t*) d_q8_, nullptr, nullptr, 0, s);
+        basalt::kernels::moe::rows_xh(L, d_x_, active_tok, (uint16_t*) d_q8_, nullptr, nullptr, 0, s);
         tile_experts(L, (int) n_expert_, dm, rows, d_q8_, d_scratch_, d_out_, s);
     } else {
-        basalt::kernels::quantize_q8_1_rows(d_x_, n_tok, n_embd_, d_q8_, s);
-        basalt::kernels::native_grouped_set_mma_hint(rows >= 2 * groups);   // several entries per expert
+        // Row-compacted Q8_1 compact wire format: quantize only M_active rows into pinned h_q8_ (3.56x smaller than FP32).
+        const size_t q8_row_bytes = (size_t) (n_embd_ / 32) * 36;
+        for (int m = 0; m < active_tok; ++m)
+            quantize_q8_1_row_cpu(x + (size_t) hm->active_tok[m] * (size_t) n_embd_,
+                                  h_q8_ + (size_t) m * q8_row_bytes, n_embd_);
+        if (!ck(cudaMemcpyAsync(d_q8_, h_q8_, (size_t) active_tok * q8_row_bytes, cudaMemcpyHostToDevice, s),
+                "q8 compacted input", err))
+            return false;
+        basalt::kernels::native_grouped_set_mma_hint(rows >= 2 * groups);
         const bool dep_prev = basalt::kernels::native_grouped_set_dependents(false);
         basalt::kernels::native_expert_grouped(L, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, groups, rows, d_q8_,
                                                d_scratch_, d_out_, s);
         basalt::kernels::native_grouped_set_dependents(dep_prev);
         basalt::kernels::native_grouped_set_mma_hint(false);
     }
-    if (direct) {   // the rows straight into the host `out` (zero-copy, coalesced float4 writes)
+    if (reduce) {
+        if (direct) {
+            basalt::kernels::reduce_weighted_rows_f32(d_out_, out, dm->reduce_start, dm->reduce_src, dm->reduce_w,
+                                                      dm->reduce_dst, active_tok, n_embd_, s);
+            launched_direct_ = true;
+            return true;
+        }
+        basalt::kernels::reduce_weighted_rows_f32(d_out_, d_x_, dm->reduce_start, dm->reduce_src, dm->reduce_w,
+                                                  dm->reduce_dst, active_tok, n_embd_, s);
+        const size_t out_bytes = (size_t) active_tok * (size_t) n_embd_ * sizeof(float);
+        return ck(cudaMemcpyAsync(h_out_, d_x_, out_bytes, cudaMemcpyDeviceToHost, s), "reduced results", err) &&
+               ck(flush_d2h_tail(h_out_, out_bytes, s), "reduced results fence", err);
+    }
+    if (direct) {
         try {
             basalt::kernels::scatter_rows_f32(d_out_, out, dm->out_row, rows, n_embd_, s);
         } catch (const std::exception& e) { err = std::string("peer experts: scatter: ") + e.what(); return false; }
         launched_direct_ = true;
         return true;
     }
-    const size_t out_bytes = (size_t) rows * n_embd_ * sizeof(float);
+    const size_t out_bytes = (size_t) rows * (size_t) n_embd_ * sizeof(float);
     return ck(cudaMemcpyAsync(h_out_, d_out_, out_bytes, cudaMemcpyDeviceToHost, s), "results", err) &&
            ck(flush_d2h_tail(h_out_, out_bytes, s), "results fence", err);
 }

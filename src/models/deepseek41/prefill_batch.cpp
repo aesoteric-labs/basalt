@@ -73,7 +73,9 @@ bool PrefillImpl::replicate_kv_after_batch(int src, int il, const BatchSegment* 
                         std::to_string(dst));
         for (int i = 0; i < n_segs; ++i) {
             std::string e;
-            if (!segs[i].ops[dst]->ensure_positions(segs[i].pos0 + segs[i].n_tokens, e)) return fail(e);
+            if (!segs[i].ops[dst]->ensure_positions(segs[i].pos0 + segs[i].n_tokens, e) ||
+                !segs[i].ops[dst]->ensure_writable(segs[i].pos0, segs[i].pos0 + segs[i].n_tokens, st_[dst], e))
+                return fail(e);
             if (!segs[i].ops[dst]->comp_kv_ptr(il) || !segs[i].ops[dst]->comp_ik_ptr(il))
                 return fail("deepseek41: missing replicated L" + std::to_string(il) + " KV buffers on card " +
                             std::to_string(dst));

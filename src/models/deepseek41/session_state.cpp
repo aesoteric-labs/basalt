@@ -210,10 +210,12 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
         ok[0] = op_[0]->restore_cache(stream_on(0), kv, errs[0]);
         for (std::thread& t : th) t.join();
         for (int c = 0; c < nc_; ++c)
-            if (!ok[(size_t) c]) return {model::Status::Error, errs[(size_t) c]};
+            if (!ok[(size_t) c])
+                return {any_kv_pool_short() ? model::Status::Refused : model::Status::Error, errs[(size_t) c]};
     } else {
         for (int c = 0; c < nc_; ++c)
-            if (!op_[(size_t) c]->restore_cache(stream_on(c), kv, e)) return {model::Status::Error, e};
+            if (!op_[(size_t) c]->restore_cache(stream_on(c), kv, e))
+                return {any_kv_pool_short() ? model::Status::Refused : model::Status::Error, e};
     }
     kv_valid_ = positions;
     running_guard_.on_restore();
@@ -229,6 +231,54 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
 model::Result Session::set_history(const int32_t* tokens, int64_t n) {
     if (prefill_) prefill_->cancel_ahead();
     hist_.assign(tokens, tokens + n);
+    return {};
+}
+
+bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
+    const auto* f = dynamic_cast<const Session*>(&from);
+    if (!f || &f->m_ != &m_ || f == this || f->nc_ != nc_ || positions <= 0 || positions > m_.context())
+        return false;
+    if (!ops_ || !f->ops_ || positions > f->kv_valid_ || !f->running_guard_.can_save() ||
+        !prefillp::may_save(positions, f->whole_from_))
+        return false;
+    for (int c = 0; c < nc_; ++c)
+        if (!op_[(size_t) c] || !f->op_[(size_t) c] || f->op_[(size_t) c]->backed_positions() < positions)
+            return false;
+    return true;
+}
+
+model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
+    if (!can_copy_cells_from(from, positions))
+        return {model::Status::Error, "deepseek41: source slot prefix is not available for sharing"};
+    auto& f = static_cast<Session&>(from);
+    for (int c = 0; c < nc_; ++c) {
+        core::OnDevice here(cs_[(size_t) c].dev);
+        if (cudaStreamSynchronize(f.stream_on(c)) != cudaSuccess)
+            return {model::Status::Error, "deepseek41: source stream sync failed before prefix share"};
+    }
+    std::string e;
+    for (int c = 0; c < nc_; ++c) {
+        op_[(size_t) c]->clear_kv_pool_short();
+        if (!op_[(size_t) c]->share_prefix_from(*f.op_[(size_t) c], positions, stream_on(c), e)) {
+            for (int j = 0; j < nc_; ++j) {
+                core::OnDevice here(cs_[(size_t) j].dev);
+                op_[(size_t) j]->trim_to(0);
+            }
+            kv_valid_ = 0;
+            kv_reserved_ = 0;
+            return {any_kv_pool_short() ? model::Status::Refused : model::Status::Error, e};
+        }
+    }
+    kv_valid_ = positions;
+    kv_reserved_ = std::max(kv_reserved_, positions);
+    running_guard_.on_restore();
+    whole_from_ = 0;
+    feat_n_ = 0;
+    clear_feat_stage_state();
+    last_drawn_.drawn = false;
+    has_sampling_ = false;
+    if (drafter_) drafter_->reset(dwin_);
+    invalidate_dfly_tap();
     return {};
 }
 

@@ -131,6 +131,17 @@ public:
     virtual size_t cache_bytes(int64_t positions) const { (void) positions; return 0; }
     virtual bool save_cache(void* stream, int64_t positions, std::vector<core::ConversationKv>& kv, std::string& err) { (void) stream; (void) positions; (void) kv; (void) err; return true; }
     virtual bool restore_cache(void* stream, const std::vector<core::ConversationKv>& kv, std::string& err) { (void) stream; (void) kv; (void) err; return true; }
+    /// Copy-on-Write prefix sharing of compressed KV + indexer caches from `src` up to `positions`.
+    virtual bool share_prefix_from(LayerOps& src, int64_t positions, void* stream, std::string& err) {
+        (void) src; (void) positions; (void) stream;
+        err = "deepseek41: prefix sharing not implemented";
+        return false;
+    }
+    /// Splits any CoW-shared pages overlapping `[from_pos, to_pos)` before a write or overwrite.
+    virtual bool ensure_writable(int64_t from_pos, int64_t to_pos, void* stream, std::string& err) {
+        (void) from_pos; (void) to_pos; (void) stream; (void) err;
+        return true;
+    }
     /// The rolling attention state (window rings, compressor partial groups): its bytes and where it lives.
     virtual size_t turn_bytes() const { return 0; }
     virtual void turn_regions(std::vector<core::DeviceRegion>& out) const { (void) out; }
@@ -214,7 +225,7 @@ public:
     virtual void stage_rows_mapped(int n_tokens, const float* x, void* stream) { stage_rows(n_tokens, x, stream); }
     /// Enqueues the copy of the router's expert ids [n_tokens][k] to pinned host memory: once they land, the host reads
     /// the rows too.
-    virtual void stage_ids(int n_tokens, const int32_t* ids, void* stream) = 0;
+    virtual void stage_ids(int n_tokens, const int32_t* ids, void* stream, const float* weights = nullptr) = 0;
     /// The shared expert over the rows of a window. When `x_q8_ready` is true, `shared_input_q8_buf()` already holds
     /// Q8_1-quantized `x`.
     virtual bool shared_expert_window(int layer, int n_tokens, const float* x, float* out, void* stream,

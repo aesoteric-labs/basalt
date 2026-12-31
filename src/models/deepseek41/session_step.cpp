@@ -212,7 +212,7 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
         DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
         return true;
     }
-    ops_->stage_ids(T, ids_, st);
+    ops_->stage_ids(T, ids_, st, rw_);
     DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
     kernels::pdl_state().plain = 1;
     // it needs no routing: it runs while the host finds the routed experts' places

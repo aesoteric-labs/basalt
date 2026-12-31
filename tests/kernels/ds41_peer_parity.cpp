@@ -254,6 +254,50 @@ void one_pair(int gu, int d, bool bench, const float* h_x, float* h_rows, cudaSt
                     ok ? "bitwise same" : (err.empty() ? "WRONG" : err.c_str()));
     }
 
+    // on-peer weighted top-K reduction (multi-token, multi-peer-expert, resident-only and resident + fetched, with
+    // inactive token 1 untouched and custom reduce_dst override): exact FP32 ascending-k accumulation
+    {
+        constexpr int kTok = 3, kK = 2;
+        const float w[kTok * kK] = {0.35f, 0.65f, 0.50f, 0.50f, 0.25f, 0.75f};
+        const int32_t ids_res[kTok * kK] = {5, 1, 0, 7, 6, 2};
+        const int32_t kind_res[kTok * kK] = {2, 2, 0, 0, 2, 2};
+        const int32_t ids_mix[kTok * kK] = {5, 1, 0, 7, 4, 2};
+        const int32_t kind_mix[kTok * kK] = {3, 2, 0, 0, 3, 2};
+        const int32_t dst_ovr[kTok] = {0, -1, 4};
+        bool ok = true;
+        // Resident-only reduction into default token rows [0, 2]
+        for (int i = 0; i < kTok * kK * H; ++i) h_rows[i] = -3.0f;
+        ok = ok && peer.arm(Lp, h_x, kTok, kK, 2, err) && peer.raise(0, ids_res, kind_res, err, w) &&
+             peer.finish(nullptr, err);
+        for (int t : {0, 2}) {
+            for (int c = 0; c < H; ++c) {
+                const float ref = w[t * kK + 0] * main_rows[(size_t) ids_res[t * kK + 0] * H + (size_t) c] +
+                                  w[t * kK + 1] * main_rows[(size_t) ids_res[t * kK + 1] * H + (size_t) c];
+                if (std::fabs(h_rows[(size_t) t * H + (size_t) c] - ref) > 1e-6f) { ok = false; break; }
+            }
+        }
+        for (int c = 0; c < H; ++c) ok = ok && h_rows[(size_t) 1 * H + (size_t) c] == -3.0f;
+        // Mixed resident + fetched reduction with custom reduce_dst override [0, -, 4]
+        for (int i = 0; i < kTok * kK * H; ++i) h_rows[i] = -3.0f;
+        ok = ok && peer.arm(Lp, h_x, kTok, kK, 2, err);
+        for (int e : {5, 4}) ok = ok && peer.fetch(e, pinned + slot * (size_t) e, L.bytes) != nullptr;
+        ok = ok && peer.raise(0, ids_mix, kind_mix, err, w, dst_ovr) && peer.run_fetched(err) &&
+             peer.finish(nullptr, err);
+        for (int t : {0, 2}) {
+            const int dr = dst_ovr[t];
+            for (int c = 0; c < H; ++c) {
+                const float ref = w[t * kK + 0] * main_rows[(size_t) ids_mix[t * kK + 0] * H + (size_t) c] +
+                                  w[t * kK + 1] * main_rows[(size_t) ids_mix[t * kK + 1] * H + (size_t) c];
+                if (std::fabs(h_rows[(size_t) dr * H + (size_t) c] - ref) > 1e-6f) { ok = false; break; }
+            }
+        }
+        for (int r : {1, 2, 3, 5})
+            for (int c = 0; c < H; ++c) ok = ok && h_rows[(size_t) r * H + (size_t) c] == -3.0f;
+        check(ok, "on-peer weighted top-K reduction (resident + fetched)");
+        std::printf("%-7s/%-7s on-peer weighted top-K reduction (multi-token, resident & fetched): %s\n", nm(gu), nm(d),
+                    ok ? "ok" : (err.empty() ? "WRONG" : err.c_str()));
+    }
+
     // an exchange in pieces as the tier queues them, landed by its mark: slot 0's bytes out, the next blob's in; then
     // slot 0 gets its own blob back the same way
     {
@@ -518,6 +562,34 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s, bool bench) {
         check(ok, "STQ v8 window / fetched / empty share");
         std::printf("STQ-v8 /mixed   window + resident & fetched + fetched-only + empty: %s\n",
                     ok ? "bitwise same" : (err.empty() ? "WRONG" : err.c_str()));
+
+        // 2b. STQ v8 multi-token multi-peer-expert on-peer weighted top-K reduction (resident + fetched)
+        {
+            const float w[kTok * kK] = {0.4f, 0.6f, 0.5f, 0.5f, 0.3f, 0.7f};
+            const int32_t ids_mix[kTok * kK] = {5, 1, 0, 7, 4, 2};
+            const int32_t kind_mix[kTok * kK] = {3, 2, 0, 0, 3, 2};
+            const int32_t dst_ovr[kTok] = {0, -1, 4};
+            bool red_ok = true;
+            for (int i = 0; i < kTok * kK * H; ++i) h_rows[i] = -4.0f;
+            red_ok = red_ok && peer.arm(Lp, h_x, kTok, kK, 2, err);
+            for (int e : {5, 4})
+                red_ok = red_ok && peer.fetch(e, pinned + slot * (size_t) e, lay[(size_t) e].bytes) != nullptr;
+            red_ok = red_ok && peer.raise(0, ids_mix, kind_mix, err, w, dst_ovr) && peer.run_fetched(err) &&
+                     peer.finish(nullptr, err);
+            for (int t : {0, 2}) {
+                const int dr = dst_ovr[t];
+                for (int c = 0; c < H; ++c) {
+                    const float ref = w[t * kK + 0] * main_rows[(size_t) ids_mix[t * kK + 0] * H + (size_t) c] +
+                                      w[t * kK + 1] * main_rows[(size_t) ids_mix[t * kK + 1] * H + (size_t) c];
+                    if (std::fabs(h_rows[(size_t) dr * H + (size_t) c] - ref) > 1e-6f) { red_ok = false; break; }
+                }
+            }
+            for (int r : {1, 2, 3, 5})
+                for (int c = 0; c < H; ++c) red_ok = red_ok && h_rows[(size_t) r * H + (size_t) c] == -4.0f;
+            check(red_ok, "STQ v8 on-peer weighted top-K reduction");
+            std::printf("STQ-v8 /mixed   on-peer weighted top-K reduction (multi-token, resident & fetched): %s\n",
+                        red_ok ? "ok" : (err.empty() ? "WRONG" : err.c_str()));
+        }
 
         // 3. P2P direct scatter to primary GPU 0 VRAM (resident + fetched + fetched-only + fallback)
         auto* d_p2p = dalloc<float>((size_t) kTok * kK * H);

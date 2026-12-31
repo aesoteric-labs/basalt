@@ -455,7 +455,8 @@ bool PrefillImpl::replicate_kv_after(int src, int il, int64_t pos0, int T, int T
     for (int dst = src + 1; dst < nc_; ++dst) {
         if (!m_.card_replicates_kv(dst, il)) continue;
         std::string e;
-        if (!op_[dst]->ensure_positions(pos0 + T, e)) return fail(e);
+        if (!op_[dst]->ensure_positions(pos0 + T, e) || !op_[dst]->ensure_writable(pos0, pos0 + T, st_[dst], e))
+            return fail(e);
         uint8_t* dst_kv = op_[dst]->comp_kv_ptr(il);
         uint8_t* dst_ik = op_[dst]->comp_ik_ptr(il);
         int32_t* dst_cand = op_[dst]->batch_cand_ids();

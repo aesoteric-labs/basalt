@@ -43,11 +43,11 @@ __global__ void k_wsum_ptrs(RowPtrs r, const float* w, int n_rows, int n, float*
     if (i >= n) return;
     float v[8];
 #pragma unroll
-    for (int k = 0; k < 8; ++k) v[k] = k < n_rows ? r.p[k][i] : 0.f;   // all loads in flight before the sum
+    for (int k = 0; k < 8; ++k) v[k] = (k < n_rows && r.p[k] != nullptr) ? r.p[k][i] : 0.f;
     float s = 0.f;
 #pragma unroll
     for (int k = 0; k < 8; ++k)
-        if (k < n_rows) s += w[k] * v[k];
+        if (k < n_rows && r.p[k] != nullptr) s += ((r.unit_w_mask & (1u << k)) ? 1.f : w[k]) * v[k];
     out[i] = add ? s + add[i] : s;
 }
 
@@ -59,11 +59,19 @@ __global__ void k_wsum_window(WindowRowPtrs r, const float* w, int n_rows, int n
     const int t = blockIdx.y;
     float v[8];
 #pragma unroll
-    for (int k = 0; k < 8; ++k) v[k] = k < n_rows ? r.p[t * n_rows + k][i] : 0.f;
+    for (int k = 0; k < 8; ++k) {
+        const int idx = t * n_rows + k;
+        v[k] = (k < n_rows && r.p[idx] != nullptr) ? r.p[idx][i] : 0.f;
+    }
     float s = 0.f;
 #pragma unroll
-    for (int k = 0; k < 8; ++k)
-        if (k < n_rows) s += w[t * n_rows + k] * v[k];
+    for (int k = 0; k < 8; ++k) {
+        const int idx = t * n_rows + k;
+        if (k < n_rows && r.p[idx] != nullptr) {
+            const float wk = (r.unit_w_mask[idx >> 6] & (1ull << (idx & 63))) ? 1.f : w[idx];
+            s += wk * v[k];
+        }
+    }
     out[(size_t) t * n + i] = add ? s + add[(size_t) t * n + i] : s;
 }
 

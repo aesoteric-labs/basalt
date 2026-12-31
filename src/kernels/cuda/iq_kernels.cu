@@ -216,6 +216,31 @@ void quantize_q8_1_rows_copy(const float* x, int64_t n_rows, int64_t n_cols, voi
     check("quantize_q8_1_rows_copy");
 }
 
+void quantize_q8_1_active_rows_copy(const float* x, int64_t max_rows, int64_t n_cols, void* y, const void* src,
+                                    void* dst, int n_words, const int32_t* active_tok, const int32_t* active_count,
+                                    void* stream) {
+    const long long max_n = (long long) max_rows * n_cols;
+    const unsigned qblocks = (unsigned) ((max_n + 255) / 256), cblocks = (unsigned) ((n_words + 255) / 256);
+    if (qblocks + cblocks == 0) return;
+    quantize_q8_1_active_copy_kernel<<<qblocks + cblocks, 256, 0, (cudaStream_t) stream>>>(
+        x, (block_q8_1*) y, (long long) n_cols, max_n, qblocks, (const uint32_t*) src, (uint32_t*) dst, n_words,
+        active_tok, active_count);
+    check("quantize_q8_1_active_rows_copy");
+}
+
+void copy_q8_1_active_rows_copy(const void* x_q8, int64_t max_rows, int64_t n_cols, void* y_q8, const void* src,
+                                void* dst, int n_words, const int32_t* active_tok, const int32_t* active_count,
+                                void* stream) {
+    const long long row_words = (long long) (n_cols / 32) * 9;   // 36 bytes / 4 bytes per uint32_t
+    const long long max_words = (long long) max_rows * row_words;
+    const unsigned qblocks = (unsigned) ((max_words + 255) / 256), cblocks = (unsigned) ((n_words + 255) / 256);
+    if (qblocks + cblocks == 0) return;
+    copy_q8_1_active_copy_kernel<<<qblocks + cblocks, 256, 0, (cudaStream_t) stream>>>(
+        (const uint32_t*) x_q8, (uint32_t*) y_q8, row_words, max_words, qblocks, (const uint32_t*) src, (uint32_t*) dst,
+        n_words, active_tok, active_count);
+    check("copy_q8_1_active_rows_copy");
+}
+
 void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     const size_t rb = iq_row_bytes(t, n_in);
     cudaStream_t s = (cudaStream_t) stream;

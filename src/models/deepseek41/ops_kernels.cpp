@@ -263,6 +263,7 @@ bool KernelOps::save_cache(void* stream, int64_t positions, std::vector<core::Co
 // global kv-source layer order (L2, L8, L14, L20).
 bool KernelOps::restore_cache(void* stream, const std::vector<core::ConversationKv>& kv, std::string& err) {
     core::OnDevice here(dev_);
+    if (!ensure_writable(0, backed_positions_, stream, err)) return false;
     cudaStreamSynchronize((cudaStream_t) stream);
     size_t global_idx = 0;
     for (int il = 0; il < g_.n_layers; ++il) {
@@ -324,7 +325,9 @@ void KernelOps::reset() {
 
 bool KernelOps::attention_batch(int il, int64_t pos0, int n_tokens, const int32_t*, const float* x, float* out, int,
                      void* stream, std::string& err) {
-    if (!ensure_positions(pos0 + n_tokens, err) || !batch_open(err)) return false;
+    if (!ensure_positions(pos0 + n_tokens, err) || !ensure_writable(pos0, pos0 + n_tokens, stream, err) ||
+        !batch_open(err))
+        return false;
     return batch_->run(il, pos0, n_tokens, x, out, stream, err);
 }
 
@@ -407,7 +410,9 @@ bool KernelOps::prepare_attn_batch_segments(const BatchAttnSeg* segs, int n_segs
 bool KernelOps::attention_batch_segment(int il, LayerOps& owner, int64_t pos0, int row0, int n_tokens, const float* x,
                                         float* out, void* stream, std::string& err) {
     auto& seg = static_cast<KernelOps&>(owner);
-    if (!seg.ensure_positions(pos0 + n_tokens, err) || !batch_open(err)) return false;
+    if (!seg.ensure_positions(pos0 + n_tokens, err) || !seg.ensure_writable(pos0, pos0 + n_tokens, stream, err) ||
+        !batch_open(err))
+        return false;
     AttnCaches sc;
     sc.ring = &seg.ring_;
     sc.comp_kv = &seg.comp_kv_;
@@ -429,6 +434,7 @@ bool KernelOps::stage_token(int64_t pos, int T, void* stream, std::string& err) 
         return false;
     }
     if (!ensure_positions(pos + T, err)) return false;
+    if (!ensure_writable(pos, pos + T, stream, err)) return false;
     if (lent_here_) {
         // the caches took the tier's slots: what is left above the reserve goes back to it now, as no prompt path
         // closes after a short read
@@ -633,6 +639,98 @@ core::KvFloorShape DsModel::kv_floor_shape(int card) const {
     // the expert tier, opened after the floor, keeps its least placement beside the staging the session makes first
     s.after = session_bytes() + core::ExpertTier::least_free(tier_spec(card, /*for_plan=*/true), tier_reserve(card));
     return s;
+}
+
+bool KernelOps::share_prefix_from(LayerOps& src_base, int64_t positions, void* stream, std::string& err) {
+    pool_short_ = false;
+    auto& src = static_cast<KernelOps&>(src_base);
+    if (positions <= 0 || positions > ctx_ || positions > src.backed_positions_) {
+        err = "deepseek41: prefix share length exceeds source backing";
+        return false;
+    }
+    core::OnDevice here(dev_);
+    core::SharedKvPool& pool = m_.kv_pool(card_);
+    // Reset any prior backing on this slot before binding shared prefix pages.
+    if (backed_positions_ > 0) trim_to(0);
+    const uint64_t keep = tier_ ? tier_->free_floor() : 0;
+    bool released_held = false;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        bool refused = false;
+        std::string e;
+        bool ok = true;
+        if (fixed_.backed() < 1) ok = fixed_.back(1, pool, stream, refused, e, keep);
+        int done_il = 0;
+        for (; done_il < g_.n_layers && ok; ++done_il) {
+            if (pk_[(size_t) done_il].empty()) continue;
+            const int64_t ratio = g_.compress_ratio[(size_t) done_il];
+            const int64_t rows = rows_of(done_il, positions);
+            // Rows strictly below positions / ratio are finalized compressed blocks immutable to a forward-moving source.
+            const int64_t imm_rows = positions / ratio;
+            ok = pk_[(size_t) done_il].share_prefix(src.pk_[(size_t) done_il], rows, pool, stream, refused, e, keep,
+                                                    imm_rows);
+        }
+        if (ok) {
+            backed_positions_ = positions;
+            return true;
+        }
+        for (int j = 0; j < done_il; ++j)
+            if (!pk_[(size_t) j].empty()) pk_[(size_t) j].trim(0, pool);
+        fixed_.trim(0, pool);
+        backed_positions_ = 0;
+        if (attempt == 0 && refused) {
+            if (!released_held && !batch_ && (m_.held_prompt().owner || m_.has_shared_prefill())) {
+                released_held = true;
+                m_.release_held_prompt();
+                cudaSetDevice(dev_);
+            }
+            if (tier_) {
+                cudaDeviceSynchronize();
+                tier_->shrink();
+                continue;
+            }
+        }
+        pool_short_ = refused;
+        err = "deepseek41: prefix share failed (" + e + ")";
+        return false;
+    }
+    return false;
+}
+
+bool KernelOps::ensure_writable(int64_t from_pos, int64_t to_pos, void* stream, std::string& err) {
+    pool_short_ = false;
+    if (from_pos >= to_pos) return true;
+    bool any = false;
+    for (const core::PooledKv& p : pk_)
+        if (!p.empty() && p.any_shared()) { any = true; break; }
+    if (!any) return true;
+    core::OnDevice here(dev_);
+    core::SharedKvPool& pool = m_.kv_pool(card_);
+    const uint64_t keep = tier_ ? tier_->free_floor() : 0;
+    for (int il = 0; il < g_.n_layers; ++il) {
+        if (pk_[(size_t) il].empty() || !pk_[(size_t) il].any_shared()) continue;
+        const int64_t ratio = g_.compress_ratio[(size_t) il];
+        const int64_t r0 = std::max<int64_t>(0, from_pos / ratio);
+        const int64_t r1 = rows_of(il, to_pos);
+        bool refused = false;
+        std::string e;
+        if (!pk_[(size_t) il].ensure_writable(r0, r1, pool, stream, refused, e, keep)) {
+            if (refused && tier_) {
+                if (!batch_ && (m_.held_prompt().owner || m_.has_shared_prefill())) {
+                    m_.release_held_prompt();
+                    cudaSetDevice(dev_);
+                }
+                cudaDeviceSynchronize();
+                tier_->shrink();
+                refused = false;
+                e.clear();
+                if (pk_[(size_t) il].ensure_writable(r0, r1, pool, stream, refused, e, keep)) continue;
+            }
+            pool_short_ = refused;
+            err = "deepseek41: Copy-on-Write split failed (" + e + ")";
+            return false;
+        }
+    }
+    return true;
 }
 
 void KernelOps::trim_to(int64_t keep) {

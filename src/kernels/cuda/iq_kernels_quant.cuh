@@ -57,6 +57,48 @@ __global__ void quantize_q8_1_copy_kernel(const float* __restrict__ x, block_q8_
     q8_1_store(x[i], y, i);
 }
 
+// Row-compacted quantize + meta copy: reads only `active_tok[row]` for `row < *active_count`, skipping inactive tokens.
+__global__ void quantize_q8_1_active_copy_kernel(const float* __restrict__ x, block_q8_1* __restrict__ y,
+                                                 long long n_cols, long long max_n, unsigned qblocks,
+                                                 const uint32_t* __restrict__ src, uint32_t* __restrict__ dst,
+                                                 int n_words, const int32_t* __restrict__ active_tok,
+                                                 const int32_t* __restrict__ active_count) {
+    if (blockIdx.x >= qblocks) {
+        const int w = (int) (blockIdx.x - qblocks) * blockDim.x + threadIdx.x;
+        if (w < n_words) dst[w] = src[w];
+        return;
+    }
+    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= max_n) return;
+    const int n_act = *active_count;
+    const long long row = i / n_cols;
+    if (row >= n_act) return;
+    const long long col = i - row * n_cols;
+    const long long src_row = (long long) active_tok[row];
+    q8_1_store(x[src_row * n_cols + col], y, i);
+}
+
+// Row-compacted Q8_1 wire-format copy + meta copy: copies only `*active_count` pre-quantized Q8_1 rows (9 uint32/block).
+__global__ void copy_q8_1_active_copy_kernel(const uint32_t* __restrict__ x_q8, uint32_t* __restrict__ y_q8,
+                                             long long row_words, long long max_words, unsigned qblocks,
+                                             const uint32_t* __restrict__ src, uint32_t* __restrict__ dst, int n_words,
+                                             const int32_t* __restrict__ active_tok,
+                                             const int32_t* __restrict__ active_count) {
+    if (blockIdx.x >= qblocks) {
+        const int w = (int) (blockIdx.x - qblocks) * blockDim.x + threadIdx.x;
+        if (w < n_words) dst[w] = src[w];
+        return;
+    }
+    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= max_words) return;
+    const int n_act = *active_count;
+    const long long row = i / row_words;
+    if (row >= n_act) return;
+    const long long col = i - row * row_words;
+    const long long src_row = (long long) active_tok[row];
+    y_q8[i] = x_q8[src_row * row_words + col];
+}
+
 // swiglu_entries_kernel and quantize_q8_1_kernel in one pass, over the call's own entries only:
 // [grp_start[0], grp_start[*n_groups]) (a call's entries are contiguous; the verify window's PCIe call starts after
 // its VRAM call) instead of all cap_entries twice - nothing reads the others: the down kernel reads its groups'.

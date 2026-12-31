@@ -29,6 +29,17 @@ void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y,
 /// may be mapped host memory: the card's SMs read it, so a copy queued on the card's copy engines does not delay it.
 void quantize_q8_1_rows_copy(const float* x, int64_t n_rows, int64_t n_cols, void* y, const void* src, void* dst,
                              int n_words, void* stream);
+/// Row-compacted variant of quantize_q8_1_rows_copy: quantizes only `*active_count` rows (<= max_rows) gathered via
+/// `active_tok[0..*active_count)` into contiguous rows `y[0..*active_count)` while copying `n_words` words from `src`
+/// to `dst` in the same launch. Reads zero activation bytes when `*active_count == 0`.
+void quantize_q8_1_active_rows_copy(const float* x, int64_t max_rows, int64_t n_cols, void* y, const void* src,
+                                    void* dst, int n_words, const int32_t* active_tok, const int32_t* active_count,
+                                    void* stream);
+/// Row-compacted Q8_1 wire-format copy: gathers only `*active_count` pre-quantized Q8_1 rows (<= max_rows) from `x_q8`
+/// via `active_tok` into contiguous rows `y_q8` while copying `n_words` words from `src` to `dst`.
+void copy_q8_1_active_rows_copy(const void* x_q8, int64_t max_rows, int64_t n_cols, void* y_q8, const void* src,
+                                void* dst, int n_words, const int32_t* active_tok, const int32_t* active_count,
+                                void* stream);
 
 /// y[c][r] = W[r] . x[c] for `ncols` columns of q8_1 activations (x stride n_in/32 blocks per column).
 void iq_mmvq(int ggml_type, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
