@@ -5,6 +5,7 @@
 #include "basalt/log.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -44,8 +45,13 @@ cudaError_t ExpertTier::submit_progressive_wave(int layer, void* const* dst, con
                                                 const size_t* bytes, const int* experts, size_t count, int wave_idx,
                                                 bool progressive) {
     if (count == 0) return cudaSuccess;
-    cudaEvent_t gu_ev = (wave_idx >= 0 && wave_idx < kMaxFetchWaves) ? fetch_wave_gu_ev_[wave_idx] : nullptr;
-    cudaEvent_t done_ev = (wave_idx >= 0 && wave_idx < kMaxFetchWaves) ? fetch_wave_ev_[wave_idx] : nullptr;
+    assert(wave_idx >= 0 && wave_idx < kMaxFetchWaves);
+    if (wave_idx < 0 || wave_idx >= kMaxFetchWaves) {
+        basalt::log::error(s_.area.c_str(), "tier fetch wave_idx %d out of range [0, %d)", wave_idx, kMaxFetchWaves);
+        return cudaErrorInvalidValue;
+    }
+    cudaEvent_t gu_ev = fetch_wave_gu_ev_[wave_idx];
+    cudaEvent_t done_ev = fetch_wave_ev_[wave_idx];
     if (progressive && gu_ev && done_ev) {
         void* s1_dst[2 * kMaxK];
         const void* s1_src[2 * kMaxK];
@@ -107,7 +113,7 @@ cudaError_t ExpertTier::submit_progressive_wave(int layer, void* const* dst, con
 }
 
 int ExpertTier::prefetch_predicted(int layer, const int32_t* pred_ids, int n_pred, bool far_lookahead,
-                                   double overlap_window_ms, const int* pred_rows) {
+                                   double overlap_window_ms) {
     if (!prefetch_eligible(layer) || !pred_ids || n_pred <= 0 || fetch_scratch_banks_ <= 0) return 0;
     const int nbanks = std::min(fetch_scratch_banks_, 2);
     if (!far_lookahead) {
@@ -163,14 +169,11 @@ int ExpertTier::prefetch_predicted(int layer, const int32_t* pred_ids, int n_pre
     const int prev_count = top_up ? slot.count : 0;
     if (prev_count >= max_pf || prev_count >= kMaxK) return 0;
     harvest_fetch_timing();
-    const double pf_window_ms = core::policy::prefetch_window_ms(n_rows, overlap_window_ms, far_lookahead);
+    const double pf_window_ms =
+        core::policy::prefetch_window_ms(n_rows, overlap_window_ms, far_lookahead, bus_ms_per_mib_);
     const uint64_t budget = core::policy::prefetch_byte_budget(
-        fetch_scratch_bank_bytes_, fetch_scratch_max_blob_, bus_ms_per_mib_, max_pf, pf_window_ms,
-        core::policy::kPrefetchBatchMaxExperts);
+        fetch_scratch_bank_bytes_, fetch_scratch_max_blob_, bus_ms_per_mib_, max_pf, pf_window_ms);
     if (budget == 0) return 0;
-    int32_t ranked[kMaxK];
-    const int n_ranked = core::policy::rank_prefetch_candidates(pred_ids, pred_rows, n_pred, n_expert_, ranked, kMaxK);
-    if (n_ranked <= 0) return 0;
     uint8_t* const bank_base = fetch_scratch_ + (size_t) bank * (size_t) fetch_scratch_bank_bytes_;
     void* dsts[kMaxK];
     const void* srcs[kMaxK];
@@ -180,8 +183,8 @@ int ExpertTier::prefetch_predicted(int layer, const int32_t* pred_ids, int n_pre
     int n_pf = 0;
     uint64_t off = top_up ? slot.used_bytes : 0ull;
     const size_t layer_base = (size_t) layer * (size_t) n_expert_;
-    for (int i = 0; i < n_ranked && (prev_count + n_pf) < max_pf && (prev_count + n_pf) < kMaxK; ++i) {
-        const int32_t e = ranked[i];
+    for (int i = 0; i < n_pred && (prev_count + n_pf) < max_pf && (prev_count + n_pf) < kMaxK; ++i) {
+        const int32_t e = pred_ids[i];
         if (e < 0 || e >= n_expert_) continue;
         const size_t idx = layer_base + (size_t) e;
         if (res_[idx] >= 0 || !pinned(layer, e) || inflight_[idx] != 0) continue;
@@ -534,15 +537,18 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         // When prefetched hits are already in flight on `fetch_stream_` (Wave 1), signal `fetch_wave_ev_[0]` right
         // before starting unpredicted misses (Waves 2..W) so GPU compute on prefetched hits overlaps subsequent H2D.
         const bool pf_wave1 = pf_hits > 0 && pipeline_waves && fetch_wave_ev_[0] != nullptr;
+        const int wave_base = pf_wave1 ? 1 : 0;   // 0-indexed slot for first unpredicted wave
+        const int max_plan_waves = kMaxFetchWaves - wave_base;
+        assert(max_plan_waves >= 1);
         int w_sizes[kMaxFetchWaves] = {};
         const int n_h2d_waves =
-            pipeline_waves
-                ? core::policy::plan_fetch_waves((int) n_h2d, w_sizes, pf_wave1 ? (kMaxFetchWaves - 1) : kMaxFetchWaves)
-                : (w_sizes[0] = (int) n_h2d, 1);
-        const int wave_base = pf_wave1 ? 1 : 0;   // 0-indexed slot for first unpredicted wave
+            pipeline_waves ? core::policy::plan_fetch_waves((int) n_h2d, w_sizes, max_plan_waves)
+                           : (w_sizes[0] = (int) n_h2d, 1);
+        assert(n_h2d_waves >= 1 && wave_base + n_h2d_waves <= kMaxFetchWaves);
         size_t off = 0;
         for (int wi = 0; wi < n_h2d_waves; ++wi) {
             const uint8_t wid = (uint8_t) (wave_base + wi + 1);
+            assert(wid >= 1 && wid <= kMaxFetchWaves);
             for (int j = 0; j < w_sizes[wi]; ++j) lk.fetch_wave[h2d_items[off + (size_t) j].lk_idx] = wid;
             off += (size_t) w_sizes[wi];
         }
@@ -647,7 +653,8 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                         max_w = std::max(max_w, (int) w);
                     }
                 }
-                fetch_waves_ = std::clamp(max_w, 1, kMaxFetchWaves);
+                assert(max_w >= 1 && max_w <= kMaxFetchWaves);
+                fetch_waves_ = max_w;
             } else {
                 fetch_waves_ = 0;
                 for (int w = 0; w < kMaxFetchWaves; ++w) {
@@ -823,9 +830,11 @@ int ExpertTier::fetch_next_chunk(int layer, Lookup& lk, bool pipeline_waves, std
     const int n_h2d_waves =
         pipeline_waves ? core::policy::plan_fetch_waves((int) n_h2d, w_sizes, kMaxFetchWaves)
                        : (w_sizes[0] = (int) n_h2d, 1);
+    assert(n_h2d_waves >= 1 && n_h2d_waves <= kMaxFetchWaves);
     size_t off = 0;
     for (int wi = 0; wi < n_h2d_waves; ++wi) {
         const uint8_t wid = (uint8_t) (wi + 1);
+        assert(wid >= 1 && wid <= kMaxFetchWaves);
         for (int j = 0; j < w_sizes[wi]; ++j) lk.fetch_wave[h2d_items[off + (size_t) j].lk_idx] = wid;
         off += (size_t) w_sizes[wi];
     }
@@ -852,7 +861,8 @@ int ExpertTier::fetch_next_chunk(int layer, Lookup& lk, bool pipeline_waves, std
         }
     }
     if (started > 0) {
-        fetch_waves_ = std::clamp(n_h2d_waves, 1, kMaxFetchWaves);
+        assert(n_h2d_waves >= 1 && n_h2d_waves <= kMaxFetchWaves);
+        fetch_waves_ = n_h2d_waves;
         cudaEventRecord(fetch_ev_, fetch_stream_);
         fetch_active_ev_ = fetch_ev_;
         (void) cudaStreamQuery(fetch_stream_);

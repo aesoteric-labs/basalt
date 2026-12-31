@@ -96,7 +96,7 @@ void KernelOps::ensure_la2_scratch() {
     c.la2_ready = true;
 }
 
-void KernelOps::try_fire_la2_target(int target_il, uint32_t gen, uint64_t& fired_mask, int n_rows) {
+void KernelOps::try_fire_la2_target(int target_il, uint32_t gen, uint64_t& fired_mask) {
     if (!sc_ || !tier_ || !sc_->la2_ready) return;
     const int tli = target_il - sc_->il_lo;
     if (tli < 0 || tli >= sc_->nl_card || tli >= 64) return;
@@ -107,9 +107,7 @@ void KernelOps::try_fire_la2_target(int target_il, uint32_t gen, uint64_t& fired
         fired_mask |= bit;
         return;
     }
-    const int exp_misses = core::policy::lookahead_expected_misses(n_rows);
-    if (!dev_moe_use_lookahead2(tier_->bus_ms_per_mib(), tier_->max_blob_bytes(), sc_->la2_overlap_ms, exp_misses))
-        return;
+    if (!dev_moe_use_lookahead2(tier_->bus_ms_per_mib(), tier_->max_blob_bytes(), sc_->la2_overlap_ms)) return;
     const volatile uint64_t* slot = sc_->h_la2_status + (size_t) tli * (size_t) kDevStatusStride;
     const uint64_t word = *slot;
     if (dev_moe_status_gen(word) != gen) return;
@@ -417,7 +415,7 @@ bool KernelOps::serve_dev_moe_stage(int il_lo, int il_hi, int T, const float* w,
         const int li = il - sc_->il_lo;
         // Zero-sync fast path when 100% of this layer's experts are resident on this card.
         if (tier_->layer_all_on_main(tl) && li >= 0 && li < 64) {
-            try_fire_la2_target(il + 1, gen, la2_fired_mask, T);
+            try_fire_la2_target(il + 1, gen, la2_fired_mask);
             sc_->dev_all_main_mask |= (1ull << li);
             sc_->ids_read = true;
             continue;
@@ -433,8 +431,7 @@ bool KernelOps::serve_dev_moe_stage(int il_lo, int il_hi, int T, const float* w,
         auto pred_ts = std::chrono::steady_clock::now();
         // 2-layer folded lookahead produced by layer `il - 1` targeting `il + 1` (or `il - 2` targeting `il`).
         const bool use_la2 =
-            sc_->la2_ready && dev_moe_use_lookahead2(tier_->bus_ms_per_mib(), tier_->max_blob_bytes(),
-                                                     sc_->la2_overlap_ms, core::policy::lookahead_expected_misses(T));
+            sc_->la2_ready && dev_moe_use_lookahead2(tier_->bus_ms_per_mib(), tier_->max_blob_bytes(), sc_->la2_overlap_ms);
         const int la2_next_il = (il + 1 < il_hi) ? (il + 1) : -1;
         const int la2_next_li = la2_next_il >= 0 ? (la2_next_il - sc_->il_lo) : -1;
         const int la2_next_tl = la2_next_il >= 0 ? (la2_next_il - tier_lo_) : -1;
@@ -442,7 +439,7 @@ bool KernelOps::serve_dev_moe_stage(int il_lo, int il_hi, int T, const float* w,
                              (la2_fired_mask & (1ull << la2_next_li)) != 0ull || !tier_->prefetch_eligible(la2_next_tl);
         const volatile uint64_t* la2_next_slot =
             la2_next_done ? nullptr : (sc_->h_la2_status + (size_t) la2_next_li * (size_t) kDevStatusStride);
-        if (use_la2) try_fire_la2_target(il, gen, la2_fired_mask, T);
+        if (use_la2) try_fire_la2_target(il, gen, la2_fired_mask);
         uint64_t word = 0;
         bool ready = false;
         bool timed_out = false;
@@ -561,7 +558,7 @@ bool KernelOps::serve_dev_moe_stage(int il_lo, int il_hi, int T, const float* w,
             // All-hit layer: GPU already ran exl3_expert_grouped_v8_dev + ds41_wsum_dev_all_hits and moved straight
             // to layer il + 1 without blocking. Update exact LRU/hit accounting; promotions pump once after the stage.
             tier_->note_dev_all_hits(tl, layer_ids, n_entries);
-            try_fire_la2_target(il + kDevLookaheadFarDepth, gen, la2_fired_mask, T);
+            try_fire_la2_target(il + kDevLookaheadFarDepth, gen, la2_fired_mask);
             sc_->ids_read = true;
             continue;
         }
@@ -577,7 +574,7 @@ bool KernelOps::serve_dev_moe_stage(int il_lo, int il_hi, int T, const float* w,
         handoff.gen = gen;
         if (!routed_shared_window_impl(il, T, w, out, shared_out, stream, /*dev_hits_done=*/true, &handoff, err))
             return false;
-        try_fire_la2_target(il + kDevLookaheadFarDepth, gen, la2_fired_mask, T);
+        try_fire_la2_target(il + kDevLookaheadFarDepth, gen, la2_fired_mask);
     }
 
     if (const unsigned long long ac = kernels::wait_abort_code(); ac != 0) {
@@ -650,7 +647,7 @@ bool KernelOps::finish_dev_moe_layer(int il, int T, const float* w, float* out, 
         // exl3_expert_grouped_v8_dev and ds41_wsum_dev_all_hits. Update exact LRU/hits accounting and move on!
         tier_->note_dev_all_hits(tl, h_ids_, n_entries);
         uint64_t la2_once = 0ull;
-        try_fire_la2_target(il + kDevLookaheadFarDepth, gen, la2_once, T);
+        try_fire_la2_target(il + kDevLookaheadFarDepth, gen, la2_once);
         if (!sc_->all_layers_dev_stq) {
             for (int r = 0; r < n_entries; ++r) h_ids_[r] = kIdPending;
         } else {
@@ -675,7 +672,7 @@ bool KernelOps::finish_dev_moe_layer(int il, int T, const float* w, float* out, 
     if (!routed_shared_window_impl(il, T, w, out, shared_out, stream, /*dev_hits_done=*/true, nullptr, err))
         return false;
     uint64_t la2_once = 0ull;
-    try_fire_la2_target(il + kDevLookaheadFarDepth, gen, la2_once, T);
+    try_fire_la2_target(il + kDevLookaheadFarDepth, gen, la2_once);
     return true;
 }
 

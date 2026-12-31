@@ -435,7 +435,7 @@ public:
     bool dev_moe_stage_ready() const override;
     void ensure_stage_doorbell();
     void ensure_la2_scratch();
-    void try_fire_la2_target(int target_il, uint32_t gen, uint64_t& fired_mask, int n_rows = 1);
+    void try_fire_la2_target(int target_il, uint32_t gen, uint64_t& fired_mask);
     void prepare_dev_moe_window(void* stream) override;
     bool enqueue_dev_moe_graph_impl(int il, int T, const float* x, const int32_t* ids, const float* w, float* sh_out,
                                     float* ffn_sum, void* stream, bool stage_mode, bool x_q8_ready, bool defer_wsum,

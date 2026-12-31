@@ -29,32 +29,48 @@ constexpr double kFastBusCpuJoinMs = 0.15;
 /// in critical-path time (with CPU finishing strictly before remaining H2D) so slow CPUs never wake for tiny gains.
 constexpr double kColdTailAllBusHysteresis = 1.10;
 
-/// Minimum pinned miss count in a layer before offloading 1-row cold-tail misses to the host CPU thread pool behind
-/// multi-row PCIe H2D transfers.
+/// Minimum pinned miss count in a layer before offloading trailing 1-row cold-tail misses to the host CPU thread pool
+/// behind multi-row PCIe H2D transfers.
 constexpr int kColdTailMinMisses = 4;
 
-/// Maximum tokens computed per single CPU expert weight-streaming pass (`kernels::cpu::MAXT`).
-constexpr int kCpuExpertMaxRowsPerPass = 8;
-
-/// Estimated CPU compute time (ms) for one expert serving `rows` tokens given measured 1-row time `cpu_ms_per_exp`.
-/// Each block of `kCpuExpertMaxRowsPerPass` rows re-streams the expert weights; additional rows within a pass add
-/// linear activation compute overhead while PCIe H2D pays weight transfer once regardless of row count.
-inline double cpu_rows_cost(int rows, double cpu_ms_per_exp) noexcept {
-    if (!std::isfinite(cpu_ms_per_exp) || cpu_ms_per_exp <= 0.0) return 0.0;
-    const int r = rows > 1 ? rows : 1;
-    const int passes = (r + kCpuExpertMaxRowsPerPass - 1) / kCpuExpertMaxRowsPerPass;
-    const double within = (double) (r - 1) * 0.25;
-    return cpu_ms_per_exp * ((double) passes + within);
+/// Computes how many trailing 1-row cold misses (`c >= 1`, leaving `pinned - c >= 1` misses on PCIe) can be offloaded
+/// to an available CPU pool completely hidden behind the remaining PCIe H2D transfer (`c * cpu_ms_per_exp + join_ms
+/// <= rem_bus_ms`) while reducing critical-path H2D time by more than `kColdTailAllBusHysteresis`. Returns `0` when
+/// no qualifying 1-row cold-tail split exists.
+inline int cold_tail_cpu_count(int pinned, uint64_t total_bytes, double bus_ms_per_mib, double cpu_ms_per_exp,
+                               const int* miss_rows, const uint64_t* miss_bytes, bool cpu_available) noexcept {
+    if (!cpu_available || !miss_rows || pinned < kColdTailMinMisses || total_bytes == 0 ||
+        !std::isfinite(bus_ms_per_mib) || bus_ms_per_mib <= 0.0 ||
+        !std::isfinite(cpu_ms_per_exp) || cpu_ms_per_exp <= 0.0)
+        return 0;
+    const double avg_bytes = (double) total_bytes / (double) pinned;
+    const double bus_ms = ((double) total_bytes / (1024.0 * 1024.0)) * bus_ms_per_mib;
+    const double join_ms = bus_ms_per_mib <= kFastBusMsPerMib ? kFastBusCpuJoinMs : 0.0;
+    double rem_bus_ms = bus_ms;
+    int best_c = 0;
+    double best_rem_ms = bus_ms;
+    for (int c = 1; c < pinned; ++c) {
+        const int idx = pinned - c;
+        if (miss_rows[idx] > 1) break;   // strictly 1-row cold tail only
+        const double b = miss_bytes != nullptr ? (double) miss_bytes[idx] : avg_bytes;
+        rem_bus_ms = std::max(0.0, rem_bus_ms - (b / (1024.0 * 1024.0)) * bus_ms_per_mib);
+        const double tail_cpu_ms = (double) c * cpu_ms_per_exp + join_ms;
+        if (tail_cpu_ms <= rem_bus_ms) {
+            best_c = c;
+            best_rem_ms = rem_bus_ms;
+        } else {
+            break;
+        }
+    }
+    return (best_c > 0 && bus_ms > best_rem_ms * kColdTailAllBusHysteresis) ? best_c : 0;
 }
 
 /// True when H2D-fetching all `pinned` misses into non-evicting fetch scratch finishes within hysteresis of the
 /// best minimax bus+CPU split over `1..pinned` CPU experts. Requires measured H2D rate (ms/MiB, backlog-free),
 /// measured CPU time per expert (ms), zero file misses, and miss bytes fitting inside one scratch bank (or each blob
 /// fitting inside one bank when `multi_chunk` streams overflow misses across double-buffered banks).
-/// When `miss_rows` is supplied (sorted in descending fetch priority, 1-row cold misses at the back) and `pinned >=
-/// kColdTailMinMisses`, returns false whenever offloading 1-row cold-tail misses to an available CPU pool finishes
-/// behind the remaining PCIe H2D transfer (`t_cpu(tail) + join_ms <= t_bus(remaining)`) and clears
-/// `kColdTailAllBusHysteresis`.
+/// When `miss_rows` is supplied (sorted in descending fetch priority, 1-row cold misses at the back) and
+/// `cold_tail_cpu_count(...) > 0`, returns false so trailing 1-row cold misses offload behind multi-row H2D.
 inline bool all_bus_faster(int pinned, int file, bool use_scratch, uint64_t total_bytes, uint64_t scratch_cap,
                            double bus_ms_per_mib, double cpu_ms_per_exp, bool multi_chunk = false,
                            uint64_t max_blob = 0, const int* miss_rows = nullptr,
@@ -70,36 +86,10 @@ inline bool all_bus_faster(int pinned, int file, bool use_scratch, uint64_t tota
     if (!std::isfinite(bus_ms_per_mib) || bus_ms_per_mib <= 0.0 ||
         !std::isfinite(cpu_ms_per_exp) || cpu_ms_per_exp <= 0.0)
         return false;
-    const double avg_bytes = (double) total_bytes / (double) pinned;
+    if (cold_tail_cpu_count(pinned, total_bytes, bus_ms_per_mib, cpu_ms_per_exp, miss_rows, miss_bytes,
+                            cpu_available) > 0)
+        return false;
     const double bus_ms = ((double) total_bytes / (1024.0 * 1024.0)) * bus_ms_per_mib;
-    const double join_ms = bus_ms_per_mib <= kFastBusMsPerMib ? kFastBusCpuJoinMs : 0.0;
-    if (miss_rows != nullptr || miss_bytes != nullptr) {
-        double rem_bus_ms = bus_ms;
-        double tail_cpu_ms = 0.0;
-        double best_split_ms = 1e30;
-        bool cold_tail_active = pinned >= kColdTailMinMisses;
-        double best_cold_ms = 1e30;
-        for (int k = pinned - 1; k >= 0; --k) {
-            const double b = miss_bytes != nullptr ? (double) miss_bytes[k] : avg_bytes;
-            const int r = miss_rows != nullptr ? miss_rows[k] : 1;
-            rem_bus_ms = std::max(0.0, rem_bus_ms - (b / (1024.0 * 1024.0)) * bus_ms_per_mib);
-            tail_cpu_ms += cpu_rows_cost(r, cpu_ms_per_exp);
-            const double split_ms = std::max(rem_bus_ms, tail_cpu_ms);
-            if (split_ms < best_split_ms) best_split_ms = split_ms;
-            if (cold_tail_active) {
-                if (k >= 1 && r <= 1 && tail_cpu_ms + join_ms <= rem_bus_ms) {
-                    if (rem_bus_ms < best_cold_ms) best_cold_ms = rem_bus_ms;
-                } else {
-                    cold_tail_active = false;
-                }
-            }
-        }
-        if (best_cold_ms < 1e29 && bus_ms > best_cold_ms * kColdTailAllBusHysteresis) return false;
-        const double eff_split_ms = bus_ms_per_mib <= kFastBusMsPerMib
-                                        ? (best_split_ms * kFastBusAllBusHysteresis + kFastBusCpuJoinMs)
-                                        : (best_split_ms * kAllBusHysteresis);
-        return bus_ms <= eff_split_ms;
-    }
     const double t_bus = bus_ms / (double) pinned;
     const double t_cpu = cpu_ms_per_exp;
     const double c_opt = (double) pinned * t_bus / (t_bus + t_cpu);
@@ -119,10 +109,10 @@ inline bool all_bus_faster(int pinned, int file, bool use_scratch, uint64_t tota
 /// CPU time (leaving `file + pinned - k` misses on CPU). Prefers all-bus when `all_bus_faster` holds, respects
 /// non-evicting scratch bank capacity when `use_scratch` is true (uncapped across banks when `multi_chunk` is true
 /// and every miss fits in one bank), and returns `-1` when timing is not yet measured.
-/// When `miss_rows` (and optional `miss_bytes`) are provided in descending fetch priority (most-shared multi-row
-/// experts first, 1-row cold misses at the back), minimizes row-weighted makespan in O(pinned) with zero heap
-/// allocations so multi-row misses stay on PCIe while cold 1-row tail misses offload to an available CPU pool behind
-/// H2D. When `cpu_available` is false, routes all scratch-fitting pinned misses over the bus.
+/// When `miss_rows` (sorted in descending fetch priority) exposes a 1-row cold tail that fits completely behind
+/// remaining H2D on a high-bandwidth bus where `all_bus_faster` would otherwise suppress CPU sharing, offloads
+/// strictly those `cold_tail_cpu_count(...)` 1-row misses. When `cpu_available` is false, routes all scratch-fitting
+/// pinned misses over the bus.
 inline int minimax_bus_count(int pinned, int file, bool use_scratch, uint64_t total_bytes, uint64_t scratch_cap,
                              double bus_ms_per_mib, double cpu_ms_per_exp, bool multi_chunk = false,
                              uint64_t max_blob = 0, const int* miss_rows = nullptr,
@@ -154,50 +144,31 @@ inline int minimax_bus_count(int pinned, int file, bool use_scratch, uint64_t to
     if (all_bus_faster(pinned, file, use_scratch, total_bytes, scratch_cap, bus_ms_per_mib, cpu_ms_per_exp,
                        multi_chunk, max_blob, miss_rows, miss_bytes, cpu_available))
         return pinned;
-    if (miss_rows == nullptr && miss_bytes == nullptr) {
-        const double t_bus = (avg_bytes / (1024.0 * 1024.0)) * bus_ms_per_mib;
-        const double t_cpu = cpu_ms_per_exp;
-        const int m = pinned + file;
-        const double k_opt = (double) m * t_cpu / (t_bus + t_cpu);
-        const int cands[3] = {
-            std::clamp((int) std::floor(k_opt), 0, k_max),
-            std::clamp((int) std::ceil(k_opt), 0, k_max),
-            k_max,
-        };
-        int best_k = 0;
-        double best_ms = 1e30;
-        for (const int k : cands) {
-            const double ms = std::max((double) k * t_bus, (double) (m - k) * t_cpu);
-            if (ms < best_ms - 1e-12 || (std::fabs(ms - best_ms) <= 1e-12 && k > best_k)) {
-                best_ms = ms;
-                best_k = k;
-            }
-        }
-        return best_k;
+    // If uniform all-bus hysteresis would have chosen all-bus, only a qualifying 1-row cold tail overrode it:
+    // offload strictly those hidden 1-row cold misses so multi-row experts always stay on PCIe.
+    if (miss_rows != nullptr &&
+        all_bus_faster(pinned, file, use_scratch, total_bytes, scratch_cap, bus_ms_per_mib, cpu_ms_per_exp,
+                       multi_chunk, max_blob, nullptr, nullptr, cpu_available)) {
+        const int tail_c = cold_tail_cpu_count(pinned, total_bytes, bus_ms_per_mib, cpu_ms_per_exp, miss_rows,
+                                               miss_bytes, cpu_available);
+        if (tail_c > 0) return std::min(k_max, pinned - tail_c);
     }
-    const double join_ms = bus_ms_per_mib <= kFastBusMsPerMib ? kFastBusCpuJoinMs : 0.0;
-    double bus_ms_k = 0.0;
-    for (int i = 0; i < k_max; ++i) {
-        const double b = miss_bytes != nullptr ? (double) miss_bytes[i] : avg_bytes;
-        bus_ms_k += (b / (1024.0 * 1024.0)) * bus_ms_per_mib;
-    }
-    double cpu_suf = (double) file * cpu_ms_per_exp;
-    for (int k = pinned - 1; k >= k_max; --k)
-        cpu_suf += cpu_rows_cost(miss_rows != nullptr ? miss_rows[k] : 1, cpu_ms_per_exp);
-    int best_k = k_max;
+    const double t_bus = (avg_bytes / (1024.0 * 1024.0)) * bus_ms_per_mib;
+    const double t_cpu = cpu_ms_per_exp;
+    const int m = pinned + file;
+    const double k_opt = (double) m * t_cpu / (t_bus + t_cpu);
+    const int cands[3] = {
+        std::clamp((int) std::floor(k_opt), 0, k_max),
+        std::clamp((int) std::ceil(k_opt), 0, k_max),
+        k_max,
+    };
+    int best_k = 0;
     double best_ms = 1e30;
-    for (int k = k_max; k >= 0; --k) {
-        const bool has_cpu = (file + (pinned - k)) > 0;
-        const double cpu_ms = has_cpu ? (cpu_suf + join_ms) : 0.0;
-        const double ms = std::max(bus_ms_k, cpu_ms);
+    for (const int k : cands) {
+        const double ms = std::max((double) k * t_bus, (double) (m - k) * t_cpu);
         if (ms < best_ms - 1e-12 || (std::fabs(ms - best_ms) <= 1e-12 && k > best_k)) {
             best_ms = ms;
             best_k = k;
-        }
-        if (k > 0) {
-            const double b = miss_bytes != nullptr ? (double) miss_bytes[k - 1] : avg_bytes;
-            bus_ms_k = std::max(0.0, bus_ms_k - (b / (1024.0 * 1024.0)) * bus_ms_per_mib);
-            cpu_suf += cpu_rows_cost(miss_rows != nullptr ? miss_rows[k - 1] : 1, cpu_ms_per_exp);
         }
     }
     return best_k;
@@ -292,9 +263,10 @@ inline FetchScratchPlan plan_fetch_scratch_budgeted(uint64_t free_b, uint64_t fr
     return base_plan;
 }
 
-/// Threshold and wave targets for pipelined progressive H2D miss fetching: when a layer fetches at least
-/// `kFetchWave2MinCount` experts over PCIe, Wave 1 transfers a compact progressive lead wave (`kFetchProgressiveWave1Count`
-/// experts) so GPU gate/up compute begins immediately while Wave 1 down and subsequent mini-waves stream over PCIe.
+/// Thresholds and wave targets for pipelined progressive H2D miss fetching: below `kFetchWave2MinCount` misses
+/// transfer as a single progressive wave; at or above `kFetchWave2MinCount`, Wave 1 transfers a compact lead wave
+/// (`kFetchProgressiveWave1Count` experts) so GPU gate/up compute starts immediately while Wave 1 down and
+/// subsequent mini-waves stream over PCIe.
 constexpr int kFetchWave2MinCount = 6;
 constexpr int kFetchProgressiveWave1Count = 2;
 constexpr int kFetchWave3MinCount = 8;
@@ -339,97 +311,51 @@ constexpr int kPrefetchBatchMaxExperts = 8;
 constexpr double kPrefetchWindowMs = 0.55;
 constexpr double kPrefetchWindowMaxMs = 2.50;
 
+/// Single-request speculative verify windows can span up to 8 rows (`kPrefetchSingleReqMaxRows`). Only multi-request
+/// batches wider than this expand lookahead prefetch above `kPrefetchMaxExperts` (2), keeping C=1 decode unchanged.
+constexpr int kPrefetchSingleReqMaxRows = 8;
+
 /// Maximum speculative lookahead prefetch experts allowed for a decode window of `n_rows` rows:
-/// stays conservative (`kPrefetchMaxExperts = 2`) for 1-2 rows and scales linearly up to `kPrefetchBatchMaxExperts`
-/// (`8`) at `n_rows >= 8`.
+/// stays conservative (`kPrefetchMaxExperts = 2`) for single-request windows (`n_rows <= 8`) and scales up to
+/// `kPrefetchBatchMaxExperts` (`8`) for multi-request batches (`n_rows > 8`).
 inline constexpr int prefetch_max_experts(int n_rows) noexcept {
-    if (n_rows <= 2) return kPrefetchMaxExperts;
-    return n_rows < kPrefetchBatchMaxExperts ? n_rows : kPrefetchBatchMaxExperts;
+    if (n_rows <= kPrefetchSingleReqMaxRows) return kPrefetchMaxExperts;
+    if (n_rows <= 12) return 4;
+    if (n_rows <= 16) return 6;
+    return kPrefetchBatchMaxExperts;
 }
 
 /// Target H2D overlap window (ms) for speculative lookahead prefetch given batch width `n_rows`, optional measured
-/// 1-layer overlap `overlap_window_ms` (`<= 0` or non-finite when unmeasured), and whether this is 2-layer `far_lookahead`.
-inline double prefetch_window_ms(int n_rows, double overlap_window_ms = 0.0, bool far_lookahead = false) noexcept {
+/// 1-layer overlap `overlap_window_ms` (`<= 0` or non-finite when unmeasured), whether this is 2-layer `far_lookahead`,
+/// and measured H2D time `bus_ms_per_mib`. Keeps single-request windows (`n_rows <= 8`) and non-high-bandwidth links
+/// (`bus_ms_per_mib > kFastBusMsPerMib`) strictly at `kPrefetchWindowMs` (`0.55 ms`) so false positives never block
+/// true misses; wide batches on high-bandwidth PCIe scale within `[kPrefetchWindowMs, kPrefetchWindowMaxMs]`.
+inline double prefetch_window_ms(int n_rows, double overlap_window_ms = 0.0, bool far_lookahead = false,
+                                 double bus_ms_per_mib = 0.0) noexcept {
+    if (n_rows <= kPrefetchSingleReqMaxRows) return kPrefetchWindowMs;
+    if (!std::isfinite(bus_ms_per_mib) || bus_ms_per_mib <= 0.0 || bus_ms_per_mib > kFastBusMsPerMib)
+        return kPrefetchWindowMs;
     const double mult = far_lookahead ? 1.35 : 0.85;
-    if (std::isfinite(overlap_window_ms) && overlap_window_ms > 0.0) {
-        const double scaled = overlap_window_ms * mult;
-        const double cap = n_rows <= 2 ? (far_lookahead ? 1.10 : kPrefetchWindowMs) : kPrefetchWindowMaxMs;
-        return std::clamp(scaled, 0.20, cap);
-    }
+    if (std::isfinite(overlap_window_ms) && overlap_window_ms > 0.0)
+        return std::clamp(overlap_window_ms * mult, kPrefetchWindowMs, kPrefetchWindowMaxMs);
     const double base =
-        n_rows <= 2 ? kPrefetchWindowMs : std::min(kPrefetchWindowMaxMs, kPrefetchWindowMs * (1.0 + 0.25 * (double) (n_rows - 2)));
+        std::min(kPrefetchWindowMaxMs, kPrefetchWindowMs * (1.0 + 0.15 * (double) (n_rows - kPrefetchSingleReqMaxRows)));
     return std::min(kPrefetchWindowMaxMs, far_lookahead ? base * 1.35 : base);
 }
 
-/// Expected off-card misses per layer for 2-layer lookahead gating, scaling conservatively with decode window width.
-inline constexpr int lookahead_expected_misses(int n_rows) noexcept {
-    if (n_rows <= 1) return 1;
-    const int est = (n_rows * 2 + 2) / 3;
-    return est < 6 ? est : 6;
-}
-
-/// Ranks unique valid predicted expert IDs (`0 <= id < n_expert`) by descending row count (`pred_rows[i]` when
-/// provided, else occurrence count in `pred_ids`), preserving input order on ties. Returns number of IDs written.
-inline int rank_prefetch_candidates(const int32_t* pred_ids, const int* pred_rows, int n_pred, int n_expert,
-                                    int32_t* out_ids, int max_out) {
-    if (!pred_ids || !out_ids || n_pred <= 0 || n_expert <= 0 || max_out <= 0) return 0;
-    struct Cand {
-        int32_t id;
-        int64_t rows;
-        int first;
-    };
-    constexpr int kStackCap = 64;
-    Cand stack_buf[kStackCap];
-    std::vector<Cand> heap_buf;
-    Cand* cands = stack_buf;
-    int n_cands = 0;
-    const bool use_heap = n_pred > kStackCap;
-    if (use_heap) {
-        heap_buf.reserve((size_t) std::min(n_pred, n_expert));
-    }
-    for (int i = 0; i < n_pred; ++i) {
-        const int32_t e = pred_ids[i];
-        if (e < 0 || e >= n_expert) continue;
-        const int64_t r = (pred_rows != nullptr && pred_rows[i] > 0) ? (int64_t) pred_rows[i] : 1;
-        bool merged = false;
-        Cand* cur = use_heap ? heap_buf.data() : cands;
-        const int cur_n = use_heap ? (int) heap_buf.size() : n_cands;
-        for (int j = 0; j < cur_n; ++j) {
-            if (cur[j].id == e) {
-                cur[j].rows += r;
-                merged = true;
-                break;
-            }
-        }
-        if (!merged) {
-            if (use_heap) heap_buf.push_back({e, r, i});
-            else cands[n_cands++] = {e, r, i};
-        }
-    }
-    Cand* begin = use_heap ? heap_buf.data() : cands;
-    const int total = use_heap ? (int) heap_buf.size() : n_cands;
-    std::sort(begin, begin + total, [](const Cand& a, const Cand& b) {
-        return a.rows != b.rows ? a.rows > b.rows : a.first < b.first;
-    });
-    const int n_out = std::min(total, max_out);
-    for (int i = 0; i < n_out; ++i) out_ids[i] = begin[i].id;
-    return n_out;
-}
-
 /// Byte budget of one `fetch_scratch_` bank reserved for speculative lookahead prefetch: bounded by at most
-/// `max_experts` experts (capped at `max_experts_cap`), at most half the bank when the bank holds >= 2 blobs
+/// `max_experts` experts (capped at `kPrefetchBatchMaxExperts`), at most half the bank when the bank holds >= 2 blobs
 /// (leaving room for unpredicted true misses without spilling into a second chunk), and — when measured H2D time
 /// `bus_ms_per_mib > 0` — the bytes transferable within `window_ms`.
 inline uint64_t prefetch_byte_budget(uint64_t bank_bytes, uint64_t max_blob_bytes, double bus_ms_per_mib = 0.0,
-                                     int max_experts = kPrefetchMaxExperts, double window_ms = kPrefetchWindowMs,
-                                     int max_experts_cap = kPrefetchMaxExperts) {
+                                     int max_experts = kPrefetchMaxExperts, double window_ms = kPrefetchWindowMs) {
     if (bank_bytes == 0 || max_blob_bytes == 0 || bank_bytes < max_blob_bytes || max_experts <= 0 ||
-        max_experts_cap <= 0 || !std::isfinite(window_ms) || window_ms <= 0.0)
+        !std::isfinite(window_ms) || window_ms <= 0.0)
         return 0;
     const uint64_t aligned_bank = bank_bytes & ~uint64_t(255u);
     const uint64_t one_blob = (max_blob_bytes + 255ull) & ~uint64_t(255u);
     if (aligned_bank < one_blob) return 0;
-    const int cap_n = std::min(max_experts, max_experts_cap);
+    const int cap_n = std::min(max_experts, kPrefetchBatchMaxExperts);
     const uint64_t count_cap = (uint64_t) cap_n * one_blob;
     const uint64_t half_bank = (aligned_bank / 2ull) & ~uint64_t(255u);
     const uint64_t bank_cap = std::min(aligned_bank, std::max(half_bank, one_blob));

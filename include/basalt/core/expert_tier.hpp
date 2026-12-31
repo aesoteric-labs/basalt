@@ -396,11 +396,6 @@ public:
     bool fetch_wave_progressive(int wave) const {
         return wave >= 1 && wave <= fetch_waves_ && fetch_wave_progressive_[wave - 1] != 0;
     }
-    uint8_t fetch_progressive_wave() const {
-        for (int w = fetch_waves_; w >= 1; --w)
-            if (fetch_wave_progressive_[w - 1] != 0) return (uint8_t) w;
-        return 0;
-    }
     void await_fetch(cudaStream_t main);
     void await_fetch_wave(cudaStream_t main, int wave);
     void await_fetch_wave_gu(cudaStream_t main, int wave);
@@ -410,8 +405,6 @@ public:
                    ? (void*) fetch_wave_done_ev_[wave - 1]
                    : nullptr;
     }
-    void await_fetch_gu(cudaStream_t main) { await_fetch_wave_gu(main, fetch_progressive_wave()); }
-    void* fetch_down_event() const { return fetch_wave_down_event(fetch_progressive_wave()); }
     double bus_ms_per_mib() const { return bus_ms_per_mib_; }
     uint64_t max_blob_bytes() const { return fetch_scratch_max_blob_; }
     /// Marks the point on `main` after which the last fetch()'s non-evicting scratch slots may be overwritten by a
@@ -429,7 +422,7 @@ public:
     /// `fetch_scratch_` bank on `fetch_stream_`, without modifying VRAM LRU residency or evicting any slot.
     /// When `far_lookahead` is true (`il -> il + 2`), targets the standby scratch bank so `il + 1` stays unblocked.
     int prefetch_predicted(int layer, const int32_t* pred_ids, int n_pred, bool far_lookahead = false,
-                           double overlap_window_ms = 0.0, const int* pred_rows = nullptr);
+                           double overlap_window_ms = 0.0);
     /// Discards all unconsumed speculative prefetch metadata (no sync; safe on window boundaries).
     void clear_prefetch() {
         for (auto& p : prefetch_) { p.layer = -1; p.count = 0; p.used_bytes = 0; }
@@ -815,9 +808,12 @@ private:
     cudaStream_t fetch_stream_ = nullptr;   ///< copies a layer waits for (high priority)
     static constexpr int kMaxFetchWaves = core::policy::kFetchMaxWaves;
     cudaEvent_t fetch_ev_ = nullptr;
-    cudaEvent_t fetch_wave_ev_[kMaxFetchWaves] = {};    ///< per-wave completion events on fetch_stream_
-    cudaEvent_t fetch_wave_gu_ev_[kMaxFetchWaves] = {}; ///< per-wave Stage 1 (`[gate+up+tail]`) events on fetch_stream_
-    cudaEvent_t fetch_wave_done_ev_[kMaxFetchWaves] = {}; ///< non-owning active completion event per wave (cleared each fetch)
+    // Per-wave events on fetch_stream_: reused across layers safely because the host enqueues every
+    // cudaStreamWaitEvent on the compute stream before the next layer's fetch re-records them (CUDA captures
+    // the event point at cudaStreamWaitEvent time).
+    cudaEvent_t fetch_wave_ev_[kMaxFetchWaves] = {};    ///< owned per-wave completion events on fetch_stream_
+    cudaEvent_t fetch_wave_gu_ev_[kMaxFetchWaves] = {}; ///< owned per-wave Stage 1 (`[gate+up+tail]`) events on fetch_stream_
+    cudaEvent_t fetch_wave_done_ev_[kMaxFetchWaves] = {}; ///< active completion handle per wave (aliases fetch_wave_ev_[w] or prefetch_ev_[bank])
     cudaEvent_t prefetch_ev_[2] = {nullptr, nullptr};   ///< per-bank completion events for async speculative prefetch
     cudaEvent_t fetch_active_ev_ = nullptr; ///< final completion event for the active chunk (`fetch_ev_` or `prefetch_ev_`)
     int fetch_waves_ = 0;                   ///< main-card H2D waves queued by the last fetch_impl() (0..kMaxFetchWaves)

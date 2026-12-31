@@ -466,7 +466,8 @@ int main() {
         CHECK(prefetch_byte_budget(80 * MiB, 10 * MiB) == 20 * MiB);          // capped at kPrefetchMaxExperts (2 blobs)
         CHECK(prefetch_byte_budget(320 * MiB, 10 * MiB) == 20 * MiB);         // never consumes 75% of large banks
         CHECK(prefetch_byte_budget(168 * MiB, 12 * MiB, 0.0, 1) == 12 * MiB); // throttled to 1 expert
-        CHECK(prefetch_byte_budget(168 * MiB, 12 * MiB, 0.0, 5) == 24 * MiB); // clamped at kPrefetchMaxExperts (2)
+        CHECK(prefetch_byte_budget(168 * MiB, 12 * MiB, 0.0, 5) == 60 * MiB); // scales up to kPrefetchBatchMaxExperts
+        CHECK(prefetch_byte_budget(312 * MiB, 12 * MiB, 0.0, 12) == 96 * MiB); // clamped at kPrefetchBatchMaxExperts (8)
         // Time-bounded budget (`kPrefetchWindowMs = 0.55 ms`):
         // - High-bandwidth bus (0.020 ms/MiB -> 27.5 MiB): fits 2 x 12 MiB experts.
         // - Mid-bandwidth bus (0.040 ms/MiB -> 13.75 MiB): fits 1 x 12 MiB expert.
@@ -566,105 +567,96 @@ int main() {
         CHECK(raw_looks[0] == 3 && raw_looks[1] == 2);
     }
 
-    // 8. Dynamic multi-expert lookahead prefetch scaling, hit-rate gating, and row-count priority ranking.
+    // 8. Dynamic multi-expert lookahead prefetch scaling & hit-rate gating.
     {
-        // Batch-width ceiling: conservative (2) at C=1..2, scales up to 8 at n_rows >= 8.
+        // Batch-width ceiling: conservative (2) across single-request windows (n_rows <= 8), scales up to 8 for wide batches.
         CHECK(prefetch_max_experts(0) == kPrefetchMaxExperts);
         CHECK(prefetch_max_experts(1) == kPrefetchMaxExperts);
-        CHECK(prefetch_max_experts(2) == kPrefetchMaxExperts);
-        CHECK(prefetch_max_experts(4) == 4);
-        CHECK(prefetch_max_experts(6) == 6);
-        CHECK(prefetch_max_experts(8) == kPrefetchBatchMaxExperts);
+        CHECK(prefetch_max_experts(6) == kPrefetchMaxExperts);
+        CHECK(prefetch_max_experts(8) == kPrefetchMaxExperts);
+        CHECK(prefetch_max_experts(10) == 4);
+        CHECK(prefetch_max_experts(14) == 6);
+        CHECK(prefetch_max_experts(20) == kPrefetchBatchMaxExperts);
         CHECK(prefetch_max_experts(32) == kPrefetchBatchMaxExperts);
 
-        // Dynamic overlap window: C=1..2 stays conservative; wide batches scale with measured overlap and far lookahead.
-        CHECK(prefetch_window_ms(1, 0.0, false) == kPrefetchWindowMs);
-        CHECK(prefetch_window_ms(2, 0.0, false) == kPrefetchWindowMs);
-        CHECK(prefetch_window_ms(8, 0.0, false) > kPrefetchWindowMs);
-        CHECK(prefetch_window_ms(8, 0.0, true) > prefetch_window_ms(8, 0.0, false));
-        CHECK(prefetch_window_ms(8, 2.0, false) > 1.5 && prefetch_window_ms(8, 2.0, false) <= kPrefetchWindowMaxMs);
-        CHECK(prefetch_window_ms(8, 2.0, true) == kPrefetchWindowMaxMs);
-        CHECK(prefetch_window_ms(1, 3.0, false) == kPrefetchWindowMs);   // C=1 capped conservatively
+        // Dynamic overlap window: single-request windows (n_rows <= 8) AND non-fast PCIe (> kFastBusMsPerMib) stay
+        // strictly at kPrefetchWindowMs (0.55 ms); wide batches on high-bandwidth PCIe scale within [0.55, 2.50] ms.
+        CHECK(prefetch_window_ms(1, 0.0, false, 0.020) == kPrefetchWindowMs);
+        CHECK(prefetch_window_ms(6, 2.0, true, 0.020) == kPrefetchWindowMs);
+        CHECK(prefetch_window_ms(8, 0.05, false, 0.020) == kPrefetchWindowMs);
+        CHECK(prefetch_window_ms(16, 2.0, false, 0.042) == kPrefetchWindowMs);   // PCIe 4.0 stays conservative
+        CHECK(prefetch_window_ms(16, 2.0, false, 0.0) == kPrefetchWindowMs);     // unmeasured bus stays conservative
+        CHECK(prefetch_window_ms(16, 0.05, false, 0.020) == kPrefetchWindowMs);  // never shrinks below 0.55 ms floor
+        CHECK(prefetch_window_ms(16, 0.0, false, 0.020) > kPrefetchWindowMs);
+        CHECK(prefetch_window_ms(16, 0.0, true, 0.020) > prefetch_window_ms(16, 0.0, false, 0.020));
+        CHECK(prefetch_window_ms(16, 2.0, false, 0.020) > 1.5 &&
+              prefetch_window_ms(16, 2.0, false, 0.020) <= kPrefetchWindowMaxMs);
+        CHECK(prefetch_window_ms(16, 2.0, true, 0.020) == kPrefetchWindowMaxMs);
 
-        // Dynamic byte budget on fast PCIe (0.020 ms/MiB) with 312 MiB bank: fits 6-8 experts at n_rows >= 8,
+        // Dynamic byte budget on fast PCIe (0.020 ms/MiB) with 312 MiB bank: fits 6-8 experts at wide batch n_rows=20,
         // still capped by half_bank on smaller 80 MiB banks, and disabled on slow PCIe at C=1.
-        const double w8 = prefetch_window_ms(8, 2.0, false);             // 1.70 ms -> 85 MiB -> 7 x 12 MiB
-        const double w8_far = prefetch_window_ms(8, 2.0, true);          // 2.50 ms -> 125 MiB -> 8 x 12 MiB
-        const uint64_t b8 = prefetch_byte_budget(312 * MiB, 12 * MiB, 0.020, 8, w8, kPrefetchBatchMaxExperts);
-        const uint64_t b8_far = prefetch_byte_budget(312 * MiB, 12 * MiB, 0.020, 8, w8_far, kPrefetchBatchMaxExperts);
-        CHECK(b8 >= 6 * 12 * MiB && b8 <= 8 * 12 * MiB);
-        CHECK(b8_far == 8 * 12 * MiB);
-        // 80 MiB bank half-bank cap (40 MiB) bounds prefetch to <= 40 MiB even with batch cap 8.
-        CHECK(prefetch_byte_budget(80 * MiB, 12 * MiB, 0.020, 8, w8_far, kPrefetchBatchMaxExperts) == 40 * MiB);
-        // Slow PCIe at C=1 still disables prefetch.
-        CHECK(prefetch_byte_budget(168 * MiB, 12 * MiB, 0.087, 2, prefetch_window_ms(1, 0.0, false),
-                                   kPrefetchBatchMaxExperts) == 0);
+        const double w20 = prefetch_window_ms(20, 2.0, false, 0.020);             // 1.70 ms -> 85 MiB -> 7 x 12 MiB
+        const double w20_far = prefetch_window_ms(20, 2.0, true, 0.020);          // 2.50 ms -> 125 MiB -> 8 x 12 MiB
+        const uint64_t b20 = prefetch_byte_budget(312 * MiB, 12 * MiB, 0.020, 8, w20);
+        const uint64_t b20_far = prefetch_byte_budget(312 * MiB, 12 * MiB, 0.020, 8, w20_far);
+        CHECK(b20 >= 6 * 12 * MiB && b20 <= 8 * 12 * MiB);
+        CHECK(b20_far == 8 * 12 * MiB);
+        CHECK(prefetch_byte_budget(80 * MiB, 12 * MiB, 0.020, 8, w20_far) == 40 * MiB);
+        CHECK(prefetch_byte_budget(168 * MiB, 12 * MiB, 0.087, 2, prefetch_window_ms(1, 0.0, false, 0.087)) == 0);
+
+        // Property invariants: monotonicity in n_rows and budget never exceeds max(half_bank, one_blob).
+        for (int r = 1; r < 32; ++r) {
+            CHECK(prefetch_max_experts(r) <= prefetch_max_experts(r + 1));
+            CHECK(prefetch_window_ms(r, 0.0, false, 0.020) <= prefetch_window_ms(r + 1, 0.0, false, 0.020));
+            CHECK(prefetch_window_ms(r, 1.5, false, 0.020) <= prefetch_window_ms(r + 1, 1.5, false, 0.020));
+            CHECK(prefetch_window_ms(r, 1.5, false, 0.020) >= kPrefetchWindowMs);
+            CHECK(prefetch_window_ms(r, 1.5, true, 0.020) <= kPrefetchWindowMaxMs);
+            CHECK(prefetch_window_ms(r, 1.5, true, 0.045) == kPrefetchWindowMs);
+        }
+        for (uint64_t bank_mb : {12ull, 24ull, 80ull, 168ull, 312ull}) {
+            const uint64_t bank = bank_mb * MiB;
+            const uint64_t half = (bank / 2ull) & ~uint64_t(255u);
+            const uint64_t b = prefetch_byte_budget(bank, 12 * MiB, 0.020, 16, kPrefetchWindowMaxMs);
+            CHECK((b & 255ull) == 0);
+            CHECK(b <= std::max(half, 12 * MiB));
+        }
 
         // PrefetchController hit-rate gating across batch widths:
         {
             PrefetchController ctl;
-            // During warmup (< 8 issued), even wide batches stay conservatively at 1.
             for (int i = 0; i < 7; ++i) {
-                CHECK(ctl.next_cap(16) == 1);
+                CHECK(ctl.next_cap(24) == 1);
                 ctl.observe(1, 1);
             }
             ctl.observe(1, 1);   // 8/8 = 100% (>= 75%)
             CHECK(ctl.peek_cap(1) == kPrefetchMaxExperts);
-            CHECK(ctl.peek_cap(4) == 4);
-            CHECK(ctl.peek_cap(8) == kPrefetchBatchMaxExperts);
-            CHECK(ctl.peek_cap(16) == kPrefetchBatchMaxExperts);
+            CHECK(ctl.peek_cap(8) == kPrefetchMaxExperts);
+            CHECK(ctl.peek_cap(12) == 4);
+            CHECK(ctl.peek_cap(16) == 6);
+            CHECK(ctl.peek_cap(20) == kPrefetchBatchMaxExperts);
 
-            // Moderate-healthy accuracy (50%..74%): scales cautiously to half batch cap (floor 2).
             PrefetchController half;
             for (int i = 0; i < 10; ++i) half.observe(1, (i < 6) ? 1 : 0);   // 60%
             CHECK(half.peek_cap(1) == 2);
-            CHECK(half.peek_cap(4) == 2);
-            CHECK(half.peek_cap(8) == 4);
+            CHECK(half.peek_cap(12) == 2);
+            CHECK(half.peek_cap(20) == 4);
 
-            // Low-moderate accuracy (25%..49%): throttles to 1 even for wide batches.
             PrefetchController low;
             for (int i = 0; i < 9; ++i) low.observe(1, (i % 3 == 0) ? 1 : 0);   // 33%
-            CHECK(low.peek_cap(1) == 1 && low.peek_cap(8) == 1 && low.cooldown == 0);
+            CHECK(low.peek_cap(1) == 1 && low.peek_cap(20) == 1 && low.cooldown == 0);
 
-            // Below 25% pauses prefetch for all batch widths.
             PrefetchController bad;
             for (int i = 0; i < 8; ++i) bad.observe(1, 0);
-            CHECK(bad.peek_cap(8) == 0 && bad.cooldown == PrefetchController::kCooldownMin);
+            CHECK(bad.peek_cap(20) == 0 && bad.cooldown == PrefetchController::kCooldownMin);
         }
-
-        // Row-count priority sorting via rank_prefetch_candidates:
-        {
-            const int32_t ids[6] = {10, 20, -1, 30, 20, 40};
-            const int rows[6] = {1, 2, 5, 4, 3, 1};
-            int32_t out[8] = {};
-            const int n = rank_prefetch_candidates(ids, rows, 6, 64, out, 8);
-            // Merged counts: 20 -> 5, 30 -> 4, 10 -> 1 (first=0), 40 -> 1 (first=5); -1 ignored.
-            CHECK(n == 4 && out[0] == 20 && out[1] == 30 && out[2] == 10 && out[3] == 40);
-
-            // Pre-sorted unique IDs with pred_rows=nullptr preserve exact GPU-ranked order.
-            const int32_t pre_sorted[4] = {9, 3, 7, 1};
-            CHECK(rank_prefetch_candidates(pre_sorted, nullptr, 4, 64, out, 4) == 4);
-            CHECK(out[0] == 9 && out[1] == 3 && out[2] == 7 && out[3] == 1);
-
-            // Raw duplicate ID stream with pred_rows=nullptr sorts descending by occurrence count.
-            const int32_t raw[6] = {5, 8, 5, 2, 8, 8};
-            CHECK(rank_prefetch_candidates(raw, nullptr, 6, 64, out, 4) == 3);
-            CHECK(out[0] == 8 && out[1] == 5 && out[2] == 2);
-        }
-
-        // Lookahead expected-misses helper scales gently from 1 at C=1 up to 6 at C>=8.
-        CHECK(lookahead_expected_misses(1) == 1);
-        CHECK(lookahead_expected_misses(4) == 3);
-        CHECK(lookahead_expected_misses(8) == 6);
-        CHECK(lookahead_expected_misses(32) == 6);
     }
 
-    // 9. Row-weighted cold-tail CPU sharing in all_bus_faster() and minimax_bus_count().
+    // 9. Strictly 1-row cold-tail CPU sharing in all_bus_faster() and minimax_bus_count().
     {
         const uint64_t new_cap = 312 * MiB;
         // Fast PCIe (0.020 ms/MiB -> 0.22 ms per 11 MiB blob) + moderate CPU host (0.90 ms/1-row exp, +0.15 join):
         // At np=8 with multi-row front + 1-row cold tail, offloading 1 cold miss (1.05 ms <= 7*0.22=1.54 ms) hides
-        // completely behind H2D, so all_bus_faster() must NOT short-circuit and minimax_bus_count() returns 7.
+        // completely behind H2D with >10% critical-path gain, so all_bus_faster() returns false and minimax returns 7.
         const int rows8[8] = {3, 2, 2, 1, 1, 1, 1, 1};
         CHECK(!all_bus_faster(8, 0, true, 8 * 11 * MiB, new_cap, 0.020, 0.90, true, 11 * MiB, rows8));
         CHECK(minimax_bus_count(8, 0, true, 8 * 11 * MiB, new_cap, 0.020, 0.90, true, 11 * MiB, rows8) == 7);
@@ -674,21 +666,28 @@ int main() {
         CHECK(!all_bus_faster(12, 0, true, 12 * 11 * MiB, new_cap, 0.020, 0.85, true, 11 * MiB, rows12));
         CHECK(minimax_bus_count(12, 0, true, 12 * 11 * MiB, new_cap, 0.020, 0.85, true, 11 * MiB, rows12) == 10);
 
-        // Slow CPU hysteresis guard: at np=20, CPU=4.0 ms (+0.15 join), 19+1 saves only 5.3% (< kColdTailAllBusHysteresis)
-        // so all_bus_faster() stays true and never wakes a slow CPU for marginal savings.
+        // Only 1 trailing 1-row miss among multi-row misses: offloads strictly that 1 cold miss, never a 2-row miss!
+        const int one_tail[12] = {4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1};
+        CHECK(cold_tail_cpu_count(12, 12 * 11 * MiB, 0.020, 0.85, one_tail, nullptr, true) == 0);   // 12/11 = 1.091 < 1.10
+        const int one_tail8[8] = {4, 3, 2, 2, 2, 2, 2, 1};
+        CHECK(cold_tail_cpu_count(8, 8 * 11 * MiB, 0.020, 0.85, one_tail8, nullptr, true) == 1);     // 8/7 = 1.143 > 1.10
+        CHECK(minimax_bus_count(8, 0, true, 8 * 11 * MiB, new_cap, 0.020, 0.85, true, 11 * MiB, one_tail8) == 7);
+
+        // Slow CPU hysteresis guard: at np=20, CPU=4.0 ms (+0.15 join), 19+1 saves only 5.3% (< 1.10) -> stays all-bus.
         int rows20[20];
         for (int i = 0; i < 20; ++i) rows20[i] = i < 4 ? 2 : 1;
         CHECK(all_bus_faster(20, 0, true, 20 * 11 * MiB, new_cap, 0.020, 4.0, true, 11 * MiB, rows20));
         CHECK(minimax_bus_count(20, 0, true, 20 * 11 * MiB, new_cap, 0.020, 4.0, true, 11 * MiB, rows20) == 20);
 
-        // All-multi-row burst (no 1-row cold tail): prices CPU with row-weighted cost so 4-row bursts stay all-bus.
+        // All-multi-row burst (no 1-row cold tail): keeps all misses on PCIe.
         const int all_multi[8] = {4, 3, 3, 2, 2, 2, 2, 2};
         CHECK(all_bus_faster(8, 0, true, 8 * 11 * MiB, new_cap, 0.020, 0.90, true, 11 * MiB, all_multi));
         CHECK(minimax_bus_count(8, 0, true, 8 * 11 * MiB, new_cap, 0.020, 0.90, true, 11 * MiB, all_multi) == 8);
-        int all_four[12];
-        for (int i = 0; i < 12; ++i) all_four[i] = 4;
-        CHECK(all_bus_faster(12, 0, true, 12 * 11 * MiB, new_cap, 0.020, 0.60, true, 11 * MiB, all_four));
-        CHECK(minimax_bus_count(12, 0, true, 12 * 11 * MiB, new_cap, 0.020, 0.60, true, 11 * MiB, all_four) == 12);
+
+        // Slower PCIe (0.045 ms/MiB > kFastBusMsPerMib): minimax_bus_count matches baseline scalar minimax identically
+        // without double-counting multi-row CPU cost.
+        CHECK(minimax_bus_count(8, 0, true, 8 * 11 * MiB, new_cap, 0.045, 0.80, true, 11 * MiB, rows8) ==
+              minimax_bus_count(8, 0, true, 8 * 11 * MiB, new_cap, 0.045, 0.80, true, 11 * MiB));
 
         // C=1 single miss stays strictly on the fastest tier (PCIe on fast bus, CPU on slow bus).
         const int one_row[1] = {1};
@@ -696,10 +695,6 @@ int main() {
         CHECK(minimax_bus_count(1, 0, true, 11 * MiB, new_cap, 0.020, 0.90, true, 11 * MiB, one_row) == 1);
         CHECK(!all_bus_faster(1, 0, true, 12 * MiB, 80 * MiB, 0.087, 0.80, false, 12 * MiB, one_row));
         CHECK(minimax_bus_count(1, 0, true, 12 * MiB, 80 * MiB, 0.087, 0.80, false, 12 * MiB, one_row) == 0);
-
-        // Multi-row single miss (4 rows) on slow PCIe (1.04 ms) vs CPU (0.80 ms * 1.75 = 1.40 ms) stays on PCIe!
-        const int four_rows[1] = {4};
-        CHECK(minimax_bus_count(1, 0, true, 12 * MiB, 80 * MiB, 0.087, 0.80, false, 12 * MiB, four_rows) == 1);
 
         // Small bursts (< kColdTailMinMisses = 4) stay all-bus on fast PCIe so CPU join never slows short layers.
         const int rows3[3] = {2, 1, 1};
@@ -727,11 +722,23 @@ int main() {
         CHECK(!all_bus_faster(8, 0, true, 8 * 11 * MiB, new_cap, qnan, 0.90, true, 11 * MiB, rows8));
         CHECK(minimax_bus_count(8, 0, true, 8 * 11 * MiB, new_cap, qnan, 0.90, true, 11 * MiB, rows8) == -1);
         CHECK(minimax_bus_count(8, 0, true, 8 * 11 * MiB, new_cap, 0.020, qnan, true, 11 * MiB, rows8) == -1);
-        CHECK(prefetch_window_ms(8, inf, false) == prefetch_window_ms(8, 0.0, false));
-        CHECK(prefetch_window_ms(8, qnan, false) == prefetch_window_ms(8, 0.0, false));
-        CHECK(prefetch_byte_budget(312 * MiB, 12 * MiB, 0.0, 8, qnan, kPrefetchBatchMaxExperts) == 0);
-        CHECK(prefetch_byte_budget(312 * MiB, 12 * MiB, 0.020, 8, inf, kPrefetchBatchMaxExperts) == 0);
-        CHECK(prefetch_byte_budget(312 * MiB, 12 * MiB, 1e-30, 8, 2.0, kPrefetchBatchMaxExperts) == 8 * 12 * MiB);
+        CHECK(prefetch_window_ms(20, inf, false, 0.020) == prefetch_window_ms(20, 0.0, false, 0.020));
+        CHECK(prefetch_window_ms(20, qnan, false, 0.020) == prefetch_window_ms(20, 0.0, false, 0.020));
+        CHECK(prefetch_byte_budget(312 * MiB, 12 * MiB, 0.0, 8, qnan) == 0);
+        CHECK(prefetch_byte_budget(312 * MiB, 12 * MiB, 0.020, 8, inf) == 0);
+        CHECK(prefetch_byte_budget(312 * MiB, 12 * MiB, 1e-30, 8, 2.0) == 8 * 12 * MiB);
+
+        // Property invariant: cold_tail_cpu_count never exceeds trailing 1-row count and always keeps CPU hidden behind H2D.
+        for (double cpu_r : {0.30, 0.60, 0.90, 1.50, 3.00}) {
+            const int c = cold_tail_cpu_count(8, 8 * 11 * MiB, 0.020, cpu_r, rows8, nullptr, true);
+            CHECK(c >= 0 && c <= 5);   // only 5 trailing 1-row experts exist in rows8
+            if (c > 0) {
+                const double rem_bus = (double) (8 - c) * 11.0 * 0.020;
+                const double cpu_t = (double) c * cpu_r + kFastBusCpuJoinMs;
+                CHECK(cpu_t <= rem_bus + 1e-12);
+                CHECK(8.0 * 11.0 * 0.020 > rem_bus * kColdTailAllBusHysteresis);
+            }
+        }
     }
 
     // 10. Progressive Wave-1 and multi-wave H2D partitioning invariants (plan_fetch_waves).

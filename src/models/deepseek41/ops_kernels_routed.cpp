@@ -648,10 +648,10 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         };
         dispatch_v8(false, ex_plan_);
         if (n_fetched) {
-            if (tier_->fetch_progressive_wave() == 1) {
-                tier_->await_fetch_gu(st);
+            if (tier_->fetch_wave_progressive(1)) {
+                tier_->await_fetch_wave_gu(st, 1);
                 kernels::pdl_state().plain = 1;
-                dispatch_v8(true, ex_plan2_, tier_->fetch_down_event());
+                dispatch_v8(true, ex_plan2_, tier_->fetch_wave_down_event(1));
             } else {
                 tier_->await_fetch(st);
                 kernels::pdl_state().plain = 1;
@@ -739,9 +739,9 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
             ExpertPlan plan2;
             make_plan(plan2, true);
             void* down_ev = nullptr;
-            if (tier_->fetch_progressive_wave() == 1) {
-                tier_->await_fetch_gu(st);
-                down_ev = tier_->fetch_down_event();
+            if (tier_->fetch_wave_progressive(1)) {
+                tier_->await_fetch_wave_gu(st, 1);
+                down_ev = tier_->fetch_wave_down_event(1);
             } else {
                 tier_->await_fetch(st);
             }
