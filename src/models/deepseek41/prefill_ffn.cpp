@@ -380,6 +380,11 @@ void PrefillFfnImpl::detach() {
     split_rates_ = {};
     split_stq_ = nullptr;
     split_stq_rates_ = {};
+    pipe_active_ = false;
+    pipe_card_ = 0;
+    pipe_nc_ = 1;
+    file_stage_mu_ = nullptr;
+    ext_peer_mu_ = nullptr;
     ahead_ = false;
     ahead_primed_ = false;
     ids_staged_layer_ = -1;
@@ -495,6 +500,9 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     std::vector<int> used;
     for (int e = 0; e < g_.n_expert; ++e)
         if (!by[(size_t) e].empty()) used.push_back(e);
+    std::unique_lock<std::mutex> ext_peer_lk;
+    if (pipe_active_ && ext_peer_mu_ && tier_ && active_share(il - tier_lo_) != nullptr)
+        ext_peer_lk = std::unique_lock<std::mutex>(*ext_peer_mu_);
     Share share;
     if (tier_ && !plan_share(il, T, x, w, by, used, share, map_h, stream, err)) return false;
 
@@ -543,6 +551,8 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
             }
         }
         if (!from_file.empty()) {
+            std::unique_lock<std::mutex> file_lk;
+            if (pipe_active_ && file_stage_mu_) file_lk = std::unique_lock<std::mutex>(*file_stage_mu_);
             std::atomic<bool> read_ok{true};
             std::atomic<size_t> next{0};
             auto worker = [&] {
@@ -564,6 +574,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
             for (int q : from_file)
                 cudaMemcpyAsync(B.blobs + staged_stride(el) * (size_t) q, B.host + slot_ * (size_t) q, L.bytes,
                                 cudaMemcpyHostToDevice, copy_);
+            if (file_lk.owns_lock()) cudaStreamSynchronize(copy_);
         }
         if (zero_copy) {
             cudaMemcpyAsync(B.w_gu, B.h_w_gu, (size_t) nb * sizeof(void*), cudaMemcpyHostToDevice, copy_);
@@ -628,6 +639,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1)   // the pinned staging is shared: the card's DMA out
         cudaStreamSynchronize(copy_);                         // of it must end before the other card stages into it
     if (!finish_share(share, stream, err)) return false;
+    if (ext_peer_lk.owns_lock()) ext_peer_lk.unlock();
     if (m_.cards() > 1 && (run_layers_ <= 0 || il == tier_lo_ + run_layers_ - 1) && !wait_cpu_rows(err))
         return false;
     cudaMemcpyAsync(map_, map_h, (size_t) T * K * 4, cudaMemcpyHostToDevice, st);
@@ -676,6 +688,15 @@ void PrefillFfnImpl::set_split_share(prefill::PeerShare* share, const prefill::S
 void PrefillFfnImpl::set_split_stq(StqPeerPrefill* peer, const prefill::ShareRates& rates) {
     split_stq_ = peer;
     split_stq_rates_ = rates;
+}
+
+void PrefillFfnImpl::set_pipeline_mode(bool active, int card_idx, int n_cards, std::mutex* file_stage_mu,
+                                       std::mutex* ext_peer_mu) {
+    pipe_active_ = active;
+    pipe_card_ = active ? card_idx : 0;
+    pipe_nc_ = active ? std::max(1, n_cards) : 1;
+    file_stage_mu_ = active ? file_stage_mu : nullptr;
+    ext_peer_mu_ = active ? ext_peer_mu : nullptr;
 }
 
 bool PrefillFfnImpl::dense_rows(const void* w, int type, int rows, int cols, const float* x, int T, float* out, void* stream) {

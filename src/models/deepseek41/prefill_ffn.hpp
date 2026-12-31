@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -81,6 +82,17 @@ public:
     virtual void set_split_stq(StqPeerPrefill* peer, const prefill::ShareRates& rates) {
         (void) peer;
         (void) rates;
+    }
+    /// Configures concurrent multi-stage split prefill pipelining: disables idle-partner split-share borrowing and
+    /// shared-host CPU expert sharing, partitions the pinned file read-ahead ring across `n_cards` stages, and
+    /// provides optional mutexes guarding shared host file staging and shared external peer GPUs.
+    virtual void set_pipeline_mode(bool active, int card_idx, int n_cards, std::mutex* file_stage_mu,
+                                   std::mutex* ext_peer_mu) {
+        (void) active;
+        (void) card_idx;
+        (void) n_cards;
+        (void) file_stage_mu;
+        (void) ext_peer_mu;
     }
     /// out[t] = W x[t] for T tokens (x: [T][cols], out: [T][rows] device) through the MMQ tiles, a GEMM per sub-chunk
     /// instead of a matrix-vector product per 8 tokens. False, with nothing done, when MMQ does not cover W's format.

@@ -21,6 +21,7 @@
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/prefill.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"
+#include "models/deepseek41/prefill_pipe.hpp"
 #include "models/deepseek41/prefill_split.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
 
@@ -30,6 +31,7 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <mutex>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -68,6 +70,7 @@ public:
     void open_split_shares(int total_tokens) override;
     void close_split_shares() override;
     int capacity() const override { return cap_; }
+    bool can_pipeline(int n_tokens) const override;
     bool rebind(LayerOps* const* ops, void* const* stream, int n_cards, std::string& err) override;
     void detach() override;
     bool split_shares_open() const override { return split_shares_.any_open(nc_); }
@@ -162,7 +165,15 @@ private:
                      const std::vector<int32_t>& hist);
     void issue_batch_reads(EngramReads& r, const BatchSegment* segs, const int* row0, int n_segs, int T);
     void finish_reads(EngramReads& r);
-    bool stage_engram(size_t k, int card, int T, const EngramInfo& en, int n_cols, EngramReads& cur, EngramTiming& t);
+    bool stage_engram(size_t k, int card, int T, const EngramInfo& en, int n_cols, EngramReads& cur, EngramTiming& t,
+                      std::string& err);
+    bool apply_engram_layer(int il, size_t k, int card, int T, int n_cols, bool record_wait, std::string& err);
+    bool run_layer(int il, int card, int64_t pos0, int T, int cut, int yl, int n_ffn, const int32_t* tokens,
+                   bool is_embd, bool do_tap, bool record_events, bool replicate_kv, float*& pre_prev,
+                   const HcArgs& hca, const RouterArgs& ra, std::string& err);
+    bool distinct_devices() const;
+    bool run_pipelined(const int32_t* tokens, int n, int64_t pos0, std::vector<int32_t>& hist, std::string& err,
+                       const int32_t* next_tokens, int next_n);
     bool fail(const std::string& s) {
         err_ = s;
         return false;
@@ -227,13 +238,17 @@ private:
     int dev_[kMaxSplitCards] = {};
     Card cd_[kMaxSplitCards];
     PrefillSplitShares split_shares_;
-    PrefillRepHost rep_host_;
+    PrefillRepHost rep_host_[kMaxSplitCards - 1];
     std::vector<cudaEvent_t> ev_;
     cudaEvent_t ev_link_[kMaxSplitCards - 1] = {};
     cudaEvent_t ev_in_[kMaxSplitCards - 1] = {};
+    cudaEvent_t ev_consumed_[kMaxSplitCards - 1] = {};
     cudaEvent_t rep_ev_[kMaxSplitCards] = {};
-    float* h_x_ = nullptr;
-    float* h_c_ = nullptr;
+    float* h_x_[kMaxSplitCards - 1] = {};
+    float* h_c_[kMaxSplitCards - 1] = {};
+    std::mutex engram_host_mu_;
+    std::mutex file_stage_mu_;
+    std::mutex ext_peer_mu_;
     std::string err_;
     std::string dump_dir_;
 };

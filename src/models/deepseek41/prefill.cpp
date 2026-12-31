@@ -51,16 +51,19 @@ PrefillImpl::~PrefillImpl() {
             core::OnDevice here(dev_[k + 1]);
             cudaEventDestroy(ev_in_[k]);
         }
+        if (ev_consumed_[k]) {
+            core::OnDevice here(dev_[k + 1]);
+            cudaEventDestroy(ev_consumed_[k]);
+        }
+        if (h_x_[k]) cudaFreeHost(h_x_[k]);
+        if (h_c_[k]) cudaFreeHost(h_c_[k]);
     }
-    if (h_x_) cudaFreeHost(h_x_);
-    if (h_c_) cudaFreeHost(h_c_);
 }
 
 bool PrefillImpl::init(std::string& err) {
     const size_t n = (size_t) g_.n_embd, C = (size_t) cap_;
     const size_t cols = (size_t) m_.pack().engram.hash.n_cols() * 256;
     dump_dir_ = m_.diag_dump();
-    bool need_host_handoff = false;
     for (int a = 0; a < nc_; ++a) {
         for (int b = 0; b < nc_; ++b) {
             if (a == b || dev_[a] == dev_[b]) continue;
@@ -71,13 +74,12 @@ bool PrefillImpl::init(std::string& err) {
     }
     for (int k = 0; k + 1 < nc_; ++k) {
         peer_[k] = peer_mat_[k][k + 1];
-        if (!peer_[k] && dev_[k] != dev_[k + 1]) need_host_handoff = true;
-    }
-    if (need_host_handoff) {
-        if (cudaMallocHost((void**) &h_x_, C * kHcMult * n * sizeof(float)) != cudaSuccess ||
-            cudaMallocHost((void**) &h_c_, C * kHcCoef * sizeof(float)) != cudaSuccess) {
-            err = "out of pinned memory for the split hand-off";
-            return false;
+        if (!peer_[k] && dev_[k] != dev_[k + 1]) {
+            if (cudaMallocHost((void**) &h_x_[k], C * kHcMult * n * sizeof(float)) != cudaSuccess ||
+                cudaMallocHost((void**) &h_c_[k], C * kHcCoef * sizeof(float)) != cudaSuccess) {
+                err = "out of pinned memory for the split hand-off";
+                return false;
+            }
         }
     }
     const size_t q8 = std::max<size_t>(kernels::native_q8_1_bytes((int) std::max<size_t>(cols, n), 8), 1 << 16);
@@ -164,8 +166,10 @@ bool PrefillImpl::init(std::string& err) {
         {
             core::OnDevice here(dev_[k + 1]);
             if (cudaEventCreate(&ev_in_[k]) != cudaSuccess) ev_in_[k] = nullptr;
+            if (cudaEventCreateWithFlags(&ev_consumed_[k], cudaEventDisableTiming) != cudaSuccess)
+                ev_consumed_[k] = nullptr;
         }
-        if (!ev_link_[k] || !ev_in_[k]) {
+        if (!ev_link_[k] || !ev_in_[k] || !ev_consumed_[k]) {
             err = "cannot create a CUDA event";
             return false;
         }
@@ -286,6 +290,8 @@ int PrefillImpl::skip_layer() const {
 
 bool PrefillImpl::run_rows(const int32_t* tokens, const float* embd, int n, int64_t pos0, std::vector<int32_t>& hist,
                            std::string& err, const int32_t* next_tokens, int next_n) {
+    if (!embd && tokens && can_pipeline(n))
+        return run_pipelined(tokens, n, pos0, hist, err, next_tokens, next_n);
     stopped_ = false;
     if (pos0 == 0) {
         cancel_ahead();
@@ -358,7 +364,11 @@ void PrefillImpl::finish_reads(EngramReads& r) {
 }
 
 bool PrefillImpl::stage_engram(size_t k, int card, int T, const EngramInfo& en, int n_cols, EngramReads& cur,
-                               EngramTiming& t) {
+                               EngramTiming& t, std::string& err) {
+    auto cuda_fail = [&](cudaError_t e, const char* what) -> bool {
+        err = std::string(what) + ": " + cudaGetErrorString(e);
+        return false;
+    };
     Card& cd = cd_[(size_t) card];
     core::OnDevice here(dev_[(size_t) card]);
     const size_t nr = (size_t) T * (size_t) n_cols;
@@ -366,29 +376,39 @@ bool PrefillImpl::stage_engram(size_t k, int card, int T, const EngramInfo& en, 
     float* const base = host_->engram_rows;
     cur.open[k] = 0;
     const auto io0 = std::chrono::steady_clock::now();
-    if (!m_.engram_reader().collect(cur.tickets[k], err_)) return false;
+    if (!m_.engram_reader().collect(cur.tickets[k], err)) return false;
     t.io += ms_since(io0, std::chrono::steady_clock::now());
     const size_t raw_bytes = nr * en.row_bytes;
-    DS_CUDA(cudaStreamWaitEvent(cd.stage_st, cd.stage_free, 0));
+    if (cudaError_t e = cudaStreamWaitEvent(cd.stage_st, cd.stage_free, 0); e != cudaSuccess)
+        return cuda_fail(e, "cudaStreamWaitEvent(cd.stage_st, cd.stage_free, 0)");
     if (nr > 0 && en.row_values == 256 && raw_bytes <= cd.stage_raw_bytes) {
         if (en.type == kEngramMxfp8 && en.row_bytes == engram_row_bytes(kEngramMxfp8, 256)) {
-            DS_CUDA(cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
+            if (cudaError_t e = cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st);
+                e != cudaSuccess)
+                return cuda_fail(e, "cudaMemcpyAsync(cd.stage_raw)");
             engram_dequant_mxfp8_f32(cd.stage_raw, (int64_t) nr * 8, cd.rows_all, cd.stage_st);
-            DS_CUDA(cudaEventRecord(cd.stage_ready, cd.stage_st));
+            if (cudaError_t e = cudaEventRecord(cd.stage_ready, cd.stage_st); e != cudaSuccess)
+                return cuda_fail(e, "cudaEventRecord(cd.stage_ready)");
             return true;
         }
         if (en.row_bytes == kernels::iq_row_bytes(en.type, 256) && kernels::embed_type_supported(en.type)) {
-            DS_CUDA(cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
+            if (cudaError_t e = cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st);
+                e != cudaSuccess)
+                return cuda_fail(e, "cudaMemcpyAsync(cd.stage_raw)");
             kernels::iq_dequant_f32(en.type, cd.stage_raw, (int64_t) nr * 256, cd.rows_all, cd.stage_st);
-            DS_CUDA(cudaEventRecord(cd.stage_ready, cd.stage_st));
+            if (cudaError_t e = cudaEventRecord(cd.stage_ready, cd.stage_st); e != cudaSuccess)
+                return cuda_fail(e, "cudaEventRecord(cd.stage_ready)");
             return true;
         }
     }
+    // Fallback CPU dequant shares host_->engram_rows across cards: serialize across concurrent pipeline stages.
+    std::lock_guard<std::mutex> host_lk(engram_host_mu_);
     for (size_t p0 = 0, q = 0; p0 < nr; p0 += piece, ++q) {
         const size_t np = std::min(piece, nr - p0);
         float* const rows_f = base + (q & 1) * piece * 256;
         const auto slot0 = std::chrono::steady_clock::now();
-        DS_CUDA(cudaEventSynchronize(cd.stage_host[q & 1]));
+        if (cudaError_t e = cudaEventSynchronize(cd.stage_host[q & 1]); e != cudaSuccess)
+            return cuda_fail(e, "cudaEventSynchronize(cd.stage_host)");
         auto dequant = [&](size_t r0, size_t r1) {
             for (size_t r = r0; r < r1; ++r)
                 engram_row_f32(en.type, en.row_values, raw(cur, k) + (p0 + r) * en.row_bytes, rows_f + r * 256);
@@ -403,12 +423,116 @@ bool PrefillImpl::stage_engram(size_t k, int card, int T, const EngramInfo& en, 
         }
         const auto dq1 = std::chrono::steady_clock::now();
         t.dequant += ms_since(dq0, dq1);
-        DS_CUDA(cudaMemcpyAsync(cd.rows_all + p0 * 256, rows_f, np * 256 * sizeof(float), cudaMemcpyHostToDevice,
-                                cd.stage_st));
-        DS_CUDA(cudaEventRecord(cd.stage_host[q & 1], cd.stage_st));
+        if (cudaError_t e = cudaMemcpyAsync(cd.rows_all + p0 * 256, rows_f, np * 256 * sizeof(float),
+                                            cudaMemcpyHostToDevice, cd.stage_st);
+            e != cudaSuccess)
+            return cuda_fail(e, "cudaMemcpyAsync(cd.rows_all)");
+        if (cudaError_t e = cudaEventRecord(cd.stage_host[q & 1], cd.stage_st); e != cudaSuccess)
+            return cuda_fail(e, "cudaEventRecord(cd.stage_host)");
         t.host += ms_since(slot0, std::chrono::steady_clock::now()) - ms_since(dq0, dq1);
     }
-    DS_CUDA(cudaEventRecord(cd.stage_ready, cd.stage_st));
+    if (cudaError_t e = cudaStreamSynchronize(cd.stage_st); e != cudaSuccess)
+        return cuda_fail(e, "cudaStreamSynchronize(cd.stage_st)");
+    if (cudaError_t e = cudaEventRecord(cd.stage_ready, cd.stage_st); e != cudaSuccess)
+        return cuda_fail(e, "cudaEventRecord(cd.stage_ready)");
+    return true;
+}
+
+bool PrefillImpl::apply_engram_layer(int il, size_t k, int card, int T, int n_cols, bool record_wait,
+                                     std::string& err) {
+    const size_t n = (size_t) g_.n_embd;
+    Card& cd = cd_[(size_t) card];
+    cudaStream_t st = st_[(size_t) card];
+    if (record_wait) cudaEventRecord(cd.wait_ev[2 * k], st);
+    if (cudaError_t e = cudaStreamWaitEvent(st, cd.stage_ready, 0); e != cudaSuccess) {
+        err = std::string("cudaStreamWaitEvent(st, cd.stage_ready): ") + cudaGetErrorString(e);
+        return false;
+    }
+    if (record_wait) cudaEventRecord(cd.wait_ev[2 * k + 1], st);
+    const DevTensor* kvw = m_.tensor(il, "engram_kv.weight");
+    const DevTensor* gw = m_.tensor(il, "engram_gate.weight");
+    if (!kvw || !gw) {
+        err = "layer " + std::to_string(il) + " has no Engram tensors";
+        return false;
+    }
+    const int in = n_cols * 256;
+    if (!(cd.ffn && cd.ffn->dense_rows(kvw->ptr, kvw->type, (int) (5 * n), in, cd.rows_all, T, cd.kv_dev, st)))
+        for (int t0 = 0; t0 < T; t0 += 8) {
+            const int nc = std::min(8, T - t0);
+            dense_f32(*kvw, cd.rows_all + (size_t) t0 * in, cd.q8, cd.kv_dev + (size_t) t0 * 5 * n, in, (int) (5 * n),
+                      nc, st);
+        }
+    EngramArgs ea;
+    ea.n_embd = (int) n;
+    engram_apply(cd.kv_dev, (const float*) gw->ptr, nullptr, T, ea, cd.x, st);
+    if (cudaError_t e = cudaEventRecord(cd.stage_free, st); e != cudaSuccess) {
+        err = std::string("cudaEventRecord(cd.stage_free): ") + cudaGetErrorString(e);
+        return false;
+    }
+    return true;
+}
+
+bool PrefillImpl::run_layer(int il, int card, int64_t pos0, int T, int cut, int yl, int n_ffn, const int32_t* tokens,
+                            bool is_embd, bool do_tap, bool record_events, bool replicate_kv, float*& pre_prev,
+                            const HcArgs& hca, const RouterArgs& ra, std::string& err) {
+    const size_t n = (size_t) g_.n_embd;
+    const int K = g_.n_used;
+    Card& cd = cd_[(size_t) card];
+    cudaStream_t st = st_[(size_t) card];
+    const int r0 = yl > 0 && il > yl ? cut : 0;
+    const int r1 = yl > 0 && il >= yl ? cut : 0;
+    const int Ta = T - r0, Tf = T - r1;
+    if (do_tap && layer_tap) layer_tap(il, cd.x + (size_t) r0 * 4 * n, Ta, st);
+    run_hc_mixes_prompt(cd.x + (size_t) r0 * 4 * n, il, "hc_attn_fn.weight", "hc_attn_scale.weight",
+                        "hc_attn_base.weight", Ta, hca, cd, cd.coef_a + (size_t) r0 * kHcCoef, st);
+    if (pre_prev) {
+        hc_pre_rms_norm(cd.x + (size_t) r0 * 4 * n, pre_prev + (size_t) r0 * kHcCoef, kHcCoef,
+                        wf(il, "attn_norm.weight"), Ta, (int) n, g_.rms_eps, cd.cur + (size_t) r0 * n,
+                        cd.normed + (size_t) r0 * n, st);
+    } else {
+        hc_pre_first(cd, T, n, st);
+        rms_norm(cd.cur, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, cd.normed, st);
+    }
+    if (record_events) cudaEventRecord(ev_[(size_t) il * 3], st);
+    if (il == yl && cut > 0 && !op_[card]->compress_batch(il, pos0, cut, cd.normed, st, err)) return false;
+    if (Tf > 0 && !op_[card]->attention_batch(il, pos0 + r1, Tf, tokens + r1, cd.normed + (size_t) r1 * n,
+                                              cd.attn + (size_t) r1 * n, (int) n, st, err))
+        return false;
+    if (record_events) cudaEventRecord(ev_[(size_t) il * 3 + 1], st);
+    if (replicate_kv && !replicate_kv_after(card, il, pos0, T, Tf)) {
+        err = err_;
+        return false;
+    }
+    if (Tf > 0 && il < n_ffn) {
+        dump_rows("attn_out", il, pos0 + r1, Tf, cd.attn + (size_t) r1 * n, n, card);
+        float* coef_f = cd.coef_f[il & 1];
+        hc_post_pre_rms_norm(cd.attn + (size_t) r1 * n, cd.x + (size_t) r1 * 4 * n, cd.coef_a + (size_t) r1 * kHcCoef,
+                             kHcCoef, wf(il, "ffn_norm.weight"), Tf, (int) n, g_.rms_eps, cd.x2 + (size_t) r1 * 4 * n,
+                             cd.cur + (size_t) r1 * n, cd.normed + (size_t) r1 * n, st);
+        run_hc_mixes_prompt(cd.x2 + (size_t) r1 * 4 * n, il, "hc_ffn_fn.weight", "hc_ffn_scale.weight",
+                            "hc_ffn_base.weight", Tf, hca, cd, coef_f + (size_t) r1 * kHcCoef, st);
+        const float* bias = is_embd ? wf(il, "exp_probs_b_vl.bias") : nullptr;
+        if (!bias) bias = wf(il, "exp_probs_b.bias");
+        const float* nx = cd.normed + (size_t) r1 * n;
+        run_router(il, nx, bias, Tf, ra, cd, st);
+        if (cd.ffn) {
+            cd.ffn->prepare_routed(il, Tf, cd.ids, st, nx);
+            if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return false;
+            if (!cd.ffn->routed(il, Tf, nx, cd.ids, cd.rw, cd.moe, st, err)) return false;
+        } else {
+            if (!op_[card]->routed_experts_batch(il, pos0 + r1, Tf, nx, cd.ids, cd.rw, K, cd.moe, (int) n, st, err))
+                return false;
+            if (!op_[card]->shared_expert_batch(il, pos0 + r1, Tf, nx, cd.sh, (int) n, st, err)) return false;
+        }
+        dump_rows("ffn_moe_out", il, pos0 + r1, Tf, cd.moe, n, card);
+        dump_rows("ffn_shexp", il, pos0 + r1, Tf, cd.sh, n, card);
+        add(cd.moe, cd.sh, cd.sum, (int) (Tf * n), st);
+        hc_post(cd.sum, cd.x2 + (size_t) r1 * 4 * n, coef_f + (size_t) r1 * kHcCoef, kHcCoef, Tf, (int) n,
+                cd.x + (size_t) r1 * 4 * n, st);
+        dump_rows("l_out", il, pos0 + r1, Tf, cd.x + (size_t) r1 * 4 * n, 4 * n, card);
+        pre_prev = coef_f;
+    }
+    if (record_events) cudaEventRecord(ev_[(size_t) il * 3 + 2], st);
     return true;
 }
 
@@ -481,25 +605,26 @@ bool PrefillImpl::replicate_kv_after(int src, int il, int64_t pos0, int T, int T
                 }
             }
         } else {
-            if (!rep_host_.ensure((size_t) cap_, lat_b, idx_b))
+            PrefillRepHost& rh = rep_host_[src];
+            if (!rh.ensure((size_t) cap_, lat_b, idx_b))
                 return fail("out of pinned memory for L20 KV replication");
             if (!host_staged) {
                 core::OnDevice here(dev_[src]);
-                DS_CUDA(cudaMemcpyAsync(rep_host_.h_kv, src_kv + kv_off, kv_bytes, cudaMemcpyDeviceToHost, st_[src]));
-                DS_CUDA(cudaMemcpyAsync(rep_host_.h_ik, src_ik + ik_off, ik_bytes, cudaMemcpyDeviceToHost, st_[src]));
+                DS_CUDA(cudaMemcpyAsync(rh.h_kv, src_kv + kv_off, kv_bytes, cudaMemcpyDeviceToHost, st_[src]));
+                DS_CUDA(cudaMemcpyAsync(rh.h_ik, src_ik + ik_off, ik_bytes, cudaMemcpyDeviceToHost, st_[src]));
                 if (Tf > 0) {
-                    DS_CUDA(cudaMemcpyAsync(rep_host_.h_cand, src_cand, cand_bytes, cudaMemcpyDeviceToHost, st_[src]));
-                    DS_CUDA(cudaMemcpyAsync(rep_host_.h_cand_n, src_cand_n, cand_n_bytes, cudaMemcpyDeviceToHost, st_[src]));
+                    DS_CUDA(cudaMemcpyAsync(rh.h_cand, src_cand, cand_bytes, cudaMemcpyDeviceToHost, st_[src]));
+                    DS_CUDA(cudaMemcpyAsync(rh.h_cand_n, src_cand_n, cand_n_bytes, cudaMemcpyDeviceToHost, st_[src]));
                 }
                 DS_CUDA(cudaStreamSynchronize(st_[src]));
                 host_staged = true;
             }
             core::OnDevice here(dev_[dst]);
-            DS_CUDA(cudaMemcpyAsync(dst_kv + kv_off, rep_host_.h_kv, kv_bytes, cudaMemcpyHostToDevice, st_[dst]));
-            DS_CUDA(cudaMemcpyAsync(dst_ik + ik_off, rep_host_.h_ik, ik_bytes, cudaMemcpyHostToDevice, st_[dst]));
+            DS_CUDA(cudaMemcpyAsync(dst_kv + kv_off, rh.h_kv, kv_bytes, cudaMemcpyHostToDevice, st_[dst]));
+            DS_CUDA(cudaMemcpyAsync(dst_ik + ik_off, rh.h_ik, ik_bytes, cudaMemcpyHostToDevice, st_[dst]));
             if (Tf > 0) {
-                DS_CUDA(cudaMemcpyAsync(dst_cand, rep_host_.h_cand, cand_bytes, cudaMemcpyHostToDevice, st_[dst]));
-                DS_CUDA(cudaMemcpyAsync(dst_cand_n, rep_host_.h_cand_n, cand_n_bytes, cudaMemcpyHostToDevice, st_[dst]));
+                DS_CUDA(cudaMemcpyAsync(dst_cand, rh.h_cand, cand_bytes, cudaMemcpyHostToDevice, st_[dst]));
+                DS_CUDA(cudaMemcpyAsync(dst_cand_n, rh.h_cand_n, cand_n_bytes, cudaMemcpyHostToDevice, st_[dst]));
             }
         }
     }
@@ -535,14 +660,14 @@ bool PrefillImpl::hand_off(int cut, int r0, int rows, float*& pre_prev) {
     } else {
         {
             core::OnDevice here(dev_[cut]);
-            DS_CUDA(cudaMemcpyAsync(h_x_, a.x + x_off, xb, cudaMemcpyDeviceToHost, st_[cut]));
-            DS_CUDA(cudaMemcpyAsync(h_c_, ca + c_off, czb, cudaMemcpyDeviceToHost, st_[cut]));
+            DS_CUDA(cudaMemcpyAsync(h_x_[cut], a.x + x_off, xb, cudaMemcpyDeviceToHost, st_[cut]));
+            DS_CUDA(cudaMemcpyAsync(h_c_[cut], ca + c_off, czb, cudaMemcpyDeviceToHost, st_[cut]));
             DS_CUDA(cudaStreamSynchronize(st_[cut]));
         }
         core::OnDevice here(dev_[cut + 1]);
         DS_CUDA(cudaEventRecord(ev_in_[cut], st_[cut + 1]));
-        DS_CUDA(cudaMemcpyAsync(b.x + x_off, h_x_, xb, cudaMemcpyHostToDevice, st_[cut + 1]));
-        DS_CUDA(cudaMemcpyAsync(cb + c_off, h_c_, czb, cudaMemcpyHostToDevice, st_[cut + 1]));
+        DS_CUDA(cudaMemcpyAsync(b.x + x_off, h_x_[cut], xb, cudaMemcpyHostToDevice, st_[cut + 1]));
+        DS_CUDA(cudaMemcpyAsync(cb + c_off, h_c_[cut], czb, cudaMemcpyHostToDevice, st_[cut + 1]));
     }
     pre_prev = cb;
     return true;
@@ -633,7 +758,7 @@ bool PrefillImpl::chunk(const int32_t* tokens_in, const float* embd, int T, int6
         return en.layers.size();
     };
     const auto stage_one = [&](size_t k) -> bool {
-        if (!stage_engram(k, m_.card_of(en.layers[k]), T, en, n_cols, cur, timing)) return false;
+        if (!stage_engram(k, m_.card_of(en.layers[k]), T, en, n_cols, cur, timing, err_)) return false;
         staged[k] = 1;
         return true;
     };
@@ -658,7 +783,6 @@ bool PrefillImpl::chunk(const int32_t* tokens_in, const float* embd, int T, int6
     ra.n_embd = (int) n;
     ra.k = g_.n_used;
     ra.weight_scale = g_.weight_scale;
-    const int K = g_.n_used;
 
     {
         core::OnDevice here(dev_[0]);
@@ -673,11 +797,9 @@ bool PrefillImpl::chunk(const int32_t* tokens_in, const float* embd, int T, int6
         }
         const int card = m_.card_of(il);
         core::OnDevice here(dev_[(size_t) card]);
-        Card& cd = cd_[(size_t) card];
         cudaStream_t st = st_[(size_t) card];
         const int r0 = yl > 0 && il > yl ? cut : 0;
-        const int r1 = yl > 0 && il >= yl ? cut : 0;
-        const int Ta = T - r0, Tf = T - r1;
+        const int Ta = T - r0;
         if (nc_ > 1 && il > 0 && card != m_.card_of(il - 1)) {
             if (!hand_off(card - 1, r0, Ta, pre_prev)) return false;
         }
@@ -685,71 +807,13 @@ bool PrefillImpl::chunk(const int32_t* tokens_in, const float* embd, int T, int6
         for (size_t k = 0; k < en.layers.size(); ++k) {
             if (en.layers[k] != il || embd) continue;
             if (!staged[k] && !stage_one(k)) return false;
-            cudaEventRecord(cd.wait_ev[2 * k], st);
-            DS_CUDA(cudaStreamWaitEvent(st, cd.stage_ready, 0));
-            cudaEventRecord(cd.wait_ev[2 * k + 1], st);
-            const DevTensor* kvw = m_.tensor(il, "engram_kv.weight");
-            const DevTensor* gw = m_.tensor(il, "engram_gate.weight");
-            if (!kvw || !gw) return fail("layer " + std::to_string(il) + " has no Engram tensors");
-            const int in = n_cols * 256;
-            if (!(cd.ffn && cd.ffn->dense_rows(kvw->ptr, kvw->type, (int) (5 * n), in, cd.rows_all, T, cd.kv_dev, st)))
-                for (int t0 = 0; t0 < T; t0 += 8) {
-                    const int nc = std::min(8, T - t0);
-                    dense_f32(*kvw, cd.rows_all + (size_t) t0 * in, cd.q8, cd.kv_dev + (size_t) t0 * 5 * n, in,
-                              (int) (5 * n), nc, st);
-                }
-            EngramArgs ea;
-            ea.n_embd = (int) n;
-            engram_apply(cd.kv_dev, (const float*) gw->ptr, nullptr, T, ea, cd.x, st);
-            DS_CUDA(cudaEventRecord(cd.stage_free, st));
+            if (!apply_engram_layer(il, k, card, T, n_cols, /*record_wait=*/true, err_)) return false;
             held[card] = false;
             if (!stage_ahead(il)) return false;
         }
-
-        if (layer_tap) layer_tap(il, cd.x + (size_t) r0 * 4 * n, Ta, st);
-        run_hc_mixes_prompt(cd.x + (size_t) r0 * 4 * n, il, "hc_attn_fn.weight", "hc_attn_scale.weight",
-                            "hc_attn_base.weight", Ta, hca, cd, cd.coef_a + (size_t) r0 * kHcCoef, st);
-        if (pre_prev) {
-            hc_pre_rms_norm(cd.x + (size_t) r0 * 4 * n, pre_prev + (size_t) r0 * kHcCoef, kHcCoef, wf(il, "attn_norm.weight"), Ta, (int) n, g_.rms_eps,
-                            cd.cur + (size_t) r0 * n, cd.normed + (size_t) r0 * n, st);
-        } else {
-            hc_pre_first(cd, T, n, st);
-            rms_norm(cd.cur, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, cd.normed, st);
-        }
-        cudaEventRecord(ev_[(size_t) il * 3], st);
-        if (il == yl && cut > 0 && !op_[card]->compress_batch(il, pos0, cut, cd.normed, st, err)) return fail(err);
-        if (Tf > 0 && !op_[card]->attention_batch(il, pos0 + r1, Tf, tokens + r1, cd.normed + (size_t) r1 * n, cd.attn + (size_t) r1 * n, (int) n, st, err))
+        if (!run_layer(il, card, pos0, T, cut, yl, n_ffn, tokens, embd != nullptr, /*do_tap=*/true,
+                       /*record_events=*/true, /*replicate_kv=*/true, pre_prev, hca, ra, err))
             return fail(err);
-        cudaEventRecord(ev_[(size_t) il * 3 + 1], st);
-        if (!replicate_kv_after(card, il, pos0, T, Tf)) return false;
-        if (Tf > 0 && il < n_ffn) {
-            dump_rows("attn_out", il, pos0 + r1, Tf, cd.attn + (size_t) r1 * n, n, card);
-            float* coef_f = cd.coef_f[il & 1];
-            hc_post_pre_rms_norm(cd.attn + (size_t) r1 * n, cd.x + (size_t) r1 * 4 * n, cd.coef_a + (size_t) r1 * kHcCoef,
-                                 kHcCoef, wf(il, "ffn_norm.weight"), Tf, (int) n, g_.rms_eps,
-                                 cd.x2 + (size_t) r1 * 4 * n, cd.cur + (size_t) r1 * n, cd.normed + (size_t) r1 * n, st);
-            run_hc_mixes_prompt(cd.x2 + (size_t) r1 * 4 * n, il, "hc_ffn_fn.weight", "hc_ffn_scale.weight",
-                                "hc_ffn_base.weight", Tf, hca, cd, coef_f + (size_t) r1 * kHcCoef, st);
-            const float* bias = embd ? wf(il, "exp_probs_b_vl.bias") : nullptr;
-            if (!bias) bias = wf(il, "exp_probs_b.bias");
-            const float* nx = cd.normed + (size_t) r1 * n;
-            run_router(il, nx, bias, Tf, ra, cd, st);
-            if (cd.ffn) {
-                cd.ffn->prepare_routed(il, Tf, cd.ids, st, nx);
-                if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);
-                if (!cd.ffn->routed(il, Tf, nx, cd.ids, cd.rw, cd.moe, st, err)) return fail(err);
-            } else {
-                if (!op_[card]->routed_experts_batch(il, pos0 + r1, Tf, nx, cd.ids, cd.rw, K, cd.moe, (int) n, st, err)) return fail(err);
-                if (!op_[card]->shared_expert_batch(il, pos0 + r1, Tf, nx, cd.sh, (int) n, st, err)) return fail(err);
-            }
-            dump_rows("ffn_moe_out", il, pos0 + r1, Tf, cd.moe, n, card);
-            dump_rows("ffn_shexp", il, pos0 + r1, Tf, cd.sh, n, card);
-            add(cd.moe, cd.sh, cd.sum, (int) (Tf * n), st);
-            hc_post(cd.sum, cd.x2 + (size_t) r1 * 4 * n, coef_f + (size_t) r1 * kHcCoef, kHcCoef, Tf, (int) n, cd.x + (size_t) r1 * 4 * n, st);
-            dump_rows("l_out", il, pos0 + r1, Tf, cd.x + (size_t) r1 * 4 * n, 4 * n, card);
-            pre_prev = coef_f;
-        }
-        cudaEventRecord(ev_[(size_t) il * 3 + 2], st);
         if (live && il + 1 < n_run) {
             ticks_[(size_t) il] = {&live, off + (int) ((int64_t) T * (il + 1) / n_run)};
             cudaLaunchHostFunc(st, &PrefillImpl::tick, &ticks_[(size_t) il]);

@@ -117,6 +117,8 @@ public:
     bool shared(int il, int T, const float* x, float* out, void* stream, std::string& err) override;
     void set_split_share(prefill::PeerShare* share, const prefill::ShareRates& rates) override;
     void set_split_stq(StqPeerPrefill* peer, const prefill::ShareRates& rates) override;
+    void set_pipeline_mode(bool active, int card_idx, int n_cards, std::mutex* file_stage_mu,
+                           std::mutex* ext_peer_mu) override;
     bool dense_rows(const void* w, int type, int rows, int cols, const float* x, int T, float* out, void* stream) override;
     const std::vector<float>& route_hist() const override { return route_hist_; }
     void abort_chunk() override;
@@ -182,7 +184,7 @@ private:
     const prefill::ShareRates* stq_share_rates_for(int tl) const;
     prefill::PeerShare* active_share(int tl) const;
 
-    bool has_share() const { return (tier_ && tier_->peer_share()) || split_share_ != nullptr; }
+    bool has_share() const { return (tier_ && tier_->peer_share()) || (!pipe_active_ && split_share_ != nullptr); }
     prefill::PeerShare::Layer share_layer(int il) const;
     bool start_peer(int il, int T, const float* x, const float* w, const std::vector<std::vector<int32_t>>& by,
                     const std::vector<int>& peer, int64_t at, int64_t& end, int32_t* map_h, const float*& peer_acc,
@@ -238,6 +240,11 @@ private:
     prefill::ShareRates split_rates_{};
     StqPeerPrefill* split_stq_ = nullptr;
     prefill::ShareRates split_stq_rates_{};
+    bool pipe_active_ = false;
+    int pipe_card_ = 0;
+    int pipe_nc_ = 1;
+    std::mutex* file_stage_mu_ = nullptr;
+    std::mutex* ext_peer_mu_ = nullptr;
     struct Stage {
         uint8_t *blobs = nullptr, *host = nullptr;
         int32_t* tok = nullptr;

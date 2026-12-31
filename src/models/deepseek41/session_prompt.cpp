@@ -93,8 +93,12 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             }
             prefill_ready:
             if (split_) {
-                ensure_split_stq_headroom(plan_tokens);
-                prefill_->open_split_shares(plan_tokens);
+                if (prefill_->can_pipeline(batched)) {
+                    if (prefill_->split_shares_open()) prefill_->close_split_shares();
+                } else {
+                    ensure_split_stq_headroom(plan_tokens);
+                    prefill_->open_split_shares(plan_tokens);
+                }
             }
             prefill_->progress = r.progress;
             prefill_->live = r.live;

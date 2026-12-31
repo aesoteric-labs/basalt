@@ -12,19 +12,19 @@ StqPeerPrefill* PrefillFfnImpl::stq_peer_for(int tl) const {
         if (idx >= 0 && (size_t) idx < stq_peers_.size() && stq_peers_[(size_t) idx])
             return stq_peers_[(size_t) idx].get();
     }
-    return split_stq_;
+    return pipe_active_ ? nullptr : split_stq_;
 }
 
 const prefill::ShareRates* PrefillFfnImpl::stq_share_rates_for(int tl) const {
     if (tier_)
         if (const prefill::ShareRates* r = tier_->share_rates_for(tl)) return r;
-    return split_stq_ ? &split_stq_rates_ : nullptr;
+    return (!pipe_active_ && split_stq_) ? &split_stq_rates_ : nullptr;
 }
 
 prefill::PeerShare* PrefillFfnImpl::active_share(int tl) const {
     if (tier_)
         if (prefill::PeerShare* s = tier_->share_for(tl)) return s;
-    return split_share_;
+    return pipe_active_ ? nullptr : split_share_;
 }
 
 // A layer's formats and its clamped SwiGLU, for the second card.
@@ -157,7 +157,7 @@ int PrefillFfnImpl::peer_count(int layer, const std::vector<int64_t>& ram_rows, 
                                        : 0.0;
     if (tier_ && tier_->share_for(layer))
         return tier_->peer_take(layer, ram_rows, main_rows, main_bytes, peer_rows, tokens, pre_cycles);
-    if (!split_share_) return 0;
+    if (pipe_active_ || !split_share_) return 0;
     const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + layer)];
     const double lead = split_rates_.sm_hz0 > 0 ? (double) tokens * pre_cycles / split_rates_.sm_hz0 : 0.0;
     const double in_row =
@@ -255,7 +255,7 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
         // Take the smallest jobs first, keeping at least as many pinned experts on the bus as the CPU has rows.
         // When a split-mode PeerShare helper GPU is already running in parallel on its own PCIe link, skip the slower CPU
         // fallback once T >= 512 so neither GPU stalls waiting on cpu_thread.join().
-        const bool skip_cpu = split_share_ != nullptr && T >= 512;
+        const bool skip_cpu = pipe_active_ || (split_share_ != nullptr && T >= 512);
         for (int c = 1; !skip_cpu && c <= kCpuRows; ++c) {
             for (int e : used) {
                 const core::ExpertTier::Source src = tier_->locate(tl, e);
@@ -404,8 +404,15 @@ bool PrefillFfnImpl::start_ahead() {
     }
     pf_on_ = false;
     const PromptHost& host = m_.prompt_host();
-    ring_ = host.ring;
-    ring_pieces_ = host.ring_pieces;
+    if (pipe_active_ && pipe_nc_ > 1 && pf_base_.back() > 0) {
+        const int64_t per_card = host.ring_pieces / pipe_nc_;
+        if (per_card < kStageExperts) return false;
+        ring_ = host.ring + (size_t) pipe_card_ * (size_t) per_card * slot_;
+        ring_pieces_ = per_card;
+    } else {
+        ring_ = host.ring;
+        ring_pieces_ = host.ring_pieces;
+    }
     if (pf_base_.back() > 0 && ring_pieces_ < kStageExperts) return false;   // a launch's pieces must fit at once
     if (!ahead_buffers()) return false;
     cudaStreamSynchronize(copy_);
@@ -420,7 +427,7 @@ bool PrefillFfnImpl::start_ahead() {
         pf_on_ = true;
         pf_th_ = std::thread([this] { prefetch_loop(run_layers_); });
     }
-    prepare_peer(tier_lo_);
+    if (!(pipe_active_ && ext_peer_mu_ != nullptr)) prepare_peer(tier_lo_);
     return true;
 }
 
@@ -603,8 +610,23 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const int32_t* 
     const std::vector<int> peer = peer_order(il - tier_lo_);
     int64_t end = 0;
     const float* peer_acc = nullptr;
-    if (!peer.empty() && !start_peer(il, T, x, w, by, peer, (int64_t) tok_n, end, map_h, peer_acc, st, err)) return false;
-    if (il + 1 - tier_lo_ < run_layers_) prepare_peer(il + 1);
+    std::unique_lock<std::mutex> ext_peer_lk;
+    struct AheadPeerGuard {
+        prefill::PeerShare* sh = nullptr;
+        void* stream = nullptr;
+        bool armed = false;
+        ~AheadPeerGuard() {
+            if (!armed || !sh) return;
+            std::string ignored;
+            (void) sh->join(stream, ignored);
+        }
+    } apj;
+    if (!peer.empty()) {
+        if (pipe_active_ && ext_peer_mu_) ext_peer_lk = std::unique_lock<std::mutex>(*ext_peer_mu_);
+        if (!start_peer(il, T, x, w, by, peer, (int64_t) tok_n, end, map_h, peer_acc, st, err)) return false;
+        apj = {active_share(il - tier_lo_), st, true};
+    }
+    if (il + 1 - tier_lo_ < run_layers_ && !(pipe_active_ && ext_peer_mu_ != nullptr)) prepare_peer(il + 1);
 
     // Precompute every group's sub-range bounds and upload tok_all_, map_ and bnd_all_ together before the loop so the
     // compute stream never stalls behind copy_'s H2D prefetches mid-layer or right before weighted_sum_tokens.
@@ -703,7 +725,11 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const int32_t* 
         while (issued_ < std::min<int64_t>(consumed_ + prefillp::kAheadSlots, (int64_t) run_layers_ * G))
             if (!issue_next(err)) return false;
     }
-    if (!peer.empty() && !active_share(il - tier_lo_)->join(st, err)) return false;
+    if (apj.armed) {
+        apj.armed = false;
+        if (!active_share(il - tier_lo_)->join(st, err)) return false;
+    }
+    if (ext_peer_lk.owns_lock()) ext_peer_lk.unlock();
     weighted_sum_tokens(rows_, map_, w, T, K, g_.n_embd, out, st, peer_acc);
     if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1) {   // the pinned ring is shared: this card leaves no
         stop_prefetch();                                       // read of it queued for the other card's turn

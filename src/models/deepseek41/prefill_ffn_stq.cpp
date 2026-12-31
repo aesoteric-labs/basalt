@@ -233,9 +233,11 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
 
     // The second card starts on its experts before the main card's phases queue, so its copies and products run
     // beside them; when x_f16_ was pre-staged before shared(), pass x_f16_ev_ so the peer starts during shared().
+    std::unique_lock<std::mutex> ext_peer_lk;
     StqPeerGuard pj;
     float* const peer_acc_dev = reduce_out ? (rows_ + (size_t) peer_pos * (size_t) n) : nullptr;
     if (sp && !peer_list.empty()) {
+        if (pipe_active_ && ext_peer_mu_) ext_peer_lk = std::unique_lock<std::mutex>(*ext_peer_mu_);
         std::vector<StqPeerPrefill::Expert> peer_ex;
         peer_ex.reserve(peer_list.size());
         for (const ActiveExp& ae : peer_list) {
@@ -397,6 +399,8 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                     return false;
                 }
             } else {
+                std::unique_lock<std::mutex> file_lk;
+                if (pipe_active_ && file_stage_mu_) file_lk = std::unique_lock<std::mutex>(*file_stage_mu_);
                 cudaEventSynchronize(B.copied);
                 const uint64_t off = m_.pack().experts_range.offset + el.blob_offset(e);
                 if (!platform::pread_all(m_.experts_fd(), B.host, (size_t) ebytes, off)) {
@@ -404,6 +408,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                     return false;
                 }
                 cudaMemcpyAsync(B.blobs, B.host, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
+                if (file_lk.owns_lock()) cudaStreamSynchronize(copy_);
             }
             cudaEventRecord(B.copied, copy_);
             blob_dev = B.blobs;
@@ -475,6 +480,8 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                         return false;
                     }
                 } else {
+                    std::unique_lock<std::mutex> file_lk;
+                    if (pipe_active_ && file_stage_mu_) file_lk = std::unique_lock<std::mutex>(*file_stage_mu_);
                     cudaEventSynchronize(B.copied);
                     const uint64_t off = m_.pack().experts_range.offset + el.blob_offset(ae.e);
                     if (!platform::pread_all(m_.experts_fd(), B.host, (size_t) ae.ebytes, off)) {
@@ -482,6 +489,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                         return false;
                     }
                     cudaMemcpyAsync(dst_blob, B.host, (size_t) ae.ebytes, cudaMemcpyHostToDevice, copy_);
+                    if (file_lk.owns_lock()) cudaStreamSynchronize(copy_);
                 }
                 blob_devs[j] = dst_blob;
             }
@@ -531,6 +539,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         if (!sp->join(st, err)) return false;
         pj.disarm();
     }
+    if (ext_peer_lk.owns_lock()) ext_peer_lk.unlock();
     cudaEventRecord(h_done_[buf], st);
     if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1) {
         cudaStreamSynchronize(copy_);

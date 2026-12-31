@@ -106,7 +106,8 @@ bool PrefillImpl::replicate_kv_after_batch(int src, int il, const BatchSegment* 
                 DS_CUDA(cudaMemcpyAsync(dst_cand_n, src_cand_n, cand_n_bytes, cudaMemcpyDeviceToDevice, st_[dst]));
             }
         } else {
-            if (!rep_host_.ensure((size_t) cap_, lat_b, idx_b))
+            PrefillRepHost& rh = rep_host_[src];
+            if (!rh.ensure((size_t) cap_, lat_b, idx_b))
                 return fail("out of pinned memory for L20 batch KV replication");
             if (!host_staged) {
                 core::OnDevice here(dev_[src]);
@@ -115,15 +116,15 @@ bool PrefillImpl::replicate_kv_after_batch(int src, int il, const BatchSegment* 
                     const size_t kv_bytes = (size_t) segs[i].n_tokens * lat_b;
                     const size_t ik_off = (size_t) segs[i].pos0 * idx_b;
                     const size_t ik_bytes = (size_t) segs[i].n_tokens * idx_b;
-                    DS_CUDA(cudaMemcpyAsync(rep_host_.h_kv + (size_t) row0[i] * lat_b,
+                    DS_CUDA(cudaMemcpyAsync(rh.h_kv + (size_t) row0[i] * lat_b,
                                             segs[i].ops[src]->comp_kv_ptr(il) + kv_off, kv_bytes, cudaMemcpyDeviceToHost,
                                             st_[src]));
-                    DS_CUDA(cudaMemcpyAsync(rep_host_.h_ik + (size_t) row0[i] * idx_b,
+                    DS_CUDA(cudaMemcpyAsync(rh.h_ik + (size_t) row0[i] * idx_b,
                                             segs[i].ops[src]->comp_ik_ptr(il) + ik_off, ik_bytes, cudaMemcpyDeviceToHost,
                                             st_[src]));
                 }
-                DS_CUDA(cudaMemcpyAsync(rep_host_.h_cand, src_cand, cand_bytes, cudaMemcpyDeviceToHost, st_[src]));
-                DS_CUDA(cudaMemcpyAsync(rep_host_.h_cand_n, src_cand_n, cand_n_bytes, cudaMemcpyDeviceToHost, st_[src]));
+                DS_CUDA(cudaMemcpyAsync(rh.h_cand, src_cand, cand_bytes, cudaMemcpyDeviceToHost, st_[src]));
+                DS_CUDA(cudaMemcpyAsync(rh.h_cand_n, src_cand_n, cand_n_bytes, cudaMemcpyDeviceToHost, st_[src]));
                 DS_CUDA(cudaStreamSynchronize(st_[src]));
                 host_staged = true;
             }
@@ -134,14 +135,14 @@ bool PrefillImpl::replicate_kv_after_batch(int src, int il, const BatchSegment* 
                 const size_t ik_off = (size_t) segs[i].pos0 * idx_b;
                 const size_t ik_bytes = (size_t) segs[i].n_tokens * idx_b;
                 DS_CUDA(cudaMemcpyAsync(segs[i].ops[dst]->comp_kv_ptr(il) + kv_off,
-                                        rep_host_.h_kv + (size_t) row0[i] * lat_b, kv_bytes, cudaMemcpyHostToDevice,
+                                        rh.h_kv + (size_t) row0[i] * lat_b, kv_bytes, cudaMemcpyHostToDevice,
                                         st_[dst]));
                 DS_CUDA(cudaMemcpyAsync(segs[i].ops[dst]->comp_ik_ptr(il) + ik_off,
-                                        rep_host_.h_ik + (size_t) row0[i] * idx_b, ik_bytes, cudaMemcpyHostToDevice,
+                                        rh.h_ik + (size_t) row0[i] * idx_b, ik_bytes, cudaMemcpyHostToDevice,
                                         st_[dst]));
             }
-            DS_CUDA(cudaMemcpyAsync(dst_cand, rep_host_.h_cand, cand_bytes, cudaMemcpyHostToDevice, st_[dst]));
-            DS_CUDA(cudaMemcpyAsync(dst_cand_n, rep_host_.h_cand_n, cand_n_bytes, cudaMemcpyHostToDevice, st_[dst]));
+            DS_CUDA(cudaMemcpyAsync(dst_cand, rh.h_cand, cand_bytes, cudaMemcpyHostToDevice, st_[dst]));
+            DS_CUDA(cudaMemcpyAsync(dst_cand_n, rh.h_cand_n, cand_n_bytes, cudaMemcpyHostToDevice, st_[dst]));
         }
     }
     return true;
@@ -319,7 +320,7 @@ bool PrefillImpl::chunk_batch(const BatchSegment* segs, const int* row0, int n_s
         return en.layers.size();
     };
     const auto stage_one = [&](size_t k) -> bool {
-        if (!stage_engram(k, m_.card_of(en.layers[k]), T, en, n_cols, cur, timing)) return false;
+        if (!stage_engram(k, m_.card_of(en.layers[k]), T, en, n_cols, cur, timing, err_)) return false;
         staged[k] = 1;
         return true;
     };
