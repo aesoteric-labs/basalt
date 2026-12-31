@@ -233,6 +233,8 @@ if(BASALT_PEER_TURING_FLAGS)
       src/core/device.cu
       src/core/region_copy.cu
       src/kernels/cuda/elementwise.cu
+      src/kernels/cuda/dequant_bf16.cu
+      src/kernels/cuda/row_norm.cu
       src/kernels/cuda/quantize_act.cu
       src/kernels/cuda/wait_abort.cu
       src/kernels/cuda/exl3_kernels.cu

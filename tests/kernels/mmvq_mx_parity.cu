@@ -783,13 +783,21 @@ int main(int argc, char** argv) {
         native_case(make_matrix(46, 25600, 6144, 13), 1, true);  // multi-wave long-K (engram_kv shape)
         native_case(make_matrix(30, 129280, 5120, 7), 1, true);   // the output head
     }
-    std::printf("prefill::mmq MXFP8 (FP8 block-scaled tensor cores, MXFP8 activations)\n");
-    mmq_case(1280, 5120, 300, false);
-    mmq_case(512, 2304, 77, false);
-    if (bench) {
-        mmq_case(1280, 5120, 4096, true);
-        mmq_case(5120, 8192, 4096, true);
-        mmq_case(32768, 1280, 4096, true);
+    int cur_dev = 0, cc_major = 0;
+    ck(cudaGetDevice(&cur_dev), "cudaGetDevice");
+    ck(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, cur_dev), "cc_major");
+    if (cc_major < 8) {
+        check(!mmq::fits(46, 1280) && !mmq::fits(46, 512), "mmq: MXFP8 prefill disabled on cc < 8");
+        std::printf("prefill::mmq MXFP8: skipped (cc < 8)\n");
+    } else {
+        std::printf("prefill::mmq MXFP8 (FP8 block-scaled tensor cores, MXFP8 activations)\n");
+        mmq_case(1280, 5120, 300, false);
+        mmq_case(512, 2304, 77, false);
+        if (bench) {
+            mmq_case(1280, 5120, 4096, true);
+            mmq_case(5120, 8192, 4096, true);
+            mmq_case(32768, 1280, 4096, true);
+        }
     }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;

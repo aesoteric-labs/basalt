@@ -281,6 +281,11 @@ int main(int argc, char** argv) {
         bench_line(name, us, (double) NE * ND * 4 + (double) T * ND * 4);
     }
 
+    int cur_dev = 0, cc_major = 0;
+    check(cudaGetDevice(&cur_dev), "cudaGetDevice");
+    check(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, cur_dev), "cc_major");
+    const bool has_f32_rows_dot = cc_major >= 8;
+
     // ---- cold-gate microbench: the gate cycles through copies far larger than L2, as the layers do
     {
         if (run_bench) {
@@ -299,7 +304,7 @@ int main(int argc, char** argv) {
             char name[64];
             std::snprintf(name, sizeof name, "router cold gate T=%d", T);
             bench_line(name, us, (double) NE * ND * 4 + (double) T * ND * 4);
-            if (T >= 64) {
+            if (T >= 64 && has_f32_rows_dot) {
                 int j = 0;
                 const double pus = bench_stream_us([&](void* st) {
                     basalt::kernels::f32_rows_dot(dx.p, gates[j++ % kCopies], dl.p, T, NE, ND, st);
@@ -312,7 +317,7 @@ int main(int argc, char** argv) {
         for (auto g : gates) cudaFree(g);
         }
         // ---- prompt router path (f32_rows_dot + router_select<384>) parity vs double reference and width independence
-        {
+        if (has_f32_rows_dot) {
             Dev<float> dx(x_h), dl((size_t) Tmax * NE), dw((size_t) Tmax * K);
             Dev<int32_t> di((size_t) Tmax * K);
             basalt::kernels::f32_rows_dot(dx.p, gate.p, dl.p, Tmax, NE, ND, nullptr);
@@ -345,6 +350,8 @@ int main(int argc, char** argv) {
             v.expect(pl_max < 1e-4, "prompt router logits abs error");
             v.expect(pw_max < 1e-4, "prompt router weights rel error");
             v.expect(pid_diff == p_near, "prompt router ids differ beyond near-ties");
+        } else {
+            std::printf("prompt router (f32_rows_dot): skipped (cc < 8)\n");
         }
     }
 
@@ -407,24 +414,28 @@ int main(int argc, char** argv) {
         v.expect(ne_same, "bf16 router differs for other n_expert");
 
         // BF16 prompt router (f32_rows_dot(float*, uint16_t*) + router_select) bitwise identical to FP32 prompt router
-        bool pr_same = true;
-        for (int T : {68, 256, 1023, 1024, 3072, 4096}) {
-            auto xt = randn((size_t) T * ND, 400 + T);
-            Dev<float> dx(xt), dlf((size_t) T * NE), dlb((size_t) T * NE), dwf((size_t) T * K), dwb((size_t) T * K);
-            Dev<int32_t> dif((size_t) T * K), dib((size_t) T * K);
-            basalt::kernels::f32_rows_dot(dx.p, dg_f32.p, dlf.p, T, NE, ND, nullptr);
-            router_select(dlf.p, bias.p, T, a, dif.p, dwf.p, nullptr);
-            basalt::kernels::f32_rows_dot(dx.p, dg_bf16.p, dlb.p, T, NE, ND, nullptr);
-            router_select(dlb.p, bias.p, T, a, dib.p, dwb.p, nullptr);
-            const auto lf = dlf.down(), lb = dlb.down(), wf = dwf.down(), wb = dwb.down();
-            const auto idf = dif.down(), idb = dib.down();
-            const bool eq = !std::memcmp(lf.data(), lb.data(), lf.size() * 4) &&
-                            idf == idb && !std::memcmp(wf.data(), wb.data(), wf.size() * 4);
-            if (!eq) std::printf("bf16 prompt router T=%d: DIFFERS from F32\n", T);
-            pr_same = pr_same && eq;
+        if (has_f32_rows_dot) {
+            bool pr_same = true;
+            for (int T : {68, 256, 1023, 1024, 3072, 4096}) {
+                auto xt = randn((size_t) T * ND, 400 + T);
+                Dev<float> dx(xt), dlf((size_t) T * NE), dlb((size_t) T * NE), dwf((size_t) T * K), dwb((size_t) T * K);
+                Dev<int32_t> dif((size_t) T * K), dib((size_t) T * K);
+                basalt::kernels::f32_rows_dot(dx.p, dg_f32.p, dlf.p, T, NE, ND, nullptr);
+                router_select(dlf.p, bias.p, T, a, dif.p, dwf.p, nullptr);
+                basalt::kernels::f32_rows_dot(dx.p, dg_bf16.p, dlb.p, T, NE, ND, nullptr);
+                router_select(dlb.p, bias.p, T, a, dib.p, dwb.p, nullptr);
+                const auto lf = dlf.down(), lb = dlb.down(), wf = dwf.down(), wb = dwb.down();
+                const auto idf = dif.down(), idb = dib.down();
+                const bool eq = !std::memcmp(lf.data(), lb.data(), lf.size() * 4) &&
+                                idf == idb && !std::memcmp(wf.data(), wb.data(), wf.size() * 4);
+                if (!eq) std::printf("bf16 prompt router T=%d: DIFFERS from F32\n", T);
+                pr_same = pr_same && eq;
+            }
+            std::printf("bf16 prompt router (f32_rows_dot) vs F32 (T=68..4096): %s\n", pr_same ? "bitwise identical" : "DIFFERS");
+            v.expect(pr_same, "bf16 prompt router differs from F32 prompt router");
+        } else {
+            std::printf("bf16 prompt router (f32_rows_dot): skipped (cc < 8)\n");
         }
-        std::printf("bf16 prompt router (f32_rows_dot) vs F32 (T=68..4096): %s\n", pr_same ? "bitwise identical" : "DIFFERS");
-        v.expect(pr_same, "bf16 prompt router differs from F32 prompt router");
 
         // Fused single-launch router_gemv + topk (with self-cleaning fuse_cnt) vs unfused across T=1..32,
         // both BF16 and FP32, with and without bias, and across multi-replay CUDA graphs.
@@ -564,7 +575,7 @@ int main(int argc, char** argv) {
             char name[64];
             std::snprintf(name, sizeof name, "router_bf16 cold gate T=%d", T);
             bench_line(name, us, (double) NE * ND * 2 + (double) T * ND * 4);
-            if (T >= 256) {
+            if (T >= 256 && has_f32_rows_dot) {
                 int j = 0;
                 const double pus = bench_stream_us([&](void* st) {
                     basalt::kernels::f32_rows_dot(dx.p, bgates[j++ % kCopies], dl.p, T, NE, ND, st);
