@@ -216,6 +216,10 @@ public:
     /// prefill_window_rows(); streaming-MoE models can return a wider chunk here so solo reads on slots >= 1 do not
     /// stream their RAM expert tier twice as often.
     virtual int prefill_alone_rows() const { return prefill_window_rows(); }
+    /// True when prefill_chunk() internally splits reads at canonical multiples of prefill_window_rows() (so the
+    /// serving loop must keep full-width chunks aligned to the canonical grid rather than advancing from arbitrary
+    /// cached offsets). Models whose prefill handles arbitrary offsets cleanly may return false.
+    virtual bool prefill_canonical_grid() const { return true; }
     /// The fewest rows a chunk of that grid holds; a shorter first or last one is read with its neighbor (a model whose
     /// prompt path computes a short chunk in another precision). 0: the first and last chunks are what the grid leaves.
     virtual int prefill_alone_min_rows() const { return 0; }

@@ -448,11 +448,11 @@ void test_throughput_prefill_overrides_and_sliver_avoidance() {
         CHECK(p.slice_cap(8192, 0) == 8192);
         CHECK(p.slice_cap(8192, 1) == 4352);
         CHECK(p.slice_cap(8192, 3) == 4096);
-        // Even with slow initial 512-tok offload-bound EMA (~574 tok/s), floor prevents death-spiral slicing below 4096.
-        p.observe(512, 892.0);
+        // Slow initial slice does not depress concurrent slices below the configured 4096 floor.
+        p.observe(512, 1000.0);
         CHECK(p.slice_cap(8192, 4) == 4096);
-        // Once 4K-8K chunks amortize the offload floor (~2416 tok/s), 2416 * 4.0s = 9664 -> full 8192-tok concurrent chunks.
-        for (int i = 0; i < 12; ++i) p.observe(8192, 3390.0);
+        // Once wider chunks raise observed throughput, 2500 tok/s * 4.0 s -> full 8192-token concurrent chunks.
+        for (int i = 0; i < 12; ++i) p.observe(8192, 3276.8);
         CHECK(p.slice_cap(8192, 1) == 8192 && p.slice_cap(8192, 4) == 8192);
     }
     // Gap override alone (no min_chunk) scales cold slices proportionally and respects non-finite/huge inputs.
@@ -463,15 +463,15 @@ void test_throughput_prefill_overrides_and_sliver_avoidance() {
     CHECK(concurrent_prefill_slice(8192, 3, 0.0, 1e12, 0) == 8192);
     CHECK(concurrent_prefill_slice(8192, 3, 0.0, std::numeric_limits<double>::quiet_NaN(), 0) == 512);
 
-    // 3) ServePrefillCost::slice_for + plan_prefill_waves with offload-floor model (~450ms fixed + 0.35ms/row).
+    // 3) ServePrefillCost::slice_for + plan_prefill_waves with a fixed-overhead synthetic cost model.
     ServePrefillCost offload_cost;
-    const auto offload_ms = [](int64_t pos0, int64_t rows) {
-        return 450.0 + 0.35 * (double) rows + 1e-6 * prefill_attention_pairs(pos0, rows);
+    const auto synth_ms = [](int64_t pos0, int64_t rows) {
+        return 500.0 + 0.35 * (double) rows + 1e-6 * prefill_attention_pairs(pos0, rows);
     };
     for (int i = 0; i < 4; ++i) {
-        offload_cost.observe(512, prefill_attention_pairs(0, 512), offload_ms(0, 512));
-        offload_cost.observe(4096, prefill_attention_pairs(0, 4096), offload_ms(0, 4096));
-        offload_cost.observe(8192, prefill_attention_pairs(0, 8192), offload_ms(0, 8192));
+        offload_cost.observe(512, prefill_attention_pairs(0, 512), synth_ms(0, 512));
+        offload_cost.observe(4096, prefill_attention_pairs(0, 4096), synth_ms(0, 4096));
+        offload_cost.observe(8192, prefill_attention_pairs(0, 8192), synth_ms(0, 8192));
     }
     // Interactive default (600ms, min=512) clamps to 512; throughput override (4000ms, min=4096) produces 8192.
     CHECK(offload_cost.slice_for(0, 16384, 4096, 512, 600.0, 512) == 512);
@@ -490,13 +490,16 @@ void test_throughput_prefill_overrides_and_sliver_avoidance() {
     const auto w_gap4s = plan_prefill_waves(five_1k, 8192, &offload_cost, 4000.0, 4096);
     CHECK(w_gap4s.size() == 1 && w_gap4s[0] == (std::vector<int>{0, 1, 2, 3, 4}));
 
-    // 4) plan_prompt_grid avoids leading grid-alignment slivers even when max_between_slice == window_rows.
+    // 4) plan_prompt_grid preserves canonical grid by default (allow_unaligned_full=false) and avoids leading
+    //    grid-alignment slivers when allow_unaligned_full=true.
     {
-        const PromptGridSlice s1 = plan_prompt_grid(3900, 25000, true, true, 4096, 8192, kInf, false, 0, 4096);
+        const PromptGridSlice canon = plan_prompt_grid(3900, 25000, true, true, 4096, 8192, kInf, false, 0, 4096, false);
+        CHECK(canon.grid == 4096 && canon.end == 4096 && canon.between && !canon.beside);
+        const PromptGridSlice s1 = plan_prompt_grid(3900, 25000, true, true, 4096, 8192, kInf, false, 0, 4096, true);
         CHECK(s1.grid == 4096 && s1.end == 7996 && s1.between && !s1.beside);
-        const PromptGridSlice s2 = plan_prompt_grid(7800, 25000, true, true, 8192, 8192, kInf, false, 0, 8192);
+        const PromptGridSlice s2 = plan_prompt_grid(7800, 25000, true, true, 8192, 8192, kInf, false, 0, 8192, true);
         CHECK(s2.grid == 8192 && s2.end == 15992 && s2.between && !s2.beside);
-        const PromptGridSlice s3 = plan_prompt_grid(0, 25000, true, true, 8192, 8192, kInf, false, 0, 8192);
+        const PromptGridSlice s3 = plan_prompt_grid(0, 25000, true, true, 8192, 8192, kInf, false, 0, 8192, true);
         CHECK(s3.grid == 8192 && s3.end == 8192 && s3.between && !s3.beside);
     }
 }

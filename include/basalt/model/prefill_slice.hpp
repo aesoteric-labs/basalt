@@ -58,7 +58,7 @@ inline int effective_concurrent_window(int window_rows, int alone_rows, int besi
     } else if (min_slice > window_rows) {
         cap = std::min(max_model, min_slice);
     }
-    if (beside_rows > 1 && cap >= beside_rows) cap = beside_rows - 1;
+    if (cap >= beside_rows) cap = beside_rows - 1;
     return std::max(window_rows, cap);
 }
 

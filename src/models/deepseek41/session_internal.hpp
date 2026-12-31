@@ -299,6 +299,7 @@ public:
     // decoding, keep the wider kHomeChunk grid (8192).
     int prefill_window_rows() const override { return prefillp::concurrent_chunk(m_.prompt_dims(), can_bounded_lend()); }
     int prefill_alone_rows() const override { return prefillp::kHomeChunk; }
+    bool prefill_canonical_grid() const override { return false; }
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
 
     // ---- batch windows (docs/architecture/batching.md): several sessions' windows in one pass through the weights, on this
@@ -733,7 +734,7 @@ private:
     std::shared_ptr<Prefill> prefill_;
     bool short_prompt_ = false;   // prefill_ is a short read's and stays between reads
     bool between_hold_ = false;   // prefill_ is a bounded-lend concurrent workspace kept open across between-window chunks
-    int between_hold_planned_ = 0;   // largest plan_tokens the open between_hold_ workspace was planned for
+    int prefill_planned_ = 0;     // largest power-of-two target_chunk the open non-short workspace was planned for
     bool in_prompt_ = false;      // a multi-chunk prompt is in flight (more chunks follow)
     int reopen_plan_ = 0;         // a read closed between its chunks for the windows: the tokens its path was planned for
     std::unique_ptr<VisionEncoder> vis_;

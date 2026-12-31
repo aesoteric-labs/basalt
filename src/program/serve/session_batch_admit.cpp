@@ -778,7 +778,9 @@ Flow SessionRuntime::run_batch_admit(const std::vector<std::string>& lines) {
                 const Flow df = interleave_decode_windows(last_chunk_t0);
                 if (df == Flow::error) return Flow::error;
                 if (df == Flow::quit) break;
-                if (sf_released || (wave_cap < pb_cap_max && active_decoders() == 0)) break;
+                if (sf_released ||
+                    (wave_cap < pb_cap_max && prefill_pacer_.slice_cap(pb_cap_max, active_decoders()) > wave_cap))
+                    break;
             } else if (sf_released) {
                 break;
             }

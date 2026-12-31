@@ -129,30 +129,34 @@ inline int min_prefill_chunk(const Dims& d, int tokens, bool can_bounded_lend) {
 
 /// Whether an existing open prefill workspace of capacity `current_cap` can be reused for a chunk planned for
 /// `plan_tokens` without teardown and reallocation.
-/// - Solo workspaces (`!short_prompt && !between_hold`) were already sized to the largest chunk that fits: always
-///   reuse them so multi-chunk solo prompts never thrash teardown/reallocation or discard prefetched Engram reads.
-/// - `between_hold` workspaces stay open across consecutive `between` chunks and trailing `<= short_prompt_limit(d)`
-///   chunks (never dropping without reclaiming into a `short_prompt` chunk, which would leak lent tier segments); only
-///   drop them when transitioning back to solo (`!between && plan_tokens > short_prompt_limit(d)`) for a wider chunk.
+/// - Solo workspaces (`!short_prompt && !between_hold`) reuse by default (`planned_chunk == 0`) so multi-chunk solo
+///   prompts never thrash teardown/reallocation; when `planned_chunk > 0` (multi-wave `prefill_batch`), drops to grow
+///   only when `target_chunk(plan_tokens) > planned_chunk && current_cap < target_chunk(plan_tokens)`.
+/// - `between_hold` workspaces stay open across trailing `<= short_prompt_limit(d)` chunks (never dropping without
+///   reclaiming into a `short_prompt` chunk, which would leak lent tier segments) and across consecutive `between`
+///   chunks unless `planned_chunk > 0` and the required power-of-two `target_chunk(plan_tokens)` exceeds both
+///   `planned_chunk` and `current_cap` (growing from a smaller earlier slice without thrashing across tight-VRAM steps);
+///   when transitioning back to solo (`!between && plan_tokens > short_prompt_limit(d)`), drops for a wider chunk.
 /// - Standing `short_prompt` workspaces drop when `plan_tokens > short_prompt_limit(d)` or when `current_cap` is
 ///   smaller than `min(target_chunk(plan_tokens), short_chunk(d))`.
 inline bool reuse_prompt_workspace(const Dims& d, int current_cap, int plan_tokens, bool short_prompt,
-                                   bool between_hold, bool between, int between_planned = 0) {
+                                   bool between_hold, bool between, int planned_chunk = 0) {
     if (current_cap <= 0) return false;
     const int short_lim = short_prompt_limit(d);
     if (short_prompt) {
         if (plan_tokens > short_lim) return false;
         return current_cap >= std::min(target_chunk(plan_tokens), short_chunk(d));
     }
+    const int want = target_chunk(plan_tokens);
     if (between_hold) {
         if (plan_tokens <= short_lim) return true;
         if (between) {
-            if (between_planned > 0 && plan_tokens > between_planned && current_cap < target_chunk(plan_tokens))
-                return false;
+            if (planned_chunk > 0 && want > planned_chunk && current_cap < want) return false;
             return true;
         }
-        return current_cap >= target_chunk(plan_tokens);
+        return current_cap >= want;
     }
+    if (planned_chunk > 0 && want > planned_chunk && current_cap < want) return false;
     return true;
 }
 

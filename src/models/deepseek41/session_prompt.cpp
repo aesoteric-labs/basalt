@@ -46,7 +46,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             const bool bounded_lend = can_bounded_lend();
             const int first_min = prefillp::min_prefill_chunk(pdims, plan_tokens, bounded_lend);
             if (prefill_ && !prefillp::reuse_prompt_workspace(pdims, prefill_->capacity(), plan_tokens, short_prompt_,
-                                                              between_hold_, r.between, between_hold_planned_)) {
+                                                              between_hold_, r.between, prefill_planned_)) {
                 if (short_prompt_) {
                     release_held_prompt();
                 } else {
@@ -58,6 +58,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (!prefill_ && plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens));
             // the caches take their memory before the prompt workspaces do
             if (!ensure_positions_for_prompt(r.pos + r.n_tokens, err)) return positions_failed(err);
+            // If KV slab growth consumed free headroom after the initial lend, top up bounded partial lending before fit.
+            if (!prefill_ && bounded_lend && plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens));
             if (!prefill_ && !make_prefill_fit(plan_tokens, err, first_min)) {
                 // a long context's caches left no room: a short prompt/tail runs decode windows
                 // beside the hot VRAM tier without lending it or wiping cached batch CUDA graphs;
@@ -120,7 +122,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 if (prefillp::keep_between_workspace(short_prompt_, any_tier_empty())) {
                     if (!short_prompt_) {
                         between_hold_ = true;
-                        between_hold_planned_ = std::max(between_hold_planned_, plan_tokens);
+                        prefill_planned_ = std::max(prefill_planned_, prefillp::target_chunk(plan_tokens));
                         m_.held_prompt().set(this, /*is_between_hold=*/true, [this] { release_held_prompt(); });
                     }
                     pause_between_chunks();
@@ -689,7 +691,7 @@ void Session::drop_prefill() {
     }
     short_prompt_ = false;
     between_hold_ = false;
-    between_hold_planned_ = 0;
+    prefill_planned_ = 0;
     if (owns_shared) m_.clear_shared_prefill();
 }
 

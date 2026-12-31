@@ -171,8 +171,12 @@ public:
     int effective_prefill_batch_rows() const {
         const int base = sessions_[0]->prefill_batch_rows();
         if (base <= 0) return 0;
+        const int beside = sessions_[0]->prefill_beside_rows();
+        if (beside <= base ||
+            (prefill_pacer_.target_gap_ms <= basalt::model::kSliceTargetMsLow && prefill_pacer_.min_slice <= base))
+            return base;
         return basalt::model::effective_concurrent_window(
-            base, sessions_[0]->prefill_alone_rows(), sessions_[0]->prefill_beside_rows(),
+            base, sessions_[0]->prefill_alone_rows(), beside,
             prefill_pacer_.target_gap_ms, prefill_pacer_.min_slice);
     }
 

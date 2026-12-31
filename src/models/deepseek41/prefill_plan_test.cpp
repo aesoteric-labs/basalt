@@ -655,10 +655,15 @@ int main() {
         //   trailing <= short_prompt_limit chunks (never leaking lent tier segments into short_prompt).
         CHECK(reuse_prompt_workspace(stq, 4096, 4096, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/true));
         CHECK(reuse_prompt_workspace(stq, 1024, 4096, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/true));
-        CHECK(reuse_prompt_workspace(stq, 1024, 4096, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/true, /*between_planned=*/4096));
-        CHECK(!reuse_prompt_workspace(stq, 1024, 4096, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/true, /*between_planned=*/1024));
-        CHECK(!reuse_prompt_workspace(stq, 4096, 8192, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/true, /*between_planned=*/4096));
-        CHECK(reuse_prompt_workspace(stq, 4096, 8192, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/true, /*between_planned=*/8192));
+        CHECK(reuse_prompt_workspace(stq, 1024, 4096, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/true, /*planned_chunk=*/4096));
+        CHECK(!reuse_prompt_workspace(stq, 1024, 4096, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/true, /*planned_chunk=*/1024));
+        CHECK(!reuse_prompt_workspace(stq, 4096, 8192, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/true, /*planned_chunk=*/4096));
+        // Tight-VRAM fallback planned at target_chunk(4352)=8192 does not thrash across 256-tok ramp steps up to 8192.
+        CHECK(reuse_prompt_workspace(stq, 4096, 4608, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/true, /*planned_chunk=*/8192));
+        CHECK(reuse_prompt_workspace(stq, 4096, 8192, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/true, /*planned_chunk=*/8192));
+        // Multi-wave solo prefill_batch with planned_chunk grows cleanly from 4096 -> 8192 without clamping.
+        CHECK(!reuse_prompt_workspace(stq, 4096, 7000, /*short_prompt=*/false, /*between_hold=*/false, /*between=*/false, /*planned_chunk=*/4096));
+        CHECK(reuse_prompt_workspace(stq, 4096, 7000, /*short_prompt=*/false, /*between_hold=*/false, /*between=*/false, /*planned_chunk=*/8192));
         CHECK(reuse_prompt_workspace(stq, 4096, 512, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/false));
         CHECK(reuse_prompt_workspace(stq, 1024, 400, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/false));
         // - between_hold drops only when transitioning back to solo (!between && plan_tokens > short_prompt_limit) for a wider chunk.
