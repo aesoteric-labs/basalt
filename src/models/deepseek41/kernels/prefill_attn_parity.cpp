@@ -116,7 +116,9 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
     const auto ref = reference(c, q, win, comp, sel, limit, wstart, sinks, pos, rope);
 
     Dev<uint8_t> wdev(wrows), cdev(crows);
-    Dev<float> dq(q), dsink(sinks), dout((size_t) c.T * 64 * 512), dws(sparse_mqa_workspace_floats(c.T, c.n_sel));
+    const size_t ws_floats = std::max(sparse_mqa_workspace_floats(std::min(c.T, kAttnMaxTokens), c.n_sel),
+                                      (sparse_mqa_tc_union_bytes(c.T, c.n_sel) + sizeof(float) - 1) / sizeof(float));
+    Dev<float> dq(q), dsink(sinks), dout((size_t) c.T * 64 * 512), dws(ws_floats);
     Dev<int32_t> dsel(sel), dlim(limit), dws0(wstart), dwn(wn), dpos(pos);
 
     MqaArgs a;
@@ -131,12 +133,19 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
     const auto got = dout.down();
     const auto e = dstest::compare(got, ref, 1e-2);
     Dev<float> dscalar((size_t) c.T * 64 * 512);
-    {
+    for (int t0 = 0; t0 < c.T; t0 += kAttnMaxTokens) {
         MqaArgs b = a;
-        b.out = dscalar.p;
+        b.n_tokens = std::min(kAttnMaxTokens, c.T - t0);
+        b.q = dq.p + (size_t) t0 * 64 * 512;
+        b.win_start = dws0.p + t0;
+        b.win_n = dwn.p + t0;
+        b.sel = c.n_sel ? dsel.p + (size_t) t0 * c.n_sel : nullptr;
+        b.comp_limit = dlim.p + t0;
+        b.pos = dpos.p + t0;
+        b.out = dscalar.p + (size_t) t0 * 64 * 512;
         sparse_mqa(b, dws.p, s);
-        dstest::check(cudaStreamSynchronize(s), "scalar");
     }
+    dstest::check(cudaStreamSynchronize(s), "scalar");
     const auto es = dstest::compare(got, dscalar.down(), 1e-2);
 
     // token t alone must give the same bits as inside the batch (single-token path; G=8 multi-query path
