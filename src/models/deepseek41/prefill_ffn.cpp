@@ -13,6 +13,7 @@ PrefillFfnImpl::~PrefillFfnImpl() {
     if (copy_) cudaStreamSynchronize(copy_);
     if (dq_st_) cudaStreamSynchronize(dq_st_);
     if (ids_st_) cudaStreamSynchronize(ids_st_);
+    stq_ring_.reset();
     if (cpu_hrows_pending_ && cpu_hrows_done_ev_) {
         cudaEventSynchronize(cpu_hrows_done_ev_);
         cpu_hrows_pending_ = false;
@@ -23,6 +24,10 @@ PrefillFfnImpl::~PrefillFfnImpl() {
         if (dq_done_[i]) cudaEventDestroy(dq_done_[i]);
         if (dq_free_[i]) cudaEventDestroy(dq_free_[i]);
     }
+    for (cudaEvent_t e : stq_ring_ready_)
+        if (e) cudaEventDestroy(e);
+    for (cudaEvent_t e : stq_ring_free_)
+        if (e) cudaEventDestroy(e);
     if (dq_st_) cudaStreamDestroy(dq_st_);
     if (blas_) {
         (void) cublasSetWorkspace(blas_, nullptr, 0);
@@ -132,6 +137,7 @@ bool PrefillFfnImpl::init(std::string& err) {
                  cudaEventCreateWithFlags(&dq_free_[i], cudaEventDisableTiming) == cudaSuccess;
         }
         stq_dq_batch_ = 1;
+        int want_ring = prefillp::kStqRingMinSlots;
         if (ok) {
             uint64_t free_b = 0, total_b = 0;
             std::string why;
@@ -139,39 +145,37 @@ bool PrefillFfnImpl::init(std::string& err) {
                 const uint64_t total_ws = prefillp::chunk_bytes(m_.prompt_dims(), cap_, cap_);
                 const uint64_t rem_ws = total_ws > dev_bytes_ ? total_ws - dev_bytes_ : 0;
                 const uint64_t extra_mixed_stage =
-                    all_stq_ ? 0ull : 2ull * (uint64_t) (kStageExperts - 1) * (uint64_t) slot_;
-                const uint64_t per_extra = 2ull * (3ull * (uint64_t) ff * (uint64_t) n * sizeof(uint16_t) +
-                                                   (all_stq_ ? (uint64_t) slot_ : 0ull));
+                    all_stq_ ? 0ull
+                             : (2ull * (uint64_t) (kStageExperts - 1) + (uint64_t) prefillp::kStqRingMinSlots) *
+                                   (uint64_t) slot_;
+                const uint64_t dq_pair_bytes = 2ull * 3ull * (uint64_t) ff * (uint64_t) n * sizeof(uint16_t);
                 const uint64_t floor_b = tier_ ? tier_->free_floor() : 0;
                 // Keep headroom above remaining prefill workspaces, make_prefill_fit's margin/free_floor check, and
                 // (in split mode without external peers) the partner StqPeerPrefill footprint so opportunistic
-                // dequant batching never triggers chunk halving, extra tier lending, or disabled split peer links.
+                // dequant batching and ring widening never cut chunk size, trigger extra lending, or disable peers.
                 const uint64_t peer_room =
                     (m_.cards() > 1 && !(tier_ && tier_->peer()))
                         ? floor_b + prefillp::split_stq_peer_headroom(m_.prompt_dims(), cap_)
                         : 0ull;
                 const uint64_t headroom = std::max<uint64_t>({prefillp::kMargin, floor_b, peer_room}) + (128ull << 20);
-                int want_batch = 1;
-                for (int cand : {kStqDqBatch, 2}) {
-                    const uint64_t need =
-                        rem_ws + extra_mixed_stage + (uint64_t) (cand - 1) * per_extra + headroom;
-                    if (free_b >= need) {
-                        want_batch = cand;
-                        break;
-                    }
-                }
-                if (want_batch > 1) {
+                const uint64_t base_need = rem_ws + extra_mixed_stage + headroom;
+                const uint64_t avail_extra = free_b > base_need ? free_b - base_need : 0ull;
+                const prefillp::StqStagePlan sp = prefillp::plan_stq_stage_ring(
+                    avail_extra, dq_pair_bytes, (uint64_t) slot_, kStqDqBatch,
+                    /*prefer_ring=*/cap_ <= prefillp::kStqShortChunk);
+                want_ring = sp.ring_slots;
+                if (sp.dq_batch > 1) {
                     const size_t dev_mark = dev_.size();
                     const uint64_t bytes_mark = dev_bytes_;
                     bool batch_ok = true;
                     for (int i = 0; i < 2 && batch_ok; ++i) {
-                        for (int j = 1; j < want_batch && batch_ok; ++j) {
+                        for (int j = 1; j < sp.dq_batch && batch_ok; ++j) {
                             batch_ok = dev(dq_gu_[i][j], 2 * ff * n * sizeof(uint16_t)) &&
                                        dev(dq_dn_[i][j], n * ff * sizeof(uint16_t));
                         }
                     }
                     if (batch_ok) {
-                        stq_dq_batch_ = want_batch;
+                        stq_dq_batch_ = sp.dq_batch;
                     } else {
                         (void) cudaGetLastError();
                         while (dev_.size() > dev_mark) {
@@ -180,9 +184,25 @@ bool PrefillFfnImpl::init(std::string& err) {
                         }
                         dev_bytes_ = bytes_mark;
                         for (int i = 0; i < 2; ++i)
-                            for (int j = 1; j < want_batch; ++j) dq_gu_[i][j] = dq_dn_[i][j] = nullptr;
+                            for (int j = 1; j < sp.dq_batch; ++j) dq_gu_[i][j] = dq_dn_[i][j] = nullptr;
                     }
                 }
+            }
+            bool ring_ok = dev(stq_ring_blobs_, slot_ * (size_t) want_ring);
+            if (!ring_ok && want_ring > prefillp::kStqRingMinSlots) {
+                (void) cudaGetLastError();
+                want_ring = prefillp::kStqRingMinSlots;
+                ring_ok = dev(stq_ring_blobs_, slot_ * (size_t) want_ring);
+            }
+            ok = ok && ring_ok;
+            if (ok) {
+                stq_ring_ready_.assign((size_t) want_ring, nullptr);
+                stq_ring_free_.assign((size_t) want_ring, nullptr);
+                for (int s = 0; s < want_ring && ok; ++s) {
+                    ok = cudaEventCreateWithFlags(&stq_ring_ready_[(size_t) s], cudaEventDisableTiming) == cudaSuccess &&
+                         cudaEventCreateWithFlags(&stq_ring_free_[(size_t) s], cudaEventDisableTiming) == cudaSuccess;
+                }
+                if (ok) stq_ring_.init(want_ring);
             }
         }
         ok = ok && dev(blas_ws_, prefillp::kStqCublasWorkspace) &&
@@ -195,12 +215,10 @@ bool PrefillFfnImpl::init(std::string& err) {
         ok = ok && pin(h_tok_[i], E * 4) && pin(h_map_[i], E * 4) && pin(h_bnd_[i], bnd_cap * 4) &&
              cudaEventCreateWithFlags(&h_done_[i], cudaEventDisableTiming) == cudaSuccess;
     }
-    const size_t stage_cap = all_stq_ ? (size_t) stq_dq_batch_ : (size_t) kStageExperts;
-    stq_stage_cap_ = stage_cap;
     for (int i = 0; i < 2; ++i) {
         Stage& b = stage_[i];
         b.host = host.stage[i];
-        ok = ok && dev(b.blobs, slot_ * stage_cap) && dev(b.tok, R * 4) &&
+        ok = ok && (all_stq_ || dev(b.blobs, slot_ * (size_t) kStageExperts)) && dev(b.tok, R * 4) &&
              dev(b.w_gu, kStageExperts * sizeof(void*)) && dev(b.w_dn, kStageExperts * sizeof(void*)) &&
              pin(b.h_w_gu, kStageExperts * sizeof(void*)) && pin(b.h_w_dn, kStageExperts * sizeof(void*)) &&
              cudaEventCreateWithFlags(&b.copied, cudaEventDisableTiming) == cudaSuccess &&
@@ -301,8 +319,10 @@ void PrefillFfnImpl::chunk_layers(const std::vector<int>& tokens) {
         cudaEventSynchronize(ids_ev_out_);
         ids_staged_layer_ = -1;
     }
+    if (has_stq_) reset_stq_ring(/*sync_streams=*/stq_ring_.has_any_valid());
     run_layers_ = (int) tokens.size();
     layer_tokens_ = tokens;
+    if (has_stq_ && run_layers_ > 0) prefetch_stq_layer(tier_lo_, /*keep_layer=*/-1);
 }
 
 void PrefillFfnImpl::cancel_peer_prepared() {
@@ -333,6 +353,7 @@ void PrefillFfnImpl::abort_chunk() {
     if (copy_) cudaStreamSynchronize(copy_);
     if (dq_st_) cudaStreamSynchronize(dq_st_);
     if (ids_st_) cudaStreamSynchronize(ids_st_);
+    stq_ring_.reset();
     if (cpu_hrows_pending_ && cpu_hrows_done_ev_) {
         cudaEventSynchronize(cpu_hrows_done_ev_);
         cpu_hrows_pending_ = false;
@@ -365,6 +386,11 @@ void PrefillFfnImpl::detach() {
         if (b.copied) cudaEventSynchronize(b.copied);
         if (b.done) cudaEventSynchronize(b.done);
     }
+    for (cudaEvent_t e : stq_ring_ready_)
+        if (e) cudaEventSynchronize(e);
+    for (cudaEvent_t e : stq_ring_free_)
+        if (e) cudaEventSynchronize(e);
+    stq_ring_.reset();
     for (const auto& o : pf_out_) pf_events_.push_back(o.first);
     pf_out_.clear();
     pf_ready_ = 0;
@@ -424,6 +450,11 @@ void PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
     }
     ids_staged_layer_ = il;
     ids_staged_tokens_ = T;
+    if (has_stq_ && tier_ && il >= 0 && (size_t) il < m_.pack().experts.size() &&
+        layer_is_exl3(m_.pack().experts[(size_t) il]) && T >= prefillp::kStqAheadMinTokens &&
+        stq_ring_.capacity() >= prefillp::kStqAheadMinSlots && stq_ring_.count_layer(il) == 0) {
+        prefetch_stq_layer(il, /*keep_layer=*/il, /*override_tokens=*/T);
+    }
     if (il == tier_lo_) {
         stop_prefetch();
         ahead_ = false;
