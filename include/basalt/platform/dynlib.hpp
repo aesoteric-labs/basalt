@@ -23,6 +23,10 @@ public:
     /// cannot stand in for the driver's.
     static DynLib open_nvml();
 
+    /// The CUDA driver library (`libcuda.so.1` on Linux, `nvcuda.dll` on Windows) of the installed driver; empty
+    /// when there is none. Searched in the system driver locations only, with zero hard link dependency on libcuda.
+    static DynLib open_cuda_driver();
+
     /// An application library by its file name (`versioned_name`). Linux: the system loader's own search (the
     /// library path, its cache, the default directories). Windows: the executable's folder, then each PATH entry,
     /// each tried by full path so the library's own dependencies resolve beside it; never the current directory.

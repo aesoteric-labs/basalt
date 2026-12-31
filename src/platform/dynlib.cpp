@@ -50,6 +50,13 @@ DynLib DynLib::open_nvml() {
     return lib;
 }
 
+DynLib DynLib::open_cuda_driver() {
+    HMODULE m = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    DynLib lib;
+    lib.h_ = (void*) m;
+    return lib;
+}
+
 DynLib DynLib::open_app(const std::string& file) { return open_app(file, std::string()); }
 
 DynLib DynLib::open_app(const std::string& file, const std::string& prefer_dir) {
@@ -120,6 +127,12 @@ void DynLib::reset() {
 DynLib DynLib::open_nvml() {
     DynLib lib;
     lib.h_ = dlopen("libnvidia-ml.so.1", RTLD_NOW);
+    return lib;
+}
+
+DynLib DynLib::open_cuda_driver() {
+    DynLib lib;
+    lib.h_ = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
     return lib;
 }
 

@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 90bb388172a77677ee4c5bf067479488d072105c753707040517339ad357dc31
+// table sha256 868b3a10807d4f0a624ffa0abd9dc0190c8f86cc1d5576021eb3edc7b79414af
 // models sha256 27409313a9addd8fc6878fe9d43672ffdec8bb84d9696dfe6da0c7adc59bfab1
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -78,6 +78,7 @@ BASALT_FLAG(gpu_stages, "--gpu-stages", Switch, false, false, 0x1, 0x0, 0, "", "
 BASALT_FLAG(grammar, "--grammar", Choice, true, false, 0x0, 0x0, 0, "on|off", "--grammar: on or off", "basalt")
 BASALT_FLAG(graph_only, "--graph-only", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(greedy, "--greedy", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(green_ctx, "--green-ctx", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(help, "--help", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(image, "--image", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(image_at, "--image-at", I64, true, false, 0x0, 0x0, 0, "", "", "basalt")
