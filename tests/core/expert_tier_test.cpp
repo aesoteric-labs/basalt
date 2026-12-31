@@ -806,15 +806,21 @@ int main() {
                     for (int i = 0; i < nm2; ++i) CHECK(lk.fetch_wave[i] == 0);
                     const int nf_pipe = tier.fetch_rows(0, lk, start.data(), /*pipeline_waves=*/true);
                     if (nf_pipe >= core::policy::kFetchWave2MinCount) {
-                        CHECK(tier.fetch_waves() == 2);
-                        int w1 = 0, w2 = 0;
+                        int exp_ws[core::policy::kFetchMaxWaves] = {};
+                        const int exp_nw = core::policy::plan_fetch_waves(nf_pipe, exp_ws);
+                        CHECK(tier.fetch_waves() == exp_nw);
+                        int got_ws[core::policy::kFetchMaxWaves] = {};
+                        int total_w = 0;
                         for (int i = 0; i < nm2; ++i) {
-                            w1 += lk.fetch_wave[i] == 1;
-                            w2 += lk.fetch_wave[i] == 2;
+                            const int w = lk.fetch_wave[i];
+                            if (w >= 1 && w <= exp_nw) {
+                                ++got_ws[w - 1];
+                                ++total_w;
+                            }
                         }
-                        CHECK(w1 == core::policy::kFetchWave1Count && w1 + w2 == nf_pipe);
-                        tier.await_fetch_wave(nullptr, 1);
-                        tier.await_fetch_wave(nullptr, 2);
+                        CHECK(total_w == nf_pipe);
+                        for (int wi = 0; wi < exp_nw; ++wi) CHECK(got_ws[wi] == exp_ws[wi]);
+                        for (int w = 1; w <= exp_nw; ++w) tier.await_fetch_wave(nullptr, w);
                         std::vector<uint8_t> back(blob);
                         for (int i = 0; i < nm2; ++i) {
                             if (!lk.fetched[i] || !lk.dev[i]) continue;
