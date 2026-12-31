@@ -148,6 +148,36 @@ bool Runtime::batch_round() {
             }
         }
     };
+    // Each group's rows down to a canonical graph width: the longest decoding windows give up their last draft rows
+    // first (a slot keeps its own row; a slot reading its prompt is not trimmed). Non-SplitPipe solo groups run
+    // decode_window() rather than decode_batch(), so `include_solo` is false on that path.
+    const auto trim_group_rows = [&](const std::vector<int>& slots_in, std::vector<SlotWin>& wins_in,
+                                     std::vector<int>& rows_in, const std::vector<std::vector<size_t>>& groups_in,
+                                     bool include_solo) {
+        if (slots_in.empty()) return;
+        for (const std::vector<size_t>& group : groups_in) {
+            if (!include_solo && group.size() <= 1) continue;
+            int total = 0;
+            for (const size_t i : group) total += rows_in[i];
+            const int target = slot_session(slots_in[0]).window_rows_class(total);
+            if (target >= total) continue;
+            std::vector<int> want(rows_in);
+            for (int over = total - target; over > 0; --over) {
+                size_t best = SIZE_MAX;
+                for (const size_t i : group)
+                    if (want[i] > 1 && bs[(size_t) slots_in[i]].pend.empty() &&
+                        (best == SIZE_MAX || want[i] >= want[best]))
+                        best = i;
+                if (best == SIZE_MAX) break;
+                --want[best];
+            }
+            for (const size_t i : group)
+                if (want[i] < rows_in[i]) {
+                    slot_window_begin(slots_in[i], wins_in[i], want[i]);
+                    rows_in[i] = wins_in[i].T;
+                }
+        }
+    };
     const auto make_job = [&](const std::vector<int>& slots_in, std::vector<SlotWin>& wins_in, const std::vector<size_t>& group,
                               int spec_cap, int per_slot_cap, int n_act, bool confident) {
         auto job = std::make_unique<SplitPipeJob>();
@@ -272,6 +302,7 @@ bool Runtime::batch_round() {
                 const std::vector<std::vector<size_t>> groups =
                     make_k > 1 ? split_pipeline_groups(rows, cap, make_k, seg_cap) : batch_groups(rows, cap, seg_cap);
                 if (!groups.empty()) {
+                    trim_group_rows(avail, wins, rows, groups, /*include_solo=*/true);
                     std::vector<std::unique_ptr<SplitPipeJob>> jobs;
                     jobs.reserve(groups.size());
                     for (const auto& grp : groups) {
@@ -313,6 +344,7 @@ bool Runtime::batch_round() {
                 plan_windows(avail, total_act, micro_cap, wins, rows, spec_cap, per_slot_cap, confident, share);
                 const std::vector<std::vector<size_t>> groups = batch_groups(rows, cap);
                 if (groups.size() == 1) {
+                    trim_group_rows(avail, wins, rows, groups, /*include_solo=*/true);
                     auto next_job = make_job(avail, wins, groups[0], spec_cap, per_slot_cap, total_act, confident);
                     next_job->share = share;
                     return step_2stage_pipe(*this, *split_pipe_, std::move(next_job));
@@ -431,6 +463,11 @@ bool Runtime::batch_round() {
     if (dcost_on) {
         const std::pair<int, int> ex = slot_session(act[0]).routed_experts();
         dcost.set_experts(ex.first, ex.second);
+        dcost.set_can_skip_draft(slot_session(act[0]).can_skip_draft_batch());
+        bool all_fresh = true;
+        for (int b : act)
+            if (bs[(size_t) b].windows > 0) { all_fresh = false; break; }
+        if (all_fresh) dcost.note_fresh_batch();
     }
     // DraftCost prices each draft row against a single-window t(R) = a + b R + c U(R) model (pruning down to 1 row/slot
     // whenever drafts do not pay), so it supersedes both the coarse SpecPolicy on/off switch and GroupPolicy splitting.
@@ -456,6 +493,7 @@ bool Runtime::batch_round() {
                 n_act, pstages, split_pipe_->stage_cost(), max_slots_per_grp, /*allow_probe=*/true);
             const std::vector<std::vector<size_t>> pgroups = split_pipeline_groups(rows, batch_cap, want_groups);
             if (pgroups.size() >= 2) {
+                trim_group_rows(act, wins, rows, pgroups, /*include_solo=*/true);
                 const bool full = slot_session(act[0]).full_draft_windows();
                 std::vector<std::unique_ptr<SplitPipeJob>> jobs;
                 jobs.reserve(pgroups.size());
@@ -470,6 +508,7 @@ bool Runtime::batch_round() {
         } else {
             const std::vector<std::vector<size_t>> pgroups = split_pipeline_groups(rows, batch_cap, 2);
             if (pstages == 2 && pgroups.size() == 2) {
+                trim_group_rows(act, wins, rows, pgroups, /*include_solo=*/true);
                 if (!split_pipe_) split_pipe_.reset(new SplitPipe());
                 split_pipe_->configure(2);
                 auto job_a = make_job(act, wins, pgroups[0], spec_cap, per_slot_cap, n_act, confident);
@@ -493,27 +532,7 @@ bool Runtime::batch_round() {
         if (prefix_cap < batch_cap)
             limit_turn_groups(groups, rows, prefix_cap, [&](size_t i) -> const BSlot& { return bs[(size_t) act[i]]; });
     }
-    // each group's rows down to a count whose graphs the model captured ahead: the longest decoding windows give up their
-    // last draft rows first (a slot keeps its row; a slot reading its prompt is not trimmed)
-    for (const std::vector<size_t>& group : groups) {
-        int total = 0;
-        for (const size_t i : group) total += rows[i];
-        const int target = slot_session(act[0]).window_rows_class(total);
-        if (target >= total) continue;
-        std::vector<int> want(rows);
-        for (int over = total - target; over > 0; --over) {
-            size_t best = SIZE_MAX;
-            for (const size_t i : group)
-                if (want[i] > 1 && bs[(size_t) act[i]].pend.empty() && (best == SIZE_MAX || want[i] >= want[best])) best = i;
-            if (best == SIZE_MAX) break;
-            --want[best];
-        }
-        for (const size_t i : group)
-            if (want[i] < rows[i]) {
-                slot_window_begin(act[i], wins[i], want[i]);
-                rows[i] = wins[i].T;
-            }
-    }
+    trim_group_rows(act, wins, rows, groups, /*include_solo=*/false);
     last_round_rows = 0;
     for (const int r : rows) last_round_rows += r;
     if (bandits && n_act > 1 && ++gp_rounds_ % 256 == 0)
@@ -611,15 +630,24 @@ bool Runtime::batch_round() {
             // (with no draft row next round the slot keeps this round's ask: its chain still advances its draft K/V)
             if (wins[i].want > 0 && full_windows && !dcost_on && next_most > 0) wins[i].want = next_most;
             if (wins[i].want > 0) {
-                const BSlot& sl = bs[(size_t) act[i]];
-                ds.push_back(&slot_session(act[i]));
-                anchors.push_back(sl.x);
-                dpos.push_back(sl.p);
                 // Under DraftCost, trim drafter steps dynamically on calibrated steady rounds while keeping full
-                // supply during calibration, concurrency shifts, and probe/refresh rounds.
-                const int max_drafts = slot_session(act[i]).max_window() - 1;
-                const int slot_taken = (had_drafts[i] && !wins[i].from_sfx) ? std::max(0, rows[i] - 1) : -1;
-                dn.push_back(dcost_on ? dcost.next_draft_cap(n_next, slot_taken, max_drafts) : wins[i].want);
+                // supply during calibration, concurrency shifts, and probe/refresh rounds. Returning 0 skips
+                // drafting this slot completely so zero-draft rounds pay no drafter latency.
+                int want_i = wins[i].want;
+                if (dcost_on) {
+                    const int max_drafts = slot_session(act[i]).max_window() - 1;
+                    const int slot_taken = (had_drafts[i] && !wins[i].from_sfx) ? std::max(0, rows[i] - 1) : -1;
+                    want_i = dcost.next_draft_cap(n_next, slot_taken, max_drafts);
+                    if (!slot_session(act[i]).can_skip_draft_batch() && max_drafts > 0) want_i = std::max(1, want_i);
+                    wins[i].want = want_i;
+                }
+                if (want_i > 0) {
+                    const BSlot& sl = bs[(size_t) act[i]];
+                    ds.push_back(&slot_session(act[i]));
+                    anchors.push_back(sl.x);
+                    dpos.push_back(sl.p);
+                    dn.push_back(want_i);
+                }
             }
         }
         const Clock::time_point kept0 = Clock::now();
@@ -650,10 +678,7 @@ bool Runtime::batch_round() {
     if (bandits && n_act > 1 && !any_reading) gpolicy.observe_round(round_win_rows, round_win_ms);
     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
     if (bandits) spolicy.observe(round_tokens, round_ms);
-    if (dcost_on && !any_reading && round_draft_ms > 0.0) {
-        const double fixed_ms = round_ms > round_win_ms ? std::max(round_draft_ms, round_ms - round_win_ms) : round_draft_ms;
-        if (fixed_ms > 0.0) dcost.observe_draft(fixed_ms);
-    }
+    if (dcost_on && !any_reading && round_draft_ms > 0.0) dcost.observe_draft(n_act, round_draft_ms);
     return true;
 }
 
