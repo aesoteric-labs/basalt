@@ -45,13 +45,13 @@ inline int concurrent_prefill_slice(int base_cap, int active_decoders, double em
 }
 
 /// Effective concurrent prefill chunk ceiling for blocking between-windows models (`beside_rows > window_rows`).
-/// Keeps `window_rows` unchanged under default interactive settings; when an operator raises `target_gap_ms` above the
-/// interactive default or sets `min_slice > window_rows`, expands up to the model's solo chunk grid (`alone_rows`)
-/// without crossing `beside_rows`.
-inline int effective_concurrent_window(int window_rows, int alone_rows, int beside_rows,
+/// Keeps `window_rows` unchanged under default interactive settings; when an operator raises `target_gap_ms` above
+/// `kSliceTargetMsLow` or sets `min_slice > window_rows`, expands up to the model's opted-in concurrent ceiling
+/// (`max_concurrent_rows`) without crossing `beside_rows`.
+inline int effective_concurrent_window(int window_rows, int max_concurrent_rows, int beside_rows,
                                        double target_gap_ms = 0.0, int min_slice = 0) {
     if (window_rows <= 0 || beside_rows <= window_rows) return window_rows;
-    const int max_model = std::max(window_rows, alone_rows);
+    const int max_model = std::max(window_rows, max_concurrent_rows);
     int cap = window_rows;
     if (std::isfinite(target_gap_ms) && target_gap_ms > kSliceTargetMsLow) {
         cap = max_model;
@@ -71,6 +71,12 @@ struct PrefillSlicePacer {
     void configure(double gap_ms, int min_chunk) {
         target_gap_ms = (std::isfinite(gap_ms) && gap_ms > 0.0) ? gap_ms : 0.0;
         min_slice = min_chunk > 0 ? min_chunk : 0;
+    }
+
+    bool custom_pacing() const { return target_gap_ms > 0.0 || min_slice > 0; }
+
+    int effective_window(int window_rows, int max_concurrent_rows, int beside_rows) const {
+        return effective_concurrent_window(window_rows, max_concurrent_rows, beside_rows, target_gap_ms, min_slice);
     }
 
     double target_ms(int active_decoders) const {

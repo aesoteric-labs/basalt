@@ -423,19 +423,64 @@ void test_throughput_prefill_overrides_and_sliver_avoidance() {
     using basalt::program::serve::plan_prompt_grid;
     constexpr int kInf = std::numeric_limits<int>::max();
 
-    // 1) effective_concurrent_window: default unchanged, beside-capable untouched, throughput overrides expand up to alone_rows.
+    // 1) effective_concurrent_window / PrefillSlicePacer::effective_window:
+    //    default 0/0 unchanged, Qwen4exp / DeepSeek41 MMQ / beside-capable stay at window_rows,
+    //    and opted-in DeepSeek41 STQ bounded-lend (concurrent_max=8192) expands up to 8192.
     CHECK(effective_concurrent_window(4096, 8192, kInf, 0.0, 0) == 4096);
     CHECK(effective_concurrent_window(4096, 8192, kInf, 900.0, 0) == 4096);
     CHECK(effective_concurrent_window(4096, 8192, kInf, 300.0, 0) == 4096);
     CHECK(effective_concurrent_window(4096, 8192, kInf, 4000.0, 0) == 8192);
     CHECK(effective_concurrent_window(4096, 8192, kInf, 0.0, 8192) == 8192);
-    CHECK(effective_concurrent_window(4096, 8192, kInf, 0.0, 16384) == 8192);   // never exceeds alone_rows
+    CHECK(effective_concurrent_window(4096, 8192, kInf, 0.0, 16384) == 8192);   // never exceeds concurrent_max
     CHECK(effective_concurrent_window(4096, 8192, kInf, 0.0, 2048) == 4096);    // min_slice <= window_rows keeps window_rows
-    CHECK(effective_concurrent_window(512, 8192, kInf, 0.0, 4096) == 4096);     // lifts tight window_rows up to min(alone, min_slice)
-    CHECK(effective_concurrent_window(4096, 0, kInf, 4000.0, 8192) == 4096);    // alone_rows=0 stays at window_rows
+    CHECK(effective_concurrent_window(1024, 1024, kInf, 4000.0, 4096) == 1024); // MMQ / !bounded_lend stays at window_rows
+    CHECK(effective_concurrent_window(8192, 8192, kInf, 4000.0, 16384) == 8192);// Qwen4exp stays at 8192 (never 65536)
+    CHECK(effective_concurrent_window(4096, 0, kInf, 4000.0, 8192) == 4096);    // concurrent_max=0 stays at window_rows
     CHECK(effective_concurrent_window(4096, 8192, 64, 4000.0, 8192) == 4096);   // beside-capable model stays untouched
     CHECK(effective_concurrent_window(4096, 8192, 6000, 4000.0, 0) == 5999);    // never crosses beside_rows
     CHECK(effective_concurrent_window(0, 8192, kInf, 4000.0, 4096) == 0);
+
+    // 1b) Default 0/0 invariance + centralized effective_window / INFO prefill_batch advertisement across model hooks.
+    {
+        struct HookSession final : public basalt::model::ModelSession {
+            int win = 0, cmax = 0, beside = 1, pbatch = 0;
+            bool canon = true;
+            basalt::model::Result decode_window(const basalt::model::DecodeRequest&) override { return {}; }
+            basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest&) override { return {}; }
+            int prefill_window_rows() const override { return win; }
+            int prefill_concurrent_max_rows() const override { return cmax; }
+            int prefill_beside_rows() const override { return beside; }
+            int prefill_batch_rows() const override { return pbatch; }
+            bool prefill_canonical_grid() const override { return canon; }
+        };
+        auto advertised_pb = [](const PrefillSlicePacer& pacer, const basalt::model::ModelSession& s) {
+            const int base = s.prefill_batch_rows();
+            return base > 0 ? pacer.effective_window(base, s.prefill_concurrent_max_rows(), s.prefill_beside_rows()) : 0;
+        };
+        PrefillSlicePacer def_p, ov_p;
+        def_p.configure(0.0, 0);
+        ov_p.configure(4000.0, 4096);
+        CHECK(!def_p.custom_pacing() && ov_p.custom_pacing());
+        CHECK(def_p.target_ms(0) == 0.0 && def_p.target_ms(1) == 900.0 && def_p.target_ms(3) == 600.0);
+        CHECK(def_p.min_cap(4096) == 512 && def_p.slice_cap(4096, 1) == 1024 && def_p.slice_cap(4096, 3) == 512);
+
+        HookSession ds_stq;
+        ds_stq.win = 4096; ds_stq.cmax = 8192; ds_stq.beside = kInf; ds_stq.pbatch = 4096; ds_stq.canon = false;
+        CHECK(advertised_pb(def_p, ds_stq) == 4096);
+        CHECK(advertised_pb(ov_p, ds_stq) == 8192);
+        CHECK(def_p.effective_window(ds_stq.win, ds_stq.cmax, ds_stq.beside) == 4096);
+        CHECK(ov_p.effective_window(ds_stq.win, ds_stq.cmax, ds_stq.beside) == 8192);
+
+        HookSession ds_mmq;
+        ds_mmq.win = 1024; ds_mmq.cmax = 1024; ds_mmq.beside = kInf; ds_mmq.pbatch = 1024; ds_mmq.canon = false;
+        CHECK(advertised_pb(def_p, ds_mmq) == 1024 && advertised_pb(ov_p, ds_mmq) == 1024);
+
+        HookSession qwen;
+        qwen.win = 8192; qwen.cmax = 8192; qwen.beside = kInf; qwen.pbatch = 0; qwen.canon = true;
+        CHECK(advertised_pb(ov_p, qwen) == 0);
+        CHECK(ov_p.effective_window(qwen.win, qwen.cmax, qwen.beside) == 8192);
+        CHECK(qwen.prefill_canonical_grid() && !ds_stq.prefill_canonical_grid());
+    }
 
     // 2) PrefillSlicePacer & concurrent_prefill_slice with --prefill-gap-ms and --prefill-min-chunk overrides.
     {

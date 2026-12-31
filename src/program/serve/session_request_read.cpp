@@ -266,17 +266,11 @@ Flow SessionRequest::read_to(int64_t to) {
             const int alone_rows = gridded && !batch_running ? rt_.session().prefill_alone_rows() : 0;
             // Scale blocking between-windows prefill slices when decoders are active; models that read beside
             // windows already pace every decode round on a worker thread.
-            const bool custom_pacing =
-                rt_.prefill_pacer_.target_gap_ms > 0.0 || rt_.prefill_pacer_.min_slice > 0;
-            const bool want_wider =
-                batch_running && window_rows > 0 && beside_rows > window_rows &&
-                (rt_.prefill_pacer_.target_gap_ms > basalt::model::kSliceTargetMsLow ||
-                 rt_.prefill_pacer_.min_slice > window_rows);
-            const int eff_window_rows = want_wider
-                                            ? basalt::model::effective_concurrent_window(
-                                                  window_rows, rt_.session().prefill_alone_rows(), beside_rows,
-                                                  rt_.prefill_pacer_.target_gap_ms, rt_.prefill_pacer_.min_slice)
-                                            : window_rows;
+            const bool custom_pacing = rt_.prefill_pacer_.custom_pacing();
+            const int eff_window_rows =
+                batch_running ? rt_.prefill_pacer_.effective_window(
+                                    window_rows, rt_.session().prefill_concurrent_max_rows(), beside_rows)
+                              : window_rows;
             const int max_between_slice =
                 (batch_running && active_dec > 0 && eff_window_rows > 0 && beside_rows > eff_window_rows)
                     ? rt_.prefill_pacer_.slice_cap(eff_window_rows, active_dec)
@@ -327,6 +321,7 @@ Flow SessionRequest::read_to(int64_t to) {
             const bool beside = gs.beside;
             pr.between = gs.between;
             pr.others = rt_.batch_running();
+            pr.grow_workspace = custom_pacing;
             bool failed = false;
             {
                 const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);

@@ -527,6 +527,7 @@ Flow SessionRuntime::run_batch_admit(const std::vector<std::string>& lines) {
             pr.more = (q.at + step < stop_at) || more_on_same;
             pr.between = batch_running();
             pr.others = batch_running();
+            pr.grow_workspace = prefill_pacer_.custom_pacing();
             pr.stop = [this] { return halted(); };
             pr.live = [&, base = done_work](int k) {
                 basalt::core::progress_beat();
@@ -677,6 +678,7 @@ Flow SessionRuntime::run_batch_admit(const std::vector<std::string>& lines) {
                         pr.more = next_same_leader;
                         pr.between = batch_running();
                         pr.others = batch_running();
+                        pr.grow_workspace = prefill_pacer_.custom_pacing();
                         sess.push_back(&slot_session(m.slot));
                         reqs.push_back(std::move(pr));
                     }
@@ -778,9 +780,12 @@ Flow SessionRuntime::run_batch_admit(const std::vector<std::string>& lines) {
                 const Flow df = interleave_decode_windows(last_chunk_t0);
                 if (df == Flow::error) return Flow::error;
                 if (df == Flow::quit) break;
-                if (sf_released ||
-                    (wave_cap < pb_cap_max && prefill_pacer_.slice_cap(pb_cap_max, active_decoders()) > wave_cap))
-                    break;
+                const bool replan_wider =
+                    wave_cap < pb_cap_max &&
+                    (active_decoders() == 0 ||
+                     (prefill_pacer_.custom_pacing() &&
+                      prefill_pacer_.slice_cap(pb_cap_max, active_decoders()) > wave_cap));
+                if (sf_released || replan_wider) break;
             } else if (sf_released) {
                 break;
             }

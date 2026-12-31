@@ -19,7 +19,7 @@ namespace basalt::models::deepseek41::prefillp {
 constexpr int kMaxChunk = 16384;
 constexpr int kHomeChunk = 8192;                   // the chunk a prompt keeps at the full context beside a tier's homes
 constexpr int kMinChunk = 256;
-constexpr int kGridChunk = 4096;                   // the canonical grid of a slot's prompt reads: its chunks end at multiples of it
+constexpr int kGridChunk = 4096;                   // default canonical grid of a slot's concurrent prompt reads (explicit pacing overrides can advance off-grid and expand STQ bounded-lend reads up to kHomeChunk)
 constexpr uint64_t kMargin = 1ull << 30;           // left free after a long prompt's workspaces
 constexpr uint64_t kShortMargin = 1ull << 28;      // ... and after a short one's, whose memory the tier plans for
 constexpr uint64_t kSplitShareHeadroom = 384ull << 20;   // partner VRAM headroom kept beside free_floor for split prefill shares
@@ -115,6 +115,13 @@ inline int concurrent_chunk(const Dims& d, bool can_bounded_lend, int active_dec
     return basalt::model::concurrent_prefill_slice(base, active_decoders, ema_tok_per_s);
 }
 
+/// Widest concurrent (`between`-windows) chunk allowed under explicit throughput pacing overrides: STQ/EXL3 packs with
+/// bounded tier lending can expand up to `kHomeChunk` (8192); MMQ packs and non-bounded-lend runs stay at
+/// `concurrent_chunk(d, can_bounded_lend)`.
+inline int concurrent_max_chunk(const Dims& d, bool can_bounded_lend) {
+    return (d.stq_dq_bytes > 0 && can_bounded_lend) ? kHomeChunk : concurrent_chunk(d, can_bounded_lend);
+}
+
 /// Minimum acceptable chunk for pre-emergency `make_prefill_fit()` attempts.
 /// On STQ/EXL3 packs with bounded tier lending, prevents silent halving below `min(target_chunk(tokens), kGridChunk)`
 /// (capped at `short_chunk(d)` for `tokens <= short_prompt_limit(d)` and `kGridChunk` above) so the caller borrows a
@@ -158,6 +165,27 @@ inline bool reuse_prompt_workspace(const Dims& d, int current_cap, int plan_toke
     }
     if (planned_chunk > 0 && want > planned_chunk && current_cap < want) return false;
     return true;
+}
+
+/// Whether `Session::prefill_batch()` should reuse an open workspace of capacity `current_cap` for `plan_tokens`.
+/// When `grow_workspace` is false (default interactive path), preserves the exact baseline capacity guard
+/// (`current_cap >= min(plan_tokens, concurrent_chunk)`). When `grow_workspace` is true (explicit pacing override),
+/// non-`between_hold` workspaces must cover up to `min(target_chunk(plan_tokens), concurrent_max_chunk)` so an
+/// undersized solo workspace is never pinned across wider batches, while `between_hold` workspaces grow cleanly when
+/// `target_chunk(plan_tokens)` exceeds the `planned_chunk` that `make_prefill_fit()` attempted without thrashing on
+/// tight-VRAM fallback.
+inline bool reuse_batch_workspace(const Dims& d, int current_cap, int plan_tokens, bool short_prompt,
+                                  bool between_hold, bool between, bool can_bounded_lend,
+                                  int planned_chunk = 0, bool grow_workspace = false) {
+    if (!grow_workspace) {
+        if (current_cap < std::min(plan_tokens, concurrent_chunk(d, can_bounded_lend))) return false;
+        return reuse_prompt_workspace(d, current_cap, plan_tokens, short_prompt, between_hold, between, 0);
+    }
+    if (!between_hold) {
+        const int target_cap = std::min(target_chunk(plan_tokens), concurrent_max_chunk(d, can_bounded_lend));
+        if (current_cap < target_cap) return false;
+    }
+    return reuse_prompt_workspace(d, current_cap, plan_tokens, short_prompt, between_hold, between, planned_chunk);
 }
 
 /// Whether restricting STQ peer execution to large experts (> kStqPeerFusedRows) to unlock half-size FP16 x_copy

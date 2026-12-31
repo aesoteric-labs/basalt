@@ -135,7 +135,11 @@ A step holds two classes of rows, and each class keeps one arithmetic whatever t
 
 - **Prompt rows** run a prompt chunk's path (the model's prefill kernels), in chunks of the **canonical grid**: a chunk ends
   at the next multiple of the model's chunk (`prefill_window_rows`) of the absolute position, or at the read's end. A
-  prompt's chunks are the same alone, beside other requests, after a yield or a resumed read.
+  prompt's chunks are the same alone, beside other requests, after a yield or a resumed read. When explicit throughput
+  pacing overrides (`--prefill-gap-ms` or `--prefill-min-chunk`) are set on a model without internal canonical-grid
+  snapping (`prefill_canonical_grid() == false`, e.g. DeepSeek-V4.1), full-width concurrent chunks advance directly from
+  the current position `at` rather than snapping to a grid multiple, avoiding tiny leading alignment slivers; default
+  (`0`/`0`) runs always preserve the canonical grid.
 - **Decode rows** run the window path (`decode_window`, `decode_batch`): row-invariant products, per-segment attention and
   recurrences.
 
@@ -192,7 +196,7 @@ slot waits for another's turn.
 | `copies_cells()`, `can_copy_cells_from(from, positions)`, `copy_cells_from(from, positions)` | with two or more slots, a request can start from another slot's checkpoint, even while that slot decodes. A source missing the checkpoint's draft window is skipped before comparing it with the request's own prefix and the RAM/disk tiers. The chosen source's cells are copied device to device, then its running state. |
 | `idle_copy_limit()`, `copy_idle_end(from, positions)` | Optional extension of the selected checkpoint through a completed text reply. The source must be idle, its committed IDs and next pick must match, and its draft window must still be available. The whole original suffix must fit the model's short read so the extension does not switch from batched prompt arithmetic to decode arithmetic. The destination gets independent state, not shared writable pages. |
 | `running_state(pos, save, rs)`, `running_restored(pos, head)` | the recurrent state's checkpoints |
-| `prefill_window_rows()`, `prefill_beside_rows()`, `prefill_between_min_rows()`, `prefill_alone_rows()`, `prefill_alone_min_rows()`, `prefill_chunk(r)` with `r.beside` | the canonical grid, the shortest chunk read beside windows, the shortest read split between windows, the grid with no slot running and its shortest part, and reads beside windows |
+| `prefill_window_rows()`, `prefill_concurrent_max_rows()`, `prefill_canonical_grid()`, `prefill_beside_rows()`, `prefill_between_min_rows()`, `prefill_alone_rows()`, `prefill_alone_min_rows()`, `prefill_chunk(r)` with `r.beside` | the canonical grid, the opted-in concurrent ceiling under `--prefill-gap-ms`/`--prefill-min-chunk`, whether full-width concurrent chunks must stay grid-aligned, the shortest chunk read beside windows, the shortest read split between windows, the grid with no slot running and its shortest part, and reads beside windows |
 | `batch_rows()`, `round_rows(slots)`, `ModelAdapter::max_slots()` | the rows a batch window holds, the draft rows a round of that many slots fills, the most slots |
 | `measured_rounds()`, `routed_experts()` | when `measured_rounds()` is true with non-zero `routed_experts()`, `DraftCost` prices draft rows in one unsplit batch window from measured window timings; without `routed_experts()`, `GroupPolicy` and `SpecPolicy` shape groups and whole-round drafting |
 | `BatchSession` hooks (`batch_stage`, `batch_forward`, ...) | the decode rows, as in [batched decoding](batching.md) |
