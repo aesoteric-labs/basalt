@@ -39,26 +39,10 @@ bool is_full_stq_layout(const basalt::kernels::NativeExpertLayout& L) {
     return is_exl3_family(L.gu_type) && is_exl3_family(L.d_type);
 }
 
-bool is_mixed_stq_native_layout(const basalt::kernels::NativeExpertLayout& L) {
-    return is_exl3_family(L.gu_type) != is_exl3_family(L.d_type);
-}
-
-bool reject_non_stq_on_older_peer(int device, std::string& err) {
-    int cc_major = 0, cc_minor = 0;
-    if (device < 0 ||
-        cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
-        cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess)
-        return false;
-    if (cc_major == 7 && cc_minor == 5) {
-        err = "peer experts: peer card is sm_75: -DPEER_TURING=ON supports STQ/EXL3 routed experts only";
-        return true;
-    }
-    if (cc_major < 8) {
-        err = "peer experts: peer card is sm_" + std::to_string(cc_major) + std::to_string(cc_minor) +
-              ": peer kernels require sm_80+ (or sm_75 for STQ/EXL3 with -DPEER_TURING=ON)";
-        return true;
-    }
-    return false;
+bool reject_mixed_stq_native(const basalt::kernels::NativeExpertLayout& L, std::string& err) {
+    if (is_exl3_family(L.gu_type) == is_exl3_family(L.d_type)) return false;
+    err = "peer experts: mixed STQ/EXL3 and native gate/up/down layouts are not supported";
+    return true;
 }
 
 /// Whether the current device runs the tile products for L: the tiles are built for Blackwell (an Ada peer keeps q8_1).
@@ -207,7 +191,7 @@ bool PeerExperts::launch_stq_v8(int64_t layer, void* h_meta, const void* meta_ma
     }
     if (meta_map != nullptr) {
         std::atomic_thread_fence(std::memory_order_release);
-        basalt::kernels::copy_i32_from_mapped((int32_t*) d_meta, (const int32_t*) meta_map, kFullMetaWords, s);
+        basalt::kernels::copy_i32_from_mapped_wide((int32_t*) d_meta, (const int32_t*) meta_map, kFullMetaWords, s);
     } else if (!ck(cudaMemcpyAsync(d_meta, h_meta, sizeof(Meta), cudaMemcpyHostToDevice, s), "stq plan", err)) {
         return false;
     }
@@ -240,6 +224,17 @@ bool same_kernels(const basalt::kernels::NativeExpertLayout& a, const basalt::ke
 
 }  // namespace
 
+bool PeerExperts::reject_non_stq_on_older_peer(std::string& err) const {
+    if (cc_major_ == 0 || cc_major_ >= 8) return false;
+    if (cc_major_ == 7 && cc_minor_ == 5) {
+        err = "peer experts: peer card is sm_75: -DPEER_TURING=ON supports STQ/EXL3 routed experts only";
+        return true;
+    }
+    err = "peer experts: peer card is sm_" + std::to_string(cc_major_) + std::to_string(cc_minor_) +
+          ": peer kernels require sm_80+ (or sm_75 for STQ/EXL3 with -DPEER_TURING=ON)";
+    return true;
+}
+
 bool PeerExperts::preload_layouts(const std::vector<kernels::NativeExpertLayout>& layouts, std::string& err) {
     On on(device_);
     const cudaStream_t s = stream_;
@@ -248,16 +243,13 @@ bool PeerExperts::preload_layouts(const std::vector<kernels::NativeExpertLayout>
     std::vector<kernels::NativeExpertLayout> preloaded;
     bool any_stq = has_stq_layers_;
     for (const kernels::NativeExpertLayout& L : layouts) {
-        if (is_mixed_stq_native_layout(L)) {
-            err = "peer experts: mixed STQ/EXL3 and native gate/up/down layouts are not supported";
-            return false;
-        }
+        if (L.bytes == 0) continue;
+        if (reject_mixed_stq_native(L, err)) return false;
         if (is_full_stq_layout(L)) {
             any_stq = true;
             continue;
         }
-        if (L.bytes == 0 && L.gu_type <= 0 && L.d_type <= 0) continue;
-        if (reject_non_stq_on_older_peer(device_, err)) return false;
+        if (reject_non_stq_on_older_peer(err)) return false;
         bool seen = false;
         for (const auto& o : preloaded) seen = seen || same_kernels(o, L);
         if (seen) continue;
@@ -344,10 +336,7 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
         if (!ck(cudaHostGetDevicePointer((void**) &x_map_, const_cast<float*>(x), 0), "mapped activations", err)) return false;
         x_host_ = x;
     }
-    if (is_mixed_stq_native_layout(L)) {
-        err = "peer experts: mixed STQ/EXL3 and native gate/up/down layouts are not supported";
-        return false;
-    }
+    if (reject_mixed_stq_native(L, err)) return false;
     const bool stq = is_full_stq_layout(L) || (L.gu_type <= 0 && L.d_type <= 0 && has_stq_layers_);
     if (stq) {
         if (L.gate_softcap > 0.f || L.up_softcap > 0.f || L.gelu) {
@@ -364,7 +353,7 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
         queued_ = false;
         return true;
     }
-    if (reject_non_stq_on_older_peer(device_, err)) return false;
+    if (reject_non_stq_on_older_peer(err)) return false;
     armed_stq_ = false;
     Meta* dm = (Meta*) d_meta_;
     // a lazy module load of a kernel queued behind the word would wait for the card, and the card for the word: a
@@ -566,10 +555,7 @@ bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout
     const cudaStream_t s = stream_;
     // direct: x is the verifier's pinned (portable) doorbell row block - copied from where it is
     if (!direct) std::memcpy(h_x_, x, (size_t) (n_tok * n_embd_) * sizeof(float));
-    if (is_mixed_stq_native_layout(L)) {
-        err = "peer experts: mixed STQ/EXL3 and native gate/up/down layouts are not supported";
-        return false;
-    }
+    if (reject_mixed_stq_native(L, err)) return false;
     if (is_full_stq_layout(L) || (L.gu_type <= 0 && L.d_type <= 0 && is_stq_layer(layer))) {
         armed_L_ = L;
         if (!ensure_stq_scratch(err)) return false;
@@ -586,7 +572,7 @@ bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout
         return ck(cudaMemcpyAsync(h_out_, d_out_, out_bytes, cudaMemcpyDeviceToHost, s), "results", err) &&
                ck(flush_d2h_tail(h_out_, out_bytes, s), "results fence", err);
     }
-    if (reject_non_stq_on_older_peer(device_, err)) return false;
+    if (reject_non_stq_on_older_peer(err)) return false;
     if (!ck(cudaMemcpyAsync(d_x_, direct ? x : h_x_, (size_t) (n_tok * n_embd_) * sizeof(float), cudaMemcpyHostToDevice, s), "input", err) ||
         !ck(cudaMemcpyAsync(d_meta_, h_meta_, offsetof(Meta, vec_off), cudaMemcpyHostToDevice, s), "plan", err))
         return false;

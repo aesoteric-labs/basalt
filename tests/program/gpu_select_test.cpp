@@ -336,7 +336,8 @@ int main() {
         ada_split.mode = GpuMode::Split;
         CHECK_STR(check_gpu_modes(ada_split, "DeepSeek-V4.1", ds_modes, v), "");
         CHECK_STR(check_gpu_modes(ada_split, "Qwen3.8-Flash-Next", flash_modes, v),
-                  "gpu-mode split: GPU 1 (RTX 4060 Ti) is sm_89; Qwen3.8-Flash-Next runs split on " + kOurs + " cards");
+                  "gpu-mode split: GPU 1 (RTX 4060 Ti) is sm_89; Qwen3.8-Flash-Next runs split on " + kOurs +
+                      " cards (peer takes sm_89 in a -DPEER_ADA=ON build)");
 #if defined(BASALT_PEER_ADA)
         CHECK_STR(cards(pick("0,1", v, "peer")), "0,1");
         CHECK_STR(cards(pick("all", v, "peer")), "0,1,2");
@@ -364,7 +365,8 @@ int main() {
         amp_split.mode = GpuMode::Split;
         CHECK_STR(check_gpu_modes(amp_split, "DeepSeek-V4.1", ds_modes, v), "");
         CHECK_STR(check_gpu_modes(amp_split, "Qwen3.8-Flash-Next", flash_modes, v),
-                  "gpu-mode split: GPU 1 (A100-PCIE-40GB) is sm_80; Qwen3.8-Flash-Next runs split on " + kOurs + " cards");
+                  "gpu-mode split: GPU 1 (A100-PCIE-40GB) is sm_80; Qwen3.8-Flash-Next runs split on " + kOurs +
+                      " cards (peer takes sm_80 in a -DPEER_AMPERE=ON build)");
 #if defined(BASALT_PEER_AMPERE)
         CHECK_STR(cards(pick("0,1", v, "peer")), "0,1");
         CHECK_STR(cards(pick("all", v, "peer")), "0,1,2");

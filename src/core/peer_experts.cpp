@@ -119,6 +119,7 @@ void PeerExperts::close() {
     pending_.clear();
     loaned_ = 0;
     refill_skips_ = {};
+    cc_major_ = cc_minor_ = 0;
     device_ = -1;
 }
 
@@ -198,6 +199,7 @@ bool PeerExperts::prepare(int device, ExpertSource& src, int64_t n_layers, int64
     hold_.assign((size_t) (n_layers * n_expert), 0);
     On on(device);
     device_ = device;
+    cache_device_cc();
     // scratch first, so the slots take what is really left
     const size_t scratch = scratch_bytes(n_ff);
     const bool alloc_ok =
@@ -230,6 +232,7 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
     hold_.assign((size_t) (n_layers * n_expert), 0);
     On on(device);
     device_ = device;
+    cache_device_cc();
     const size_t row_bytes = (size_t) n_embd * sizeof(float);
     const size_t scratch = basalt::kernels::native_expert_scratch_bytes((int) g_cap, n_ff);
     constexpr int kMarks = 256;   // marks outstanding at once: a few exchanges per layer of two windows
@@ -275,12 +278,20 @@ bool PeerExperts::ensure_stq_scratch(std::string& err) {
     return true;
 }
 
+void PeerExperts::cache_device_cc() {
+    cc_major_ = cc_minor_ = 0;
+    if (device_ < 0) return;
+    int maj = 0, min = 0;
+    if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, device_) == cudaSuccess &&
+        cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, device_) == cudaSuccess) {
+        cc_major_ = maj;
+        cc_minor_ = min;
+    }
+}
+
 void PeerExperts::maybe_preload_stq_turing() {
     if (stq_preloaded_ || device_ < 0 || n_embd_ <= 0 || n_ff_ <= 0) return;
-    int major = 0, minor = 0;
-    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device_) == cudaSuccess &&
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device_) == cudaSuccess &&
-        major == 7 && minor == 5) {
+    if (cc_major_ == 7 && cc_minor_ == 5) {
         On on(device_);
         basalt::kernels::exl3_preload_v8_kernels(n_embd_, n_ff_);
     }

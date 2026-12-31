@@ -6,6 +6,7 @@
 #pragma once
 
 #include "exl3_rows.cuh"
+#include "basalt/log.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -13,6 +14,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 namespace basalt::kernels {
 namespace {
@@ -21,10 +23,11 @@ namespace {
 // shared memory at once.  On sm_80+, each row is padded by one float (129 floats, 66,048 B) so the column-wise stages
 // stay bank-conflict-free.  On Turing (sm_75), opt-in dynamic shared memory is capped at 65,536 B (64 KiB), so
 // __CUDA_ARCH__ < 800 packs 128 floats per row with XOR swizzling (`col ^ (row & 31)`), keeping the row-wise and
-// column-wise Hadamard passes conflict-free while leaving sm_80+ layouts and SASS unchanged.  Four passes, each with
-// every thread busy: the 64 trellis tiles decoded with the inputs' stage of 1; the inputs' stages 2 to 16; the inputs'
-// stages 32 and 64 with the outputs' stages 1 to 4; the outputs' stages 8 to 32 with 64, whose pairing of rows r and
-// r + 64, the scales and fp16(suh * svh * value / 128) finish in registers.
+// column-wise Hadamard passes conflict-free (the trellis pass still has 2–4 way bank conflicts, similar to the 129-stride
+// layout) while leaving sm_80+ layouts and SASS unchanged.  Four passes, each with every thread busy: the 64 trellis
+// tiles decoded with the inputs' stage of 1; the inputs' stages 2 to 16; the inputs' stages 32 and 64 with the outputs'
+// stages 1 to 4; the outputs' stages 8 to 32 with 64, whose pairing of rows r and r + 64, the scales and
+// fp16(suh * svh * value / 128) finish in registers.
 constexpr int kDqRow = kHad + 1;    // one float past the row on sm_80+ so a column's 128 values fall in distinct banks
 constexpr int kDqHalf = kHad / 2;   // outputs a half
 constexpr int kDqT = 512;           // threads a block

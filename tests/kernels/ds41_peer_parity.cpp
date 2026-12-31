@@ -444,7 +444,11 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s, bool bench) {
         bool pass = true;
         double ma = 0.0, mr = 0.0;
         for (int i = 0; i < H; ++i) {
-            if (!std::isfinite(got[i])) return false;
+            if (!std::isfinite(got[i])) {
+                worst_abs = std::numeric_limits<double>::infinity();
+                worst_rel = std::numeric_limits<double>::infinity();
+                return false;
+            }
             const double d = std::fabs((double) got[i] - (double) ref[i]);
             const double r = std::fabs((double) ref[i]);
             ma = std::max(ma, d);
