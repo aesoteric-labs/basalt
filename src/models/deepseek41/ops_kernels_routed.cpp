@@ -332,29 +332,21 @@ bool KernelOps::routed_shared_window_impl(int il, int T, const float* w, float* 
         }
         while (n_fetched > 0) {
             bool ok = true;
-            if (tier_->fetch_waves() == 2) {
-                tier_->await_fetch_wave(st, 1);
-                kernels::pdl_state().plain = 1;
-                ok = dispatch_v8(true, ex_plan2_, 1);
-                if (ok) {
-                    if (tier_->fetch_progressive_wave() == 2) {
-                        tier_->await_fetch_gu(st);
-                        kernels::pdl_state().plain = 1;
-                        ok = dispatch_v8(true, ex_plan2_, 2, tier_->fetch_down_event());
-                    } else {
-                        tier_->await_fetch_wave(st, 2);
-                        kernels::pdl_state().plain = 1;
-                        ok = dispatch_v8(true, ex_plan2_, 2);
-                    }
+            const int n_waves = std::max(tier_->fetch_waves(), 1);
+            for (int w = 1; w <= n_waves && ok; ++w) {
+                bool any_w = false;
+                for (int i = 0; i < nu; ++i)
+                    if (lk.dev[i] && lk.fetched[i] && lk.fetch_wave[i] == (uint8_t) w) { any_w = true; break; }
+                if (!any_w) continue;
+                if (tier_->fetch_wave_progressive(w)) {
+                    tier_->await_fetch_wave_gu(st, w);
+                    kernels::pdl_state().plain = 1;
+                    ok = dispatch_v8(true, ex_plan2_, (uint8_t) w, tier_->fetch_wave_down_event(w));
+                } else {
+                    tier_->await_fetch_wave(st, w);
+                    kernels::pdl_state().plain = 1;
+                    ok = dispatch_v8(true, ex_plan2_, (uint8_t) w);
                 }
-            } else if (tier_->fetch_progressive_wave() == 1) {
-                tier_->await_fetch_gu(st);
-                kernels::pdl_state().plain = 1;
-                ok = dispatch_v8(true, ex_plan2_, 1, tier_->fetch_down_event());
-            } else {
-                tier_->await_fetch(st);
-                kernels::pdl_state().plain = 1;
-                ok = dispatch_v8(true, ex_plan2_, 1);
             }
             tier_->release_fetch(st);
             if (!ok) return false;
@@ -388,37 +380,18 @@ bool KernelOps::routed_shared_window_impl(int il, int T, const float* w, float* 
         const int nhits = make_plan(plan, false, entries);
         if (nhits) gpu_share_L(L, plan, ex_plan_, nhits, entries);
         while (n_fetched > 0) {
-            if (tier_->fetch_waves() == 2) {
-                const int ng1 = make_plan(plan, true, entries, 1);
-                if (ng1) {
-                    tier_->await_fetch_wave(st, 1);
+            const int n_waves = std::max(tier_->fetch_waves(), 1);
+            for (int w = 1; w <= n_waves; ++w) {
+                const int ng = make_plan(plan, true, entries, (uint8_t) w);
+                if (!ng) continue;
+                if (tier_->fetch_wave_progressive(w)) {
+                    tier_->await_fetch_wave_gu(st, w);
                     kernels::pdl_state().plain = 1;
-                    gpu_share_L(L, plan, ex_plan2_, ng1, entries);
-                }
-                const int ng2 = make_plan(plan, true, entries, 2);
-                if (ng2) {
-                    if (tier_->fetch_progressive_wave() == 2) {
-                        tier_->await_fetch_gu(st);
-                        kernels::pdl_state().plain = 1;
-                        gpu_share_L(L, plan, ex_plan2_, ng2, entries, tier_->fetch_down_event());
-                    } else {
-                        tier_->await_fetch_wave(st, 2);
-                        kernels::pdl_state().plain = 1;
-                        gpu_share_L(L, plan, ex_plan2_, ng2, entries);
-                    }
-                }
-            } else {
-                const int ng = make_plan(plan, true, entries, 1);
-                if (ng) {
-                    if (tier_->fetch_progressive_wave() == 1) {
-                        tier_->await_fetch_gu(st);
-                        kernels::pdl_state().plain = 1;
-                        gpu_share_L(L, plan, ex_plan2_, ng, entries, tier_->fetch_down_event());
-                    } else {
-                        tier_->await_fetch(st);
-                        kernels::pdl_state().plain = 1;
-                        gpu_share_L(L, plan, ex_plan2_, ng, entries);
-                    }
+                    gpu_share_L(L, plan, ex_plan2_, ng, entries, tier_->fetch_wave_down_event(w));
+                } else {
+                    tier_->await_fetch_wave(st, w);
+                    kernels::pdl_state().plain = 1;
+                    gpu_share_L(L, plan, ex_plan2_, ng, entries);
                 }
             }
             tier_->release_fetch(st);
