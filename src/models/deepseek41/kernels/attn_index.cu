@@ -75,6 +75,7 @@ void rope_freq_table(const RopeParams& p, float* out) {
 #include "attn_index_select.cuh"
 #include "attn_index_l2.cuh"
 #include "attn_index_batch.cuh"
+#include "attn_index_shortlist_launch.cuh"
 #include "attn_index_dev.cuh"
 
 namespace basalt::models::deepseek41 {
@@ -820,8 +821,32 @@ IdxWs carve_batch(void* base, int T, int max_comp) {
 }  // namespace
 
 size_t indexer_batch_workspace_bytes(int max_tokens, int max_comp) {
-    return (size_t) max_tokens * (kIdxHeads * kIdxDim + kIdxHeads) * sizeof(float) +
-           (size_t) max_tokens * max_comp * (2 * sizeof(float) + 1) + 256;
+    const size_t base = (size_t) max_tokens * (kIdxHeads * kIdxDim + kIdxHeads) * sizeof(float) +
+                        (size_t) max_tokens * (size_t) max_comp * (2 * sizeof(float) + 1) + 256u;
+    const size_t extra = max_comp > kSelOneBlock ? (sel_stride(max_comp) + 256u) : 0u;
+    const size_t sl = max_comp >= kIdxShortlistMinComp ? shortlist_batch_bytes(max_tokens, max_comp) : 0u;
+    return std::max(base + extra, sl);
+}
+
+int indexer_batch_max_tokens(IndexMode mode, CacheFormat fmt, int n_comp, int block_size, size_t budget_bytes,
+                             int max_tokens) {
+    if (max_tokens <= 1 || n_comp < 1) return std::max(1, max_tokens);
+    if (idx_shortlist_eligible(mode, fmt, n_comp, block_size)) {
+        const size_t fixed = align256_sz(sizeof(SelState)) + 4096u;
+        if (budget_bytes <= fixed) return 1;
+        const size_t n_coarse = (size_t) ((n_comp + kIdxShortlistStride - 1) / kIdxShortlistStride);
+        const size_t per_tok = (size_t) (kIdxHeads * kIdxDim + kIdxHeads) * sizeof(float) +
+                               n_coarse * sizeof(float) +
+                               (size_t) kIdxShortlistCap * (sizeof(float) + sizeof(int32_t)) +
+                               3u * sizeof(uint32_t) + 256u;
+        int fit = (int) std::max<size_t>(1, std::min<size_t>((size_t) max_tokens, (budget_bytes - fixed) / per_tok));
+        while (fit > 1 && shortlist_batch_bytes(fit, n_comp) > budget_bytes) --fit;
+        return fit;
+    }
+    const size_t fixed = (n_comp > kSelOneBlock ? sel_stride(n_comp) : 0u) + 4096u;
+    if (budget_bytes <= fixed) return 1;
+    const size_t per_tok = (size_t) (kIdxHeads * kIdxDim + kIdxHeads) * sizeof(float) + (size_t) n_comp * 9u;
+    return (int) std::max<size_t>(1, std::min<size_t>((size_t) max_tokens, (budget_bytes - fixed) / per_tok));
 }
 
 void indexer_select_batch(const IndexerArgs& a, const float* qr, const float* x, const int32_t* pos, int n_tokens,
@@ -837,6 +862,10 @@ void indexer_select_batch(const IndexerArgs& a, const float* qr, const float* x,
                                                                        a.block_size, a.out_ids, a.out_n, a.cand_ids,
                                                                        a.cand_n);
         check_launch("dense_bypass_prefill");
+        return;
+    }
+    if (idx_shortlist_eligible(a.mode, a.format, a.n_comp, a.block_size)) {
+        run_prefill_shortlist_fp8(a, qr, x, pos, n_tokens, workspace, s);
         return;
     }
     const IdxWs w = carve_batch(workspace, n_tokens, a.n_comp);
@@ -864,14 +893,21 @@ void indexer_select_batch(const IndexerArgs& a, const float* qr, const float* x,
                                               w_scale, w.scores);
     }
     check_launch("idx_score");
+    const size_t extra = a.n_comp > kSelOneBlock ? (sel_stride(a.n_comp) + 256u) : 0u;
+    const size_t tail_bytes = (size_t) n_tokens * (size_t) a.n_comp * (sizeof(float) + 1u) + extra;
     if (a.mode == IndexMode::Level1) {
         dim3 g((n_blk + 127) / 128, n_tokens);
         block_max_kernel<<<g, 128, 0, s>>>(w.scores, pos, a.n_comp, a.ratio, a.block_size, w.bscore);
-        topk_kernel<<<n_tokens, kTopkThreads, 0, s>>>(w.bscore, n_blk, std::min(a.cand_blocks, kMaxCandBlocks), a.cand_ids,
-                                                      kMaxCandBlocks, a.cand_n, pos, a.ratio, a.block_size);
+        const size_t bscore_used = (size_t) n_tokens * (size_t) n_blk * sizeof(float);
+        void* bsel_ws = reinterpret_cast<uint8_t*>(w.bscore) + bscore_used;
+        const size_t bsel_bytes = tail_bytes > bscore_used ? (tail_bytes - bscore_used) : 0u;
+        select_top_batched(w.bscore, n_blk, std::min(a.cand_blocks, kMaxCandBlocks), a.cand_ids, kMaxCandBlocks,
+                           a.cand_n, pos, a.ratio, a.block_size, bsel_ws, bsel_bytes, n_tokens, s);
         check_launch("cand_blocks");
     }
-    topk_kernel<<<n_tokens, kTopkThreads, 0, s>>>(w.scores, a.n_comp, kTopK, a.out_ids, kTopK, a.out_n, pos, a.ratio, 0);
+    // bscore + blk_ok tail is now dead and backs multi-block select_top when a.n_comp > kSelOneBlock.
+    select_top_batched(w.scores, a.n_comp, kTopK, a.out_ids, kTopK, a.out_n, pos, a.ratio, 0, w.bscore, tail_bytes,
+                       n_tokens, s);
     check_launch("idx_topk");
 }
 

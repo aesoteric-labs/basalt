@@ -466,9 +466,9 @@ bool PrefillImpl::chunk_batch(const BatchSegment* segs, const int* row0, int n_s
             if (ak <= 0) continue;
             const int sk = attn_skip[(size_t) i];
             const int r_off = row0[i] + sk;
+            float* attn_out = (final_kv_only && il == n_run - 1) ? nullptr : (cd.attn + (size_t) r_off * n);
             if (!op_[card]->attention_batch_segment(il, *segs[i].ops[card], segs[i].pos0 + sk, r_off, ak,
-                                                    cd.normed + (size_t) r_off * n, cd.attn + (size_t) r_off * n, st,
-                                                    err))
+                                                    cd.normed + (size_t) r_off * n, attn_out, st, err))
                 return fail(err);
         }
         cudaEventRecord(ev_[(size_t) il * 3 + 1], st);

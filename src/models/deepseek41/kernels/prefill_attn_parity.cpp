@@ -18,6 +18,7 @@ struct Case {
     bool masked_ids;
     std::vector<int> win_n;
     bool fp16 = false;   ///< the caches' fp16 rows instead of the packed ones
+    bool contiguous_win = false;   ///< consecutive window starts/positions exercising coalesced_win fast path
 };
 
 std::vector<double> reference(const Case& c, const std::vector<float>& q, const std::vector<float>& win,
@@ -99,10 +100,12 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
     const auto wrows = packed(win, true, c.fp16), crows = packed(comp, false, c.fp16);
     std::mt19937 g(seed + 4);
     std::vector<int32_t> sel((size_t) c.T * std::max(c.n_sel, 1)), limit(c.T), wstart(c.T), pos(c.T), wn(c.win_n);
+    const int base_ws = (int) (g() % 1000);
+    const int base_pos = 3000 + (int) (g() % 50000);
     for (int t = 0; t < c.T; ++t) {
         limit[t] = c.masked_ids ? c.n_comp * 3 / 4 : c.n_comp;
-        wstart[t] = (int) (g() % 1000);
-        pos[t] = 3000 + (int) (g() % 50000);
+        wstart[t] = c.contiguous_win ? (base_ws + t) : (int) (g() % 1000);
+        pos[t] = c.contiguous_win ? (base_pos + t) : (3000 + (int) (g() % 50000));
         for (int i = 0; i < c.n_sel; ++i) {
             int id = (int) (g() % c.n_comp);
             if (c.masked_ids && g() % 7 == 0) id = -1;
@@ -136,9 +139,19 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
     }
     const auto es = dstest::compare(got, dscalar.down(), 1e-2);
 
-    // token t alone must give the same bits as inside the batch
+    // token t alone must give the same bits as inside the batch (single-token path; G=8 multi-query path
+    // checks tight FP16-MMA tolerance across both the first group and the partial tail group)
     bool same = true;
-    for (int t = 0; t < c.T && same; ++t) {
+    const bool check_bits = (c.T < 64 || c.n_sel == 0);
+    std::vector<int> check_ids;
+    if (check_bits) {
+        for (int t = 0; t < c.T; ++t) check_ids.push_back(t);
+    } else {
+        for (int t = 0; t < std::min(c.T, 8); ++t) check_ids.push_back(t);
+        for (int t = std::max(8, c.T - 8); t < c.T; ++t) check_ids.push_back(t);
+    }
+    for (int t : check_ids) {
+        if (!same) break;
         MqaArgs b = a;
         b.n_tokens = 1; b.q = dq.p + (size_t) t * 64 * 512; b.win_start = dws0.p + t; b.win_n = dwn.p + t;
         b.sel = c.n_sel ? dsel.p + (size_t) t * c.n_sel : nullptr; b.comp_limit = dlim.p + t; b.pos = dpos.p + t;
@@ -147,7 +160,13 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
         sparse_mqa_tc(b, dws.p, s);
         dstest::check(cudaStreamSynchronize(s), "run1");
         const auto v = o1.down();
-        same = std::memcmp(v.data(), got.data() + (size_t) t * 64 * 512, v.size() * sizeof(float)) == 0;
+        if (check_bits) {
+            same = std::memcmp(v.data(), got.data() + (size_t) t * 64 * 512, v.size() * sizeof(float)) == 0;
+        } else {
+            const std::vector<float> slice(got.begin() + (size_t) t * 64 * 512,
+                                           got.begin() + (size_t) (t + 1) * 64 * 512);
+            same = dstest::compare(slice, v, 1e-2).rms_rel < 2e-3;
+        }
     }
     if (bench) {
         const double us = dstest::bench_us([&] { sparse_mqa_tc(a, dws.p, nullptr); });
@@ -176,6 +195,10 @@ int main() {
         {"short sel T2", {2, 200, 128, 300, false, {128, 20}}},
         {"window only T4", {4, 0, 128, 10, false, {128, 5, 77, 1}}},
         {"nothing visible T2", {2, 64, 128, 100, true, {0, 3}}},
+        {"mq8 coalesced T64", {64, 512, 256, 3000, true, std::vector<int>(64, 128), false, true}},
+        {"mq8 coalesced tail T70", {70, 512, 256, 3000, true, std::vector<int>(70, 128), false, true}},
+        {"mq8 random-win T64", {64, 512, 256, 3000, true, std::vector<int>(64, 128), false, false}},
+        {"mq8 coalesced fp16 T70", {70, 512, 256, 3000, true, std::vector<int>(70, 96), true, true}},
     };
     for (auto& r : rows) {
         const auto res = run(r.c, 100 + (uint32_t) (&r - &rows[0]), false, r.name);
