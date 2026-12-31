@@ -46,7 +46,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             const bool bounded_lend = can_bounded_lend();
             const int first_min = prefillp::min_prefill_chunk(pdims, plan_tokens, bounded_lend);
             if (prefill_ && !prefillp::reuse_prompt_workspace(pdims, prefill_->capacity(), plan_tokens, short_prompt_,
-                                                              between_hold_, r.between)) {
+                                                              between_hold_, r.between,
+                                                              r.grow_workspace ? prefill_planned_ : 0)) {
                 if (short_prompt_) {
                     release_held_prompt();
                 } else {
@@ -58,6 +59,12 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (!prefill_ && plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens));
             // the caches take their memory before the prompt workspaces do
             if (!ensure_positions_for_prompt(r.pos + r.n_tokens, err)) return positions_failed(err);
+            // Under explicit pacing overrides on packs that expand above the default concurrent chunk, top up bounded
+            // partial lending if KV growth reduced free VRAM before make_prefill_fit().
+            if (!prefill_ && r.grow_workspace && bounded_lend &&
+                prefillp::concurrent_max_chunk(pdims, bounded_lend) > prefillp::concurrent_chunk(pdims, bounded_lend) &&
+                plan_tokens > prefillp::concurrent_chunk(pdims, bounded_lend))
+                lend_tiers(prefill_lend_bytes(plan_tokens));
             if (!prefill_ && !make_prefill_fit(plan_tokens, err, first_min)) {
                 // a long context's caches left no room: a short prompt/tail runs decode windows
                 // beside the hot VRAM tier without lending it or wiping cached batch CUDA graphs;
@@ -389,6 +396,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int min_chunk) {
         }
         if (shared->rebind(ops_a, sts, nc_, err)) {
             prefill_ = std::move(shared);
+            prefill_planned_ = 0;
             m_.held_prompt().set(this, /*is_between_hold=*/false, [this] { release_held_prompt(); },
                                  [this] { detach_short_prompt(); });
             return true;
@@ -456,6 +464,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int min_chunk) {
         }
         if (fits) {
             cudaGetLastError();   // a larger size that did not fit left its error behind
+            prefill_planned_ = short_prompt_ ? 0 : prefillp::target_chunk(tokens);
             if (short_prompt_) {
                 m_.set_shared_prefill(prefill_);
                 m_.held_prompt().set(this, /*is_between_hold=*/false, [this] { release_held_prompt(); },
@@ -672,6 +681,7 @@ void Session::detach_short_prompt() {
     if (prefill_) prefill_->detach();
     prefill_.reset();
     short_prompt_ = false;
+    prefill_planned_ = 0;
 }
 
 void Session::drop_prefill() {
@@ -688,6 +698,7 @@ void Session::drop_prefill() {
     }
     short_prompt_ = false;
     between_hold_ = false;
+    prefill_planned_ = 0;
     if (owns_shared) m_.clear_shared_prefill();
 }
 

@@ -185,6 +185,7 @@ struct PrefillRequest {
                                          ///< leave them part of the card
     bool between = false;                ///< other sessions' decode windows run between this read's chunks (on the same thread)
     bool others = false;                 ///< other sessions are decoding: their windows go on after this read
+    bool grow_workspace = false;         ///< explicit pacing override active: allow held concurrent workspaces to grow to wider chunks
     const int32_t* next_tokens = nullptr;///< optional: tokens of the next grid chunk right after tokens[0..n_tokens) for prefetch
     int next_n = 0;                      ///< count of tokens at next_tokens (0: none)
     const PrefillImageSpan* images = nullptr; ///< optional: sorted image blocks inside [pos, pos + n_tokens)
@@ -216,6 +217,14 @@ public:
     /// prefill_window_rows(); streaming-MoE models can return a wider chunk here so solo reads on slots >= 1 do not
     /// stream their RAM expert tier twice as often.
     virtual int prefill_alone_rows() const { return prefill_window_rows(); }
+    /// Widest concurrent (`between`-windows) prefill chunk this session allows when explicit pacing overrides
+    /// (`--prefill-gap-ms` / `--prefill-min-chunk`) are enabled. Defaults to `prefill_window_rows()` so models stay
+    /// within their standard concurrent ceiling unless they opt in.
+    virtual int prefill_concurrent_max_rows() const { return prefill_window_rows(); }
+    /// True when the serving loop must keep full-width concurrent chunks aligned to canonical multiples of
+    /// `prefill_window_rows()` (default true, required by models that split internally on the canonical grid).
+    /// Models whose prefill handles arbitrary full-width offsets safely under custom pacing overrides may return false.
+    virtual bool prefill_canonical_grid() const { return true; }
     /// The fewest rows a chunk of that grid holds; a shorter first or last one is read with its neighbor (a model whose
     /// prompt path computes a short chunk in another precision). 0: the first and last chunks are what the grid leaves.
     virtual int prefill_alone_min_rows() const { return 0; }
