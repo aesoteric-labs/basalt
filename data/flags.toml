@@ -292,6 +292,12 @@ cvec-dir.doc = {type = "`per-layer`, `single:L`", default = "`per-layer`", text 
 prefill.flag = {value = "CHUNK", type = "custom", default = "auto", models = ["qwen4exp"]}
 prefill.help = "batched prompt processing in chunks of CHUNK tokens (default auto); auto = the fewest\nequal chunks of at most 16384 tokens (32768 for packs whose expert blobs\nexceed 1.5 MiB, such as NVFP4), within\nwhat the expert cache can lend (with --resident-experts the lent slots the\nRAM copy backs, else 8192); auto:N (8192, 16384, 32768 or 65536; another N is\nrounded down to one of them, at least 8192) sets the ceiling"
 prefill.doc = {type = "`auto`, `auto:N` (N = 8192, 16384, 32768 or 65536; another N rounds down to one of them, at least 8192), or tokens", default = "`auto`", text = "Flash-Next only. Prompt chunk size."}
+prefill-gap-ms.flag = {value = "MS", type = "count", limit = "i32", default = 0}
+prefill-gap-ms.help = "--serve: target blocking prefill slice latency in milliseconds while other slots\ndecode (default {default} = automatic 900 ms for 1-2 active decoders, 600 ms for 3+)"
+prefill-gap-ms.doc = {type = "milliseconds", default = "0 (auto: 900 ms for 1-2 decoders, 600 ms for 3+)", text = "Target blocking prefill slice latency while other slots decode. Raising this lets concurrent prefill amortize expert sweeps over wider chunks (up to the model's solo chunk grid) for higher aggregate throughput."}
+prefill-min-chunk.flag = {value = "N", type = "count", limit = "i32", default = 0}
+prefill-min-chunk.help = "--serve: minimum concurrent prefill chunk size in tokens while other slots\ndecode (default {default} = automatic 512 tokens)"
+prefill-min-chunk.doc = {type = "tokens", default = "0 (auto: 512)", text = "Floor on concurrent prefill chunk size while other slots decode, clamped to the model's chunk ceiling. Prevents slow or cold concurrent slices from fragmenting expert sweeps."}
 no-pool.flag = {models = ["qwen4exp"]}
 no-pool.help = "skip the CPU expert pool (the GPU-only floor)"
 no-pool.doc = {binary = "CLI", text = "Skip the CPU expert pool: the GPU-only floor."}

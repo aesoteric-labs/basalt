@@ -655,6 +655,10 @@ int main() {
         //   trailing <= short_prompt_limit chunks (never leaking lent tier segments into short_prompt).
         CHECK(reuse_prompt_workspace(stq, 4096, 4096, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/true));
         CHECK(reuse_prompt_workspace(stq, 1024, 4096, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/true));
+        CHECK(reuse_prompt_workspace(stq, 1024, 4096, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/true, /*between_planned=*/4096));
+        CHECK(!reuse_prompt_workspace(stq, 1024, 4096, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/true, /*between_planned=*/1024));
+        CHECK(!reuse_prompt_workspace(stq, 4096, 8192, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/true, /*between_planned=*/4096));
+        CHECK(reuse_prompt_workspace(stq, 4096, 8192, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/true, /*between_planned=*/8192));
         CHECK(reuse_prompt_workspace(stq, 4096, 512, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/false));
         CHECK(reuse_prompt_workspace(stq, 1024, 400, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/false));
         // - between_hold drops only when transitioning back to solo (!between && plan_tokens > short_prompt_limit) for a wider chunk.

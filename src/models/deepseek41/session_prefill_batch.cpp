@@ -91,7 +91,7 @@ model::Result Session::prefill_batch(ModelSession* const* sessions, const model:
     const int first_min = prefillp::min_prefill_chunk(pdims, plan_tokens, bounded_lend);
     if (prefill_ && (prefill_->capacity() < std::min(plan_tokens, prefillp::concurrent_chunk(pdims, bounded_lend)) ||
                      !prefillp::reuse_prompt_workspace(pdims, prefill_->capacity(), plan_tokens, short_prompt_,
-                                                       between_hold_, any_between))) {
+                                                       between_hold_, any_between, between_hold_planned_))) {
         if (short_prompt_) {
             release_held_prompt();
         } else {
@@ -335,6 +335,7 @@ batch_prefill_ready:
         if (prefillp::keep_between_workspace(short_prompt_, any_tier_empty())) {
             if (!short_prompt_) {
                 between_hold_ = true;
+                between_hold_planned_ = std::max(between_hold_planned_, plan_tokens);
                 m_.held_prompt().set(this, /*is_between_hold=*/true, [this] { release_held_prompt(); });
             }
             pause_between_chunks();

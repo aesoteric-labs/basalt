@@ -378,7 +378,7 @@ Flow SessionRuntime::run_batch_admit(const std::vector<std::string>& lines) {
     };
 
     // Phase 2: coalesced multi-prompt prefill waves with 2-feature cost pacing, even tail splitting, and single-flight join.
-    const int pb_cap_max = sessions_[0]->prefill_batch_rows();
+    const int pb_cap_max = effective_prefill_batch_rows();
     const Clock::time_point batch_t0 = Clock::now();
     double live_ms = -1e9;
     int64_t total_work = 0;
@@ -387,11 +387,7 @@ Flow SessionRuntime::run_batch_admit(const std::vector<std::string>& lines) {
     int64_t done_work = 0;
     ServePrefillCost cost_model;
 
-    const auto decode_gap_budget_ms = [&]() -> double {
-        const int dec = active_decoders();
-        if (dec <= 0) return 0.0;
-        return dec >= 3 ? basalt::model::kSliceTargetMsHigh : basalt::model::kSliceTargetMsLow;
-    };
+    const auto decode_gap_budget_ms = [&]() -> double { return prefill_pacer_.target_ms(active_decoders()); };
 
     // Joins any follower whose leader has reached `sf_join_at` and saved a verified same-scope checkpoint; fails open
     // cleanly if a leader is cancelled, refused, or fails to copy.
@@ -519,7 +515,7 @@ Flow SessionRuntime::run_batch_admit(const std::vector<std::string>& lines) {
                 pb_cap_max > 0 ? prefill_pacer_.slice_cap(pb_cap_max, active_decoders()) : (int) rem;
             const int step = pb_cap_max > 0
                                  ? cost_model.slice_for(q.at, rem, pb_cap_max,
-                                                        std::min(pb_cap_max, basalt::model::kMinConcurrentSlice),
+                                                        prefill_pacer_.min_cap(pb_cap_max),
                                                         decode_gap_budget_ms(), fallback_cap)
                                  : (int) rem;
             basalt::model::PrefillRequest pr;
@@ -636,7 +632,10 @@ Flow SessionRuntime::run_batch_admit(const std::vector<std::string>& lines) {
         }
 
         const int wave_cap = pb_cap_max > 0 ? prefill_pacer_.slice_cap(pb_cap_max, active_decoders()) : 0;
-        const auto waves = plan_prefill_waves(items, wave_cap, &cost_model, decode_gap_budget_ms());
+        const int min_wave = active_decoders() > 0 && prefill_pacer_.min_slice > 0
+                                 ? std::min(wave_cap, prefill_pacer_.min_slice)
+                                 : 0;
+        const auto waves = plan_prefill_waves(items, wave_cap, &cost_model, decode_gap_budget_ms(), min_wave);
         for (size_t wi = 0; wi < waves.size() && !halted(); ++wi) {
             const std::vector<int>& wave = waves[wi];
             int64_t wave_tokens = 0;

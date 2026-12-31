@@ -137,7 +137,7 @@ inline int min_prefill_chunk(const Dims& d, int tokens, bool can_bounded_lend) {
 /// - Standing `short_prompt` workspaces drop when `plan_tokens > short_prompt_limit(d)` or when `current_cap` is
 ///   smaller than `min(target_chunk(plan_tokens), short_chunk(d))`.
 inline bool reuse_prompt_workspace(const Dims& d, int current_cap, int plan_tokens, bool short_prompt,
-                                   bool between_hold, bool between) {
+                                   bool between_hold, bool between, int between_planned = 0) {
     if (current_cap <= 0) return false;
     const int short_lim = short_prompt_limit(d);
     if (short_prompt) {
@@ -145,7 +145,12 @@ inline bool reuse_prompt_workspace(const Dims& d, int current_cap, int plan_toke
         return current_cap >= std::min(target_chunk(plan_tokens), short_chunk(d));
     }
     if (between_hold) {
-        if (between || plan_tokens <= short_lim) return true;
+        if (plan_tokens <= short_lim) return true;
+        if (between) {
+            if (between_planned > 0 && plan_tokens > between_planned && current_cap < target_chunk(plan_tokens))
+                return false;
+            return true;
+        }
         return current_cap >= target_chunk(plan_tokens);
     }
     return true;

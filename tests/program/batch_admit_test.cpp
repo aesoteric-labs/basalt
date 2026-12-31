@@ -1,10 +1,13 @@
 // tests/program/batch_admit_test.cpp - host-only unit tests for multi-prompt coalesced prefill admission (BGENM).
 #include "batch_admit_plan.hpp"
+#include "prompt_window.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/prefill_slice.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -412,6 +415,92 @@ void test_even_tail_slice_and_2feature_cost_waves() {
     CHECK(s_fresh > s_deep && s_deep >= 512);
 }
 
+void test_throughput_prefill_overrides_and_sliver_avoidance() {
+    using basalt::model::PrefillSlicePacer;
+    using basalt::model::concurrent_prefill_slice;
+    using basalt::model::effective_concurrent_window;
+    using basalt::program::serve::PromptGridSlice;
+    using basalt::program::serve::plan_prompt_grid;
+    constexpr int kInf = std::numeric_limits<int>::max();
+
+    // 1) effective_concurrent_window: default unchanged, beside-capable untouched, throughput overrides expand up to alone_rows.
+    CHECK(effective_concurrent_window(4096, 8192, kInf, 0.0, 0) == 4096);
+    CHECK(effective_concurrent_window(4096, 8192, kInf, 900.0, 0) == 4096);
+    CHECK(effective_concurrent_window(4096, 8192, kInf, 300.0, 0) == 4096);
+    CHECK(effective_concurrent_window(4096, 8192, kInf, 4000.0, 0) == 8192);
+    CHECK(effective_concurrent_window(4096, 8192, kInf, 0.0, 8192) == 8192);
+    CHECK(effective_concurrent_window(4096, 8192, kInf, 0.0, 16384) == 8192);   // never exceeds alone_rows
+    CHECK(effective_concurrent_window(4096, 8192, kInf, 0.0, 2048) == 4096);    // min_slice <= window_rows keeps window_rows
+    CHECK(effective_concurrent_window(512, 8192, kInf, 0.0, 4096) == 4096);     // lifts tight window_rows up to min(alone, min_slice)
+    CHECK(effective_concurrent_window(4096, 0, kInf, 4000.0, 8192) == 4096);    // alone_rows=0 stays at window_rows
+    CHECK(effective_concurrent_window(4096, 8192, 64, 4000.0, 8192) == 4096);   // beside-capable model stays untouched
+    CHECK(effective_concurrent_window(4096, 8192, 6000, 4000.0, 0) == 5999);    // never crosses beside_rows
+    CHECK(effective_concurrent_window(0, 8192, kInf, 4000.0, 4096) == 0);
+
+    // 2) PrefillSlicePacer & concurrent_prefill_slice with --prefill-gap-ms and --prefill-min-chunk overrides.
+    {
+        PrefillSlicePacer p;
+        p.configure(4000.0, 4096);
+        CHECK(p.target_ms(0) == 0.0);
+        CHECK(p.target_ms(1) == 4000.0 && p.target_ms(4) == 4000.0);
+        CHECK(p.min_cap(8192) == 4096 && p.min_cap(2048) == 2048 && p.min_cap(0) == 0);
+        // Cold start: 1-2 decoders scale 1024*(4000/900)=4551 -> 4352; 3+ decoders hit 4096 floor.
+        CHECK(p.slice_cap(8192, 0) == 8192);
+        CHECK(p.slice_cap(8192, 1) == 4352);
+        CHECK(p.slice_cap(8192, 3) == 4096);
+        // Even with slow initial 512-tok offload-bound EMA (~574 tok/s), floor prevents death-spiral slicing below 4096.
+        p.observe(512, 892.0);
+        CHECK(p.slice_cap(8192, 4) == 4096);
+        // Once 4K-8K chunks amortize the offload floor (~2416 tok/s), 2416 * 4.0s = 9664 -> full 8192-tok concurrent chunks.
+        for (int i = 0; i < 12; ++i) p.observe(8192, 3390.0);
+        CHECK(p.slice_cap(8192, 1) == 8192 && p.slice_cap(8192, 4) == 8192);
+    }
+    // Gap override alone (no min_chunk) scales cold slices proportionally and respects non-finite/huge inputs.
+    CHECK(concurrent_prefill_slice(8192, 1, 0.0, 4000.0, 0) == 4352);
+    CHECK(concurrent_prefill_slice(8192, 3, 0.0, 4000.0, 0) == 3328);
+    CHECK(concurrent_prefill_slice(4096, 1, 0.0, 4000.0, 0) == 4096);
+    CHECK(concurrent_prefill_slice(4096, 1, 0.0, 300.0, 0) == 512);
+    CHECK(concurrent_prefill_slice(8192, 3, 0.0, 1e12, 0) == 8192);
+    CHECK(concurrent_prefill_slice(8192, 3, 0.0, std::numeric_limits<double>::quiet_NaN(), 0) == 512);
+
+    // 3) ServePrefillCost::slice_for + plan_prefill_waves with offload-floor model (~450ms fixed + 0.35ms/row).
+    ServePrefillCost offload_cost;
+    const auto offload_ms = [](int64_t pos0, int64_t rows) {
+        return 450.0 + 0.35 * (double) rows + 1e-6 * prefill_attention_pairs(pos0, rows);
+    };
+    for (int i = 0; i < 4; ++i) {
+        offload_cost.observe(512, prefill_attention_pairs(0, 512), offload_ms(0, 512));
+        offload_cost.observe(4096, prefill_attention_pairs(0, 4096), offload_ms(0, 4096));
+        offload_cost.observe(8192, prefill_attention_pairs(0, 8192), offload_ms(0, 8192));
+    }
+    // Interactive default (600ms, min=512) clamps to 512; throughput override (4000ms, min=4096) produces 8192.
+    CHECK(offload_cost.slice_for(0, 16384, 4096, 512, 600.0, 512) == 512);
+    CHECK(offload_cost.slice_for(0, 16384, 8192, 4096, 4000.0, 8192) == 8192);
+    CHECK(offload_cost.slice_for(0, 16384, 8192, 4096, 600.0, 4096) == 4096);
+
+    // plan_prefill_waves with min_wave_tokens packs up to min_wave_tokens even under default tight target_ms,
+    // without bypassing target_ms beyond min_wave_tokens.
+    const std::vector<BatchAdmitItem> five_1k = {
+        {0, 0, 1024, 0}, {1, 1, 1024, 0}, {2, 2, 1024, 0}, {3, 3, 1024, 0}, {4, 4, 1024, 0},
+    };
+    const auto w_default = plan_prefill_waves(five_1k, 8192, &offload_cost, 600.0, 0);
+    CHECK(w_default.size() == 5);
+    const auto w_min4k = plan_prefill_waves(five_1k, 8192, &offload_cost, 600.0, 4096);
+    CHECK(w_min4k.size() == 2 && w_min4k[0] == (std::vector<int>{0, 1, 2, 3}) && w_min4k[1] == (std::vector<int>{4}));
+    const auto w_gap4s = plan_prefill_waves(five_1k, 8192, &offload_cost, 4000.0, 4096);
+    CHECK(w_gap4s.size() == 1 && w_gap4s[0] == (std::vector<int>{0, 1, 2, 3, 4}));
+
+    // 4) plan_prompt_grid avoids leading grid-alignment slivers even when max_between_slice == window_rows.
+    {
+        const PromptGridSlice s1 = plan_prompt_grid(3900, 25000, true, true, 4096, 8192, kInf, false, 0, 4096);
+        CHECK(s1.grid == 4096 && s1.end == 7996 && s1.between && !s1.beside);
+        const PromptGridSlice s2 = plan_prompt_grid(7800, 25000, true, true, 8192, 8192, kInf, false, 0, 8192);
+        CHECK(s2.grid == 8192 && s2.end == 15992 && s2.between && !s2.beside);
+        const PromptGridSlice s3 = plan_prompt_grid(0, 25000, true, true, 8192, 8192, kInf, false, 0, 8192);
+        CHECK(s3.grid == 8192 && s3.end == 8192 && s3.between && !s3.beside);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -422,6 +511,7 @@ int main() {
     test_concurrency_aware_wave_planning();
     test_single_flight_prefix_join_and_isolation();
     test_even_tail_slice_and_2feature_cost_waves();
+    test_throughput_prefill_overrides_and_sliver_avoidance();
     if (g_failures != 0) {
         std::fprintf(stderr, "batch_admit_test: %d failure(s)\n", g_failures);
         return 1;

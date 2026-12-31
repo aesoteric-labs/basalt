@@ -179,6 +179,8 @@ namespace, supply its `namespace` alongside its `name`. The server offers only t
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `prefill` | entry or engine | `auto`, `auto:N` (N = 8192, 16384, 32768 or 65536; another N rounds down to one of them, at least 8192), or tokens | `auto` | Flash-Next only. Prompt chunk size. |
+| `prefill-gap-ms` | entry or engine | milliseconds | 0 (auto: 900 ms for 1-2 decoders, 600 ms for 3+) | Target blocking prefill slice latency while other slots decode. Raising this lets concurrent prefill amortize expert sweeps over wider chunks (up to the model's solo chunk grid) for higher aggregate throughput. |
+| `prefill-min-chunk` | entry or engine | tokens | 0 (auto: 512) | Floor on concurrent prefill chunk size while other slots decode, clamped to the model's chunk ceiling. Prevents slow or cold concurrent slices from fragmenting expert sweeps. |
 | `prefill-cpu-share` | entry or engine | 0 to 1 | 0.6 | Flash-Next only. Share of streamed prompt experts the CPU computes. Fixed, so output is the same run to run. |
 | `short-read` | entry or engine | tokens | 64 (`0` = off) | Flash-Next only. A fresh part of at most N tokens is read through decode windows. |
 | `no-prompt-skip` | entry or engine | switch | off | DeepSeek only. Run every row through every layer, the last one up to its attention. Slower; the same math. [precision](../precision/deepseek41.md#prompt-skip) |

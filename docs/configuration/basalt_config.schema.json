@@ -189,6 +189,8 @@
     "cvec-mode": {"enum": ["project", "add"], "description": "Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v."},
     "cvec-dir": {"type": ["string", "number"], "description": "Flash-Next only. Each layer's own direction, or layer L's everywhere."},
     "prefill": {"type": ["string", "number"], "description": "Flash-Next only. Prompt chunk size."},
+    "prefill-gap-ms": {"type": ["string", "number"], "description": "Target blocking prefill slice latency while other slots decode. Raising this lets concurrent prefill amortize expert sweeps over wider chunks (up to the model's solo chunk grid) for higher aggregate throughput."},
+    "prefill-min-chunk": {"type": ["string", "number"], "description": "Floor on concurrent prefill chunk size while other slots decode, clamped to the model's chunk ceiling. Prevents slow or cold concurrent slices from fragmenting expert sweeps."},
     "no-pool": {"type": "boolean", "description": "Skip the CPU expert pool: the GPU-only floor."},
     "dump-mixed": {"type": ["string", "number"], "description": "Write residual or head inputs as f32, for bisecting."},
     "dump-final-r": {"type": ["string", "number"], "description": "Write residual or head inputs as f32, for bisecting."},
