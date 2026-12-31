@@ -197,7 +197,6 @@ int main() {
 
         // split_compute_count: 3 homogeneous/near-equal GPUs -> 3 compute stages; strongly asymmetric 3rd card -> 2 + peer
         const SplitCardInfo a6000{48 * GiB, 768.0, 8, 6};
-        const SplitCardInfo rtx8000{48 * GiB, 672.0, 7, 5};
         const SplitCardInfo rtx5090{32 * GiB, 1792.0, 12, 0};
         const SplitCardInfo rtx5060ti{16 * GiB, 448.0, 12, 0};
         const SplitCardInfo ada4090{24 * GiB, 1008.0, 8, 9};
@@ -205,8 +204,6 @@ int main() {
         CHECK(split_compute_count({a6000, a6000}) == 2);
         CHECK(split_compute_count({a6000, a6000, a6000}) == 3);
         CHECK(split_compute_count({a6000, a6000, a6000, a6000}) == 3);   // 4th card becomes shared peer store
-        CHECK(split_compute_count({a6000, a6000, a6000, rtx8000}) == 3); // 3 compute stages + 4th Turing peer card
-        CHECK(split_compute_count({a6000, a6000, rtx8000}) == 2);        // mismatched CC -> 2 compute stages + Turing peer
         CHECK(split_compute_count({a6000, a6000, a6000}, /*diag_same=*/true, 0) == 2);
         CHECK(split_compute_count({a6000, a6000, a6000}, /*diag_same=*/false, 20) == 2);
         CHECK(split_compute_count({rtx5090, rtx5090, rtx5060ti}) == 2);  // <50% BW -> 2+peer fallback

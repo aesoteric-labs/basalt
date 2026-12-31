@@ -424,14 +424,22 @@ void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_r
 }
 
 __global__ void copy_i32_from_mapped_kernel(int32_t* __restrict__ dst, const volatile int32_t* src, int n) {
-    const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+}
+
+__global__ void copy_i32_from_mapped_wide_kernel(int32_t* __restrict__ dst, const volatile int32_t* src, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = src[i];
 }
 
 void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* stream) {
     if (n <= 0) return;
-    copy_i32_from_mapped_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
-        dst, (const volatile int32_t*) src, (int) n);
+    if (n <= 512) {
+        copy_i32_from_mapped_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(dst, (const volatile int32_t*) src, (int) n);
+    } else {
+        copy_i32_from_mapped_wide_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+            dst, (const volatile int32_t*) src, n);
+    }
     check_launch("copy_i32_from_mapped");
 }
 

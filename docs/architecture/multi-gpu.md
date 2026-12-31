@@ -24,7 +24,8 @@ server config (`serve/config.py` `MODEL_OPTIONS`), so each model in a config set
 - **tensor:** every layer sharded across the cards. Reserved: the name parses and `GpuModes::tensor` exists, but no model runs it
   and there is no hook contract for it yet.
 
-One mode per run: a split with a peer on a third card does not exist. Inside peer mode the models keep their per-operation splits
+One mode per run; models that declare `GpuModes::split_peer` (DeepSeek-V4.1-Flash) may additionally use trailing cards past their
+compute stages inside `split` mode as shared peer expert stores. Inside peer mode the models keep their per-operation splits
 (Flash-Next's head and GDN splits, which follow the cards' bandwidth) and overlapped split windows; those are mechanics of the
 mode, not part of the shared layer.
 
@@ -49,9 +50,11 @@ gpu-mode split: GPU 1 (RTX 5060 Ti) would hold nothing: its share ...
 gpu 1,0: GPU 1 (RTX 4060 Ti) is sm_89; the main card must be sm_120
 ```
 
-- The main card must be sm_120. Split and tensor need every card sm_120. Peer also takes an sm_89 card in a `-DPEER_ADA=ON` build,
-  or an sm_86 or sm_80 card in a `-DPEER_AMPERE=ON` build, and only for a model whose `GpuModes::peer_ada` is true (its peer
-  kernels are among those that build compiles for the older card).
+- The main card must match the build's target architecture (`sm_120` by default). Tensor needs every card on the target arch;
+  split needs the compute cards on the target arch, and allows trailing peer cards at `idx >= 2` when the model declares
+  `GpuModes::split_peer`. Peer (and `split_peer` trailing cards) also take an sm_89 card in a `-DPEER_ADA=ON` build, an sm_86
+  or sm_80 card in a `-DPEER_AMPERE=ON` build (gated by `GpuModes::peer_ada`), or an sm_75 card in a `-DPEER_TURING=ON` build
+  (gated by `GpuModes::peer_turing`, STQ/EXL3 routed experts only).
 - The `--vision` sidecar may be an older card too, in a build whose encoder is compiled for it: like the peer, it runs no model
   layers, so the main card and every split and tensor card stay sm_120.
 - A part that still does not fit its card is refused with its numbers (what it needs, what is free) and the settings to lower
@@ -111,7 +114,7 @@ part that still does not fit is refused with its numbers); the model's `*_open` 
 
 ```cpp
 // ModelAdapter (model/adapter.hpp): the most cards each mode takes, 0 = the model does not run it
-virtual program::GpuModes gpu_modes() const = 0;   // {peer, split, tensor, peer_ada}
+virtual program::GpuModes gpu_modes() const = 0;   // {peer, split, tensor, peer_ada, split_peer, peer_turing}
 // LoadedModel: the hooks of each mode a model runs; null for a mode it does not
 virtual PeerHooks* peer() const { return nullptr; }
 // the card's part of the start line after the load; by default the peer hooks' report
@@ -172,7 +175,7 @@ The most cards each mode takes, from each adapter's `gpu_modes()`. A model also 
 | Model | peer | split | tensor |
 | --- | --- | --- | --- |
 | Qwen3.8-Flash-Next | 4 cards: experts dealt one by one, and prompt stages | 8 cards | refused |
-| DeepSeek-V4.1-Flash | 5 cards: experts by layer block | 2 cards | refused |
+| DeepSeek-V4.1-Flash | 5 cards: experts by layer block | 6 cards: 2–3 compute stages + trailing peer cards | refused |
 | Hy4-flash | 4 cards: experts by layer block | 2 cards | refused |
 | ERNIE-5.5-Flash | 4 cards: experts by layer block | 2 cards | refused |
 | Qwen3.8-27B | 2 cards: one prompt stage; decode stays on the main card | 8 cards | refused |
@@ -180,7 +183,8 @@ The most cards each mode takes, from each adapter's `gpu_modes()`. A model also 
 | Gemma 4 (single card only) | refused | refused | refused |
 | GLM-5.3-Flash | 2 cards: experts by layer block, computed in every expert block; no prompt share | refused | refused |
 
-`peer_ada` is set for Flash-Next and GLM-5.3-Flash. The block-deal models (DeepSeek, Hy4, ERNIE, GLM) share `core::ExpertTier`,
+`peer_ada` is set for Flash-Next, GLM-5.3-Flash, DeepSeek, and Hy4-flash; `split_peer` and `peer_turing` are set for DeepSeek.
+The block-deal models (DeepSeek, Hy4, ERNIE, GLM) share `core::ExpertTier`,
 which is their `PeerHooks`. Flash-Next's peer is `TierPeers` and its split `LayerSplit` (`src/models/qwen4exp/load`); the 27B's `Loaded`
 and Inkling's `InklingModel` derive both hooks.
 

@@ -295,6 +295,8 @@ private:
     std::vector<std::vector<int>> stq_d_types_;       ///< [layer][expert] per-expert STQ down type (empty = uniform)
     std::vector<uint8_t> stq_layer_;                  ///< [layer] 1 if `layer` runs EXL3/STQ dispatch
     bool has_stq_layers_ = false;
+    bool stq_preloaded_ = false;
+    void maybe_preload_stq_turing();
     bool is_stq_layer(int64_t layer) const {
         return layer >= 0 && (size_t) layer < stq_layer_.size() && stq_layer_[(size_t) layer] != 0;
     }

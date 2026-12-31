@@ -109,9 +109,6 @@ if(PEER_TURING)
     src/core/device.cu
     src/core/region_copy.cu
     src/kernels/cuda/exl3_kernels.cu
-    src/kernels/cuda/quantize_act.cu
-    src/kernels/cuda/wait_abort.cu
-    src/kernels/cuda/sampler.cu
     src/kernels/cuda/elementwise.cu
     src/models/deepseek41/prefill_ffn.cu
     APPEND PROPERTY COMPILE_OPTIONS ${BASALT_PEER_TURING_FLAGS})

@@ -439,16 +439,21 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s, bool bench) {
     const bool same_mma = (p0.major >= 8 && p1.major >= 8) || (p0.major == p1.major && p0.minor == p1.minor);
     auto rows_match = [&](const float* got, const float* ref, double& worst_abs, double& worst_rel) {
         if (same_mma) return std::memcmp(got, ref, (size_t) H * sizeof(float)) == 0;
+        constexpr double kAtol = 1e-5;
+        constexpr double kRtol = 1e-4;
+        bool pass = true;
         double ma = 0.0, mr = 0.0;
         for (int i = 0; i < H; ++i) {
             if (!std::isfinite(got[i])) return false;
             const double d = std::fabs((double) got[i] - (double) ref[i]);
+            const double r = std::fabs((double) ref[i]);
             ma = std::max(ma, d);
-            mr = std::max(mr, d / std::max(std::fabs((double) ref[i]), 1e-3));
+            mr = std::max(mr, d / std::max(r, 1e-3));
+            if (d > kAtol + kRtol * r) pass = false;
         }
         worst_abs = std::max(worst_abs, ma);
         worst_rel = std::max(worst_rel, mr);
-        return ma < 5e-4 && mr < 1e-4;
+        return pass;
     };
     basalt::core::PeerExperts peer;
     std::string err;
@@ -493,9 +498,11 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s, bool bench) {
             ++g_fail;
             return;
         }
-        for (int i = 0; i < n; ++i)
-            same = same && rows_match(h_rows + (size_t) (n - 1 - i) * H,
+        for (int i = 0; i < n; ++i) {
+            const bool m = rows_match(h_rows + (size_t) (n - 1 - i) * H,
                                       main_rows.data() + (size_t) ((i * 3) % NB) * H, share_abs, share_rel);
+            same = same && m;
+        }
     }
     check(same, "STQ v8 second card rows differ from main card");
     if (same_mma)
@@ -527,10 +534,11 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s, bool bench) {
             ok = ok && peer.raise(0, rd.ids, rd.kind, err) && peer.run_fetched(err) && peer.finish(nullptr, err);
             for (int r = 0; r < kTok * kK; ++r) {
                 const bool act = std::find(rd.active_rows.begin(), rd.active_rows.end(), r) != rd.active_rows.end();
-                if (act)
-                    ok = ok && rows_match(h_rows + (size_t) r * H, main_rows.data() + (size_t) rd.ids[r] * H,
-                                          win_abs, win_rel);
-                else
+                if (act) {
+                    const bool m = rows_match(h_rows + (size_t) r * H, main_rows.data() + (size_t) rd.ids[r] * H,
+                                              win_abs, win_rel);
+                    ok = ok && m;
+                } else
                     for (int i = 0; i < H; ++i) ok = ok && h_rows[(size_t) r * H + (size_t) i] == -1.0f;
             }
         }

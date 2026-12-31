@@ -113,6 +113,7 @@ void PeerExperts::close() {
     stq_d_types_.clear();
     stq_layer_.clear();
     has_stq_layers_ = false;
+    stq_preloaded_ = false;
     loaded_.clear();
     evicting_.clear();
     pending_.clear();
@@ -274,6 +275,18 @@ bool PeerExperts::ensure_stq_scratch(std::string& err) {
     return true;
 }
 
+void PeerExperts::maybe_preload_stq_turing() {
+    if (stq_preloaded_ || device_ < 0 || n_embd_ <= 0 || n_ff_ <= 0) return;
+    int major = 0, minor = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device_) == cudaSuccess &&
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device_) == cudaSuccess &&
+        major == 7 && minor == 5) {
+        On on(device_);
+        basalt::kernels::exl3_preload_v8_kernels(n_embd_, n_ff_);
+    }
+    stq_preloaded_ = true;
+}
+
 bool PeerExperts::set_stq_layer(int64_t layer, std::vector<int> gu_types, std::vector<int> d_types, std::string& err) {
     if (layer < 0 || layer >= n_layers_) return true;
     if (!ensure_stq_scratch(err)) return false;
@@ -285,11 +298,8 @@ bool PeerExperts::set_stq_layer(int64_t layer, std::vector<int> gu_types, std::v
     stq_gu_types_[(size_t) layer] = std::move(gu_types);
     stq_d_types_[(size_t) layer] = std::move(d_types);
     stq_layer_[(size_t) layer] = 1;
-    if (!has_stq_layers_ && device_ >= 0) {
-        On on(device_);
-        basalt::kernels::exl3_preload_v8_kernels(n_embd_, n_ff_);
-    }
     has_stq_layers_ = true;
+    maybe_preload_stq_turing();
     return true;
 }
 

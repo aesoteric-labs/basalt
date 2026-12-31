@@ -18,17 +18,44 @@ namespace basalt::kernels {
 namespace {
 
 // One 128 x 128 block (input block kb, output block nb) of matrix M in the original basis: all the tile's 128 rows in
-// shared memory at once (64 KiB, fitting within Turing's 64 KiB opt-in limit), with XOR bank-swizzling so a warp's
-// lanes fall in distinct banks across both row-wise and column-wise passes.  Four passes, each with every thread busy:
-// the 64 trellis tiles decoded with the inputs' stage of 1; the inputs' stages 2 to 16; the inputs' stages 32 and 64
-// with the outputs' stages 1 to 4; the outputs' stages 8 to 32 with 64, whose pairing of rows r and r + 64, the scales
-// and fp16(suh * svh * value / 128) finish in registers.
-constexpr int kDqRow = kHad;
+// shared memory at once.  On sm_80+, each row is padded by one float (129 floats, 66,048 B) so the column-wise stages
+// stay bank-conflict-free.  On Turing (sm_75), opt-in dynamic shared memory is capped at 65,536 B (64 KiB), so
+// __CUDA_ARCH__ < 800 packs 128 floats per row with XOR swizzling (`col ^ (row & 31)`), keeping the row-wise and
+// column-wise Hadamard passes conflict-free while leaving sm_80+ layouts and SASS unchanged.  Four passes, each with
+// every thread busy: the 64 trellis tiles decoded with the inputs' stage of 1; the inputs' stages 2 to 16; the inputs'
+// stages 32 and 64 with the outputs' stages 1 to 4; the outputs' stages 8 to 32 with 64, whose pairing of rows r and
+// r + 64, the scales and fp16(suh * svh * value / 128) finish in registers.
+constexpr int kDqRow = kHad + 1;    // one float past the row on sm_80+ so a column's 128 values fall in distinct banks
 constexpr int kDqHalf = kHad / 2;   // outputs a half
 constexpr int kDqT = 512;           // threads a block
-constexpr size_t kDqSmem = (size_t) kHad * kDqRow * sizeof(float);   // 65,536 B (exact 64 KiB)
+constexpr size_t kDqSmem = (size_t) kHad * kDqRow * sizeof(float);       // 66,048 B (sm_80+)
+constexpr size_t kDqSmemTuring = (size_t) kHad * kHad * sizeof(float);   // 65,536 B (sm_75, exact 64 KiB opt-in limit)
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
 __device__ __forceinline__ int dq_sm_idx(int row, int col) { return (row << 7) | (col ^ (row & 31)); }
+#else
+__device__ __forceinline__ int dq_sm_idx(int row, int col) { return row * kDqRow + col; }
+#endif
+
+size_t dq_smem_for_device(int dev) {
+    static std::atomic<uint64_t> known_mask{0};
+    static std::atomic<uint64_t> turing_mask{0};
+    if (dev >= 0 && dev < 64) {
+        const uint64_t bit = 1ull << dev;
+        if (known_mask.load(std::memory_order_acquire) & bit)
+            return (turing_mask.load(std::memory_order_relaxed) & bit) ? kDqSmemTuring : kDqSmem;
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
+            if (major < 8) turing_mask.fetch_or(bit, std::memory_order_relaxed);
+            known_mask.fetch_or(bit, std::memory_order_release);
+            return major < 8 ? kDqSmemTuring : kDqSmem;
+        }
+    }
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major < 8)
+        return kDqSmemTuring;
+    return kDqSmem;
+}
 
 constexpr int kDqBatch = 4;   // experts one dequantizer launch covers
 
@@ -170,15 +197,24 @@ __global__ void __launch_bounds__(kDqT) exl3_dequant_kernel(DqArgs a) {
 
 // the tile's rows are more than the 48 KiB a block may take statically: ask for them as dynamic shared memory (per device)
 template<int K2, int N>
-void set_smem() {
+size_t set_smem() {
     int dev = 0;
     (void) cudaGetDevice(&dev);
+    const size_t smem = dq_smem_for_device(dev);
     static std::atomic<uint64_t> done_mask{0};
-    if (dev >= 0 && dev < 64 && (done_mask.load(std::memory_order_acquire) & (1ull << dev))) return;
-    (void) cudaFuncSetAttribute((const void*) exl3_dequant_kernel<K2, N>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                (int) kDqSmem);
-    check("exl3 dequantizer shared memory");
+    if (dev >= 0 && dev < 64 && (done_mask.load(std::memory_order_acquire) & (1ull << dev))) return smem;
+    const cudaError_t e = cudaFuncSetAttribute((const void*) exl3_dequant_kernel<K2, N>,
+                                               cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+    if (e != cudaSuccess) {
+        int optin = 0;
+        (void) cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+        basalt::log::error("basalt",
+                           "exl3 dequantizer shared memory on device %d: requested %zu B (opt-in max %d B): %s",
+                           dev, smem, optin, cudaGetErrorString(e));
+        std::exit(1);
+    }
     if (dev >= 0 && dev < 64) done_mask.fetch_or(1ull << dev, std::memory_order_release);
+    return smem;
 }
 
 }  // namespace
