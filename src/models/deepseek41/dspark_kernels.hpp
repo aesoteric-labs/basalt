@@ -70,7 +70,7 @@ void dspark_block_inputs(const int32_t* meta, int n_meta, const float* emb, cons
                          int32_t* dmeta, float* x, float* cur, void* stream);
 
 /// Maximum slots handled by one batched DSpark pass (chunks larger batches internally).
-constexpr int kDsparkMaxBatchSlots = 8;
+constexpr int kDsparkMaxBatchSlots = 16;
 
 /// Batched block inputs for `n_slots` blocks of `rows_per_slot` rows each. Copies each slot's `meta_stride` metadata
 /// words to `dmeta`, builds flattened `dpos_flat[n_slots * rows_per_slot]` and `dsel_flat[n_slots * rows_per_slot * rows_per_slot]`,

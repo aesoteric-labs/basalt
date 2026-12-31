@@ -308,6 +308,9 @@ public:
     // over every row. The host places the experts layer by layer, so the forward runs directly every window
     // (batch_captured false). A batch window holds DsModel::batch_rows() rows, a segment at most a session's own window (kMaxT).
     int batch_rows() const override { return m_.batch_rows(); }
+    int window_rows_class(int rows) const override {
+        return use_batch_graphs_ ? batch_window_rows_class(rows) : rows;
+    }
     // a window's cost a row is its missed experts' (the CPU's and the bus's), which wider windows share: with routed_experts()
     // the engine fits a single-window cost model (DraftCost) and prices each draft row against it instead of splitting rounds
     bool measured_rounds() const override { return true; }
