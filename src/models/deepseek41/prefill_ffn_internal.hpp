@@ -178,8 +178,9 @@ private:
         void disarm() { armed = false; }
     };
     // prefill_ffn_ahead.cpp
+    StqPeerPrefill* stq_ext_peer_for(int tl) const;
+    const prefill::ShareRates* stq_ext_rates_for(int tl) const;
     StqPeerPrefill* stq_peer_for(int tl) const;
-    const prefill::ShareRates* stq_share_rates_for(int tl) const;
     prefill::PeerShare* active_share(int tl) const;
 
     bool has_share() const { return (tier_ && tier_->peer_share()) || split_share_ != nullptr; }

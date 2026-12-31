@@ -4,21 +4,25 @@
 
 namespace basalt::models::deepseek41 {
 
-// The second card that computes layer `tl`'s peer experts in --gpu-mode peer or --gpu-mode split, or null without one.
-StqPeerPrefill* PrefillFfnImpl::stq_peer_for(int tl) const {
+// The external peer card that computes layer `tl`'s peer experts in --gpu-mode peer or split+peer, or null without one.
+StqPeerPrefill* PrefillFfnImpl::stq_ext_peer_for(int tl) const {
     if (!stq_peers_.empty() && tier_) {
-        if (tl < 0 || (size_t) tl >= (size_t) g_.n_layers) return nullptr;
+        if (tl < 0 || tl >= tier_n_) return nullptr;
         const int idx = tier_->peer_card_index(tl);
         if (idx >= 0 && (size_t) idx < stq_peers_.size() && stq_peers_[(size_t) idx])
             return stq_peers_[(size_t) idx].get();
     }
-    return split_stq_;
+    return nullptr;
 }
 
-const prefill::ShareRates* PrefillFfnImpl::stq_share_rates_for(int tl) const {
-    if (tier_)
-        if (const prefill::ShareRates* r = tier_->share_rates_for(tl)) return r;
-    return split_stq_ ? &split_stq_rates_ : nullptr;
+const prefill::ShareRates* PrefillFfnImpl::stq_ext_rates_for(int tl) const {
+    return tier_ ? tier_->share_rates_for(tl) : nullptr;
+}
+
+// The active STQ peer card for layer `tl` (external peer if open, else borrowed split partner), or null without one.
+StqPeerPrefill* PrefillFfnImpl::stq_peer_for(int tl) const {
+    if (StqPeerPrefill* ext = stq_ext_peer_for(tl)) return ext;
+    return split_stq_;
 }
 
 prefill::PeerShare* PrefillFfnImpl::active_share(int tl) const {

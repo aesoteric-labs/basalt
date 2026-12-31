@@ -1,5 +1,6 @@
 // src/models/deepseek41/session_prompt.cpp - Session prompt prefill: chunks, images, embeddings, the prompt path open and close, and the feature taps.
 #include "models/deepseek41/session_internal.hpp"
+#include "models/deepseek41/prefill_stq_plan.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -357,12 +358,13 @@ bool Session::can_bounded_lend() const {
 }
 
 bool Session::split_stq_peer_eligible() const {
-    if (!split_ || m_.prompt_dims().stq_dq_bytes == 0) return false;
-    for (int c = 0; c < nc_; ++c) {
-        const core::ExpertTier* t = m_.shared_tier(c).tier.get();
-        if (t && t->peer()) return false;
-    }
-    return true;
+    bool distinct_dev = false;
+    for (int c = 1; c < nc_; ++c)
+        if (cs_[(size_t) c].dev != cs_[0].dev) {
+            distinct_dev = true;
+            break;
+        }
+    return prefillp::split_stq_peer_eligible(split_, nc_, m_.prompt_dims().stq_dq_bytes > 0, distinct_dev);
 }
 
 // The prompt path's workspaces and the expert tier share the card. The tier opens first; the workspaces size to
