@@ -762,18 +762,7 @@ bool ExpertTier::peer_card(size_t card, int device, std::string& err) {
                 }
             }
         }
-        if (ok && !non_stq_layouts.empty()) {
-            int cc_major = 0, cc_minor = 0;
-            if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
-                cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess &&
-                cc_major < 8) {
-                pe = "peer card is sm_" + std::to_string(cc_major) + std::to_string(cc_minor) +
-                     ": -DPEER_TURING=ON supports STQ/EXL3 routed experts only";
-                ok = false;
-            } else {
-                ok = p->preload_layouts(non_stq_layouts, pe);
-            }
-        }
+        if (ok && !non_stq_layouts.empty()) ok = p->preload_layouts(non_stq_layouts, pe);
         if (ok) {
             peers_.push_back(std::move(p));
             ok = open_share(card - 1, pe);

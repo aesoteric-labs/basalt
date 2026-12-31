@@ -220,8 +220,17 @@ bool PeerExperts::preload_layouts(const std::vector<kernels::NativeExpertLayout>
     // Eagerly load wait_word on this device (*go_ is 0 at open_plain, so waiting for 0 returns immediately).
     if (go_map_ != nullptr && !armed_ && !queued_) basalt::kernels::wait_word(go_map_, 0, s);
     std::vector<kernels::NativeExpertLayout> preloaded;
+    int cc_major = 0, cc_minor = 0;
+    const bool has_cc =
+        cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, device_) == cudaSuccess &&
+        cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, device_) == cudaSuccess;
     for (const kernels::NativeExpertLayout& L : layouts) {
         if (is_exl3_family(L.gu_type) || is_exl3_family(L.d_type) || L.bytes == 0) continue;
+        if (has_cc && cc_major < 8) {
+            err = "peer experts: peer card is sm_" + std::to_string(cc_major) + std::to_string(cc_minor) +
+                  ": -DPEER_TURING=ON supports STQ/EXL3 routed experts only";
+            return false;
+        }
         bool seen = false;
         for (const auto& o : preloaded) seen = seen || same_kernels(o, L);
         if (seen) continue;

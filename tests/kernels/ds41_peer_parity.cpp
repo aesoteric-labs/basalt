@@ -559,6 +559,7 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s, bool bench) {
             std::vector<float> sentinel((size_t) kTok * kK * H, -1.0f);
             std::vector<float> got_p2p((size_t) kTok * kK * H);
             int rd_idx = 0;
+            double p2p_abs = 0.0, p2p_rel = 0.0;
             for (const Round& rd : rounds) {
                 ck(cudaMemcpy(d_p2p, sentinel.data(), sentinel.size() * sizeof(float), cudaMemcpyHostToDevice), "p2p init");
                 ck(cudaDeviceSynchronize(), "p2p init sync");
@@ -571,8 +572,8 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s, bool bench) {
                 for (int r = 0; r < kTok * kK; ++r) {
                     const bool act = std::find(rd.active_rows.begin(), rd.active_rows.end(), r) != rd.active_rows.end();
                     if (act) {
-                        if (std::memcmp(got_p2p.data() + (size_t) r * H,
-                                        main_rows.data() + (size_t) rd.ids[r] * H, (size_t) H * sizeof(float)) != 0) {
+                        if (!rows_match(got_p2p.data() + (size_t) r * H,
+                                        main_rows.data() + (size_t) rd.ids[r] * H, p2p_abs, p2p_rel)) {
                             std::printf("  P2P mismatch rd=%d r=%d id=%d: got[0]=%g want[0]=%g\n",
                                         rd_idx, r, rd.ids[r], got_p2p[(size_t) r * H], main_rows[(size_t) rd.ids[r] * H]);
                             p2p_ok = false;
@@ -624,8 +625,8 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s, bool bench) {
                     ck(cudaStreamSynchronize(s), "stress sync");
                     ck(cudaMemcpy(h_copy.data(), d_copy, h_copy.size() * sizeof(float), cudaMemcpyDeviceToHost), "stress d2h");
                     for (int r : rd.active_rows) {
-                        if (std::memcmp(h_copy.data() + (size_t) r * H, main_rows.data() + (size_t) rd.ids[r] * H,
-                                        (size_t) H * sizeof(float)) != 0) {
+                        if (!rows_match(h_copy.data() + (size_t) r * H, main_rows.data() + (size_t) rd.ids[r] * H,
+                                        p2p_abs, p2p_rel)) {
                             std::printf("  P2P wait_word stress mismatch it=%d r=%d\n", it, r);
                             stress_ok = false;
                             break;
@@ -647,16 +648,20 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s, bool bench) {
                 p2p_ok = p2p_ok && peer.fetch(e, pinned + slot * (size_t) e, lay[(size_t) e].bytes) != nullptr;
             p2p_ok = p2p_ok && peer.raise(0, rounds[0].ids, rounds[0].kind, err) && peer.run_fetched(err) && peer.finish(nullptr, err);
             for (int r : rounds[0].active_rows) {
-                if (std::memcmp(h_rows + (size_t) r * H, main_rows.data() + (size_t) rounds[0].ids[r] * H,
-                                (size_t) H * sizeof(float)) != 0) {
+                if (!rows_match(h_rows + (size_t) r * H, main_rows.data() + (size_t) rounds[0].ids[r] * H,
+                                p2p_abs, p2p_rel)) {
                     std::printf("  P2P fallback mismatch r=%d got[0]=%g want[0]=%g\n",
                                 r, h_rows[(size_t) r * H], main_rows[(size_t) rounds[0].ids[r] * H]);
                     p2p_ok = false;
                 }
             }
             check(p2p_ok, "STQ v8 P2P direct scatter + fallback");
-            std::printf("STQ-v8 /mixed   P2P direct scatter -> GPU 0 VRAM + fallback: %s\n",
-                        p2p_ok ? "bitwise same" : (err.empty() ? "WRONG" : err.c_str()));
+            if (same_mma)
+                std::printf("STQ-v8 /mixed   P2P direct scatter -> GPU 0 VRAM + fallback: %s\n",
+                            p2p_ok ? "bitwise same" : (err.empty() ? "WRONG" : err.c_str()));
+            else
+                std::printf("STQ-v8 /mixed   P2P direct scatter -> GPU 0 VRAM + fallback: %s (max_abs %.2e, max_rel %.2e)\n",
+                            p2p_ok ? "ok" : (err.empty() ? "WRONG" : err.c_str()), p2p_abs, p2p_rel);
 
             // Microbench: peer scatter_rows_f32 to mapped host RAM vs P2P GPU 0 VRAM (typical C=8 peer share: 144 rows)
             if (bench) {
