@@ -205,10 +205,9 @@ std::string arch_name(const GpuCard& c) { return "sm_" + std::to_string(c.cc_maj
 // A peer GPU runs only the expert tier's standard CUDA kernels (Q8_1/Q2_0 rows, shared-memory rings,
 // doorbells), which a build with -DPEER_ADA=ON also compiles for sm_89 (Ada).
 bool gpu_main_supported(const GpuCard& c) { return c.cc_major == 0 || core::cuda_cc_is_ours(c.cc_major, c.cc_minor); }
-// sm_89 (Ada, -DPEER_ADA=ON) and sm_86 / sm_80 (Ampere, -DPEER_AMPERE=ON) are the older architectures the peer
-// kernels can be compiled for; a peer card of any other pre-Blackwell arch, or one whose option is off,
-// is rejected here
-// rather than failing later with 'no kernel image' at the first peer launch.
+// sm_89 (Ada, -DPEER_ADA=ON), sm_86 / sm_80 (Ampere, -DPEER_AMPERE=ON), and sm_75 (Turing, -DPEER_TURING=ON)
+// are the older architectures the peer kernels can be compiled for; a peer card of any other older arch, or one
+// whose option is off, is rejected here rather than failing later with 'no kernel image' at the first peer launch.
 bool gpu_peer_supported(const GpuCard& c) {
     if (c.cc_major == 0 || core::cuda_cc_is_ours(c.cc_major, c.cc_minor)) return true;
 #if defined(BASALT_PEER_ADA)
@@ -216,6 +215,9 @@ bool gpu_peer_supported(const GpuCard& c) {
 #endif
 #if defined(BASALT_PEER_AMPERE)
     if (c.cc_major == 8 && (c.cc_minor == 6 || c.cc_minor == 0)) return true;
+#endif
+#if defined(BASALT_PEER_TURING)
+    if (c.cc_major == 7 && c.cc_minor == 5) return true;
 #endif
     return false;
 }
@@ -298,19 +300,24 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
         for (double v : shares) c.shares.push_back(v / sum);
     }
     // the cards after the main one: a peer takes this build's capability, or an older architecture the build was
-    // told to cover (sm_89 with -DPEER_ADA=ON, sm_86 and sm_80 with -DPEER_AMPERE=ON); split and tensor this capability only
+    // told to cover (sm_89 with -DPEER_ADA=ON, sm_86/sm_80 with -DPEER_AMPERE=ON, sm_75 with -DPEER_TURING=ON);
+    // split needs at least two compute cards of this capability first (cards 0 and 1), while trailing cards (idx >= 2)
+    // may be supported peer cards when the model supports split+peer; tensor takes this capability only.
     for (size_t idx = 1; known && idx < count; ++idx) {
         const GpuCard& g = visible[(size_t) c.cards[idx]];
         const std::string who = gpu_label(visible, c.cards[idx]);
         // the build flag that would cover this card as a peer, if one would
         const std::string flag = (g.cc_major == 8 && g.cc_minor == 9) ? "-DPEER_ADA=ON"
                                : (g.cc_major == 8 && (g.cc_minor == 6 || g.cc_minor == 0)) ? "-DPEER_AMPERE=ON"
-                                                                                           : std::string();
+                               : (g.cc_major == 7 && g.cc_minor == 5) ? "-DPEER_TURING=ON"
+                                                                      : std::string();
         if (mode == GpuMode::Peer) {
             if (!gpu_peer_supported(g))
                 return refuse("gpu-mode peer: " + who + " is " + arch_name(g) +
                               (!flag.empty() ? "; peer takes " + arch_name(g) + " in a " + flag + " build"
                                              : "; peer runs on " + core::cuda_cc_name() + " cards"));
+        } else if (mode == GpuMode::Split && idx >= 2 && gpu_peer_supported(g)) {
+            continue;
         } else if (!gpu_main_supported(g)) {
             return refuse("gpu-mode " + mode_text + ": " + who + " is " + arch_name(g) + "; split and tensor run on " + core::cuda_cc_name() + " cards" +
                           (!flag.empty() ? " (peer takes " + arch_name(g) + " in a " + flag + " build)" : std::string()));
@@ -336,13 +343,26 @@ std::string check_gpu_modes(const GpuChoice& c, const std::string& model, const 
         return head + " takes at most " + std::to_string(most) + " cards" +
                (c.mode == GpuMode::Peer ? " (the main card and " + std::to_string(most - 1) + (most == 2 ? " peer)" : " peers)") : std::string()) +
                "; gpu names " + std::to_string(c.cards.size());
-    // an older peer (sm_89 in a -DPEER_ADA=ON build, sm_86 / sm_80 in a -DPEER_AMPERE=ON one) runs only the peer kernels
-    // those builds compile for it
-    for (size_t i = 1; c.mode == GpuMode::Peer && !m.peer_ada && i < c.cards.size(); ++i) {
+    // an older peer (sm_89 in -DPEER_ADA=ON, sm_86/sm_80 in -DPEER_AMPERE=ON, sm_75 in -DPEER_TURING=ON) runs only
+    // the peer kernels those builds compile for it; in split mode, trailing cards (idx >= 2) require split_peer too.
+    auto peer_arch_ok = [&](const GpuCard& g) {
+        if (g.cc_major == 7 && g.cc_minor == 5) return m.peer_turing;
+        return m.peer_ada;
+    };
+    for (size_t i = 1; i < c.cards.size(); ++i) {
         const int k = c.cards[i];
-        if (k >= 0 && (size_t) k < visible.size() && visible[(size_t) k].cc_major != 0 &&
-            !core::cuda_cc_is_ours(visible[(size_t) k].cc_major, visible[(size_t) k].cc_minor))
-            return "gpu-mode peer: " + gpu_label(visible, k) + " is " + arch_name(visible[(size_t) k]) + "; " + model + " runs peer on " + core::cuda_cc_name() + " cards";
+        if (k < 0 || (size_t) k >= visible.size()) continue;
+        const GpuCard& g = visible[(size_t) k];
+        if (g.cc_major == 0 || core::cuda_cc_is_ours(g.cc_major, g.cc_minor)) continue;
+        if (c.mode == GpuMode::Peer) {
+            if (!peer_arch_ok(g))
+                return "gpu-mode peer: " + gpu_label(visible, k) + " is " + arch_name(g) + "; " + model +
+                       " runs peer on " + core::cuda_cc_name() + " cards";
+        } else if (c.mode == GpuMode::Split) {
+            if (i < 2 || !m.split_peer || !peer_arch_ok(g))
+                return "gpu-mode split: " + gpu_label(visible, k) + " is " + arch_name(g) + "; " + model +
+                       " runs split on " + core::cuda_cc_name() + " cards";
+        }
     }
     return {};
 }

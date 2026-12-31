@@ -99,6 +99,23 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/models/hy4flash/kernels/ops.cu     # swiglu_split_clamped: the activation of Hy4-flash's peer prompt share
     PROPERTIES COMPILE_OPTIONS "${BASALT_PEER_ARCH_FLAGS}")
 endif()
+# Turing (sm_75) peer kernels for STQ/EXL3 routed experts (decode and prefill) and shared peer utility kernels.
+# Kept separate from BASALT_PEER_ARCH_FLAGS because MMQ and non-STQ peer kernels require sm_80+.
+set(BASALT_PEER_TURING_FLAGS "")
+if(PEER_TURING)
+  add_compile_definitions(BASALT_PEER_TURING=1)
+  list(APPEND BASALT_PEER_TURING_FLAGS "--generate-code=arch=compute_75,code=sm_75")
+  set_property(SOURCE
+    src/core/device.cu
+    src/core/region_copy.cu
+    src/kernels/cuda/exl3_kernels.cu
+    src/kernels/cuda/quantize_act.cu
+    src/kernels/cuda/wait_abort.cu
+    src/kernels/cuda/sampler.cu
+    src/kernels/cuda/elementwise.cu
+    src/models/deepseek41/prefill_ffn.cu
+    APPEND PROPERTY COMPILE_OPTIONS ${BASALT_PEER_TURING_FLAGS})
+endif()
 
 # ---- kernels ----
 # Naive first, each with a parity test against a reference that was itself validated against ggml.  The

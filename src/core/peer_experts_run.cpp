@@ -181,7 +181,7 @@ bool PeerExperts::launch_stq_v8(int64_t layer, void* h_meta, const void* meta_ma
     }
     if (meta_map != nullptr) {
         std::atomic_thread_fence(std::memory_order_release);
-        basalt::kernels::quantize_q8_1_rows_copy(nullptr, 0, n_embd_, nullptr, meta_map, d_meta, kFullMetaWords, s);
+        basalt::kernels::copy_i32_from_mapped((int32_t*) d_meta, (const int32_t*) meta_map, kFullMetaWords, s);
     } else if (!ck(cudaMemcpyAsync(d_meta, h_meta, sizeof(Meta), cudaMemcpyHostToDevice, s), "stq plan", err)) {
         return false;
     }

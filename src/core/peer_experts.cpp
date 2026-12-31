@@ -285,6 +285,10 @@ bool PeerExperts::set_stq_layer(int64_t layer, std::vector<int> gu_types, std::v
     stq_gu_types_[(size_t) layer] = std::move(gu_types);
     stq_d_types_[(size_t) layer] = std::move(d_types);
     stq_layer_[(size_t) layer] = 1;
+    if (!has_stq_layers_ && device_ >= 0) {
+        On on(device_);
+        basalt::kernels::exl3_preload_v8_kernels(n_embd_, n_ff_);
+    }
     has_stq_layers_ = true;
     return true;
 }
