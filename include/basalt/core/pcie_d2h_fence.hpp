@@ -50,4 +50,22 @@ cudaError_t warm_pcie_d2h_fence(int device = -1);
 /// is currently capturing a CUDA graph (`cudaStreamIsCapturing` != `cudaStreamCaptureStatusNone`).
 cudaError_t flush_d2h_tail(const void* pinned_host_buf, size_t bytes, cudaStream_t stream);
 
+/// One host destination span written by a preceding async D2H copy on the same stream.
+struct D2hFenceSpan {
+    const void* host_buf = nullptr;
+    size_t bytes = 0;
+};
+
+/// Coalesces multiple preceding D2H copies on `stream` into a single PCIe RO=1 tail fence before `cudaEventRecord`
+/// or `cudaStreamSynchronize`.
+///
+/// Because CUDA stream order issues all prior D2H writes before this non-posted H2D read and PCIe ordering forbids
+/// a non-posted read from bypassing prior posted writes on the same Root Complex path, one <=64-byte H2D read from
+/// the tail of the last non-empty pinned destination (or the pre-allocated pinned host fence word if all spans are
+/// pageable) flushes every preceding D2H transfer in the batch.
+///
+/// No-op (returns `cudaSuccess`) when fencing is disabled, `spans == nullptr`, `count == 0`, all spans are empty,
+/// or `stream` is currently capturing a CUDA graph.
+cudaError_t flush_d2h_tails_batch(const D2hFenceSpan* spans, size_t count, cudaStream_t stream);
+
 }  // namespace basalt::core

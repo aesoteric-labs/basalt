@@ -17,6 +17,7 @@ struct MockCuda {
     cudaError_t host_alloc_err = cudaSuccess;
     cudaError_t memcpy_err = cudaSuccess;
     bool ptr_is_pinned = true;
+    const void* pageable_ptr = nullptr;
 
     int malloc_calls = 0;
     int host_alloc_calls = 0;
@@ -81,10 +82,11 @@ cudaError_t __wrap_cudaHostAlloc(void** p, size_t, unsigned int) {
     return cudaSuccess;
 }
 
-cudaError_t __wrap_cudaPointerGetAttributes(cudaPointerAttributes* attr, const void*) {
+cudaError_t __wrap_cudaPointerGetAttributes(cudaPointerAttributes* attr, const void* ptr) {
     if (attr) {
         *attr = cudaPointerAttributes{};
-        attr->type = g_mock.ptr_is_pinned ? cudaMemoryTypeHost : cudaMemoryTypeUnregistered;
+        const bool pinned = g_mock.ptr_is_pinned && (ptr != g_mock.pageable_ptr);
+        attr->type = pinned ? cudaMemoryTypeHost : cudaMemoryTypeUnregistered;
     }
     return cudaSuccess;
 }
@@ -170,6 +172,79 @@ int main() {
     g_mock.ptr_is_pinned = true;
     g_mock.memcpy_err = cudaErrorInvalidValue;
     check(flush_d2h_tail(host_buf, 64, fake_stream) == cudaErrorInvalidValue, "cudaMemcpyAsync error propagates");
+    g_mock.memcpy_err = cudaSuccess;
+
+    // 8. Batched D2H fence tests: empty, single, multi-buffer coalescing, unaligned/small, mixed pinned/pageable, capture.
+    using basalt::core::D2hFenceSpan;
+    using basalt::core::flush_d2h_tails_batch;
+    alignas(64) uint8_t buf_a[256]{};
+    alignas(64) uint8_t buf_b[128]{};
+    alignas(64) uint8_t buf_c[19]{};
+
+    int calls_before = g_mock.memcpy_calls;
+    check(flush_d2h_tails_batch(nullptr, 0, fake_stream) == cudaSuccess, "batch(nullptr, 0) -> cudaSuccess");
+    const D2hFenceSpan all_empty[] = {{nullptr, 64}, {buf_a, 0}};
+    check(flush_d2h_tails_batch(all_empty, 2, fake_stream) == cudaSuccess, "batch(all empty) -> cudaSuccess");
+    check(g_mock.memcpy_calls == calls_before, "empty batch emits zero cudaMemcpyAsync");
+
+    // Single large pinned buffer reads the trailing 64 bytes.
+    const D2hFenceSpan single_large[] = {{buf_a, sizeof(buf_a)}};
+    check(flush_d2h_tails_batch(single_large, 1, fake_stream) == cudaSuccess, "batch(single 256B) succeeds");
+    check(g_mock.memcpy_calls == calls_before + 1 && g_mock.last_src == buf_a + sizeof(buf_a) - kPcieD2hFenceBytes &&
+              g_mock.last_bytes == kPcieD2hFenceBytes && g_mock.last_kind == cudaMemcpyHostToDevice &&
+              g_mock.last_stream == fake_stream,
+          "batch(single 256B) issues 1 64B H2D from buffer tail");
+
+    // Multi-buffer batch coalesces N transfers into 1 H2D from the last non-empty pinned span's tail.
+    calls_before = g_mock.memcpy_calls;
+    const D2hFenceSpan multi[] = {{buf_a, sizeof(buf_a)}, {buf_b, sizeof(buf_b)}, {nullptr, 0}};
+    check(flush_d2h_tails_batch(multi, 3, fake_stream) == cudaSuccess, "batch(multi) succeeds");
+    check(g_mock.memcpy_calls == calls_before + 1 && g_mock.last_src == buf_b + sizeof(buf_b) - kPcieD2hFenceBytes &&
+              g_mock.last_bytes == kPcieD2hFenceBytes,
+          "batch(multi) coalesces into 1 H2D reading last non-empty span tail");
+
+    // Small and unaligned trailing buffer (odd offset + 7 bytes < 64B).
+    calls_before = g_mock.memcpy_calls;
+    const D2hFenceSpan unaligned_small[] = {{buf_a, sizeof(buf_a)}, {buf_c + 3, 7}};
+    check(flush_d2h_tails_batch(unaligned_small, 2, fake_stream) == cudaSuccess, "batch(unaligned 7B) succeeds");
+    check(g_mock.memcpy_calls == calls_before + 1 && g_mock.last_src == buf_c + 3 && g_mock.last_bytes == 7,
+          "batch(unaligned 7B) clamps to 7 bytes at exact unaligned pointer");
+
+    // Mixed pinned + trailing pageable prefers earlier pinned span instead of host fence word.
+    calls_before = g_mock.memcpy_calls;
+    g_mock.pageable_ptr = buf_b;
+    const D2hFenceSpan mixed[] = {{buf_a, sizeof(buf_a)}, {buf_b, sizeof(buf_b)}};
+    check(flush_d2h_tails_batch(mixed, 2, fake_stream) == cudaSuccess, "batch(mixed pinned+pageable) succeeds");
+    check(g_mock.memcpy_calls == calls_before + 1 && g_mock.last_src == buf_a + sizeof(buf_a) - kPcieD2hFenceBytes &&
+              g_mock.last_bytes == kPcieD2hFenceBytes,
+          "batch(mixed) selects last pinned span");
+    g_mock.pageable_ptr = nullptr;
+
+    // All-pageable batch uses pre-allocated pinned host fence word.
+    calls_before = g_mock.memcpy_calls;
+    g_mock.ptr_is_pinned = false;
+    check(flush_d2h_tails_batch(multi, 2, fake_stream) == cudaSuccess, "batch(all pageable) succeeds");
+    check(g_mock.memcpy_calls == calls_before + 1 && g_mock.last_src == g_mock.fake_host_word &&
+              g_mock.last_bytes == kPcieD2hFenceBytes,
+          "batch(all pageable) uses pinned host fence word");
+    g_mock.ptr_is_pinned = true;
+
+    // Capture skips batch fence completely.
+    calls_before = g_mock.memcpy_calls;
+    g_mock.capture_status = cudaStreamCaptureStatusActive;
+    check(flush_d2h_tails_batch(multi, 2, fake_stream) == cudaSuccess, "batch during capture -> cudaSuccess");
+    check(g_mock.memcpy_calls == calls_before, "batch during capture emits zero cudaMemcpyAsync");
+    g_mock.capture_status = cudaStreamCaptureStatusNone;
+
+    // Error propagation in flush_d2h_tails_batch (capture probe error and memcpy error).
+    g_mock.capture_err = cudaErrorInvalidResourceHandle;
+    check(flush_d2h_tails_batch(multi, 2, fake_stream) == cudaErrorInvalidResourceHandle,
+          "batch propagates cudaStreamIsCapturing error");
+    g_mock.capture_err = cudaSuccess;
+    g_mock.memcpy_err = cudaErrorInvalidValue;
+    check(flush_d2h_tails_batch(multi, 2, fake_stream) == cudaErrorInvalidValue,
+          "batch propagates cudaMemcpyAsync error");
+    g_mock.memcpy_err = cudaSuccess;
 
     std::printf("pcie_d2h_fence_wrap_test: %s\n", g_fail ? "FAILED" : "OK");
     return g_fail;
