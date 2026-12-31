@@ -89,6 +89,7 @@ __global__ void __launch_bounds__(128) gemm_bf16_kernel(const uint16_t* __restri
         ws[lr][lc + 6] = bf16_to_f32((uint16_t) (wv.w & 0xffffu));
         ws[lr][lc + 7] = bf16_to_f32((uint16_t) (wv.w >> 16));
         __syncthreads();
+        float part[8][4] = {};
 #pragma unroll
         for (int kk = 0; kk < kTileK; ++kk) {
             float av[8], bv[4];
@@ -99,8 +100,12 @@ __global__ void __launch_bounds__(128) gemm_bf16_kernel(const uint16_t* __restri
 #pragma unroll
             for (int i = 0; i < 8; ++i)
 #pragma unroll
-                for (int j = 0; j < 4; ++j) acc[i][j] = fmaf(av[i], bv[j], acc[i][j]);
+                for (int j = 0; j < 4; ++j) part[i][j] = fmaf(av[i], bv[j], part[i][j]);
         }
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) acc[i][j] += part[i][j];
         __syncthreads();
     }
 #pragma unroll
@@ -274,16 +279,21 @@ __global__ void __launch_bounds__(32) index_weights_kernel(const uint16_t* __res
         sw[lr][lc + 6] = bf16_to_f32((uint16_t) (wv.w & 0xffffu));
         sw[lr][lc + 7] = bf16_to_f32((uint16_t) (wv.w >> 16));
         __syncwarp();
+        float part[2][4] = {};
 #pragma unroll
         for (int kk = 0; kk < 16; ++kk) {
             const float a0 = sx[r0][kk], a1 = sx[r0 + 8][kk];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const float b = sw[c0 * 4 + j][kk];
-                acc[0][j] = fmaf(a0, b, acc[0][j]);
-                acc[1][j] = fmaf(a1, b, acc[1][j]);
+                part[0][j] = fmaf(a0, b, part[0][j]);
+                part[1][j] = fmaf(a1, b, part[1][j]);
             }
         }
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) acc[i][j] += part[i][j];
         __syncwarp();
     }
 #pragma unroll
