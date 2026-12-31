@@ -750,5 +750,114 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
         spilling.put_slot(std::move(spill_slot), 1);
         check(spilling.recyclable_slot_segments() == 0, "spilling cache reports 0 untiered recyclable segments");
     }
+    {   // Zero-copy shared checkpoint payloads: O(1) copy across slots, COW on write, exact unique-payload accounting
+        constexpr size_t payload_sz = 128 << 10;
+        ConversationCheckpoint src;
+        src.source = ConversationCheckpoint::kTurnEnd;
+        src.ids = {10, 20, 30, 40};
+        src.state_a.assign(payload_sz, 0x5Au);
+        src.state_b.assign(4096, 0xA5u);
+        const uint8_t* ptr_a = src.state_a.data();
+        const uint8_t* ptr_b = src.state_b.data();
+        check(src.state_a.use_count() == 1 && src.state_b.use_count() == 1,
+              "fresh checkpoint payload starts with unique ownership");
+
+        // Fan-out copy (like single-flight join m.checks.push_back(c)) shares immutable bytes with zero memcpy.
+        std::vector<ConversationCheckpoint> fanned;
+        fanned.push_back(src);
+        fanned.push_back(src);
+        check(fanned[0].state_a.data() == ptr_a && fanned[1].state_a.data() == ptr_a &&
+                  fanned[0].state_b.data() == ptr_b && src.state_a.use_count() == 3,
+              "checkpoint fan-out shares underlying payload pointers without copying");
+        check(fanned[0].state_a == src.state_a && fanned[1].state_b == src.state_b,
+              "shared checkpoint payloads compare equal");
+
+        // Copy-on-write detaches only the mutated handle, leaving existing snapshots untouched.
+        fanned[1].state_a.mutable_data()[0] = 0xFFu;
+        check(fanned[1].state_a.data() != ptr_a && fanned[1].state_a.use_count() == 1 &&
+                  src.state_a.use_count() == 2 && src.state_a.data()[0] == 0x5Au &&
+                  fanned[0].state_a.data()[0] == 0x5Au && fanned[1].state_a.data()[0] == 0xFFu,
+              "mutating a shared checkpoint payload detaches copy-on-write without altering siblings");
+
+        // Internal deduplication: sharing live and checkpoint payload within one SavedConversation counts once.
+        SavedConversation single = image({10, 20, 30, 40});
+        single.live.state_a = src.state_a;
+        ConversationCheckpoint dup_ck = src;
+        dup_ck.state_b.clear();
+        single.checkpoints.push_back(dup_ck);
+        const size_t single_ex = single.exclusive_bytes();
+        check(single.bytes() == single_ex + src.state_a.capacity(),
+              "SavedConversation::bytes counts a payload shared between live and checkpoints once");
+
+        // Cross-entry deduplication in ConversationCache: two parked conversations sharing the same root checkpoint
+        // payload count that payload once toward bytes() and budget_, and free it only when the last holder leaves.
+        ConversationCheckpoint shared_root;
+        shared_root.source = ConversationCheckpoint::kRoot;
+        shared_root.ids = {1, 2, 3};
+        shared_root.state_a.assign(64 << 10, 0x33u);
+        const size_t root_cap = shared_root.state_a.capacity();
+
+        SavedConversation conv_a = image({1, 2, 3, 100, 101});
+        conv_a.live.state_a.assign(16 << 10, 0x11u);
+        ConversationCheckpoint turn_a;
+        turn_a.source = ConversationCheckpoint::kTurnEnd;
+        turn_a.ids = {1, 2, 3, 100};
+        conv_a.checkpoints.push_back(shared_root);
+        conv_a.checkpoints.push_back(turn_a);
+
+        SavedConversation conv_b = image({1, 2, 3, 200, 201});
+        conv_b.live.state_a.assign(16 << 10, 0x22u);
+        ConversationCheckpoint turn_b;
+        turn_b.source = ConversationCheckpoint::kTurnEnd;
+        turn_b.ids = {1, 2, 3, 200};
+        conv_b.checkpoints.push_back(shared_root);
+        conv_b.checkpoints.push_back(turn_b);
+        const size_t cap_a = conv_a.live.state_a.capacity();
+        const size_t cap_b = conv_b.live.state_a.capacity();
+        const size_t ex_a = conv_a.exclusive_bytes();
+        const size_t ex_b = conv_b.exclusive_bytes();
+
+        // Budget fits conv_a + conv_b ONLY when shared_root is deduplicated (cannot fit 2x root_cap).
+        const size_t tight_budget = ex_a + ex_b + cap_a + cap_b + root_cap + 1024;
+        check(tight_budget < conv_a.bytes() + conv_b.bytes(), "test budget strictly requires deduplication");
+        ConversationCache dedup(tight_budget, 4);
+        check(dedup.put(std::move(conv_a)), "first conversation with shared root fits");
+        const size_t after_a = dedup.bytes();
+        check(after_a == ex_a + cap_a + root_cap, "first conversation accounts exclusive + live + shared root");
+        check(dedup.put(std::move(conv_b)), "second conversation sharing root fits without evicting first");
+        check(dedup.size() == 2 && dedup.evictions() == 0,
+              "both conversations stay resident under deduplicated budget");
+        check(dedup.bytes() == ex_a + ex_b + cap_a + cap_b + root_cap,
+              "ConversationCache::bytes counts shared root payload once across both entries");
+
+        // Taking conv_a frees only conv_a's exclusive + live bytes; shared_root remains accounted for conv_b.
+        SavedConversation taken_a = dedup.take(0);
+        check(dedup.bytes() == ex_b + cap_b + root_cap,
+              "taking one sharer retains shared payload bytes while the other sharer stays parked");
+        // Taking conv_b drops the last sharer and brings cache bytes cleanly to 0.
+        SavedConversation taken_b = dedup.take(0);
+        check(dedup.bytes() == 0 && dedup.size() == 0,
+              "taking the last sharer releases shared payload accounting back to zero");
+
+        // Same unique-payload accounting for idle slot parks (put_slot) and eviction.
+        ConversationCache slot_dedup(tight_budget, 4);
+        slot_dedup.put_slot(std::move(taken_a), 2);
+        slot_dedup.put_slot(std::move(taken_b), 2);
+        check(slot_dedup.slot_size() == 2 && slot_dedup.evictions() == 0 &&
+                  slot_dedup.slot_bytes() == ex_a + ex_b + cap_a + cap_b + root_cap &&
+                  slot_dedup.bytes() == slot_dedup.slot_bytes(),
+              "put_slot deduplicates shared checkpoint payloads in both bytes() and slot_bytes()");
+        // Inserting an unrelated third image evicts oldest slot first; if shared_root is still held by slot 1,
+        // freeing slot 0 only frees slot 0's exclusive + live bytes, so eviction continues until it fits.
+        SavedConversation conv_c = image({9, 8, 7});
+        conv_c.live.state_a.assign(cap_a, 0x77u);
+        const size_t c_bytes = conv_c.bytes();
+        check(slot_dedup.put(std::move(conv_c)), "unrelated third image fits after evicting older slot");
+        check(slot_dedup.bytes() <= tight_budget, "cache stays within budget after shared-payload eviction");
+        check(slot_dedup.bytes() >= c_bytes, "cache retains exact bytes of newly inserted image");
+        slot_dedup.clear();
+        check(slot_dedup.bytes() == 0 && slot_dedup.slot_bytes() == 0 && slot_dedup.slot_size() == 0,
+              "clear resets shared payload accounting cleanly");
+    }
 }
 }  // namespace conversation_cache_test
