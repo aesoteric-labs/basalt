@@ -241,8 +241,18 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         tl.resume_t = 0.0
 
     def __init__(self, engine_bin: str, args: list[str], cwd: str | None = None, log: str | None = None,
-                 env: dict | None = None, lazy: bool = False):
+                 env: dict | None = None, lazy: bool = False, pass_fds: tuple[int, ...] = (),
+                 shared_arena_memfd=None, gpu_indices: tuple[int, ...] | list[int] | None = None,
+                 deadlock_s: float | None = None):
         self.spawn = (engine_bin, list(args), cwd, log, env)   # to start it again
+        if pass_fds or "_pass_fds" not in self.__dict__:
+            self._pass_fds = tuple(int(fd) for fd in pass_fds)
+        if shared_arena_memfd is not None or "_shared_arena_memfd" not in self.__dict__:
+            self._shared_arena_memfd = shared_arena_memfd
+        if gpu_indices is not None or "_gpu_indices" not in self.__dict__:
+            self._gpu_indices = tuple(int(i) for i in (gpu_indices or ()))
+        if deadlock_s is not None or "deadlock_s" not in self.__dict__:
+            self.deadlock_s = float(deadlock_s or 0.0)
         self.model_path = flag_value(args, "--model") or ""
         self.quit_s = QUIT_DISK_S if (flag_value(args, "--conversation-cache-disk-mib") or "0") != "0" else QUIT_S
         self.log_path = log
@@ -314,10 +324,13 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         sink = None if log else ProcessEngine.stderr_sink
         stamped = log and self.log
         self.max_context = 0                            # before the new process is visible: never its predecessor's
+        popen_kw = {}
+        if self._pass_fds and not lifeline.WINDOWS:
+            popen_kw["pass_fds"] = self._pass_fds
         try:
             proc = lifeline.popen([engine_bin, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE if sink or stamped else self.log,
-                                  text=True, encoding="utf-8", errors="replace", bufsize=1, env=env)
+                                  text=True, encoding="utf-8", errors="replace", bufsize=1, env=env, **popen_kw)
             with self.slot_cv:
                 self.wlock = threading.Lock()            # serializes stdin writes
                 self.proc = proc
@@ -463,6 +476,9 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             self.waiting = 0                            # generation requests waiting for ctl
             self.encode_waiting = 0                     # media encode requests waiting for ctl
             self.admitting = 0
+            self._prompt_pending = 0                    # requests currently in pre-tokenization (_hold_prompt)
+            self._last_arrival_at = 0.0                 # monotonic timestamp of most recent arrival
+            self._last_burst_at = 0.0                   # monotonic timestamp of most recent concurrent arrival
             self.wait_lens: list[list] = []             # their prompt lengths and arrival metadata
             self._admit_waiters: list = []              # text-only waiters eligible for BGENM coalescing
             self.ctl_epoch = 0                          # times ctl was taken
@@ -479,8 +495,10 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         self.console = ConsoleLines()                   # this process's XSLOT and XMAP figures
         self.preempts = PreemptClock()                  # this process's slot-seconds preempted
         self.conversation_totals = None
+        self._last_progress_at = time.monotonic()
         self.pump = threading.Thread(target=self._pump, daemon=True)
         self.pump.start()
+        self._start_deadlock_detector()
         with self.wlock:                                # the console's figures from now on
             try:
                 proc.stdin.write("STATS\n")
@@ -559,12 +577,18 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                         pass
                     break                                   # publish EOF, never the trailing DONE
                 if line.startswith("PROMPT "):              # the answer to a held prompt, for whoever sent it
+                    if self.proc is proc:
+                        self._last_progress_at = time.monotonic()
                     prompt_q.put(line)
                     continue
                 if slot_q and self.proc is proc and slot_progress(line):
                     # only a real slot window (BT with tokens) or a completion (BDONE) is shared progress; BP and an
                     # empty BT are not, so a waiting request cannot be kept alive by them
-                    self.batch_progress = time.monotonic()
+                    now_prog = time.monotonic()
+                    self.batch_progress = now_prog
+                    self._last_progress_at = now_prog
+                elif self.proc is proc and line.startswith(("T ", "PP ", "PL ", "RESUME ", "DONE", "BADM ")):
+                    self._last_progress_at = time.monotonic()
                 if line.startswith(("BT ", "BP ", "BDONE ")) and slot_q:   # a batch slot's own lines (BT <slot> <id> [<id> ..])
                     try:
                         slot_q[int(line.split()[1])].put(line)
@@ -837,8 +861,41 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                 return dict(self.slot_drafts)
         return dict(self.slot_drafts)
 
+    def _start_deadlock_detector(self) -> None:
+        prev = getattr(self, "_deadlock_detector", None)
+        if prev is not None:
+            prev.stop()
+            self._deadlock_detector = None
+        threshold = float(getattr(self, "deadlock_s", 0.0) or 0.0)
+        if threshold <= 0.0 or float(getattr(self, "silence_s", 0.0) or 0.0) <= 0.0:
+            return
+        from serve.engine.deadlock import DeadlockDetector
+        proc = self.proc
+        gpus = tuple(getattr(self, "_gpu_indices", ()) or ())
+        if not gpus:
+            visible = ((self.spawn[4] or os.environ).get("CUDA_VISIBLE_DEVICES", "") if hasattr(self, "spawn") else "")
+            gpus = tuple(int(x) for x in visible.split(",") if x.strip().isdigit())
+        if not gpus:
+            return
+        det = DeadlockDetector(
+            get_pid=lambda: self.proc.pid if self.proc is not None and self.proc.poll() is None else None,
+            is_busy=lambda: self.batch_active() or getattr(self, "admitting", 0) > 0,
+            last_progress_at=lambda: max(getattr(self, "_last_progress_at", 0.0), getattr(self, "batch_progress", 0.0)),
+            on_deadlock=lambda reason: self._batch_timeout(proc, reason),
+            is_loading=lambda: bool(getattr(self, "loading", False)),
+            is_asleep=lambda: bool(getattr(self, "asleep", False)),
+            gpu_indices=gpus,
+            threshold_s=threshold,
+        )
+        self._deadlock_detector = det
+        det.start()
+
     def close(self):
         """End the engine: QUIT, then terminate, then kill, 20 s each; EngineStuck if it still runs."""
+        det = getattr(self, "_deadlock_detector", None)
+        if det is not None:
+            det.stop()
+            self._deadlock_detector = None
         if self.proc is None:
             return
         with self.sleep_lock:                        # a sleep in progress ends first

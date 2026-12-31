@@ -433,9 +433,27 @@ static void* alloc_region_raw(uint64_t bytes, RegionBacking& got, std::string& n
             note = "cannot open shared arena " + shared_file + ": " + std::strerror(errno);
             return nullptr;
         }
+        // Serialize header creation and validation across pool replicas opening the same backing file concurrently.
+        struct FdLock {
+            int fd = -1;
+            bool locked = false;
+            void unlock() noexcept {
+                if (locked && fd >= 0) {
+                    (void) flock(fd, LOCK_UN);
+                    locked = false;
+                }
+            }
+            ~FdLock() { unlock(); }
+        } fd_lock{fd, false};
+        while (flock(fd, LOCK_EX) != 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        fd_lock.locked = true;
         struct stat st{};
         if (fstat(fd, &st) != 0) {
             const int e = errno;
+            fd_lock.unlock();
             close(fd);
             note = "cannot stat shared arena " + shared_file + ": " + std::strerror(e);
             return nullptr;
@@ -446,6 +464,7 @@ static void* alloc_region_raw(uint64_t bytes, RegionBacking& got, std::string& n
             while (ftruncate(fd, (off_t) file_bytes) != 0) {
                 if (errno == EINTR) continue;
                 const int e = errno;
+                fd_lock.unlock();
                 close(fd);
                 note = "cannot size shared arena " + shared_file + ": " + std::strerror(e);
                 return nullptr;
@@ -459,12 +478,14 @@ static void* alloc_region_raw(uint64_t bytes, RegionBacking& got, std::string& n
             int we = 0;
             if (!pwrite_all(fd, &hdr, sizeof hdr, 0, we)) {
                 if (ftruncate(fd, 0) != 0) {}
+                fd_lock.unlock();
                 close(fd);
                 note = "cannot write shared arena header " + shared_file + ": " + std::strerror(we);
                 return nullptr;
             }
         } else {
             if (st.st_size < 0 || (uint64_t) st.st_size != file_bytes) {
+                fd_lock.unlock();
                 close(fd);
                 note = "shared arena " + shared_file + " is " +
                        std::to_string((unsigned long long) st.st_size) + " B, expected " +
@@ -475,11 +496,13 @@ static void* alloc_region_raw(uint64_t bytes, RegionBacking& got, std::string& n
             if (!pread_exact(fd, &hdr, sizeof hdr, 0) ||
                 std::memcmp(hdr.magic, kSharedArenaMagic, sizeof hdr.magic) != 0 ||
                 hdr.version != 1 || hdr.header_bytes != kSharedArenaHeaderBytes || hdr.arena_bytes != bytes) {
+                fd_lock.unlock();
                 close(fd);
                 note = "shared arena " + shared_file + " has an incompatible or missing header";
                 return nullptr;
             }
             if (hdr.arena_hash != shared_hash) {
+                fd_lock.unlock();
                 close(fd);
                 char b[256];
                 std::snprintf(b, sizeof b,
@@ -493,6 +516,7 @@ static void* alloc_region_raw(uint64_t bytes, RegionBacking& got, std::string& n
 
         void* map = mmap(nullptr, (size_t) file_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         const int e = errno;
+        fd_lock.unlock();
         close(fd);
         if (map == MAP_FAILED) {
             note = "cannot map shared arena " + shared_file + ": " + std::strerror(e);

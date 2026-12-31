@@ -24,7 +24,7 @@ from serve.security import (frame_ancestors, host_allowed, host_names_for, key_m
                             peer_of, remote_reason, url_host)
 from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
-from serve.router import POOL_PREFIX_CHARS, Router
+from serve.router import POOL_PREFIX_MAX_CHARS, Router
 from serve.startup import RETRY_AFTER_S
 from serve.service_core import QUEUE_BEAT_S
 from serve.service import Service
@@ -279,11 +279,11 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             prefix = ""
             if live is not None and not live.session and self.svc in router.pools and not self._req_no_store:
                 if messages is None:
-                    prefix = "text\n" + prompt[:POOL_PREFIX_CHARS]
+                    prefix = "text\n" + prompt[:POOL_PREFIX_MAX_CHARS]
                 else:
                     # Each message has its own boundary so adding turns preserves the earlier prefix.
                     chunks = ["chat\n"]
-                    remaining = POOL_PREFIX_CHARS - len(chunks[0])
+                    remaining = POOL_PREFIX_MAX_CHARS - len(chunks[0])
                     for message in messages:
                         chunk = json.dumps(message, sort_keys=True, ensure_ascii=False)[:remaining] + "\n"
                         chunks.append(chunk)
