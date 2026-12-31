@@ -268,9 +268,10 @@ Flow SessionRequest::read_to(int64_t to) {
             // windows already pace every decode round on a worker thread.
             const bool custom_pacing = rt_.prefill_pacer_.custom_pacing();
             const int eff_window_rows =
-                batch_running ? rt_.prefill_pacer_.effective_window(
-                                    window_rows, rt_.session().prefill_concurrent_max_rows(), beside_rows)
-                              : window_rows;
+                (batch_running && custom_pacing)
+                    ? rt_.prefill_pacer_.effective_window(
+                          window_rows, rt_.session().prefill_concurrent_max_rows(), beside_rows)
+                    : window_rows;
             const int max_between_slice =
                 (batch_running && active_dec > 0 && eff_window_rows > 0 && beside_rows > eff_window_rows)
                     ? rt_.prefill_pacer_.slice_cap(eff_window_rows, active_dec)

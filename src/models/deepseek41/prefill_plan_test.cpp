@@ -669,13 +669,14 @@ int main() {
         CHECK(concurrent_max_chunk(stq, false) == kStqShortChunk);
         CHECK(concurrent_max_chunk(mmq, true) == kShortChunk);
         CHECK(concurrent_max_chunk(mmq, false) == kShortChunk);
-        // reuse_batch_workspace: default (grow=false) preserves exact baseline guard; grow=true never pins an
-        // undersized solo 1024 workspace at 1024 (even if planned_chunk is 0 or 8192), grows cold between_hold
-        // 1024->4096->8192, and avoids thrashing on tight-VRAM between_hold fallback.
+        // reuse_batch_workspace: default (grow=false) preserves exact baseline guard; grow=true grows undersized solo
+        // workspaces (planned_chunk=0 or smaller), avoids tight-VRAM thrashing on repeated solo/between_hold batches
+        // when planned_chunk already reached target_cap, and grows cold between_hold 1024->4096->8192.
         CHECK(!reuse_batch_workspace(stq, 1024, 4096, false, false, false, true, 0, false));
         CHECK(reuse_batch_workspace(stq, 4096, 8192, false, false, false, true, 0, false));
         CHECK(!reuse_batch_workspace(stq, 1024, 8192, false, false, false, true, 0, true));
-        CHECK(!reuse_batch_workspace(stq, 1024, 8192, false, false, false, true, 8192, true));
+        CHECK(!reuse_batch_workspace(stq, 1024, 8192, false, false, false, true, 1024, true));
+        CHECK(reuse_batch_workspace(stq, 4096, 8192, false, false, false, true, 8192, true));
         CHECK(!reuse_batch_workspace(stq, 1024, 4096, false, true, true, true, 1024, true));
         CHECK(!reuse_batch_workspace(stq, 4096, 8192, false, true, true, true, 4096, true));
         CHECK(reuse_batch_workspace(stq, 4096, 4608, false, true, true, true, 8192, true));

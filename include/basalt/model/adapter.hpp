@@ -221,9 +221,9 @@ public:
     /// (`--prefill-gap-ms` / `--prefill-min-chunk`) are enabled. Defaults to `prefill_window_rows()` so models stay
     /// within their standard concurrent ceiling unless they opt in.
     virtual int prefill_concurrent_max_rows() const { return prefill_window_rows(); }
-    /// True when prefill_chunk() internally splits reads at canonical multiples of prefill_window_rows() (so the
-    /// serving loop must keep full-width chunks aligned to the canonical grid rather than advancing from arbitrary
-    /// cached offsets). Models whose prefill handles arbitrary offsets cleanly may return false.
+    /// True when the serving loop must keep full-width concurrent chunks aligned to canonical multiples of
+    /// `prefill_window_rows()` (default true, required by models that split internally on the canonical grid).
+    /// Models whose prefill handles arbitrary full-width offsets safely under custom pacing overrides may return false.
     virtual bool prefill_canonical_grid() const { return true; }
     /// The fewest rows a chunk of that grid holds; a shorter first or last one is read with its neighbor (a model whose
     /// prompt path computes a short chunk in another precision). 0: the first and last chunks are what the grid leaves.

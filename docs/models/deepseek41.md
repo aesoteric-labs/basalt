@@ -212,7 +212,9 @@ One request runs at a time unless `--max-running N` asks for up to 64 slots, on 
 rings, compressor state, logits and drafter rows are one region of the card's KV pool, mapped with its first position, and its
 compressed caches come from the same pool as the conversation grows; the expert tier is sized beside one conversation of the whole
 context, as with one slot. A slot's prompt reads in 4,096-token chunks of the canonical grid with the other slots' windows between
-them ([continuous batching](../architecture/continuous.md#experts-in-ram)). With experts in RAM a batch's rows reach other experts
+them ([continuous batching](../architecture/continuous.md#experts-in-ram)); with `--prefill-gap-ms` or `--prefill-min-chunk`,
+STQ/EXL3 packs with bounded tier lending may expand concurrent chunks up to 8,192 tokens and advance full-width chunks directly
+from the current position to avoid leading alignment slivers. With experts in RAM a batch's rows reach other experts
 than one slot's window, so a request's tokens are not the same alone and batched.
 
 ## Runtime edits and weight overrides

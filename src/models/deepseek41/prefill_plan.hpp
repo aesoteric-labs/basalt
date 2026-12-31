@@ -170,10 +170,10 @@ inline bool reuse_prompt_workspace(const Dims& d, int current_cap, int plan_toke
 /// Whether `Session::prefill_batch()` should reuse an open workspace of capacity `current_cap` for `plan_tokens`.
 /// When `grow_workspace` is false (default interactive path), preserves the exact baseline capacity guard
 /// (`current_cap >= min(plan_tokens, concurrent_chunk)`). When `grow_workspace` is true (explicit pacing override),
-/// non-`between_hold` workspaces must cover up to `min(target_chunk(plan_tokens), concurrent_max_chunk)` so an
-/// undersized solo workspace is never pinned across wider batches, while `between_hold` workspaces grow cleanly when
-/// `target_chunk(plan_tokens)` exceeds the `planned_chunk` that `make_prefill_fit()` attempted without thrashing on
-/// tight-VRAM fallback.
+/// non-`between_hold` workspaces grow to cover up to `min(target_chunk(plan_tokens), concurrent_max_chunk)` when
+/// `planned_chunk <= 0` or `target_cap > planned_chunk` (never pinning an undersized solo workspace while avoiding
+/// tight-VRAM thrashing when `make_prefill_fit()` already attempted `planned_chunk >= target_cap`), and `between_hold`
+/// workspaces grow cleanly when `target_chunk(plan_tokens)` exceeds `planned_chunk`.
 inline bool reuse_batch_workspace(const Dims& d, int current_cap, int plan_tokens, bool short_prompt,
                                   bool between_hold, bool between, bool can_bounded_lend,
                                   int planned_chunk = 0, bool grow_workspace = false) {
@@ -183,7 +183,7 @@ inline bool reuse_batch_workspace(const Dims& d, int current_cap, int plan_token
     }
     if (!between_hold) {
         const int target_cap = std::min(target_chunk(plan_tokens), concurrent_max_chunk(d, can_bounded_lend));
-        if (current_cap < target_cap) return false;
+        if (current_cap < target_cap && (planned_chunk <= 0 || target_cap > planned_chunk)) return false;
     }
     return reuse_prompt_workspace(d, current_cap, plan_tokens, short_prompt, between_hold, between, planned_chunk);
 }

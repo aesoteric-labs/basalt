@@ -59,9 +59,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (!prefill_ && plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens));
             // the caches take their memory before the prompt workspaces do
             if (!ensure_positions_for_prompt(r.pos + r.n_tokens, err)) return positions_failed(err);
-            // Under explicit pacing overrides expanding above the default concurrent chunk, top up bounded partial
-            // lending if KV growth reduced free VRAM before make_prefill_fit().
+            // Under explicit pacing overrides on packs that expand above the default concurrent chunk, top up bounded
+            // partial lending if KV growth reduced free VRAM before make_prefill_fit().
             if (!prefill_ && r.grow_workspace && bounded_lend &&
+                prefillp::concurrent_max_chunk(pdims, bounded_lend) > prefillp::concurrent_chunk(pdims, bounded_lend) &&
                 plan_tokens > prefillp::concurrent_chunk(pdims, bounded_lend))
                 lend_tiers(prefill_lend_bytes(plan_tokens));
             if (!prefill_ && !make_prefill_fit(plan_tokens, err, first_min)) {
