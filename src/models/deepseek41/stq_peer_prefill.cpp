@@ -14,6 +14,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/prefill/stq_fp16_gemm.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"   // gather_f32_to_f16, swiglu_interleaved_clamped_f16
 #include "models/deepseek41/prefill_plan.hpp"
 
@@ -72,6 +73,7 @@ struct StqPeerPrefill::Impl {
     void* d_blas_ws_ = nullptr;
 
     float* d_x_ = nullptr;
+    float *d_x_scale_ = nullptr, *d_row_scale_ = nullptr, *d_h_scale_ = nullptr;
     float *d_acc_ = nullptr, *d_w_ = nullptr;
     int32_t *d_tok_ = nullptr, *d_pair_ = nullptr, *d_ident_ = nullptr;
     uint16_t *d_xq1_ = nullptr, *d_xq2_ = nullptr;
@@ -104,6 +106,7 @@ struct StqPeerPrefill::Impl {
     struct Job {
         const float* x_main = nullptr;
         const uint16_t* x_f16_main = nullptr;
+        const float* x_f16_scales_main = nullptr;
         const float* w_main = nullptr;
         int w_len = 0;
         bool use_f16_x = false;
@@ -228,6 +231,9 @@ struct StqPeerPrefill::Impl {
         const int64_t n = d.n_embd, ff = d.n_ff, cr = chunk_rows_;
         const size_t x_elem_bytes = fp16_x_only_ ? sizeof(uint16_t) : sizeof(float);
         bool ok = dv(d_x_, (size_t) d.max_tokens * (size_t) n * x_elem_bytes) &&
+                  dv(d_x_scale_, (size_t) d.max_tokens * sizeof(float)) &&
+                  dv(d_row_scale_, (size_t) cr * sizeof(float)) &&
+                  dv(d_h_scale_, (size_t) cr * sizeof(float)) &&
                   dv(d_tok_, (size_t) d.max_rows * 4) && dv(d_ident_, (size_t) cr * 4) &&
                   dv(d_xq1_, (size_t) cr * (size_t) n * 2) && dv(d_xq2_, (size_t) cr * (size_t) ff * 2) &&
                   dv(d_gu_, (size_t) cr * 2 * (size_t) ff * 4) &&
@@ -353,7 +359,7 @@ struct StqPeerPrefill::Impl {
         dev_.clear();
         pin_.clear();
         d_blas_ws_ = nullptr;
-        d_x_ = d_acc_ = d_w_ = nullptr;
+        d_x_ = d_x_scale_ = d_row_scale_ = d_h_scale_ = d_acc_ = d_w_ = nullptr;
         d_tok_ = d_pair_ = d_ident_ = nullptr;
         d_xq1_ = d_xq2_ = nullptr;
         d_gu_ = nullptr;
@@ -466,6 +472,10 @@ struct StqPeerPrefill::Impl {
     bool queue_large(const StqPeerPrefill::Expert& e, const Job& job, int64_t tok_off) {
         const int n = d.n_embd, ff = d.n_ff;
         const float one = 1.0f, zero = 0.0f;
+        const uint16_t h_one = 0x3c00u, h_zero = 0x0000u;
+        namespace sf16 = basalt::prefill::stq_fp16;
+        const sf16::StqPrefillPath stq_path =
+            sf16::select_stq_prefill_path(n, ff, job.clamp_limit, d.reproducible, sf16::device_cc_cached(peer_device));
         const void* blob_dev = nullptr;
         int blob_slot = -1;
         if (!stage_blob(e, blob_dev, blob_slot)) return false;
@@ -480,27 +490,98 @@ struct StqPeerPrefill::Impl {
             return false;
 
         if (!ck(cudaStreamWaitEvent(comp_st_, dq_ready_ev_[dq], 0), "comp wait dq")) return false;
+        const size_t gu_cap_bytes = (size_t) chunk_rows_ * 2 * (size_t) ff * sizeof(float);
         for (int64_t r0 = 0; r0 < e.n; r0 += chunk_rows_) {
             const int nc = (int) std::min<int64_t>(chunk_rows_, e.n - r0);
             const int ob = job.reduce_out ? 0 : (int) (out_seq_++ & 1);
             if (!job.reduce_out && !ck(cudaStreamWaitEvent(comp_st_, out_free_ev_[ob], 0), "wait out_free"))
                 return false;
-            if (job.use_f16_x)
-                gather_f16((const uint16_t*) d_x_, d_tok_ + tok_off + r0, d_xq1_, nc, n, comp_st_);
-            else
-                gather_f32_to_f16(d_x_, d_tok_ + tok_off + r0, d_xq1_, nc, n, comp_st_);
-            if (cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, 2 * ff, nc, n, &one, dq_gu_[dq], CUDA_R_16F, n, d_xq1_,
-                             CUDA_R_16F, n, &zero, d_gu_, CUDA_R_32F, 2 * ff, CUBLAS_COMPUTE_32F,
-                             CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
-                failc("gate/up GEMM");
-                return false;
-            }
-            swiglu_interleaved_clamped_f16(d_gu_, d_xq2_, nc, ff, job.clamp_limit, comp_st_);
-            if (cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, n, nc, ff, &one, dq_dn_[dq], CUDA_R_16F, ff, d_xq2_,
-                             CUDA_R_16F, ff, &zero, d_out_[ob], CUDA_R_32F, n, CUBLAS_COMPUTE_32F,
-                             CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
-                failc("down GEMM");
-                return false;
+            if (stq_path == sf16::StqPrefillPath::GroupedMmaHalfAcc) {
+                sf16::StqGroupedGuArgs ga{};
+                ga.n_experts = 1;
+                ga.w_gu[0] = dq_gu_[dq];
+                ga.h_row_off[0] = 0;
+                ga.rows[0] = nc;
+                ga.h_f16 = d_xq2_;
+                ga.n_embd = n;
+                ga.n_ff = ff;
+                ga.clamp_limit = job.clamp_limit;
+                if (job.use_f16_x && job.x_f16_scales_main) {
+                    ga.tok_idx[0] = d_tok_ + tok_off + r0;
+                    ga.x_f16 = reinterpret_cast<const uint16_t*>(d_x_);
+                    ga.x_scales = d_x_scale_;
+                } else {
+                    if (job.use_f16_x)
+                        sf16::gather_f16_rowscaled(reinterpret_cast<const uint16_t*>(d_x_), d_tok_ + tok_off + r0,
+                                                   d_xq1_, d_row_scale_, nc, n, comp_st_);
+                    else
+                        sf16::gather_f32_to_f16_rowscaled(d_x_, d_tok_ + tok_off + r0, d_xq1_, d_row_scale_, nc, n,
+                                                          comp_st_);
+                    ga.tok_idx[0] = nullptr;
+                    ga.x_row_off[0] = 0;
+                    ga.x_f16 = d_xq1_;
+                    ga.x_scales = d_row_scale_;
+                }
+                sf16::grouped_gu_swiglu_f16(ga, comp_st_);
+                sf16::StqGroupedDownArgs da{};
+                da.n_experts = 1;
+                da.w_dn[0] = dq_dn_[dq];
+                da.h_row_off[0] = 0;
+                da.out_row_off[0] = 0;
+                da.rows[0] = nc;
+                da.h_f16 = d_xq2_;
+                da.out_f32 = d_out_[ob];
+                da.n_embd = n;
+                da.n_ff = ff;
+                sf16::grouped_down_f16(da, comp_st_);
+            } else if (stq_path == sf16::StqPrefillPath::CublasF16RowScaled &&
+                       (size_t) nc * (size_t) std::max(2 * ff, n) * sizeof(uint16_t) <= gu_cap_bytes) {
+                if (job.use_f16_x && job.x_f16_scales_main)
+                    sf16::gather_f16_with_scales(reinterpret_cast<const uint16_t*>(d_x_), d_x_scale_,
+                                                 d_tok_ + tok_off + r0, d_xq1_, d_row_scale_, nc, n, comp_st_);
+                else if (job.use_f16_x)
+                    sf16::gather_f16_rowscaled(reinterpret_cast<const uint16_t*>(d_x_), d_tok_ + tok_off + r0, d_xq1_,
+                                               d_row_scale_, nc, n, comp_st_);
+                else
+                    sf16::gather_f32_to_f16_rowscaled(d_x_, d_tok_ + tok_off + r0, d_xq1_, d_row_scale_, nc, n,
+                                                      comp_st_);
+                auto* const gu_f16 = reinterpret_cast<uint16_t*>(d_gu_);
+                if (cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, 2 * ff, nc, n, &h_one, dq_gu_[dq], CUDA_R_16F, n,
+                                 d_xq1_, CUDA_R_16F, n, &h_zero, gu_f16, CUDA_R_16F, 2 * ff, CUBLAS_COMPUTE_16F,
+                                 CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                    failc("gate/up FP16-acc GEMM");
+                    return false;
+                }
+                sf16::swiglu_interleaved_clamped_f16_rowscaled(gu_f16, d_row_scale_, d_xq2_, d_h_scale_, nc, ff,
+                                                               job.clamp_limit, comp_st_);
+                if (cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, n, nc, ff, &h_one, dq_dn_[dq], CUDA_R_16F, ff, d_xq2_,
+                                 CUDA_R_16F, ff, &h_zero, gu_f16, CUDA_R_16F, n, CUBLAS_COMPUTE_16F,
+                                 CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                    failc("down FP16-acc GEMM");
+                    return false;
+                }
+                sf16::rescale_f16_to_f32(gu_f16, d_h_scale_, d_out_[ob], nc, n, comp_st_);
+            } else {
+                if (job.use_f16_x && job.x_f16_scales_main)
+                    sf16::gather_f16_unscale(reinterpret_cast<const uint16_t*>(d_x_), d_x_scale_, d_tok_ + tok_off + r0,
+                                             d_xq1_, nc, n, comp_st_);
+                else if (job.use_f16_x)
+                    gather_f16((const uint16_t*) d_x_, d_tok_ + tok_off + r0, d_xq1_, nc, n, comp_st_);
+                else
+                    gather_f32_to_f16(d_x_, d_tok_ + tok_off + r0, d_xq1_, nc, n, comp_st_);
+                if (cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, 2 * ff, nc, n, &one, dq_gu_[dq], CUDA_R_16F, n,
+                                 d_xq1_, CUDA_R_16F, n, &zero, d_gu_, CUDA_R_32F, 2 * ff, CUBLAS_COMPUTE_32F,
+                                 CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                    failc("gate/up GEMM");
+                    return false;
+                }
+                swiglu_interleaved_clamped_f16(d_gu_, d_xq2_, nc, ff, job.clamp_limit, comp_st_);
+                if (cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, n, nc, ff, &one, dq_dn_[dq], CUDA_R_16F, ff, d_xq2_,
+                                 CUDA_R_16F, ff, &zero, d_out_[ob], CUDA_R_32F, n, CUBLAS_COMPUTE_32F,
+                                 CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                    failc("down GEMM");
+                    return false;
+                }
             }
             if (job.reduce_out) {
                 basalt::kernels::accum_weighted_rows(d_acc_, d_out_[0], d_tok_ + tok_off + r0, d_w_,
@@ -528,6 +609,11 @@ struct StqPeerPrefill::Impl {
             if (!ck(cudaMemcpyPeerAsync(d_x_, peer_device, job.x_f16_main, main_device,
                                         (size_t) job.n_tokens * (size_t) n * sizeof(uint16_t), copy_st_),
                     "copy x_f16 to peer"))
+                return;
+            if (job.x_f16_scales_main &&
+                !ck(cudaMemcpyPeerAsync(d_x_scale_, peer_device, job.x_f16_scales_main, main_device,
+                                        (size_t) job.n_tokens * sizeof(float), copy_st_),
+                    "copy x_f16_scales to peer"))
                 return;
         } else {
             if (!ck(cudaMemcpyPeerAsync(d_x_, peer_device, job.x_main, main_device,
@@ -614,7 +700,7 @@ void StqPeerPrefill::close() { m_->close(); }
 
 bool StqPeerPrefill::run(const float* x_main, int n_tokens, float clamp_limit, const std::vector<Expert>& experts,
                          float* dst_main, void* main_stream, std::string& err, const uint16_t* x_f16_main,
-                         const float* w_main, int w_len, void* x_ready_ev) {
+                         const float* w_main, int w_len, void* x_ready_ev, const float* x_f16_scales) {
     Impl* const m = m_;
     if (!m->open_) {
         err = "deepseek41: stq peer prefill: not open";
@@ -708,6 +794,7 @@ bool StqPeerPrefill::run(const float* x_main, int n_tokens, float clamp_limit, c
     }
     m->job_.x_main = x_main;
     m->job_.x_f16_main = x_f16_main;
+    m->job_.x_f16_scales_main = x_f16_scales;
     m->job_.w_main = w_main;
     m->job_.w_len = w_len;
     m->job_.use_f16_x = m->fp16_x_only_ || (x_f16_main != nullptr && !any_fused);

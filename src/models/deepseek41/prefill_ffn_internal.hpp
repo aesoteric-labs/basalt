@@ -23,8 +23,10 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/prefill/dense_tc_gemm.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/peer_share.hpp"
+#include "basalt/prefill/stq_fp16_gemm.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/ops.hpp"
@@ -249,7 +251,7 @@ private:
     cudaStream_t copy_ = nullptr, ids_st_ = nullptr;
     cudaEvent_t ids_ev_in_ = nullptr, ids_ev_out_ = nullptr, x_f16_ev_ = nullptr;
     int ids_staged_layer_ = -1, ids_staged_tokens_ = 0;
-    bool ids_x_f16_ready_ = false;
+    bool ids_x_f16_ready_ = false, ids_x_f16_scaled_ = false;
     uint64_t launch_ = 0;
     bool ahead_ = false, ahead_primed_ = false, ahead_ready_ = false;
     int run_layers_ = 0;
@@ -282,9 +284,10 @@ private:
     size_t slot_ = 0;
     std::vector<void*> dev_, pinned_;
     uint64_t dev_bytes_ = 0;
-    size_t xq1_bytes_ = 0;
+    size_t xq1_bytes_ = 0, gu_bytes_ = 0;
     void *xq1_ = nullptr, *xq2_ = nullptr, *xq_tok_ = nullptr;
     uint16_t* x_f16_ = nullptr;
+    float *x_scale_ = nullptr, *stq_row_scale_ = nullptr, *stq_h_scale_ = nullptr;
     int32_t *ident_ = nullptr, *sbnd_ = nullptr;
     float *gu_ = nullptr, *rows_ = nullptr;
     int32_t* map_ = nullptr;                 // [pair] the row of the layer's rows that holds it

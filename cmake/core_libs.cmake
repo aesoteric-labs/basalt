@@ -96,6 +96,8 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/kernels/cuda/sampler.cu
     src/kernels/cuda/elementwise.cu
     src/models/deepseek41/prefill_ffn.cu   # swiglu_split_clamped: the activation of DeepSeek's peer prompt share
+    src/prefill/stq_fp16_gemm.cu           # STQ/EXL3 FP16-acc prefill kernels on peer cards
+    src/prefill/dense_tc_q8_sm86.cu        # block-32 Q8_0xQ8_1 Tensor Core GEMM for sm_80/86/89
     src/models/hy4flash/kernels/ops.cu     # swiglu_split_clamped: the activation of Hy4-flash's peer prompt share
     PROPERTIES COMPILE_OPTIONS "${BASALT_PEER_ARCH_FLAGS}")
 endif()

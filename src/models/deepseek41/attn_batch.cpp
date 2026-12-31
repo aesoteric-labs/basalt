@@ -11,6 +11,7 @@
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/prefill_attn.hpp"
 #include "basalt/models/deepseek41/prefill_index.hpp"
+#include "basalt/prefill/dense_tc_gemm.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "models/deepseek41/attn_dense.hpp"
 #include "models/deepseek41/layer_ops.hpp"
@@ -97,6 +98,7 @@ public:
         namespace mmq = basalt::prefill::mmq;
         const size_t C = (size_t) cap_, S = (size_t) sub_;
         const Sizes z = sizes(c_.format, sub_, index_budget_);
+        xq_bytes_ = z.xq;
         bool ok = alloc(&xq_, z.xq) && alloc(&kvraw_, z.kvraw) && alloc(&qr_, z.qr) && alloc(&q_, z.q) &&
                   alloc(&attn_, z.attn) && alloc(&oa_, z.oa) && alloc(&ident_, z.ident) && alloc(&stage_, z.stage) &&
                   alloc(&mws_, z.mws) && alloc(&cws_, z.cws) && alloc(&iws_, z.iws) &&
@@ -361,8 +363,12 @@ private:
         if (qa->type != wkv->type) mmq::quantize(x, nullptr, xq_, qa->type, kAttnEmbd, kAttnEmbd, S, stream);
         gemm(qa, kAttnQRank, kAttnEmbd, xq_, S, qr_, stream);
         rms_norm_rows(qr_, (const float*) qan->ptr, kAttnQRank, g_.rms_eps, S, stream);
-        mmq::quantize(qr_, nullptr, xq_, qb->type, kAttnQRank, kAttnQRank, S, stream);
-        gemm(qb, kAttnHeads * kAttnHeadDim, kAttnQRank, xq_, S, q_, stream);
+        if (!basalt::prefill::dense_tc::try_dense_tc(basalt::prefill::dense_tc::ProjRole::WqB, il, qb->ptr, qb->type,
+                                                     qr_, q_, kAttnHeads * kAttnHeadDim, kAttnQRank, S,
+                                                     m_.tiers().reproducible, xq_, xq_bytes_, stream)) {
+            mmq::quantize(qr_, nullptr, xq_, qb->type, kAttnQRank, kAttnQRank, S, stream);
+            gemm(qb, kAttnHeads * kAttnHeadDim, kAttnQRank, xq_, S, q_, stream);
+        }
         rope_rows(q_, S * kAttnHeads, kAttnHeadDim, kAttnHeads, d_pos_ + pos_off,
                   caches.rope[g_.compress_ratio[(size_t) il] ? 1 : 0], false, stream);
         return true;
@@ -376,24 +382,32 @@ private:
             return false;
         }
         // wo_a is block-diagonal: group g multiplies column g of every token's [8][4096] attention row
-        mmq::quantize(attn_, wo_ids_, xq_, oa->type, kAttnGroupIn, kAttnGroupIn, (int64_t) kAttnGroups * S, stream);
-        mmq::Product p;
-        p.w = oa->ptr;
-        p.type = oa->type;
-        p.w_rows = kAttnOutRank;
-        p.w_cols = kAttnGroupIn;
-        p.expert_bytes = mmq::matrix_bytes(oa->type, kAttnOutRank, kAttnGroupIn);
-        p.n = kAttnGroups;
-        p.xq = xq_;
-        p.bounds = bounds_ + 2;
-        p.ids = wo_ids_;
-        p.total_rows = (int64_t) kAttnGroups * S;
-        p.max_rows = S;
-        p.dst = oa_;
-        p.ld_dst = kAttnOutRank;
-        ctx_.run(p, stream);
-        mmq::quantize(oa_, nullptr, xq_, ob->type, kAttnGroups * kAttnOutRank, kAttnGroups * kAttnOutRank, S, stream);
-        gemm(ob, kAttnEmbd, kAttnGroups * kAttnOutRank, xq_, S, out, stream);
+        if (!basalt::prefill::dense_tc::try_dense_tc_grouped(
+                basalt::prefill::dense_tc::ProjRole::WoA, il, oa->ptr, oa->type, attn_, oa_, kAttnOutRank, kAttnGroupIn,
+                S, kAttnGroups, kAttnGroups * kAttnOutRank, m_.tiers().reproducible, xq_, xq_bytes_, stream)) {
+            mmq::quantize(attn_, wo_ids_, xq_, oa->type, kAttnGroupIn, kAttnGroupIn, (int64_t) kAttnGroups * S, stream);
+            mmq::Product p;
+            p.w = oa->ptr;
+            p.type = oa->type;
+            p.w_rows = kAttnOutRank;
+            p.w_cols = kAttnGroupIn;
+            p.expert_bytes = mmq::matrix_bytes(oa->type, kAttnOutRank, kAttnGroupIn);
+            p.n = kAttnGroups;
+            p.xq = xq_;
+            p.bounds = bounds_ + 2;
+            p.ids = wo_ids_;
+            p.total_rows = (int64_t) kAttnGroups * S;
+            p.max_rows = S;
+            p.dst = oa_;
+            p.ld_dst = kAttnOutRank;
+            ctx_.run(p, stream);
+        }
+        if (!basalt::prefill::dense_tc::try_dense_tc(basalt::prefill::dense_tc::ProjRole::WoB, il, ob->ptr, ob->type,
+                                                     oa_, out, kAttnEmbd, kAttnGroups * kAttnOutRank, S,
+                                                     m_.tiers().reproducible, xq_, xq_bytes_, stream)) {
+            mmq::quantize(oa_, nullptr, xq_, ob->type, kAttnGroups * kAttnOutRank, kAttnGroups * kAttnOutRank, S, stream);
+            gemm(ob, kAttnEmbd, kAttnGroups * kAttnOutRank, xq_, S, out, stream);
+        }
         m_.apply_proj_edit(il, ProjEditSite::AttnWoB, out, S, stream);
         return true;
     }
@@ -545,6 +559,7 @@ private:
     void* stage_ = nullptr;
     std::vector<void*> allocs_;
     void *xq_ = nullptr, *cws_ = nullptr, *iws_ = nullptr;
+    size_t xq_bytes_ = 0;
     float *kvraw_ = nullptr, *qr_ = nullptr, *q_ = nullptr, *attn_ = nullptr, *oa_ = nullptr, *mws_ = nullptr;
     int32_t *d_pos_buf_ = nullptr, *h_pos_ = nullptr;
     cudaEvent_t pos_copied_ = nullptr;

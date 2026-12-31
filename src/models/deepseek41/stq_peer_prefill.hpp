@@ -26,6 +26,7 @@ public:
         uint64_t peer_reserve_bytes = 0;  // keep at least this free on peer after open()
         bool enable_reduce = false;       // allocate [max_tokens][n_embd] peer accumulator when VRAM permits
         bool allow_fp16_x = false;        // allow FP16-only d_x_ fallback when FP32 d_x_ does not fit on peer
+        bool reproducible = false;        // keep CUBLAS_COMPUTE_32F when --reproducible is set
     };
 
     struct Expert {
@@ -76,7 +77,8 @@ public:
     /// end of the layer (cutting P2P return volume by up to K/2 and avoiding H2D/P2P PCIe contention).
     bool run(const float* x_main, int n_tokens, float clamp_limit, const std::vector<Expert>& experts,
              float* dst_main, void* main_stream, std::string& err, const uint16_t* x_f16_main = nullptr,
-             const float* w_main = nullptr, int w_len = 0, void* x_ready_ev = nullptr);
+             const float* w_main = nullptr, int w_len = 0, void* x_ready_ev = nullptr,
+             const float* x_f16_scales = nullptr);
 
     /// Waits on host only until the worker thread finishes queuing peer work & D2Main copies, then orders
     /// `main_stream` (on main_device) behind `layer_done_ev_` via `cudaStreamWaitEvent`.
