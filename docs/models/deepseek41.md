@@ -113,21 +113,22 @@ bin/basalt serve DeepSeek-V4.1-Flash-1017-STQ-1.75bpw-Q8Trunk.basalt --gpu 0,1 -
 ## Cards
 
 `gpu` names the cards and `gpu-mode` what they do ([GPUs](../configuration/gpus.md)); `"gpu": "0,1", "gpu-mode": "peer"`, or `"gpu":
-"all"`. The model runs `peer` on up to five cards (the main card and four peers) and `split` on up to six (two or three compute
+"all"`. The model runs `peer` on up to five cards (the main card and four peers) and `split` on up to six (two to four compute
 stages plus optional trailing peer cards); `tensor` is refused with the modes it runs.
 
 - **Peer:** each card after the main one holds the second-card experts of one contiguous block of layers, the blocks sized to each
   card's free memory (or by `gpu-share`) so that every layer keeps the same number of peer slots. A peer that would hold nothing is
   refused. The peer computes its experts in every decode window and its share of each prompt chunk. An sm_89 peer is taken in a
-  `-DPEER_ADA=ON` build, an sm_86 or sm_80 peer in a `-DPEER_AMPERE=ON` build, and an sm_75 peer (STQ/EXL3 routed experts only)
+  `-DPEER_ADA=ON` build, an sm_86 or sm_80 peer in a `-DPEER_AMPERE=ON` build, and an sm_75 peer
   in a `-DPEER_TURING=ON` build ([older peer card](../configuration/gpus.md#an-older-peer-card)). Best for strongly asymmetric pairs (such as a large main card with a smaller/slower peer) or
   three to five cards.
-- **Split:** a two- or three-card layer split (with optional trailing peer cards at `idx >= 2`, including older Ada, Ampere, or
-  STQ-only Turing peers): the first card runs embeddings, vision, and the early layers, the last compute stage runs the final
-  layers with the output head and sampling; each compute card runs its own expert tier over one shared CPU expert pool (plus any
-  trailing peer cards as shared expert stores), and the DSpark drafter is
-  placed dynamically on whichever card balances memory better (streaming target features asynchronously across the cut). The cut is
-  chosen automatically from live free VRAM on cache-owning layer boundaries. Best for symmetric cards, where splitting dense
+- **Split:** a two- to four-card layer split (with optional trailing peer cards at `idx >= 2`, including older Ada, Ampere, or
+  Turing peers): the first card runs embeddings, vision, and the early layers, the last compute stage runs the final
+  layers with the output head and sampling; with `-DPEER_TURING=ON`, interior non-head compute stages can run on sm_75 cards
+  while keeping the head, drafter, and vision strictly on main-arch cards. Each compute card runs its own expert tier over one
+  shared CPU expert pool (plus any trailing peer cards as shared expert stores), and the DSpark drafter is
+  placed dynamically on whichever main-arch card balances memory better (streaming target features asynchronously across the cut). The cut is
+  chosen automatically from live free VRAM and stage bandwidth on cache/index layer boundaries. Best for symmetric or near-symmetric cards, where splitting dense
   weights and KV caches raises per-layer VRAM residency on every stage; on strongly asymmetric pairs,
   `peer` stays faster because the slower card paces its layers.
 - **Quality:** against one card a peer differs at CPU-against-GPU expert rounding (KLD 0.01 on the reference's own picks, BF16 KLD gate

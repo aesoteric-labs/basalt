@@ -277,10 +277,46 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
             y_base[(int64_t) (col0 + 8 * ct + col) * y_col_stride + row0 + row] = __fadd_rn(r0, r1);
         }
     }
+#elif defined(__CUDA_ARCH__)
+    (void) s_part;
+    const int wp = tid >> 5, lane = tid & 31;
+    const int nb = n_in / 32;
+    const int64_t rb = row_bytes<TY>(n_in);
+    const int nc = min(8 * CT, ncols - col0);
+    if (nc <= 0) return;
+    for (int r = wp; r < RPB; r += WPB) {
+        const uint8_t* wr = w_base + (int64_t) (row0 + r) * rb;
+        float acc[8 * CT];
+#pragma unroll
+        for (int c = 0; c < 8 * CT; ++c) acc[c] = 0.0f;
+        for (int u = 0; u < nb; ++u) {
+            float wv = 0.0f;
+            if constexpr (TY == 46) {
+                const uint8_t* ba = wr + (u >> 2) * kMxBlock;
+                const float dw = mxmma::ue8m0_f32(__ldg(ba + (u & 3)));
+                const uint8_t q = __ldg(ba + 4 + 32 * (u & 3) + lane);
+                wv = dw * __half2float(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) q, __NV_E4M3)));
+            } else {
+                const uint16_t b = __ldg(reinterpret_cast<const uint16_t*>(wr) + 32 * u + lane);
+                wv = __uint_as_float((uint32_t) b << 16);
+            }
+            for (int c = 0; c < nc; ++c) {
+                const uint32_t* xp = x_base + (int64_t) (col0 + c) * x_col_words + 9 * u;
+                const float d = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(xp))));
+                const int8_t qx = __ldg(reinterpret_cast<const int8_t*>(xp + 1) + lane);
+                acc[c] = __fmaf_rn(wv, (float) qx * d, acc[c]);
+            }
+        }
+        for (int c = 0; c < nc; ++c) {
+            float s = acc[c];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+            if (lane == 0) y_base[(int64_t) (col0 + c) * y_col_stride + row0 + r] = s;
+        }
+    }
 #else
     (void) w_base; (void) x_base; (void) y_base; (void) n_in; (void) ncols;
     (void) x_col_words; (void) y_col_stride; (void) row0; (void) col0; (void) tid; (void) s_part;
-    __trap();
 #endif
 }
 

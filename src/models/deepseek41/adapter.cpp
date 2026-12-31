@@ -84,7 +84,7 @@ public:
     bool reads_beside(const program::CommonOptions&) const override { return false; }
     // every cuBLAS handle in deepseek41 (STQ prefill, peer STQ prefill, vision) binds its own bounded workspace
     bool blas_own_workspaces() const override { return true; }
-    program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2 + kMaxSecondCards, 0, true, true, true}; }   // peer/split(+peer); peer_ada/peer_turing: STQ + prefill_ffn.cu build for older peers
+    program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2 + kMaxSecondCards, 0, true, true, true, true}; }   // peer/split(+peer); peer_ada/peer_turing/split_turing: STQ, MMQ, and non-head split compute stages build for older cards
     void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { DsModel::plan_memory(ask, out); }
 
 

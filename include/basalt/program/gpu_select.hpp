@@ -61,8 +61,10 @@ uint64_t reclaim_of(const std::vector<GpuReclaim>& reclaim, int card);
 /// Whether the card can be the main card: compute capability 12.0, or unknown (nothing to check against).
 bool gpu_main_supported(const GpuCard& c);
 /// Whether the card can be a peer card: as the main card, 8.9 with -DPEER_ADA=ON, 8.6/8.0 with -DPEER_AMPERE=ON,
-/// or 7.5 with -DPEER_TURING=ON (STQ/EXL3 routed experts only).
+/// or 7.5 with -DPEER_TURING=ON.
 bool gpu_peer_supported(const GpuCard& c);
+/// Whether the card is a Turing (sm_75) card compiled for non-head split compute stages (-DPEER_TURING=ON).
+bool gpu_turing_stage_supported(const GpuCard& c);
 
 /// "GPU 1 (RTX 5060 Ti)": the visible number the user types, and the name when known.
 std::string gpu_label(const std::vector<GpuCard>& visible, int index);
@@ -89,6 +91,7 @@ struct GpuModes {
     bool peer_ada = false;          ///< its peers' kernels are among those -DPEER_ADA=ON / -DPEER_AMPERE=ON compile for an older card
     bool split_peer = false;        ///< in split mode, trailing cards past the compute stages can act as shared peer expert stores
     bool peer_turing = false;       ///< its peers' kernels are among those -DPEER_TURING=ON compiles for sm_75
+    bool split_turing = false;      ///< in split mode, interior non-head compute stages can run on sm_75 with -DPEER_TURING=ON
 };
 
 /// Empty when `model` runs the choice's mode on that many cards of `visible`; else the refusal naming the model and the

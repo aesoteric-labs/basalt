@@ -129,7 +129,7 @@ namespace {
 // The index keys of the groups the call closed.
 void index_keys(const CompressArgs& a, const float* pre, const int32_t* row_of, const int32_t* pos, int n_tokens,
                 cudaStream_t s) {
-#if BASALT_CUDA_CC >= 90
+#if BASALT_CUDA_CC >= 90 && !defined(BASALT_PEER_TURING)
     const unsigned key_blocks = kKeyBlocks;
 #else
     const unsigned key_blocks = 1;
@@ -213,7 +213,7 @@ void compress_batch_dev(const CompressBatchDevArgs& a, const float* x, const int
                         row_of, a.format == CacheFormat::Fp8);
     check_launch("compress_batch_dev");
     if (a.w_idx_k && a.seg_comp_ik) {
-#if BASALT_CUDA_CC >= 90
+#if BASALT_CUDA_CC >= 90 && !defined(BASALT_PEER_TURING)
         const unsigned key_blocks = kKeyBlocks;
 #else
         const unsigned key_blocks = 1;
@@ -361,7 +361,7 @@ void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int
         const int sms = device_sms();
         if (n_tokens == 1) {
             const dim3 g(std::max(1, std::min(n_tiles, 6 * sms)), 1);
-            kernels::launch_pdl(idx_score_l2_tc_kernel, g, dim3(kL2Threads), kL2Smem, s, w.iq, w.iw, pos, a.comp_ik,
+            kernels::launch_pdl(idx_score_l2_tc_kernel, g, dim3(kL2Threads), l2_smem_bytes_dev(), s, w.iq, w.iw, pos, a.comp_ik,
                                 a.n_comp, a.ratio, a.block_size, (const int32_t*) nullptr, (const int32_t*) nullptr,
                                 w_scale, w.scores);
         } else if (n_tokens == 2) {
@@ -579,7 +579,7 @@ void indexer_rank_batch(const IndexerBatchArgs& a, const float* qr, const int32_
             const int n_tiles = (max_u_rows + kTcRows - 1) / kTcRows;
             if (max_nr == 1) {
                 const int gx = std::max(1, std::min(n_tiles, std::max(kL2Blocks, (6 * sms) / g_segs)));
-                kernels::launch_pdl(idx_score_l2_batch1_tc_kernel, dim3(gx, g_segs), dim3(kL2Threads), kL2Smem, s,
+                kernels::launch_pdl(idx_score_l2_batch1_tc_kernel, dim3(gx, g_segs), dim3(kL2Threads), l2_smem_bytes_dev(), s,
                                     iq_buf, iw_buf, qpos, a.ratio, a.block_size, a.cand_ids, a.cand_n, w_scale,
                                     scores_base, desc);
                 check_launch("idx_score_l2_batch1_tc");
@@ -700,7 +700,7 @@ void indexer_rank_batch(const IndexerBatchArgs& a, const float* qr, const int32_
                 d1.score_off[g] = desc.score_off[g];
             }
             const dim3 g(std::max(1, std::min(n_tiles, std::max(1, (6 * sms) / g_segs))), g_segs);
-            kernels::launch_pdl(idx_score_l2_batch1_tc_kernel, g, dim3(kL2Threads), kL2Smem, s, iq_buf, iw_buf, qpos,
+            kernels::launch_pdl(idx_score_l2_batch1_tc_kernel, g, dim3(kL2Threads), l2_smem_bytes_dev(), s, iq_buf, iw_buf, qpos,
                                 a.ratio, a.block_size, (const int32_t*) nullptr, (const int32_t*) nullptr, w_scale,
                                 scores_base, d1);
         } else if (max_nr == 2) {

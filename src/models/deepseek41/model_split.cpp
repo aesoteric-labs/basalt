@@ -2,6 +2,7 @@
 // drafter placement, and GPU reporting for DeepSeek-V4.1.
 #include "models/deepseek41/model.hpp"
 
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
@@ -69,6 +70,12 @@ model::GpuCards DsModel::split_compute_gpus(const model::GpuCards& gpus) {
         info.push_back(s);
     }
     const int nc = ctxp::split_compute_count(info, gpus.diag_same, gpus.diag_cut);
+    if (nc < 2) {
+        // Keep the invalid card in slot 1 so plan_split_layout reports a clear refusal instead of slicing to 0 cards.
+        model::GpuCards out = gpus;
+        out.cards.resize(2);
+        return out;
+    }
     if ((size_t) nc >= gpus.cards.size()) return gpus;
     model::GpuCards out = gpus;
     out.cards.resize((size_t) nc);
@@ -264,6 +271,18 @@ DsModel::SplitPlanOutcome DsModel::plan_split_layout(const model::GpuCards& comp
         out.error = "gpu-mode split: unsupported compute card count " + std::to_string(nc);
         return out;
     }
+    for (int edge : {0, nc - 1}) {
+        if ((size_t) edge < compute_gpus.cards.size()) {
+            const auto& ci = compute_gpus.cards[(size_t) edge].info;
+            if (ci.cc_major > 0 && !core::cuda_cc_is_ours(ci.cc_major, ci.cc_minor)) {
+                out.error = "gpu-mode split: card " + std::to_string(devices[(size_t) edge]) + " is sm_" +
+                            std::to_string(ci.cc_major) + std::to_string(ci.cc_minor) +
+                            "; card 0 and the head card must be " + core::cuda_cc_name() +
+                            " (place older cards after the main-arch compute cards as trailing peer stores, or remove --diag-gpu-cut)";
+                return out;
+            }
+        }
+    }
     if (nc > 2 && req.draft && !req.dfly_model.empty()) {
         out.error = "--dfly-model is not supported with 3+ split compute cards (L20..27 window rings and indexer selections are not on the head card)";
         return out;
@@ -296,6 +315,15 @@ DsModel::SplitPlanOutcome DsModel::plan_split_layout(const model::GpuCards& comp
                 forced_card = k;
                 break;
             }
+        if (forced_card >= 0 && (size_t) forced_card < compute_gpus.cards.size()) {
+            const auto& ci = compute_gpus.cards[(size_t) forced_card].info;
+            if (ci.cc_major > 0 && !core::cuda_cc_is_ours(ci.cc_major, ci.cc_minor)) {
+                out.error = "--diag-drafter-gpu: card " + std::to_string(req.drafter_device) + " is sm_" +
+                            std::to_string(ci.cc_major) + std::to_string(ci.cc_minor) + "; the drafter runs on " +
+                            core::cuda_cc_name() + " cards";
+                return out;
+            }
+        }
         if (forced_card < 0) out.forced_other_dev = true;
     }
     const bool has_dspark = req.draft && req.dfly_model.empty() && dsp_sizes.dense_weight_slab_bytes > 0;
@@ -457,6 +485,16 @@ DsModel::SplitPlanOutcome DsModel::plan_split_layout(const model::GpuCards& comp
     std::vector<uint64_t> room_v((size_t) nc, 0);
     for (int k = 0; k < nc && (size_t) k < room.size(); ++k) room_v[(size_t) k] = room[(size_t) k];
 
+    bool drafter_ok[ctxp::kMaxSplitCards];
+    for (int k = 0; k < nc; ++k) {
+        if ((size_t) k < compute_gpus.cards.size()) {
+            const auto& ci = compute_gpus.cards[(size_t) k].info;
+            drafter_ok[k] = ci.cc_major == 0 || core::cuda_cc_is_ours(ci.cc_major, ci.cc_minor);
+        } else {
+            drafter_ok[k] = true;
+        }
+    }
+
     if (forced_card >= 0)
         out.drafter_card = forced_card;
     else if (out.forced_other_dev)
@@ -466,7 +504,7 @@ DsModel::SplitPlanOutcome DsModel::plan_split_layout(const model::GpuCards& comp
                                                        expert_slot_bytes.data(), stage_layers.data(),
                                                        out.dsp_head, out.dsp_other, same_dev,
                                                        (uint64_t) std::max(g.n_used, 1), (uint64_t) g.n_expert,
-                                                       has_dspark ? dsp_total_on : nullptr);
+                                                       has_dspark ? dsp_total_on : nullptr, drafter_ok);
     if (has_dspark && !out.forced_other_dev && out.drafter_card != nc - 1) {
         out.dsp_other = dsp_on[(size_t) out.drafter_card].total_bytes;
         out.dsp_weights_other = dsp_on[(size_t) out.drafter_card].weights_bytes;

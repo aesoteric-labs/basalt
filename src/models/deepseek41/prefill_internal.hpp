@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <thread>
@@ -180,10 +181,29 @@ private:
             hc_mixes_prompt(x, fn ? (const float*) fn->ptr : nullptr, wf(il, scale_name), wf(il, base_name), T, hca,
                             cd.hc_ws, coef, st);
     }
+    static bool dev_supports_f32_rows_dot() noexcept {
+        static std::atomic<signed char> known[64]{};
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        signed char k = known[dev].load(std::memory_order_acquire);
+        if (k == 0) {
+            int major = 0;
+            if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
+            k = major >= 8 ? 1 : -1;
+            known[dev].store(k, std::memory_order_release);
+        }
+        return k > 0;
+    }
     void run_router(int il, const float* x, const float* bias, int n_tokens, const RouterArgs& ra, Card& cd,
                     cudaStream_t st) const {
         const DevTensor* g = m_.tensor(il, "ffn_gate_inp.weight");
-        if (n_tokens >= 256 && g_.n_embd % 32 == 0) {
+        if (n_tokens >= 256 && g_.n_embd % 32 == 0 && dev_supports_f32_rows_dot()) {
             if (g && g->type == 30)
                 kernels::f32_rows_dot(x, (const uint16_t*) g->ptr, cd.rlogits, n_tokens, g_.n_expert,
                                       (int64_t) g_.n_embd, st);

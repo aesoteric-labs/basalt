@@ -34,7 +34,10 @@ option(WERROR "Treat compiler warnings as errors" OFF)
 # allows a non-Blackwell card to serve as the expert tier, but adds build time.
 option(PEER_ADA "Compile peer kernels for sm_89 (Ada) in addition to sm_120" OFF)
 option(PEER_AMPERE "Compile peer kernels for sm_86 and sm_80 (Ampere) in addition to sm_120" OFF)
-option(PEER_TURING "Compile peer kernels for sm_75 (Turing) in addition to the main arch" OFF)
+option(PEER_TURING "Compile peer and DeepSeek-V4.1 compute-stage kernels for sm_75 (Turing) in addition to the main arch" OFF)
+if(PEER_TURING)
+  add_compile_definitions(BASALT_PEER_TURING=1)
+endif()
 option(BASALT_NVTX "NVTX ranges and marks in domain basalt (header-only, no cost without a tool attached)" ON)
 # The define and the include stay global on purpose: trace.hpp's inline Scope/mark must compile the same in every
 # translation unit. A CUDA toolkit installed without its nvtx3 headers builds with NVTX off.

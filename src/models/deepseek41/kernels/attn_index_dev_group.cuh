@@ -642,13 +642,12 @@ void launch_idx_score_grouped_dev_tc(int max_tiles, int sms, cudaStream_t s, con
                                      const int32_t* qpos, const void* const* seg_comp_ik, int r0, int max_n_comp,
                                      int score_ld, int ratio, int block_size, const int32_t* cand_ids, float w_scale,
                                      uint8_t* union_ws, const DevIdxPlan* plan, float* scores) {
-    constexpr size_t kSmem = tc_smem_bytes<kTok>();
-    static_assert(kSmem <= 49152, "MXFP4 grouped dev indexer smem fits in default 48 KB dynamic shared memory");
+    static_assert(tc_smem_bytes<kTok>() <= 49152, "MXFP4 grouped dev indexer smem fits in default 48 KB dynamic shared memory");
     constexpr int kBlocksPerSm = kTok == 2 ? 5 : kTok == 4 ? 4 : kTok == 6 ? 3 : 2;
     const int num_ctas = std::max(1, std::min(max_tiles, kBlocksPerSm * sms));
-    kernels::launch_pdl(idx_score_grouped_dev_tc_kernel<kTok>, dim3(num_ctas), dim3(kTok * 64), kSmem, s, iq, iw, qpos,
-                        seg_comp_ik, r0, max_n_comp, score_ld, ratio, block_size, cand_ids, w_scale, union_ws, plan,
-                        scores);
+    kernels::launch_pdl(idx_score_grouped_dev_tc_kernel<kTok>, dim3(num_ctas), dim3(kTok * 64),
+                        tc_smem_bytes_dev<kTok>(), s, iq, iw, qpos, seg_comp_ik, r0, max_n_comp, score_ld, ratio,
+                        block_size, cand_ids, w_scale, union_ws, plan, scores);
 }
 
 void gemv_bf16_cond(const uint16_t* w, const float* x, int n_tokens, int in, int out, float* y,
@@ -781,7 +780,7 @@ void run_indexer_rank_batch_dev(const IndexerBatchDevArgs& a, const float* qr, c
             if (nr == 1) {
                 const int n_tiles = (score_ld_l2 + kTcRows - 1) / kTcRows;
                 const int gx = std::max(1, std::min(n_tiles, std::max(kL2Blocks, 6 * sms)));
-                kernels::launch_pdl(idx_score_l2_tc_dev_kernel, dim3(gx, 1), dim3(kL2Threads), kL2Smem, s, iq_buf,
+                kernels::launch_pdl(idx_score_l2_tc_dev_kernel, dim3(gx, 1), dim3(kL2Threads), l2_smem_bytes_dev(), s, iq_buf,
                                     iw_buf, qpos, a.seg_comp_ik, a.row_seg, r0, a.max_n_comp, score_ld_l2, a.ratio,
                                     a.block_size, a.cand_ids, a.cand_n, w_scale, plan->row_dense, scores_base);
                 check_launch("idx_score_l2_tc_dev");
@@ -831,7 +830,7 @@ void run_indexer_rank_batch_dev(const IndexerBatchDevArgs& a, const float* qr, c
             if (nr == 1) {
                 const int n_tiles = (a.max_n_comp + kTcRows - 1) / kTcRows;
                 const int gx = std::max(1, std::min(n_tiles, 6 * sms));
-                kernels::launch_pdl(idx_score_l2_tc_dev_kernel, dim3(gx, 1), dim3(kL2Threads), kL2Smem, s, iq_buf,
+                kernels::launch_pdl(idx_score_l2_tc_dev_kernel, dim3(gx, 1), dim3(kL2Threads), l2_smem_bytes_dev(), s, iq_buf,
                                     iw_buf, qpos, a.seg_comp_ik, a.row_seg, r0, a.max_n_comp, a.max_n_comp, a.ratio,
                                     a.block_size, (const int32_t*) nullptr, (const int32_t*) nullptr, w_scale,
                                     plan->row_dense, scores_base);

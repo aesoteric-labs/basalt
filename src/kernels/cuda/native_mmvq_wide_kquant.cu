@@ -340,6 +340,7 @@ native_q6k_mma_fast_wide_kernel(const WideQ6KBlock* __restrict__ w, const WideQ8
 
 // ---- Q5_K & Q4_K -------------------------------------------------------------------------------
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void decode_q45_scales(const uint8_t* __restrict__ scales_bytes, int j,
                                                   int& sc0, int& sc1, int& m0, int& m1) {
     const uint16_t* scales = reinterpret_cast<const uint16_t*>(scales_bytes);
@@ -355,6 +356,7 @@ __device__ __forceinline__ void decode_q45_scales(const uint8_t* __restrict__ sc
     m0 = int(a1 & 0xffu);
     m1 = int((a1 >> 8) & 0xffu);
 }
+#endif
 
 template <bool IsQ5K, int NTILES>
 __global__ void __launch_bounds__(256, NTILES <= 2 ? 2 : 1)

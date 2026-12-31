@@ -221,7 +221,18 @@ bool supported(int t) {
 
 bool fits(int t, int64_t w_rows) {
     if (!supported(t)) return false;
-    if (t == kMxfp8) return w_rows % mxfp8::kBlockTokens == 0;
+    if (t == kMxfp8) {
+        if (w_rows % mxfp8::kBlockTokens != 0) return false;
+        const ggml_cuda_device_info& info = ggml_cuda_info();
+        for (int id = 0; id < info.device_count; ++id) {
+            int major = 0;
+            if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, id) != cudaSuccess || major < 8) {
+                (void) cudaGetLastError();
+                return false;
+            }
+        }
+        return true;
+    }
     // mul_mat_q_case's choice: the "fallback" configs when the rows are not a multiple of 128; then
     // mul_mat_q_switch_J's loop - a tile size whose config exists for this card and fits its shared memory
     const bool fallback = w_rows % 128 != 0;

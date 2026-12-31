@@ -347,8 +347,26 @@ private:
         return true;
     }
 
-    bool dense_in(const AttnCaches& caches, int il, int pos_off, int S, const float* x, void* stream, std::string& err) {
+    // y[S][rows] = x . W^T for one dense matrix; uses MMQ when supported, else native_mmvq (e.g. MXFP8 on sm_75).
+    void dense_mat(const DevTensor* w, int rows, int cols, const float* x, int S, float* dst, void* stream,
+                   int& q_type) {
         namespace mmq = basalt::prefill::mmq;
+        if (w->type == 46 && !mmq::fits(w->type, rows)) {
+            if (q_type != -46) {
+                kernels::native_quantize_q8_1(x, xq_, cols, S, stream);
+                q_type = -46;
+            }
+            kernels::native_mxfp8_mmvq(w->ptr, xq_, dst, cols, rows, S, stream);
+            return;
+        }
+        if (q_type != w->type) {
+            mmq::quantize(x, nullptr, xq_, w->type, cols, cols, S, stream);
+            q_type = w->type;
+        }
+        gemm(w, rows, cols, xq_, S, dst, stream);
+    }
+
+    bool dense_in(const AttnCaches& caches, int il, int pos_off, int S, const float* x, void* stream, std::string& err) {
         auto Tn = [&](const char* n) { return m_.tensor(il, n); };
         const DevTensor *wkv = Tn("attn_kv.weight"), *qa = Tn("attn_q_a.weight"), *qan = Tn("attn_q_a_norm.weight"),
                         *qb = Tn("attn_q_b.weight");
@@ -356,13 +374,12 @@ private:
             err = "deepseek41: layer " + std::to_string(il) + " lacks attention tensors";
             return false;
         }
-        mmq::quantize(x, nullptr, xq_, wkv->type, kAttnEmbd, kAttnEmbd, S, stream);
-        gemm(wkv, kLatent, kAttnEmbd, xq_, S, kvraw_, stream);
-        if (qa->type != wkv->type) mmq::quantize(x, nullptr, xq_, qa->type, kAttnEmbd, kAttnEmbd, S, stream);
-        gemm(qa, kAttnQRank, kAttnEmbd, xq_, S, qr_, stream);
+        int q_type = -1;
+        dense_mat(wkv, kLatent, kAttnEmbd, x, S, kvraw_, stream, q_type);
+        dense_mat(qa, kAttnQRank, kAttnEmbd, x, S, qr_, stream, q_type);
         rms_norm_rows(qr_, (const float*) qan->ptr, kAttnQRank, g_.rms_eps, S, stream);
-        mmq::quantize(qr_, nullptr, xq_, qb->type, kAttnQRank, kAttnQRank, S, stream);
-        gemm(qb, kAttnHeads * kAttnHeadDim, kAttnQRank, xq_, S, q_, stream);
+        int qr_q = -1;
+        dense_mat(qb, kAttnHeads * kAttnHeadDim, kAttnQRank, qr_, S, q_, stream, qr_q);
         rope_rows(q_, S * kAttnHeads, kAttnHeadDim, kAttnHeads, d_pos_ + pos_off,
                   caches.rope[g_.compress_ratio[(size_t) il] ? 1 : 0], false, stream);
         return true;
@@ -376,24 +393,29 @@ private:
             return false;
         }
         // wo_a is block-diagonal: group g multiplies column g of every token's [8][4096] attention row
-        mmq::quantize(attn_, wo_ids_, xq_, oa->type, kAttnGroupIn, kAttnGroupIn, (int64_t) kAttnGroups * S, stream);
-        mmq::Product p;
-        p.w = oa->ptr;
-        p.type = oa->type;
-        p.w_rows = kAttnOutRank;
-        p.w_cols = kAttnGroupIn;
-        p.expert_bytes = mmq::matrix_bytes(oa->type, kAttnOutRank, kAttnGroupIn);
-        p.n = kAttnGroups;
-        p.xq = xq_;
-        p.bounds = bounds_ + 2;
-        p.ids = wo_ids_;
-        p.total_rows = (int64_t) kAttnGroups * S;
-        p.max_rows = S;
-        p.dst = oa_;
-        p.ld_dst = kAttnOutRank;
-        ctx_.run(p, stream);
-        mmq::quantize(oa_, nullptr, xq_, ob->type, kAttnGroups * kAttnOutRank, kAttnGroups * kAttnOutRank, S, stream);
-        gemm(ob, kAttnEmbd, kAttnGroups * kAttnOutRank, xq_, S, out, stream);
+        if (oa->type == 46 && !mmq::fits(oa->type, kAttnOutRank)) {
+            kernels::native_quantize_q8_1(attn_, xq_, kAttnGroupIn, kAttnGroups * S, stream);
+            kernels::native_mxfp8_mmvq_grouped(oa->ptr, xq_, oa_, kAttnGroupIn, kAttnOutRank, kAttnGroups, S, stream);
+        } else {
+            mmq::quantize(attn_, wo_ids_, xq_, oa->type, kAttnGroupIn, kAttnGroupIn, (int64_t) kAttnGroups * S, stream);
+            mmq::Product p;
+            p.w = oa->ptr;
+            p.type = oa->type;
+            p.w_rows = kAttnOutRank;
+            p.w_cols = kAttnGroupIn;
+            p.expert_bytes = mmq::matrix_bytes(oa->type, kAttnOutRank, kAttnGroupIn);
+            p.n = kAttnGroups;
+            p.xq = xq_;
+            p.bounds = bounds_ + 2;
+            p.ids = wo_ids_;
+            p.total_rows = (int64_t) kAttnGroups * S;
+            p.max_rows = S;
+            p.dst = oa_;
+            p.ld_dst = kAttnOutRank;
+            ctx_.run(p, stream);
+        }
+        int oa_q = -1;
+        dense_mat(ob, kAttnEmbd, kAttnGroups * kAttnOutRank, oa_, S, out, stream, oa_q);
         m_.apply_proj_edit(il, ProjEditSite::AttnWoB, out, S, stream);
         return true;
     }

@@ -99,19 +99,11 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/models/hy4flash/kernels/ops.cu     # swiglu_split_clamped: the activation of Hy4-flash's peer prompt share
     PROPERTIES COMPILE_OPTIONS "${BASALT_PEER_ARCH_FLAGS}")
 endif()
-# Turing (sm_75) peer kernels for STQ/EXL3 routed experts (decode and prefill) and shared peer utility kernels.
-# Kept separate from BASALT_PEER_ARCH_FLAGS because MMQ and non-STQ peer kernels require sm_80+.
+# Turing (sm_75) peer and DeepSeek-V4.1 compute-stage flags are appended after the --use_fast_math block below
+# so shared sources such as native_mmvq.cu keep both properties.
 set(BASALT_PEER_TURING_FLAGS "")
 if(PEER_TURING)
-  add_compile_definitions(BASALT_PEER_TURING=1)
   list(APPEND BASALT_PEER_TURING_FLAGS "--generate-code=arch=compute_75,code=sm_75")
-  set_property(SOURCE
-    src/core/device.cu
-    src/core/region_copy.cu
-    src/kernels/cuda/exl3_kernels.cu
-    src/kernels/cuda/elementwise.cu
-    src/models/deepseek41/prefill_ffn.cu
-    APPEND PROPERTY COMPILE_OPTIONS ${BASALT_PEER_TURING_FLAGS})
 endif()
 
 # ---- kernels ----
@@ -232,6 +224,70 @@ if(BASALT_PEER_ARCH_FLAGS)
       src/kernels/cuda/native_mmvq.cu
       src/kernels/cuda/native_mmvq_mx.cu
       APPEND PROPERTY COMPILE_OPTIONS ${BASALT_PEER_ARCH_FLAGS})
+endif()
+
+# Turing (sm_75) peer and non-head DeepSeek-V4.1 compute-stage kernels (decode + prefill, excluding head/drafter/vision).
+# APPEND after the --use_fast_math block above so native_mmvq*.cu retain both properties.
+if(BASALT_PEER_TURING_FLAGS)
+  set_property(SOURCE
+      src/core/device.cu
+      src/core/region_copy.cu
+      src/kernels/cuda/elementwise.cu
+      src/kernels/cuda/quantize_act.cu
+      src/kernels/cuda/wait_abort.cu
+      src/kernels/cuda/exl3_kernels.cu
+      src/kernels/cuda/iq_kernels.cu
+      src/kernels/cuda/native_mmvq.cu
+      src/kernels/cuda/native_mmvq_mx.cu
+      src/kernels/cuda/native_mmvq_wide_q80.cu
+      src/kernels/cuda/native_mmvq_wide_kquant.cu
+      src/kernels/cuda/mhc.cu
+      src/kernels/cuda/mhc_hc8.cu
+      src/kernels/cuda/mhc_plain.cu
+      src/kernels/cuda/router.cu
+      src/kernels/cuda/route_tail_skip.cu
+      src/prefill/moe_mmq.cu
+      src/prefill/mmq/mmq_host.cu
+      src/prefill/mmq/quantize.cu
+      src/prefill/mmq/quantize_swiglu.cu
+      src/prefill/mmq/instances/mmq_q2_0.cu
+      src/prefill/mmq/instances/mmq_iq1_s.cu
+      src/prefill/mmq/instances/mmq_iq1_m.cu
+      src/prefill/mmq/instances/mmq_iq2_xxs.cu
+      src/prefill/mmq/instances/mmq_iq2_xs.cu
+      src/prefill/mmq/instances/mmq_iq2_s.cu
+      src/prefill/mmq/instances/mmq_iq3_xxs.cu
+      src/prefill/mmq/instances/mmq_iq3_s.cu
+      src/prefill/mmq/instances/mmq_iq4_nl.cu
+      src/prefill/mmq/instances/mmq_mxfp4.cu
+      src/prefill/mmq/instances/mmq_iq4_xs.cu
+      src/prefill/mmq/instances/mmq_q8_0.cu
+      src/prefill/mmq/instances/mmq_q5_0.cu
+      src/prefill/mmq/instances/mmq_q5_1.cu
+      src/prefill/mmq/instances/mmq_q2_k.cu
+      src/prefill/mmq/instances/mmq_q3_k.cu
+      src/prefill/mmq/instances/mmq_q4_k.cu
+      src/prefill/mmq/instances/mmq_q5_k.cu
+      src/prefill/mmq/instances/mmq_q6_k.cu
+      src/prefill/mmq/instances/mmq_nvfp4.cu
+      APPEND PROPERTY COMPILE_OPTIONS ${BASALT_PEER_TURING_FLAGS})
+  if(BASALT_MODEL_DEEPSEEK41)
+    set_property(SOURCE
+        src/models/deepseek41/ops.cu
+        src/models/deepseek41/dev_moe.cu
+        src/models/deepseek41/prefill_ffn.cu
+        src/models/deepseek41/attn_dense.cu
+        src/models/deepseek41/proj_edit.cu
+        src/models/deepseek41/dspark_kernels.cu
+        src/models/deepseek41/kernels/engram.cu
+        src/models/deepseek41/kernels/attn_index.cu
+        src/models/deepseek41/kernels/attn_mqa.cu
+        src/models/deepseek41/kernels/q_path.cu
+        src/models/deepseek41/kernels/attn_out.cu
+        src/models/deepseek41/kernels/attn_out_grouped.cu
+        src/models/deepseek41/kernels/prefill_attn.cu
+        APPEND PROPERTY COMPILE_OPTIONS ${BASALT_PEER_TURING_FLAGS})
+  endif()
 endif()
 
 # ---- engine -----------------------------------------------------

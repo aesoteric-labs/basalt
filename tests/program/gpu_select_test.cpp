@@ -273,46 +273,78 @@ int main() {
 #endif
         CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (RTX 2080 Ti) is sm_75; the main card must be sm_86");
     }
-    // A Turing (sm_75) card: never main, never card 1 of split or tensor; allowed as peer or trailing split+peer
-    // (idx >= 2) only in a -DPEER_TURING=ON build, and only for models with peer_turing (+ split_peer for split).
+    // A Turing (sm_75) card: never main, never head card of split, never tensor; allowed as peer, trailing
+    // split+peer (idx >= 2), or interior non-head split compute stage (before a main-arch card) only in a
+    // -DPEER_TURING=ON build, and gated by GpuModes::peer_turing / split_peer / split_turing.
     {
         const std::vector<GpuCard> v = {card(0, "RTX A6000", kOursMajor, kOursMinor, 768, 48),
                                         card(1, "Quadro RTX 8000", 7, 5, 672, 48),
                                         card(2, "RTX A6000", kOursMajor, kOursMinor, 768, 48),
-                                        card(3, "RTX A6000", kOursMajor, kOursMinor, 768, 48)};
+                                        card(3, "RTX A6000", kOursMajor, kOursMinor, 768, 48),
+                                        card(4, "Quadro RTX 8000", 7, 5, 672, 48),
+                                        card(5, "Quadro RTX 8000", 7, 5, 672, 48)};
         CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (Quadro RTX 8000) is sm_75; the main card must be " + kOurs);
         CHECK_STR(pick("1,0", v, "peer").error, "gpu 1,0: GPU 1 (Quadro RTX 8000) is sm_75; the main card must be " + kOurs);
         CHECK_STR(pick("1,0", v, "split").error, "gpu 1,0: GPU 1 (Quadro RTX 8000) is sm_75; the main card must be " + kOurs);
         CHECK_STR(pick("0,1", v, "split").error,
                   "gpu-mode split: GPU 1 (Quadro RTX 8000) is sm_75; split and tensor run on " + kOurs +
                       " cards (peer takes sm_75 in a -DPEER_TURING=ON build)");
-        CHECK_STR(pick("2,1,0", v, "split").error,
+        CHECK_STR(pick("0,1,4", v, "split").error,
+                  "gpu-mode split: GPU 1 (Quadro RTX 8000) is sm_75; split and tensor run on " + kOurs +
+                      " cards (peer takes sm_75 in a -DPEER_TURING=ON build)");
+        // 5-card list with main card only at index 4 (past kMaxSplitStages = 4): interior sm_75 must be refused.
+        CHECK_STR(pick("0,1,4,5,2", v, "split").error,
                   "gpu-mode split: GPU 1 (Quadro RTX 8000) is sm_75; split and tensor run on " + kOurs +
                       " cards (peer takes sm_75 in a -DPEER_TURING=ON build)");
         CHECK_STR(pick("2,3,0,1", v, "tensor").error,
                   "gpu-mode tensor: GPU 1 (Quadro RTX 8000) is sm_75; split and tensor run on " + kOurs +
                       " cards (peer takes sm_75 in a -DPEER_TURING=ON build)");
-        const GpuModes ds_modes{4, 5, 0, true, true, true};
-        const GpuModes flash_modes{4, 8, 0, true, false, false};
+        const GpuModes ds_modes{4, 5, 0, true, true, true, true};
+        const GpuModes peer_only_turing{4, 5, 0, true, true, true, false};
+        const GpuModes flash_modes{4, 8, 0, true, false, false, false};
         GpuChoice turing_peer;
         turing_peer.cards = {0, 1};
         turing_peer.mode = GpuMode::Peer;
-        GpuChoice turing_split;
-        turing_split.cards = {2, 3, 0, 1};
-        turing_split.mode = GpuMode::Split;
+        GpuChoice turing_split_trailing;
+        turing_split_trailing.cards = {2, 3, 0, 1};
+        turing_split_trailing.mode = GpuMode::Split;
+        GpuChoice turing_split_interior;
+        turing_split_interior.cards = {0, 1, 2, 3};
+        turing_split_interior.mode = GpuMode::Split;
+        GpuChoice turing_split_bad5;
+        turing_split_bad5.cards = {0, 1, 4, 5, 2};
+        turing_split_bad5.mode = GpuMode::Split;
         CHECK_STR(check_gpu_modes(turing_peer, "DeepSeek-V4.1", ds_modes, v), "");
-        CHECK_STR(check_gpu_modes(turing_split, "DeepSeek-V4.1", ds_modes, v), "");
+        CHECK_STR(check_gpu_modes(turing_split_trailing, "DeepSeek-V4.1", ds_modes, v), "");
+        CHECK_STR(check_gpu_modes(turing_split_interior, "DeepSeek-V4.1", ds_modes, v), "");
+        CHECK_STR(check_gpu_modes(turing_split_bad5, "DeepSeek-V4.1", ds_modes, v),
+                  "gpu-mode split: GPU 1 (Quadro RTX 8000) is sm_75; DeepSeek-V4.1 runs split on " + kOurs +
+                      " cards (peer takes sm_75 in a -DPEER_TURING=ON build)");
+        CHECK_STR(check_gpu_modes(turing_split_interior, "PeerOnly", peer_only_turing, v),
+                  "gpu-mode split: GPU 1 (Quadro RTX 8000) is sm_75; PeerOnly runs split on " + kOurs +
+                      " cards (peer takes sm_75 in a -DPEER_TURING=ON build)");
         CHECK_STR(check_gpu_modes(turing_peer, "Qwen3.8-Flash-Next", flash_modes, v),
                   "gpu-mode peer: GPU 1 (Quadro RTX 8000) is sm_75; Qwen3.8-Flash-Next runs peer on " + kOurs + " cards");
-        CHECK_STR(check_gpu_modes(turing_split, "Qwen3.8-Flash-Next", flash_modes, v),
+        CHECK_STR(check_gpu_modes(turing_split_trailing, "Qwen3.8-Flash-Next", flash_modes, v),
+                  "gpu-mode split: GPU 1 (Quadro RTX 8000) is sm_75; Qwen3.8-Flash-Next runs split on " + kOurs + " cards");
+        CHECK_STR(check_gpu_modes(turing_split_interior, "Qwen3.8-Flash-Next", flash_modes, v),
                   "gpu-mode split: GPU 1 (Quadro RTX 8000) is sm_75; Qwen3.8-Flash-Next runs split on " + kOurs + " cards");
 #if defined(BASALT_PEER_TURING)
         CHECK_STR(cards(pick("0,1", v, "peer")), "0,1");
         CHECK_STR(cards(pick("2,3,0,1", v, "split")), "2,3,0,1");
+        CHECK_STR(cards(pick("0,1,2,3", v, "split")), "0,1,2,3");
+        CHECK_STR(cards(pick("0,2,1,3", v, "split")), "0,2,1,3");
+        CHECK_STR(cards(pick("2,1,0", v, "split")), "2,1,0");
 #else
         CHECK_STR(pick("0,1", v, "peer").error,
                   "gpu-mode peer: GPU 1 (Quadro RTX 8000) is sm_75; peer takes sm_75 in a -DPEER_TURING=ON build");
         CHECK_STR(pick("2,3,0,1", v, "split").error,
+                  "gpu-mode split: GPU 1 (Quadro RTX 8000) is sm_75; split and tensor run on " + kOurs +
+                      " cards (peer takes sm_75 in a -DPEER_TURING=ON build)");
+        CHECK_STR(pick("0,1,2,3", v, "split").error,
+                  "gpu-mode split: GPU 1 (Quadro RTX 8000) is sm_75; split and tensor run on " + kOurs +
+                      " cards (peer takes sm_75 in a -DPEER_TURING=ON build)");
+        CHECK_STR(pick("2,1,0", v, "split").error,
                   "gpu-mode split: GPU 1 (Quadro RTX 8000) is sm_75; split and tensor run on " + kOurs +
                       " cards (peer takes sm_75 in a -DPEER_TURING=ON build)");
 #endif
