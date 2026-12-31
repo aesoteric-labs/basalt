@@ -312,7 +312,9 @@ bool sample_rows_supported(const SamplerParams* host, int n_rows, int n_vocab, v
     for (int t = 0; t < n_rows; ++t) {
         const SamplerParams& p = host[t];
         if (p.greedy || p.temperature <= 0.0f) continue;
-        if (sampled_k(p.top_k, n_vocab) > kSelMax || p.n_drawn > 1) return false;
+        if (sampled_k(p.top_k, n_vocab) > kSelMax || p.n_drawn < 0 || p.n_drawn > 1) return false;
+        if (p.n_drawn == 1 && (p.drafts == nullptr || p.q_ids == nullptr || p.q_p == nullptr || p.q_n <= 0))
+            return false;
     }
     return true;
 }
