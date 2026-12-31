@@ -26,6 +26,7 @@
 #include "basalt/prefill/peer_share.hpp"
 #include "basalt/platform/mapped_file.hpp"
 #include "basalt/core/file_reads.hpp"
+#include "basalt/core/ptab_patch.hpp"
 #include "basalt/core/spec_heat_log.hpp"
 #include "basalt/core/tier_policy.hpp"
 #include "basalt/core/victim_lru.hpp"
@@ -930,8 +931,13 @@ private:
     uint64_t* ptab_pin_ = nullptr;           ///< its staging (pinned host)
     std::vector<uint64_t> ptab_pub_;         ///< exact snapshot last published to dev_ptab_
     std::vector<uint8_t> layer_all_main_;    ///< [layer] 1 iff all n_expert_ blobs are resident in dev_ptab_ with no in-flight copies
-    cudaEvent_t ptab_ev_ = nullptr;          ///< behind the last dev_ptab_ publish copy
+    cudaEvent_t ptab_ev_ = nullptr;          ///< behind the last dev_ptab_ bulk-copy fallback
     bool ptab_ev_recorded_ = false;
+    PtabPatchEntry* ptab_patch_host_ = nullptr;   ///< mapped pinned ring [kPtabPatchSlots][kPtabPatchCap]
+    PtabPatchEntry* ptab_patch_dev_ = nullptr;    ///< device alias of ptab_patch_host_
+    cudaEvent_t ptab_patch_ev_[kPtabPatchSlots] = {};
+    PtabPatchRingState ptab_patch_ring_;
+    std::vector<PtabPatchEntry> ptab_patch_scratch_;
     unsigned long long* route_counts_ = nullptr;
     float* zero_row_ = nullptr;
 

@@ -18,9 +18,40 @@ inline constexpr bool pdl_requested() { return true; }
 /// The decode chain's kernels start their dependents early (pdl_launch_dependents) and stage their first weights
 /// before pdl_wait, so each stage's weight reads begin during the previous stage's tail.
 inline constexpr bool pdl2_requested() { return true; }
+inline constexpr unsigned kPdlMinPrevBlocks = 2;
+
 struct PdlState {
     bool on = false;
-    int plain = 0;   // launches still to go the plain way
+    int plain = 0;                              // launches still to go the plain way
+    unsigned prev_blocks = kPdlMinPrevBlocks;   // grid blocks of the immediately preceding kernel on this stream
+
+    bool can_pdl() const { return on && plain == 0 && prev_blocks >= kPdlMinPrevBlocks; }
+
+    /// Advances state for a launch of `grid_blocks` CTAs; returns true iff this launch should use PDL.
+    bool consume_launch(unsigned grid_blocks) {
+        if (!on) {
+            prev_blocks = grid_blocks;
+            return false;
+        }
+        bool use_pdl = false;
+        if (plain > 0) {
+            --plain;
+        } else if (prev_blocks >= kPdlMinPrevBlocks) {
+            use_pdl = true;
+        }
+        prev_blocks = grid_blocks;
+        return use_pdl;
+    }
+
+    /// Consumes one plain allowance (as launch_pdl's plain branch does) and records `grid_blocks`.
+    bool consume_plain(unsigned grid_blocks = 0) {
+        prev_blocks = grid_blocks;
+        if (on && plain > 0) {
+            --plain;
+            return true;
+        }
+        return false;
+    }
 };
 inline PdlState& pdl_state() {
     thread_local PdlState s;
@@ -37,8 +68,14 @@ inline long& pdl_count() {
 class PdlScope {
 public:
     explicit PdlScope(bool on, bool first_plain = false) : prev_(pdl_state()) {
-        pdl_state().on = on && pdl_requested();
-        pdl_state().plain = first_plain ? 1 : 0;
+        PdlState& ps = pdl_state();
+        ps.on = on && pdl_requested();
+        ps.plain = first_plain ? 1 : 0;
+        if (first_plain) {
+            ps.prev_blocks = 0;
+        } else if (!prev_.on) {
+            ps.prev_blocks = kPdlMinPrevBlocks;
+        }
     }
     ~PdlScope() { pdl_state() = prev_; }
     PdlScope(const PdlScope&) = delete;
@@ -106,19 +143,22 @@ inline bool pdl_kernel_ok(const void* func) {
 }
 #endif
 
+inline unsigned pdl_grid_blocks(dim3 g) {
+    const unsigned long long n =
+        (unsigned long long) g.x * (unsigned long long) g.y * (unsigned long long) g.z;
+    return n > 0xffffffffull ? 0xffffffffu : (unsigned) n;
+}
+
 /// For a launch made by hand (cudaLaunchKernelEx): true when the scope asks for the programmatic attribute here
-/// (consumes the scope's plain count as launch_pdl does).
-inline bool pdl_launch_wanted() {
+/// (consumes the scope's plain count and records `grid_blocks` as launch_pdl does).
+inline bool pdl_launch_wanted(unsigned grid_blocks = kPdlMinPrevBlocks) {
 #if defined(PDL_LAUNCH)
     PdlState& ps = pdl_state();
-    if (!ps.on) return false;
-    if (ps.plain > 0) {
-        --ps.plain;
-        return false;
-    }
+    if (!ps.consume_launch(grid_blocks)) return false;
     ++pdl_count();
     return true;
 #else
+    (void) grid_blocks;
     return false;
 #endif
 }
@@ -130,24 +170,20 @@ inline void launch_pdl(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t s
                        Args... args) {
 #if defined(PDL_LAUNCH)
     PdlState& ps = pdl_state();
-    if (ps.on) {
-        if (ps.plain > 0) {
-            --ps.plain;
-        } else if (pdl_kernel_ok((const void*) kernel)) {
-            cudaLaunchAttribute at[1];
-            at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-            at[0].val.programmaticStreamSerializationAllowed = 1;
-            cudaLaunchConfig_t cfg{};
-            cfg.gridDim = grid;
-            cfg.blockDim = block;
-            cfg.dynamicSmemBytes = smem;
-            cfg.stream = stream;
-            cfg.attrs = at;
-            cfg.numAttrs = 1;
-            // an error stays for the caller's launch check
-            if (cudaLaunchKernelEx(&cfg, kernel, args...) == cudaSuccess) ++pdl_count();
-            return;
-        }
+    if (ps.consume_launch(pdl_grid_blocks(grid)) && pdl_kernel_ok((const void*) kernel)) {
+        cudaLaunchAttribute at[1];
+        at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        at[0].val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = grid;
+        cfg.blockDim = block;
+        cfg.dynamicSmemBytes = smem;
+        cfg.stream = stream;
+        cfg.attrs = at;
+        cfg.numAttrs = 1;
+        // an error stays for the caller's launch check
+        if (cudaLaunchKernelEx(&cfg, kernel, args...) == cudaSuccess) ++pdl_count();
+        return;
     }
 #endif
     kernel<<<grid, block, smem, stream>>>(args...);
@@ -157,8 +193,7 @@ inline void launch_pdl(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t s
 /// (mirrors its check without consuming the scope's plain count). The kernel must carry its wait only then.
 inline bool pdl_will_launch(const void* func) {
 #if defined(PDL_LAUNCH)
-    PdlState& ps = pdl_state();
-    return ps.on && ps.plain == 0 && pdl_kernel_ok(func);
+    return pdl_state().can_pdl() && pdl_kernel_ok(func);
 #else
     (void) func;
     return false;
@@ -166,12 +201,22 @@ inline bool pdl_will_launch(const void* func) {
 }
 
 /// Consumes one plain allowance of the scope, as launch_pdl's plain branch does; true when one was consumed.
-inline bool pdl_consume_plain() {
+inline bool pdl_consume_plain(unsigned grid_blocks = 0) {
 #if defined(PDL_LAUNCH)
-    PdlState& ps = pdl_state();
-    if (ps.on && ps.plain > 0) { --ps.plain; return true; }
-#endif
+    return pdl_state().consume_plain(grid_blocks);
+#else
+    (void) grid_blocks;
     return false;
+#endif
+}
+
+/// Records the grid block count of a raw plain `<<<grid, ...>>>` launch that precedes a `PdlScope(true)`.
+inline void pdl_note_plain(dim3 grid) {
+#if defined(PDL_LAUNCH)
+    pdl_state().prev_blocks = pdl_grid_blocks(grid);
+#else
+    (void) grid;
+#endif
 }
 
 }  // namespace basalt::kernels

@@ -82,6 +82,13 @@ ExpertTier::~ExpertTier() {
         }
         cudaFree(held_dev_);
         cudaFreeHost(held_pin_);
+        for (int s = 0; s < kPtabPatchSlots; ++s) {
+            if (ptab_patch_ev_[s]) {
+                if (ptab_patch_ring_.recorded[s]) cudaEventSynchronize(ptab_patch_ev_[s]);
+                cudaEventDestroy(ptab_patch_ev_[s]);
+            }
+        }
+        cudaFreeHost(ptab_patch_host_);
         if (ptab_ev_) {
             if (ptab_ev_recorded_) cudaEventSynchronize(ptab_ev_);
             cudaEventDestroy(ptab_ev_);
