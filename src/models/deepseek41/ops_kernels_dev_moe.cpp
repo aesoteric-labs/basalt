@@ -119,7 +119,7 @@ void KernelOps::try_fire_la2_target(int target_il, uint32_t gen, uint64_t& fired
     const int n_pred = (int) dev_moe_status_misses(word);
     if (n_pred > 0) {
         (void) tier_->prefetch_predicted(ttl, sc_->h_la2_ids + (size_t) tli * (size_t) kDevPredMaxMisses, n_pred,
-                                         /*far_lookahead=*/true);
+                                         /*far_lookahead=*/true, sc_->la2_overlap_ms);
     }
 }
 
@@ -526,13 +526,14 @@ bool KernelOps::serve_dev_moe_stage(int il_lo, int il_hi, int T, const float* w,
             }
             if (do_pred_now) {
                 (void) pred->tier->prefetch_predicted(
-                    tl, pred->h_ids + (size_t) pli * (size_t) kDevPredMaxMisses, n_pred_now);
+                    tl, pred->h_ids + (size_t) pli * (size_t) kDevPredMaxMisses, n_pred_now,
+                    /*far_lookahead=*/false, sc_->la2_overlap_ms);
                 continue;
             }
             if (do_la2_now) {
                 (void) tier_->prefetch_predicted(
                     la2_next_tl, sc_->h_la2_ids + (size_t) la2_next_li * (size_t) kDevPredMaxMisses, n_la2_now,
-                    /*far_lookahead=*/true);
+                    /*far_lookahead=*/true, sc_->la2_overlap_ms);
                 continue;
             }
             if (!ready) break;

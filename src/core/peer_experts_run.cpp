@@ -36,6 +36,16 @@ bool is_exl3_family(int t) {
     return basalt::kernels::cpu::exl3_supported(t) || basalt::kernels::cpu::stq_pair_supported(t);
 }
 
+bool is_full_stq_layout(const basalt::kernels::NativeExpertLayout& L) {
+    return is_exl3_family(L.gu_type) && is_exl3_family(L.d_type);
+}
+
+bool reject_mixed_stq_native(const basalt::kernels::NativeExpertLayout& L, std::string& err) {
+    if (is_exl3_family(L.gu_type) == is_exl3_family(L.d_type)) return false;
+    err = "peer experts: mixed STQ/EXL3 and native gate/up/down layouts are not supported";
+    return true;
+}
+
 /// Whether the current device runs the tile products for L: the tiles are built for Blackwell (an Ada peer keeps q8_1).
 bool tile_layer(const basalt::kernels::NativeExpertLayout& L) {
     if (L.gu_type == 40) return false;   // NVFP4 tile products stall in the peer context at batch shapes; the grouped path serves them
@@ -277,7 +287,7 @@ bool PeerExperts::launch_stq_v8(int64_t layer, void* h_meta, const void* meta_ma
     }
     if (meta_map != nullptr) {
         std::atomic_thread_fence(std::memory_order_release);
-        basalt::kernels::quantize_q8_1_rows_copy(nullptr, 0, n_embd_, nullptr, meta_map, d_meta, kFullMetaWords, s);
+        basalt::kernels::copy_i32_from_mapped_wide((int32_t*) d_meta, (const int32_t*) meta_map, kFullMetaWords, s);
     } else if (!ck(cudaMemcpyAsync(d_meta, h_meta, sizeof(Meta), cudaMemcpyHostToDevice, s), "stq plan", err)) {
         return false;
     }
@@ -317,14 +327,32 @@ bool same_kernels(const basalt::kernels::NativeExpertLayout& a, const basalt::ke
 
 }  // namespace
 
+bool PeerExperts::reject_non_stq_on_older_peer(std::string& err) const {
+    if (cc_major_ == 0 || cc_major_ >= 8) return false;
+    if (cc_major_ == 7 && cc_minor_ == 5) {
+        err = "peer experts: peer card is sm_75: -DPEER_TURING=ON supports STQ/EXL3 routed experts only";
+        return true;
+    }
+    err = "peer experts: peer card is sm_" + std::to_string(cc_major_) + std::to_string(cc_minor_) +
+          ": peer kernels require sm_80+ (or sm_75 for STQ/EXL3 with -DPEER_TURING=ON)";
+    return true;
+}
+
 bool PeerExperts::preload_layouts(const std::vector<kernels::NativeExpertLayout>& layouts, std::string& err) {
     On on(device_);
     const cudaStream_t s = stream_;
     // Eagerly load wait_word on this device (*go_ is 0 at open_plain, so waiting for 0 returns immediately).
     if (go_map_ != nullptr && !armed_ && !queued_) basalt::kernels::wait_word(go_map_, 0, s);
     std::vector<kernels::NativeExpertLayout> preloaded;
+    bool any_stq = has_stq_layers_;
     for (const kernels::NativeExpertLayout& L : layouts) {
-        if (is_exl3_family(L.gu_type) || is_exl3_family(L.d_type) || L.bytes == 0) continue;
+        if (L.bytes == 0) continue;
+        if (reject_mixed_stq_native(L, err)) return false;
+        if (is_full_stq_layout(L)) {
+            any_stq = true;
+            continue;
+        }
+        if (reject_non_stq_on_older_peer(err)) return false;
         bool seen = false;
         for (const auto& o : preloaded) seen = seen || same_kernels(o, L);
         if (seen) continue;
@@ -376,6 +404,7 @@ bool PeerExperts::preload_layouts(const std::vector<kernels::NativeExpertLayout>
                                                   n_embd_, s, idx + 1);
         cudaFree(idx);
     }
+    if (any_stq) maybe_preload_stq_turing();
     return ck(cudaStreamSynchronize(s), "peer kernel preload", err);
 }
 
@@ -414,13 +443,15 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
         if (!ck(cudaHostGetDevicePointer((void**) &x_map_, const_cast<float*>(x), 0), "mapped activations", err)) return false;
         x_host_ = x;
     }
-    const bool stq = is_exl3_family(L.gu_type) || (L.gu_type <= 0 && has_stq_layers_);
+    if (reject_mixed_stq_native(L, err)) return false;
+    const bool stq = is_full_stq_layout(L) || (L.gu_type <= 0 && L.d_type <= 0 && has_stq_layers_);
     if (stq) {
         if (L.gate_softcap > 0.f || L.up_softcap > 0.f || L.gelu) {
             err = "peer experts: STQ/EXL3 peer dispatch does not support GELU or SwiGLU softcaps";
             return false;
         }
         if (!ensure_stq_scratch(err)) return false;
+        maybe_preload_stq_turing();
         armed_ = true;
         armed_stq_ = true;
         armed_tok_ = n_tok;
@@ -429,6 +460,7 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
         queued_ = false;
         return true;
     }
+    if (reject_non_stq_on_older_peer(err)) return false;
     armed_stq_ = false;
     Meta* dm = (Meta*) d_meta_;
     const Meta* hm_map = (const Meta*) meta_map_;
@@ -488,10 +520,12 @@ bool PeerExperts::arm_q8(const kernels::NativeExpertLayout& L, const void* x_q8,
     const int64_t cap = n_tok * k;
     if (cap <= 0 || cap > g_cap) { err = "peer experts: window too large"; return false; }
     On on(device_);
-    if (is_exl3_family(L.gu_type) || (L.gu_type <= 0 && has_stq_layers_) || tile_layer(L)) {
+    if (reject_mixed_stq_native(L, err)) return false;
+    if (is_full_stq_layout(L) || (L.gu_type <= 0 && L.d_type <= 0 && has_stq_layers_) || tile_layer(L)) {
         err = "peer experts: arm_q8 supports Q8_1 grouped formats only";
         return false;
     }
+    if (reject_non_stq_on_older_peer(err)) return false;
     const cudaStream_t s = stream_;
     if (x_q8 != x_q8_host_) {
         if (!ck(cudaHostGetDevicePointer((void**) &x_q8_map_, const_cast<void*>(x_q8), 0), "mapped q8 activations", err))
@@ -669,9 +703,11 @@ bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout
     launched_rows_ = reduce ? active_tok : rows;
     On on(device_);
     const cudaStream_t s = stream_;
-    if (is_exl3_family(L.gu_type) || (L.gu_type <= 0 && is_stq_layer(layer))) {
+    if (reject_mixed_stq_native(L, err)) return false;
+    if (is_full_stq_layout(L) || (L.gu_type <= 0 && L.d_type <= 0 && is_stq_layer(layer))) {
         armed_L_ = L;
         if (!ensure_stq_scratch(err)) return false;
+        maybe_preload_stq_turing();
         if (!copy_active_fp32_runs(d_x_, x, direct ? nullptr : h_x_, hm->active_tok, active_tok, n_embd_, s, err))
             return false;
         float* stq_out = direct ? out : (reduce ? d_x_ : nullptr);
@@ -686,6 +722,7 @@ bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout
         return ck(cudaMemcpyAsync(h_out_, reduce ? d_x_ : d_out_, out_bytes, cudaMemcpyDeviceToHost, s), "results", err) &&
                ck(flush_d2h_tail(h_out_, out_bytes, s), "results fence", err);
     }
+    if (reject_non_stq_on_older_peer(err)) return false;
     Meta* dm = (Meta*) d_meta_;
     if (!ck(cudaMemcpyAsync(d_meta_, h_meta_, offsetof(Meta, vec_off), cudaMemcpyHostToDevice, s), "plan", err))
         return false;

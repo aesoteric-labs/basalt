@@ -13,6 +13,7 @@ model::Result Session::prefill_batch(ModelSession* const* sessions, const model:
     int64_t total64 = 0;
     bool any_more = false;
     bool any_between = false;
+    bool any_grow = false;
     for (int i = 0; i < n; ++i) {
         if (!sessions[i]) return {model::Status::Error, "deepseek41: null session in prefill_batch"};
         auto* s = static_cast<Session*>(sessions[i]);
@@ -34,6 +35,7 @@ model::Result Session::prefill_batch(ModelSession* const* sessions, const model:
         total64 += r.n_tokens;
         any_more = any_more || r.more;
         any_between = any_between || r.between;
+        any_grow = any_grow || r.grow_workspace;
     }
     if (segs[0] != this) return {model::Status::Error, "deepseek41: prefill_batch leader must be sessions[0]"};
     if (total64 > prefillp::kMaxChunk)
@@ -89,9 +91,9 @@ model::Result Session::prefill_batch(ModelSession* const* sessions, const model:
     const prefillp::Dims pdims = m_.prompt_dims();
     const bool bounded_lend = can_bounded_lend();
     const int first_min = prefillp::min_prefill_chunk(pdims, plan_tokens, bounded_lend);
-    if (prefill_ && (prefill_->capacity() < std::min(plan_tokens, prefillp::concurrent_chunk(pdims, bounded_lend)) ||
-                     !prefillp::reuse_prompt_workspace(pdims, prefill_->capacity(), plan_tokens, short_prompt_,
-                                                       between_hold_, any_between))) {
+    if (prefill_ && !prefillp::reuse_batch_workspace(pdims, prefill_->capacity(), plan_tokens, short_prompt_,
+                                                     between_hold_, any_between, bounded_lend, prefill_planned_,
+                                                     any_grow)) {
         if (short_prompt_) {
             release_held_prompt();
         } else {

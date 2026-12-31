@@ -253,6 +253,7 @@ public:
 
 private:
     int device_ = -1;
+    int cc_major_ = 0, cc_minor_ = 0;                 ///< cached peer compute capability (queried once at open)
     int64_t n_layers_ = 0, n_expert_ = 0;
     ExpertCache cache_;
     ExpertSource* src_ = nullptr;
@@ -314,6 +315,10 @@ private:
     std::vector<std::vector<int>> stq_d_types_;       ///< [layer][expert] per-expert STQ down type (empty = uniform)
     std::vector<uint8_t> stq_layer_;                  ///< [layer] 1 if `layer` runs EXL3/STQ dispatch
     bool has_stq_layers_ = false;
+    bool stq_preloaded_ = false;
+    void cache_device_cc();
+    void maybe_preload_stq_turing();
+    bool reject_non_stq_on_older_peer(std::string& err) const;
     bool is_stq_layer(int64_t layer) const {
         return layer >= 0 && (size_t) layer < stq_layer_.size() && stq_layer_[(size_t) layer] != 0;
     }

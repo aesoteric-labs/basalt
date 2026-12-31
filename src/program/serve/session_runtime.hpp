@@ -168,6 +168,12 @@ public:
     int active_decoders() const;
     /// Adaptive EMA pacer sizing blocking between-windows prefill slices when decoders are active.
     basalt::model::PrefillSlicePacer prefill_pacer_;
+    int effective_prefill_batch_rows() const {
+        const int base = sessions_[0]->prefill_batch_rows();
+        if (base <= 0) return 0;
+        return prefill_pacer_.effective_window(
+            base, sessions_[0]->prefill_concurrent_max_rows(), sessions_[0]->prefill_beside_rows());
+    }
 
     basalt::model::ModelSession& session() { return *sessions_[(size_t) active_]; }
     int active_slot() const { return active_; }

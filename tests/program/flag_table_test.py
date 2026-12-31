@@ -56,6 +56,12 @@ CASES = [
     ("gemma4", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),
     ("-", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),
     ("-", ["--max-running", "2"], None, "max_running=2"),                             # a flag of every model but two
+    ("-", ["--prefill-gap-ms", "4000", "--prefill-min-chunk", "4096"], None, "prefill_gap_ms=4000"),
+    ("-", ["--prefill-min-chunk", "8192"], None, "prefill_min_chunk=8192"),
+    ("-", ["--prefill-gap-ms", "-1"], 2, "--prefill-gap-ms needs a nonnegative integer within range"),
+    ("-", ["--prefill-gap-ms", "1.5"], 2, "--prefill-gap-ms needs a nonnegative integer within range"),
+    ("-", ["--prefill-min-chunk", "-5"], 2, "--prefill-min-chunk needs a nonnegative integer within range"),
+    ("-", ["--prefill-min-chunk", "4k"], 2, "--prefill-min-chunk needs a nonnegative integer within range"),
     ("ernie55", ["--max-running", "2"], 2, "unknown argument: --max-running"),
     ("-", ["--list-flags"], 2, "unknown argument: --list-flags"),                     # read before the flags, alone
     ("-", ["--max-new"], 2, "--max-new needs a value"),

@@ -4,9 +4,9 @@ Linux x64 and Windows x64 with NVIDIA Blackwell (sm_120), and Arm64 with an inte
 Spark and Windows on Arm on the RTX Spark laptops, described in [arm64](arm64.md). Linux x64 is where the engine is tested and
 benchmarked. CI builds all four and runs the CPU tests on each. The GPU tests and the quality suite need a card.
 
-The main card is this build's Blackwell (sm_120 on x86-64, sm_121 on Arm64), with one exception in the multi-GPU tier: when built with `-DPEER_ADA=ON` or `-DPEER_AMPERE=ON`, a second card of sm_89 (Ada) or sm_86 / sm_80 (Ampere) can be a Flash-Next, GLM-5.3-Flash, DeepSeek or Hy4-flash peer that holds and
-computes experts (`gpu-mode peer`, [GPUs](configuration/gpus.md#an-older-peer-card)); every other path and every other
-architecture is Blackwell-only.
+The main card is this build's target architecture (sm_120 on x86-64, sm_121 on Arm64), with one exception in the multi-GPU tier: when built with `-DPEER_ADA=ON`, `-DPEER_AMPERE=ON`, or `-DPEER_TURING=ON`, a peer card (or trailing peer card in DeepSeek's `split` mode) of sm_89 (Ada), sm_86 / sm_80 (Ampere), or sm_75 (Turing, DeepSeek STQ/EXL3 routed experts only) can hold and
+compute experts ([GPUs](configuration/gpus.md#an-older-peer-card)); every other path and every other
+architecture stays on the build's main target.
 
 | | Linux | Windows | Linux Arm64 | Windows Arm64 |
 | --- | --- | --- | --- | --- |

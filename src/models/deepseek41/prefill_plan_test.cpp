@@ -655,6 +655,32 @@ int main() {
         //   trailing <= short_prompt_limit chunks (never leaking lent tier segments into short_prompt).
         CHECK(reuse_prompt_workspace(stq, 4096, 4096, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/true));
         CHECK(reuse_prompt_workspace(stq, 1024, 4096, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/true));
+        CHECK(reuse_prompt_workspace(stq, 1024, 4096, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/true, /*planned_chunk=*/4096));
+        CHECK(!reuse_prompt_workspace(stq, 1024, 4096, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/true, /*planned_chunk=*/1024));
+        CHECK(!reuse_prompt_workspace(stq, 4096, 8192, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/true, /*planned_chunk=*/4096));
+        // Tight-VRAM fallback planned at target_chunk(4352)=8192 does not thrash across 256-tok ramp steps up to 8192.
+        CHECK(reuse_prompt_workspace(stq, 4096, 4608, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/true, /*planned_chunk=*/8192));
+        CHECK(reuse_prompt_workspace(stq, 4096, 8192, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/true, /*planned_chunk=*/8192));
+        // Multi-wave solo prefill_batch with planned_chunk grows cleanly from 4096 -> 8192 without clamping.
+        CHECK(!reuse_prompt_workspace(stq, 4096, 7000, /*short_prompt=*/false, /*between_hold=*/false, /*between=*/false, /*planned_chunk=*/4096));
+        CHECK(reuse_prompt_workspace(stq, 4096, 7000, /*short_prompt=*/false, /*between_hold=*/false, /*between=*/false, /*planned_chunk=*/8192));
+        // concurrent_max_chunk: only STQ + bounded_lend expands to kHomeChunk (8192); MMQ and !bounded_lend stay capped.
+        CHECK(concurrent_max_chunk(stq, true) == kHomeChunk);
+        CHECK(concurrent_max_chunk(stq, false) == kStqShortChunk);
+        CHECK(concurrent_max_chunk(mmq, true) == kShortChunk);
+        CHECK(concurrent_max_chunk(mmq, false) == kShortChunk);
+        // reuse_batch_workspace: default (grow=false) preserves exact baseline guard; grow=true grows undersized solo
+        // workspaces (planned_chunk=0 or smaller), avoids tight-VRAM thrashing on repeated solo/between_hold batches
+        // when planned_chunk already reached target_cap, and grows cold between_hold 1024->4096->8192.
+        CHECK(!reuse_batch_workspace(stq, 1024, 4096, false, false, false, true, 0, false));
+        CHECK(reuse_batch_workspace(stq, 4096, 8192, false, false, false, true, 0, false));
+        CHECK(!reuse_batch_workspace(stq, 1024, 8192, false, false, false, true, 0, true));
+        CHECK(!reuse_batch_workspace(stq, 1024, 8192, false, false, false, true, 1024, true));
+        CHECK(reuse_batch_workspace(stq, 4096, 8192, false, false, false, true, 8192, true));
+        CHECK(!reuse_batch_workspace(stq, 1024, 4096, false, true, true, true, 1024, true));
+        CHECK(!reuse_batch_workspace(stq, 4096, 8192, false, true, true, true, 4096, true));
+        CHECK(reuse_batch_workspace(stq, 4096, 4608, false, true, true, true, 8192, true));
+        CHECK(reuse_batch_workspace(mmq, 1024, 4096, false, false, false, true, 0, true));
         CHECK(reuse_prompt_workspace(stq, 4096, 512, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/false));
         CHECK(reuse_prompt_workspace(stq, 1024, 400, /*short_prompt=*/false, /*between_hold=*/true, /*between=*/false));
         // - between_hold drops only when transitioning back to solo (!between && plan_tokens > short_prompt_limit) for a wider chunk.
