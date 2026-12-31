@@ -5,6 +5,7 @@
 #include "basalt/log.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -40,7 +41,79 @@ bool ExpertTier::progressive_split_at(int layer, int e, uint64_t& gu_b, uint64_t
     return true;
 }
 
-int ExpertTier::prefetch_predicted(int layer, const int32_t* pred_ids, int n_pred, bool far_lookahead) {
+cudaError_t ExpertTier::submit_progressive_wave(int layer, void* const* dst, const void* const* src,
+                                                const size_t* bytes, const int* experts, size_t count, int wave_idx,
+                                                bool progressive) {
+    if (count == 0) return cudaSuccess;
+    assert(wave_idx >= 0 && wave_idx < kMaxFetchWaves);
+    if (wave_idx < 0 || wave_idx >= kMaxFetchWaves) {
+        basalt::log::error(s_.area.c_str(), "tier fetch wave_idx %d out of range [0, %d)", wave_idx, kMaxFetchWaves);
+        return cudaErrorInvalidValue;
+    }
+    cudaEvent_t gu_ev = fetch_wave_gu_ev_[wave_idx];
+    cudaEvent_t done_ev = fetch_wave_ev_[wave_idx];
+    if (progressive && gu_ev && done_ev) {
+        void* s1_dst[2 * kMaxK];
+        const void* s1_src[2 * kMaxK];
+        size_t s1_bytes[2 * kMaxK];
+        void* s2_dst[kMaxK];
+        const void* s2_src[kMaxK];
+        size_t s2_bytes[kMaxK];
+        size_t n1 = 0, n2 = 0;
+        bool can_split = true;
+        for (size_t i = 0; i < count; ++i) {
+            uint64_t gu_b = 0, dn_off = 0, dn_b = 0, tail_off = 0, tail_b = 0;
+            if (!progressive_split_at(layer, experts[i], gu_b, dn_off, dn_b, tail_off, tail_b)) {
+                can_split = false;
+                break;
+            }
+            auto* const d = static_cast<uint8_t*>(dst[i]);
+            const auto* const s = static_cast<const uint8_t*>(src[i]);
+            s1_dst[n1] = d;
+            s1_src[n1] = s;
+            s1_bytes[n1] = (size_t) gu_b;
+            ++n1;
+            if (tail_b > 0) {
+                s1_dst[n1] = d + tail_off;
+                s1_src[n1] = s + tail_off;
+                s1_bytes[n1] = (size_t) tail_b;
+                ++n1;
+            }
+            s2_dst[n2] = d + dn_off;
+            s2_src[n2] = s + dn_off;
+            s2_bytes[n2] = (size_t) dn_b;
+            ++n2;
+        }
+        if (can_split && n1 > 0 && n2 > 0) {
+            cudaError_t ce = core::copy_blobs_h2d(s1_dst, s1_src, s1_bytes, n1, fetch_stream_, /*background=*/false);
+            if (ce != cudaSuccess) return ce;
+            ce = cudaEventRecord(gu_ev, fetch_stream_);
+            if (ce != cudaSuccess) return ce;
+            (void) cudaStreamQuery(fetch_stream_);
+            ce = core::copy_blobs_h2d(s2_dst, s2_src, s2_bytes, n2, fetch_stream_, /*background=*/false);
+            if (ce != cudaSuccess) return ce;
+            ce = cudaEventRecord(done_ev, fetch_stream_);
+            if (ce != cudaSuccess) return ce;
+            (void) cudaStreamQuery(fetch_stream_);
+            fetch_wave_progressive_[wave_idx] = 1;
+            fetch_wave_done_ev_[wave_idx] = done_ev;
+            return cudaSuccess;
+        }
+    }
+    cudaError_t ce = core::copy_blobs_h2d(dst, src, bytes, count, fetch_stream_, /*background=*/false);
+    if (ce != cudaSuccess) return ce;
+    if (done_ev) {
+        ce = cudaEventRecord(done_ev, fetch_stream_);
+        if (ce != cudaSuccess) return ce;
+        (void) cudaStreamQuery(fetch_stream_);
+        fetch_wave_done_ev_[wave_idx] = done_ev;
+    }
+    if (wave_idx >= 0 && wave_idx < kMaxFetchWaves) fetch_wave_progressive_[wave_idx] = 0;
+    return cudaSuccess;
+}
+
+int ExpertTier::prefetch_predicted(int layer, const int32_t* pred_ids, int n_pred, bool far_lookahead,
+                                   double overlap_window_ms) {
     if (!prefetch_eligible(layer) || !pred_ids || n_pred <= 0 || fetch_scratch_banks_ <= 0) return 0;
     const int nbanks = std::min(fetch_scratch_banks_, 2);
     if (!far_lookahead) {
@@ -89,14 +162,17 @@ int ExpertTier::prefetch_predicted(int layer, const int32_t* pred_ids, int n_pre
         }
     }
     if (bank < 0 || (fetch_scratch_used_ && bank == fetch_scratch_bank_)) return 0;
-    const int max_pf = top_up ? prefetch_ctrl_.peek_cap() : prefetch_ctrl_.next_cap();
+    const int n_rows = window_tokens_.load(std::memory_order_relaxed);
+    const int max_pf = top_up ? prefetch_ctrl_.peek_cap(n_rows) : prefetch_ctrl_.next_cap(n_rows);
     if (max_pf <= 0) return 0;
     PrefetchSlot& slot = prefetch_[bank];
     const int prev_count = top_up ? slot.count : 0;
     if (prev_count >= max_pf || prev_count >= kMaxK) return 0;
     harvest_fetch_timing();
-    const uint64_t budget =
-        core::policy::prefetch_byte_budget(fetch_scratch_bank_bytes_, fetch_scratch_max_blob_, bus_ms_per_mib_, max_pf);
+    const double pf_window_ms =
+        core::policy::prefetch_window_ms(n_rows, overlap_window_ms, far_lookahead, bus_ms_per_mib_);
+    const uint64_t budget = core::policy::prefetch_byte_budget(
+        fetch_scratch_bank_bytes_, fetch_scratch_max_blob_, bus_ms_per_mib_, max_pf, pf_window_ms);
     if (budget == 0) return 0;
     uint8_t* const bank_base = fetch_scratch_ + (size_t) bank * (size_t) fetch_scratch_bank_bytes_;
     void* dsts[kMaxK];
@@ -180,7 +256,10 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     fetch_active_.store(false, std::memory_order_relaxed);   // an early return leaves no stale fetch for finish_cpu to observe
     fetch_scratch_used_ = false;
     fetch_waves_ = 0;
-    fetch_progressive_wave_ = 0;
+    for (int w = 0; w < kMaxFetchWaves; ++w) {
+        fetch_wave_progressive_[w] = 0;
+        fetch_wave_done_ev_[w] = nullptr;
+    }
     fetch_active_ev_ = nullptr;
     fetch_queue_layer_ = layer;
     fetch_queue_n_ = 0;
@@ -282,41 +361,10 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     core::PeerExperts* pc = peer_for(layer);   // this layer's second card: it computes the experts it fetches
     const bool can_multi = multi_chunk && use_scratch && !pc && max_miss_blob > 0 &&
                            fetch_scratch_bank_bytes_ >= max_miss_blob;
-    const float share = bus_share_[regime].load(std::memory_order_relaxed);
-    const uint32_t obs = bus_obs_[regime].load(std::memory_order_relaxed);
-    bool observe = true;
-    int left;
-    if (warm) {
-        const bool probe = np > 0 && np + nf >= 2 && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 7u) == 0;
-        const auto split = core::policy::cold_bus_split(np, nf, share, probe);
-        left = split.copies;
-        observe = split.observe;
-    } else {
-        const uint64_t cap_bank_bytes = can_multi ? fetch_scratch_bank_bytes_ : avail_bank_bytes;
-        const int measured = !pc
-            ? core::policy::minimax_bus_count(np, nf, use_scratch, miss_bytes, cap_bank_bytes,
-                                              bus_ms_per_mib_, cpu_ms_per_exp_[regime], can_multi, max_miss_blob)
-            : -1;
-        left = measured >= 0 ? measured : core::policy::adaptive_bus_count(np, nf, share);
-        const bool ram_only_single = homes_.file == 0 && !pc;
-        const double avg_mib = np > 0 ? ((double) miss_bytes / (double) np) / (1024.0 * 1024.0) : 0.0;
-        const uint32_t probe_mask =
-            core::policy::bus_probe_mask(obs, share, bus_ms_per_mib_, cpu_ms_per_exp_[regime], ram_only_single);
-        const bool skip_probe =
-            core::policy::skip_bus_probe(obs, avg_mib, bus_ms_per_mib_, cpu_ms_per_exp_[regime], ram_only_single);
-        if (nf == 0 && np >= 2 && left >= np && !skip_probe &&
-            (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & probe_mask) == 0)
-            left = np - 1;
-        else if (left == 0 && np >= 1 && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 255u) == 0)
-            left = 1;
-    }
-    const double link0 = (size_t) layer < rates_.size() ? rates_[(size_t) layer].link0 : 1.0;
-    const double link1 = (size_t) layer < rates_.size() ? rates_[(size_t) layer].link1 : 1.0;
-    int far = pc ? std::min(core::policy::adaptive_peer_bus_count(left, link0, link1), pc->scratch_free()) : 0;
-    // Pick eligible RAM misses to fetch over PCIe. Prioritize experts shared by more tokens (one PCIe transfer serves
-    // all of them on the GPU), then misses that earn a permanent VRAM slot; on mixed-rate v8 layers where CPU compute
-    // time is nearly bitrate-independent while PCIe transfer scales linearly with blob size, prefer sending smaller
-    // cold scratch misses over PCIe and leaving larger cold blobs for the CPU.
+    // Order eligible RAM misses before splitting bus vs CPU. Prioritize experts shared by more tokens (one PCIe
+    // transfer serves all of them on the GPU), then misses that earn a permanent VRAM slot; on mixed-rate v8 layers
+    // where CPU compute time is nearly bitrate-independent while PCIe transfer scales linearly with blob size, prefer
+    // sending smaller cold scratch misses over PCIe and leaving larger 1-row cold blobs at the tail for the CPU.
     int order[kMaxK];
     int n_ord = 0;
     bool ord_earns[kMaxK] = {};
@@ -346,6 +394,47 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
             return lk.again[a] && !lk.again[b];
         });
     }
+    int ord_rows[kMaxK];
+    uint64_t ord_aligned_bytes[kMaxK];
+    for (int j = 0; j < n_ord; ++j) {
+        const int i = order[j];
+        ord_rows[j] = use ? use[i].nt : start ? (start[i + 1] - start[i]) : 1;
+        ord_aligned_bytes[j] = (blob_bytes_at(layer, lk.experts[i]) + 255ull) & ~uint64_t(255u);
+    }
+    const bool cpu_avail = pool_ != nullptr && pool_->workers() > 0;
+    const float share = bus_share_[regime].load(std::memory_order_relaxed);
+    const uint32_t obs = bus_obs_[regime].load(std::memory_order_relaxed);
+    bool observe = true;
+    int left;
+    if (warm) {
+        const bool probe = np > 0 && np + nf >= 2 && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 7u) == 0;
+        const auto split = core::policy::cold_bus_split(np, nf, share, probe);
+        left = split.copies;
+        observe = split.observe;
+    } else {
+        const uint64_t cap_bank_bytes = can_multi ? fetch_scratch_bank_bytes_ : avail_bank_bytes;
+        const int measured = !pc
+            ? core::policy::minimax_bus_count(np, nf, use_scratch, miss_bytes, cap_bank_bytes, bus_ms_per_mib_,
+                                              cpu_ms_per_exp_[regime], can_multi, max_miss_blob,
+                                              n_ord == np ? ord_rows : nullptr,
+                                              n_ord == np ? ord_aligned_bytes : nullptr, cpu_avail)
+            : -1;
+        left = measured >= 0 ? measured : core::policy::adaptive_bus_count(np, nf, share);
+        const bool ram_only_single = homes_.file == 0 && !pc;
+        const double avg_mib = np > 0 ? ((double) miss_bytes / (double) np) / (1024.0 * 1024.0) : 0.0;
+        const uint32_t probe_mask =
+            core::policy::bus_probe_mask(obs, share, bus_ms_per_mib_, cpu_ms_per_exp_[regime], ram_only_single);
+        const bool skip_probe =
+            core::policy::skip_bus_probe(obs, avg_mib, bus_ms_per_mib_, cpu_ms_per_exp_[regime], ram_only_single);
+        if (cpu_avail && nf == 0 && np >= 2 && left >= np && !skip_probe &&
+            (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & probe_mask) == 0)
+            left = np - 1;
+        else if (left == 0 && np >= 1 && (bus_probe_tick_.fetch_add(1, std::memory_order_relaxed) & 255u) == 0)
+            left = 1;
+    }
+    const double link0 = (size_t) layer < rates_.size() ? rates_[(size_t) layer].link0 : 1.0;
+    const double link1 = (size_t) layer < rates_.size() ? rates_[(size_t) layer].link1 : 1.0;
+    int far = pc ? std::min(core::policy::adaptive_peer_bus_count(left, link0, link1), pc->scratch_free()) : 0;
     // With one card and read-ahead (CPU pool warming or speculative H2D prefetch), permanent slot claims
     // give a burst of hits in the last eight windows a short lead over stale counts.
     const uint64_t recent_span = (warm || have_pf) && !pc ? 8ull * (uint64_t) n_layers_ : 0;
@@ -437,81 +526,48 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         add_counter(fetched_, 1);
     }
     fetch_scratch_used_ = scratch_off > 0 || pf_hits > 0;
+    bool h2d_active = false;
     if (n_h2d > 0) {
         size_t total_h2d_bytes = 0;
-        for (size_t k = 0; k < n_h2d; ++k) total_h2d_bytes += h2d_bytes[k];
-        // When prefetched hits are already in flight on `fetch_stream_` (Wave 1), signal `fetch_wave1_ev_` right
-        // before starting unpredicted misses (Wave 2) so GPU compute on prefetched hits overlaps Wave 2 PCIe H2D.
-        const bool pf_wave1 = pf_hits > 0 && pipeline_waves && fetch_wave1_ev_ != nullptr;
-        const int wave1 = pf_wave1 ? 0
-                                   : ((pipeline_waves && fetch_wave1_ev_) ? core::policy::fetch_wave1_count((int) n_h2d) : 0);
-        for (size_t k = 0; k < n_h2d; ++k)
-            lk.fetch_wave[h2d_items[k].lk_idx] = (pf_wave1 || (wave1 > 0 && k >= (size_t) wave1)) ? 2 : 1;
+        int h2d_experts[kMaxK];
+        for (size_t k = 0; k < n_h2d; ++k) {
+            total_h2d_bytes += h2d_bytes[k];
+            h2d_experts[k] = h2d_items[k].expert;
+        }
+        // When prefetched hits are already in flight on `fetch_stream_` (Wave 1), signal `fetch_wave_ev_[0]` right
+        // before starting unpredicted misses (Waves 2..W) so GPU compute on prefetched hits overlaps subsequent H2D.
+        const bool pf_wave1 = pf_hits > 0 && pipeline_waves && fetch_wave_ev_[0] != nullptr;
+        const int wave_base = pf_wave1 ? 1 : 0;   // 0-indexed slot for first unpredicted wave
+        const int max_plan_waves = kMaxFetchWaves - wave_base;
+        assert(max_plan_waves >= 1);
+        int w_sizes[kMaxFetchWaves] = {};
+        const int n_h2d_waves =
+            pipeline_waves ? core::policy::plan_fetch_waves((int) n_h2d, w_sizes, max_plan_waves)
+                           : (w_sizes[0] = (int) n_h2d, 1);
+        assert(n_h2d_waves >= 1 && wave_base + n_h2d_waves <= kMaxFetchWaves);
+        size_t off = 0;
+        for (int wi = 0; wi < n_h2d_waves; ++wi) {
+            const uint8_t wid = (uint8_t) (wave_base + wi + 1);
+            assert(wid >= 1 && wid <= kMaxFetchWaves);
+            for (int j = 0; j < w_sizes[wi]; ++j) lk.fetch_wave[h2d_items[off + (size_t) j].lk_idx] = wid;
+            off += (size_t) w_sizes[wi];
+        }
         begin_fetch_h2d(bank);
-        auto submit_progressive = [&](size_t start_idx, size_t count, uint8_t wave_id) -> cudaError_t {
-            if (!progressive || !fetch_gu_ev_ || count == 0) {
-                return core::copy_blobs_h2d(h2d_dst + start_idx, h2d_src + start_idx, h2d_bytes + start_idx, count,
-                                            fetch_stream_, /*background=*/false);
-            }
-            void* s1_dst[2 * kMaxK];
-            const void* s1_src[2 * kMaxK];
-            size_t s1_bytes[2 * kMaxK];
-            void* s2_dst[kMaxK];
-            const void* s2_src[kMaxK];
-            size_t s2_bytes[kMaxK];
-            size_t n1 = 0, n2 = 0;
-            bool can_split = true;
-            for (size_t i = 0; i < count; ++i) {
-                uint64_t gu_b = 0, dn_off = 0, dn_b = 0, tail_off = 0, tail_b = 0;
-                if (!progressive_split_at(layer, h2d_items[start_idx + i].expert, gu_b, dn_off, dn_b, tail_off,
-                                          tail_b)) {
-                    can_split = false;
-                    break;
-                }
-                auto* const d = static_cast<uint8_t*>(h2d_dst[start_idx + i]);
-                const auto* const s = static_cast<const uint8_t*>(h2d_src[start_idx + i]);
-                s1_dst[n1] = d;
-                s1_src[n1] = s;
-                s1_bytes[n1] = (size_t) gu_b;
-                ++n1;
-                if (tail_b > 0) {
-                    s1_dst[n1] = d + tail_off;
-                    s1_src[n1] = s + tail_off;
-                    s1_bytes[n1] = (size_t) tail_b;
-                    ++n1;
-                }
-                s2_dst[n2] = d + dn_off;
-                s2_src[n2] = s + dn_off;
-                s2_bytes[n2] = (size_t) dn_b;
-                ++n2;
-            }
-            if (!can_split || n1 == 0 || n2 == 0) {
-                return core::copy_blobs_h2d(h2d_dst + start_idx, h2d_src + start_idx, h2d_bytes + start_idx, count,
-                                            fetch_stream_, /*background=*/false);
-            }
-            cudaError_t err1 = core::copy_blobs_h2d(s1_dst, s1_src, s1_bytes, n1, fetch_stream_, /*background=*/false);
-            if (err1 != cudaSuccess) return err1;
-            err1 = cudaEventRecord(fetch_gu_ev_, fetch_stream_);
-            if (err1 != cudaSuccess) return err1;
-            (void) cudaStreamQuery(fetch_stream_);
-            err1 = core::copy_blobs_h2d(s2_dst, s2_src, s2_bytes, n2, fetch_stream_, /*background=*/false);
-            if (err1 == cudaSuccess) fetch_progressive_wave_ = wave_id;
-            return err1;
-        };
         cudaError_t ce = cudaSuccess;
         if (pf_wave1) {
-            ce = cudaEventRecord(fetch_wave1_ev_, fetch_stream_);
-            if (ce == cudaSuccess) (void) cudaStreamQuery(fetch_stream_);
-            if (ce == cudaSuccess) ce = submit_progressive(0, n_h2d, 2);
-        } else if (wave1 > 0) {
-            ce = core::copy_blobs_h2d(h2d_dst, h2d_src, h2d_bytes, (size_t) wave1, fetch_stream_, /*background=*/false);
+            ce = cudaEventRecord(fetch_wave_ev_[0], fetch_stream_);
             if (ce == cudaSuccess) {
-                ce = cudaEventRecord(fetch_wave1_ev_, fetch_stream_);
-                if (ce == cudaSuccess) (void) cudaStreamQuery(fetch_stream_);
+                (void) cudaStreamQuery(fetch_stream_);
+                fetch_wave_done_ev_[0] = fetch_wave_ev_[0];
+                fetch_wave_progressive_[0] = 0;
             }
-            if (ce == cudaSuccess) ce = submit_progressive((size_t) wave1, n_h2d - (size_t) wave1, 2);
-        } else {
-            ce = submit_progressive(0, n_h2d, 1);
+        }
+        off = 0;
+        for (int wi = 0; wi < n_h2d_waves && ce == cudaSuccess; ++wi) {
+            const size_t cnt = (size_t) w_sizes[wi];
+            ce = submit_progressive_wave(layer, h2d_dst + off, h2d_src + off, h2d_bytes + off, h2d_experts + off, cnt,
+                                         wave_base + wi, progressive);
+            off += cnt;
         }
         end_fetch_h2d(total_h2d_bytes, (int) n_h2d, ce, /*accumulate=*/false);
         if (ce != cudaSuccess) {
@@ -553,10 +609,14 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                 mark_tier_failed();
             }
             fetch_scratch_used_ = pf_hits > 0;
-            fetch_progressive_wave_ = 0;
+            for (int w = 0; w < kMaxFetchWaves; ++w) {
+                fetch_wave_progressive_[w] = 0;
+                fetch_wave_done_ev_[w] = nullptr;
+            }
             if (pf_hits > 0) {
                 fetch_waves_ = 1;
                 fetch_active_ev_ = (bank >= 0 && bank < 2 && prefetch_ev_[bank]) ? prefetch_ev_[bank] : fetch_ev_;
+                fetch_wave_done_ev_[0] = fetch_active_ev_;
             }
         } else {
             for (size_t k = 0; k < n_h2d; ++k) {
@@ -585,22 +645,22 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                 }
             }
             if (started > 0) {
-                bool has_w1 = pf_hits > 0, has_w2 = false;
+                int max_w = pf_hits > 0 ? 1 : 0;
                 for (size_t k = 0; k < n_h2d; ++k) {
                     const uint8_t w = lk.fetch_wave[h2d_items[k].lk_idx];
-                    if (w == 1) has_w1 = true;
-                    else if (w == 2) has_w2 = true;
+                    if (w > 0) {
+                        h2d_active = true;
+                        max_w = std::max(max_w, (int) w);
+                    }
                 }
-                if ((pf_wave1 || wave1 > 0) && has_w1 && has_w2) {
-                    fetch_waves_ = 2;
-                } else {
-                    fetch_waves_ = 1;
-                    if (fetch_progressive_wave_ > 1) fetch_progressive_wave_ = 1;
-                    for (size_t k = 0; k < n_h2d; ++k)
-                        if (lk.fetch_wave[h2d_items[k].lk_idx] == 2) lk.fetch_wave[h2d_items[k].lk_idx] = 1;
-                }
+                assert(max_w >= 1 && max_w <= kMaxFetchWaves);
+                fetch_waves_ = max_w;
             } else {
-                fetch_progressive_wave_ = 0;
+                fetch_waves_ = 0;
+                for (int w = 0; w < kMaxFetchWaves; ++w) {
+                    fetch_wave_progressive_[w] = 0;
+                    fetch_wave_done_ev_[w] = nullptr;
+                }
                 if (fetch_queue_pos_ < fetch_queue_n_) {
                     for (int q = fetch_queue_pos_; q < fetch_queue_n_; ++q) lk.fetch_queued[fetch_queue_idx_[q]] = false;
                     fetch_queue_pos_ = fetch_queue_n_ = 0;
@@ -610,8 +670,9 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     } else if (pf_hits > 0) {
         fetch_waves_ = 1;
         fetch_active_ev_ = (bank >= 0 && bank < 2 && prefetch_ev_[bank]) ? prefetch_ev_[bank] : fetch_ev_;
+        fetch_wave_done_ev_[0] = fetch_active_ev_;
     }
-    if (started > 0 && (n_h2d > 0 || pf_hits == 0)) {
+    if (started > 0 && (h2d_active || pf_hits == 0)) {
         cudaEventRecord(fetch_ev_, fetch_stream_);
         fetch_active_ev_ = fetch_ev_;
         (void) cudaStreamQuery(fetch_stream_);   // submit the copies now: the driver can hold queued work until a query
@@ -631,7 +692,10 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
 int ExpertTier::fetch_next_chunk(int layer, Lookup& lk, bool pipeline_waves, std::string* err, bool progressive) {
     fetch_scratch_used_ = false;
     fetch_waves_ = 0;
-    fetch_progressive_wave_ = 0;
+    for (int w = 0; w < kMaxFetchWaves; ++w) {
+        fetch_wave_progressive_[w] = 0;
+        fetch_wave_done_ev_[w] = nullptr;
+    }
     fetch_active_ev_ = nullptr;
     for (int i = 0; i < lk.k; ++i) lk.fetch_wave[i] = 0;
     if (fetch_queue_pos_ >= fetch_queue_n_) return 0;
@@ -720,7 +784,11 @@ int ExpertTier::fetch_next_chunk(int layer, Lookup& lk, bool pipeline_waves, std
     fetch_scratch_used_ = scratch_off > 0;
     if (n_h2d == 0) return 0;
     const auto rollback_chunk = [&](const std::string& msg) {
-        fetch_progressive_wave_ = 0;
+        fetch_waves_ = 0;
+        for (int w = 0; w < kMaxFetchWaves; ++w) {
+            fetch_wave_progressive_[w] = 0;
+            fetch_wave_done_ev_[w] = nullptr;
+        }
         (void) cudaStreamSynchronize(fetch_stream_);
         const size_t base = (size_t) layer * (size_t) n_expert_;
         for (size_t k = 0; k < n_h2d; ++k) {
@@ -753,74 +821,34 @@ int ExpertTier::fetch_next_chunk(int layer, Lookup& lk, bool pipeline_waves, std
         return abort_queue(msg);
     };
     size_t total_h2d_bytes = 0;
-    for (size_t k = 0; k < n_h2d; ++k) total_h2d_bytes += h2d_bytes[k];
-    const int wave1 = (pipeline_waves && fetch_wave1_ev_) ? core::policy::fetch_wave1_count((int) n_h2d) : 0;
-    for (size_t k = 0; k < n_h2d; ++k)
-        lk.fetch_wave[h2d_items[k].lk_idx] = (wave1 > 0 && k >= (size_t) wave1) ? 2 : 1;
+    int h2d_experts[kMaxK];
+    for (size_t k = 0; k < n_h2d; ++k) {
+        total_h2d_bytes += h2d_bytes[k];
+        h2d_experts[k] = h2d_items[k].expert;
+    }
+    int w_sizes[kMaxFetchWaves] = {};
+    const int n_h2d_waves =
+        pipeline_waves ? core::policy::plan_fetch_waves((int) n_h2d, w_sizes, kMaxFetchWaves)
+                       : (w_sizes[0] = (int) n_h2d, 1);
+    assert(n_h2d_waves >= 1 && n_h2d_waves <= kMaxFetchWaves);
+    size_t off = 0;
+    for (int wi = 0; wi < n_h2d_waves; ++wi) {
+        const uint8_t wid = (uint8_t) (wi + 1);
+        assert(wid >= 1 && wid <= kMaxFetchWaves);
+        for (int j = 0; j < w_sizes[wi]; ++j) lk.fetch_wave[h2d_items[off + (size_t) j].lk_idx] = wid;
+        off += (size_t) w_sizes[wi];
+    }
     begin_fetch_h2d(bank);
-    auto submit_progressive = [&](size_t start_idx, size_t count, uint8_t wave_id) -> cudaError_t {
-        if (!progressive || !fetch_gu_ev_ || count == 0) {
-            return core::copy_blobs_h2d(h2d_dst + start_idx, h2d_src + start_idx, h2d_bytes + start_idx, count,
-                                        fetch_stream_, /*background=*/false);
-        }
-        void* s1_dst[2 * kMaxK];
-        const void* s1_src[2 * kMaxK];
-        size_t s1_bytes[2 * kMaxK];
-        void* s2_dst[kMaxK];
-        const void* s2_src[kMaxK];
-        size_t s2_bytes[kMaxK];
-        size_t n1 = 0, n2 = 0;
-        bool can_split = true;
-        for (size_t i = 0; i < count; ++i) {
-            uint64_t gu_b = 0, dn_off = 0, dn_b = 0, tail_off = 0, tail_b = 0;
-            if (!progressive_split_at(layer, h2d_items[start_idx + i].expert, gu_b, dn_off, dn_b, tail_off, tail_b)) {
-                can_split = false;
-                break;
-            }
-            auto* const d = static_cast<uint8_t*>(h2d_dst[start_idx + i]);
-            const auto* const s = static_cast<const uint8_t*>(h2d_src[start_idx + i]);
-            s1_dst[n1] = d;
-            s1_src[n1] = s;
-            s1_bytes[n1] = (size_t) gu_b;
-            ++n1;
-            if (tail_b > 0) {
-                s1_dst[n1] = d + tail_off;
-                s1_src[n1] = s + tail_off;
-                s1_bytes[n1] = (size_t) tail_b;
-                ++n1;
-            }
-            s2_dst[n2] = d + dn_off;
-            s2_src[n2] = s + dn_off;
-            s2_bytes[n2] = (size_t) dn_b;
-            ++n2;
-        }
-        if (!can_split || n1 == 0 || n2 == 0) {
-            return core::copy_blobs_h2d(h2d_dst + start_idx, h2d_src + start_idx, h2d_bytes + start_idx, count,
-                                        fetch_stream_, /*background=*/false);
-        }
-        cudaError_t err1 = core::copy_blobs_h2d(s1_dst, s1_src, s1_bytes, n1, fetch_stream_, /*background=*/false);
-        if (err1 != cudaSuccess) return err1;
-        err1 = cudaEventRecord(fetch_gu_ev_, fetch_stream_);
-        if (err1 != cudaSuccess) return err1;
-        (void) cudaStreamQuery(fetch_stream_);
-        err1 = core::copy_blobs_h2d(s2_dst, s2_src, s2_bytes, n2, fetch_stream_, /*background=*/false);
-        if (err1 == cudaSuccess) fetch_progressive_wave_ = wave_id;
-        return err1;
-    };
     cudaError_t ce = cudaSuccess;
-    if (wave1 > 0) {
-        ce = core::copy_blobs_h2d(h2d_dst, h2d_src, h2d_bytes, (size_t) wave1, fetch_stream_, /*background=*/false);
-        if (ce == cudaSuccess) {
-            ce = cudaEventRecord(fetch_wave1_ev_, fetch_stream_);
-            if (ce == cudaSuccess) (void) cudaStreamQuery(fetch_stream_);
-        }
-        if (ce == cudaSuccess) ce = submit_progressive((size_t) wave1, n_h2d - (size_t) wave1, 2);
-    } else {
-        ce = submit_progressive(0, n_h2d, 1);
+    off = 0;
+    for (int wi = 0; wi < n_h2d_waves && ce == cudaSuccess; ++wi) {
+        const size_t cnt = (size_t) w_sizes[wi];
+        ce = submit_progressive_wave(layer, h2d_dst + off, h2d_src + off, h2d_bytes + off, h2d_experts + off, cnt, wi,
+                                     progressive);
+        off += cnt;
     }
     end_fetch_h2d(total_h2d_bytes, (int) n_h2d, ce, /*accumulate=*/true);
     if (ce != cudaSuccess) {
-        fetch_progressive_wave_ = 0;
         basalt::log::error(s_.area.c_str(), "tier fetch chunk layer %d copy: %s", layer, cudaGetErrorString(ce));
         return rollback_chunk(s_.name + ": tier fetch chunk copy failed: " + cudaGetErrorString(ce));
     }
@@ -833,20 +861,8 @@ int ExpertTier::fetch_next_chunk(int layer, Lookup& lk, bool pipeline_waves, std
         }
     }
     if (started > 0) {
-        bool has_w1 = false, has_w2 = false;
-        for (size_t k = 0; k < n_h2d; ++k) {
-            const uint8_t w = lk.fetch_wave[h2d_items[k].lk_idx];
-            if (w == 1) has_w1 = true;
-            else if (w == 2) has_w2 = true;
-        }
-        if (wave1 > 0 && has_w1 && has_w2) {
-            fetch_waves_ = 2;
-        } else {
-            fetch_waves_ = 1;
-            if (fetch_progressive_wave_ > 1) fetch_progressive_wave_ = 1;
-            for (size_t k = 0; k < n_h2d; ++k)
-                if (lk.fetch_wave[h2d_items[k].lk_idx] == 2) lk.fetch_wave[h2d_items[k].lk_idx] = 1;
-        }
+        assert(n_h2d_waves >= 1 && n_h2d_waves <= kMaxFetchWaves);
+        fetch_waves_ = n_h2d_waves;
         cudaEventRecord(fetch_ev_, fetch_stream_);
         fetch_active_ev_ = fetch_ev_;
         (void) cudaStreamQuery(fetch_stream_);
@@ -860,19 +876,19 @@ void ExpertTier::await_fetch(cudaStream_t main) {
 }
 
 void ExpertTier::await_fetch_wave(cudaStream_t main, int wave) {
-    if (wave == 1 && fetch_waves_ >= 2 && fetch_wave1_ev_) {
-        cudaStreamWaitEvent(main, fetch_wave1_ev_, 0);
-        return;
-    }
-    cudaStreamWaitEvent(main, fetch_active_ev_ ? fetch_active_ev_ : fetch_ev_, 0);
-}
-
-void ExpertTier::await_fetch_gu(cudaStream_t main) {
-    if (fetch_progressive_wave_ != 0 && fetch_gu_ev_) {
-        cudaStreamWaitEvent(main, fetch_gu_ev_, 0);
+    if (wave >= 1 && wave <= fetch_waves_ && fetch_wave_done_ev_[wave - 1]) {
+        cudaStreamWaitEvent(main, fetch_wave_done_ev_[wave - 1], 0);
         return;
     }
     await_fetch(main);
+}
+
+void ExpertTier::await_fetch_wave_gu(cudaStream_t main, int wave) {
+    if (wave >= 1 && wave <= fetch_waves_ && fetch_wave_progressive_[wave - 1] && fetch_wave_gu_ev_[wave - 1]) {
+        cudaStreamWaitEvent(main, fetch_wave_gu_ev_[wave - 1], 0);
+        return;
+    }
+    await_fetch_wave(main, wave);
 }
 
 void ExpertTier::release_fetch(cudaStream_t main) {

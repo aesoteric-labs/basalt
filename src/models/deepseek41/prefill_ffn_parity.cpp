@@ -363,6 +363,18 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
     }
     Dev<uint16_t> dx2_f16((size_t) T2 * H);
     cast_f32_to_f16(dx2.p, dx2_f16.p, (int64_t) T2 * H, st2);
+    auto peer_ok = [&](const dstest::Err& e) { return e.rms_rel < 5e-3; };
+    auto large_err = [&](const std::vector<float>& got, const std::vector<float>& ref,
+                         const std::vector<StqPeerPrefill::Expert>& exs) {
+        std::vector<float> g, r;
+        for (const auto& xe : exs)
+            if (xe.n > 24) {
+                const size_t b = (size_t) xe.out_off * H, n = (size_t) xe.n * H;
+                g.insert(g.end(), got.begin() + (ptrdiff_t) b, got.begin() + (ptrdiff_t) (b + n));
+                r.insert(r.end(), ref.begin() + (ptrdiff_t) b, ref.begin() + (ptrdiff_t) (b + n));
+            }
+        return dstest::compare(g, r);
+    };
     std::string perr;
     const bool opened = sp.open(dims, perr);
     if (!opened) std::printf("StqPeerPrefill open failed: %s\n", perr.c_str());
@@ -382,8 +394,8 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
             check(cudaStreamSynchronize(st2), "peer sync");
             const std::vector<float> got = peer_out.down();
             const dstest::Err er = dstest::compare(got, ref_out.down());
-            std::printf("stq peer prefill pass %d: rel RMS %.2e max abs %.2e max rel %.2e\n", pass, er.rms_rel, er.max_abs, er.max_rel);
-            v.expect(er.rms_rel < 5e-3, "peer rows match the single-card reference");
+            std::printf("stq peer prefill pass %d: max abs %.2e max rel %.2e rms rel %.2e\n", pass, er.max_abs, er.max_rel, er.rms_rel);
+            v.expect(peer_ok(er), "peer rows match the single-card reference");
             v.expect(std::all_of(got.begin(), got.end(), [](float f) { return std::isfinite(f); }),
                      "peer outputs finite");
         }
@@ -395,11 +407,11 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
             } else {
                 check(cudaStreamSynchronize(st2), "peer mixed x_f16 sync");
                 const dstest::Err er = dstest::compare(peer_out.down(), ref_out.down());
-                std::printf("stq peer prefill mixed+x_f16 fallback: rel RMS %.2e max abs %.2e max rel %.2e\n", er.rms_rel, er.max_abs, er.max_rel);
-                v.expect(er.rms_rel < 5e-3, "mixed+x_f16 fallback matches reference");
+                std::printf("stq peer prefill mixed+x_f16 fallback: max abs %.2e max rel %.2e rms rel %.2e\n", er.max_abs, er.max_rel, er.rms_rel);
+                v.expect(peer_ok(er), "mixed+x_f16 fallback matches reference");
             }
         }
-        // (2) All-large subset takes the half-size FP16 P2P transfer + gather_f16 path and matches bitwise.
+        // (2) All-large subset takes the half-size FP16 P2P transfer + gather_f16 path and matches reference.
         {
             std::vector<StqPeerPrefill::Expert> large_only;
             for (const auto& xe : pex_meta)
@@ -410,18 +422,9 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
                 v.expect(false, "StqPeerPrefill all-large FP16 x path");
             } else {
                 check(cudaStreamSynchronize(st2), "peer large x_f16 sync");
-                const std::vector<float> got_l = peer_large.down(), ref_l = ref_out.down();
-                double max_abs = 0.0, sq_err = 0.0, sq_ref = 0.0;
-                for (const auto& xe : large_only)
-                    for (int64_t r = 0; r < xe.n; ++r)
-                        for (int c = 0; c < H; ++c) {
-                            const size_t idx = (size_t) (xe.out_off + r) * (size_t) H + (size_t) c;
-                            const double d = (double) got_l[idx] - (double) ref_l[idx];
-                            max_abs = std::max(max_abs, std::fabs(d)); sq_err += d * d; sq_ref += (double) ref_l[idx] * ref_l[idx];
-                        }
-                const double rms_rel = sq_ref > 0.0 ? std::sqrt(sq_err / sq_ref) : max_abs;
-                std::printf("stq peer prefill all-large FP16 x: rel RMS %.2e max abs %.2e\n", rms_rel, max_abs);
-                v.expect(rms_rel < 5e-3, "all-large FP16 x matches single-card reference");
+                const dstest::Err er = large_err(peer_large.down(), ref_out.down(), large_only);
+                std::printf("stq peer prefill all-large FP16 x: max abs %.2e rms rel %.2e\n", er.max_abs, er.rms_rel);
+                v.expect(peer_ok(er), "all-large FP16 x matches single-card reference");
             }
         }
         // (3) Peer-side weighted-sum reduction + on_main VRAM P2P blob staging + weighted_sum_tokens(..., peer_acc)
@@ -483,8 +486,8 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
                 }
                 check(cudaStreamSynchronize(st2), "peer reduce sync");
                 const dstest::Err er = dstest::compare(d_peer_acc.down(), ref_acc);
-                std::printf("stq peer prefill reduce+on_main pass %d: rel RMS %.2e max abs %.2e max rel %.2e\n", pass, er.rms_rel, er.max_abs, er.max_rel);
-                v.expect(er.rms_rel < 5e-3, "peer reduced accumulator matches reference");
+                std::printf("stq peer prefill reduce+on_main pass %d: max abs %.2e max rel %.2e rms rel %.2e\n", pass, er.max_abs, er.max_rel, er.rms_rel);
+                v.expect(peer_ok(er), "peer reduced accumulator matches reference");
             }
             // Combine peer_acc with weighted_sum_tokens (slot 0 from main ref_out, slot 1 masked -1 for peer)
             std::vector<int32_t> h_map((size_t) T2 * 2, -1);
@@ -503,8 +506,8 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
             weighted_sum_tokens(ref_out.p, d_map.p, d_ws.p, T2, 2, H, d_comb.p, st2, d_peer_acc.p);
             check(cudaStreamSynchronize(st2), "wsum peer_acc sync");
             const dstest::Err er_c = dstest::compare(d_comb.down(), ref_comb);
-            std::printf("weighted_sum_tokens+peer_acc: rel RMS %.2e max abs %.2e max rel %.2e\n", er_c.rms_rel, er_c.max_abs, er_c.max_rel);
-            v.expect(er_c.rms_rel < 5e-3, "weighted_sum_tokens with peer_acc matches reference");
+            std::printf("weighted_sum_tokens+peer_acc: max abs %.2e max rel %.2e rms rel %.2e\n", er_c.max_abs, er_c.max_rel, er_c.rms_rel);
+            v.expect(peer_ok(er_c), "weighted_sum_tokens with peer_acc matches reference");
             check(cudaFree(main_blob5), "on_main blob free");
         }
         sp.close();
@@ -555,20 +558,12 @@ void test_stq_peer_prefill(dstest::Verdict& v) {
                     v.expect(false, "fp16_x_only run");
                 } else {
                     check(cudaStreamSynchronize(st2), "peer fp16_x_only sync");
-                    const std::vector<float> got_f = f16_out.down(), ref_f = ref_out.down();
-                    double large_max = 0.0, sq_e = 0.0, sq_r = 0.0;
-                    for (const auto& xe : pex_meta)
-                        if (xe.n > 24)
-                            for (int64_t r = 0; r < xe.n; ++r)
-                                for (int c = 0; c < H; ++c) {
-                                    const size_t idx = (size_t) (xe.out_off + r) * H + c;
-                                    const double d = (double) got_f[idx] - (double) ref_f[idx];
-                                    large_max = std::max(large_max, std::fabs(d)); sq_e += d * d; sq_r += (double) ref_f[idx] * ref_f[idx];
-                                }
-                    const double large_rms = sq_r > 0.0 ? std::sqrt(sq_e / sq_r) : large_max;
-                    std::printf("stq peer prefill fp16_x_only (tight VRAM): rel RMS %.2e max abs %.2e\n", large_rms, large_max);
-                    v.expect(large_rms < 5e-3, "fp16_x_only large experts match single-card reference");
-                    v.expect(std::all_of(got_f.begin(), got_f.end(), [](float f) { return std::isfinite(f); }), "fp16_x_only outputs finite");
+                    const std::vector<float> got_f = f16_out.down();
+                    const dstest::Err er_f = large_err(got_f, ref_out.down(), pex_meta);
+                    std::printf("stq peer prefill fp16_x_only (tight VRAM): large max abs %.2e rms rel %.2e\n", er_f.max_abs, er_f.rms_rel);
+                    v.expect(peer_ok(er_f), "fp16_x_only large experts match single-card reference");
+                    v.expect(std::all_of(got_f.begin(), got_f.end(), [](float f) { return std::isfinite(f); }),
+                             "fp16_x_only outputs finite");
                 }
                 sp2.close();
             }

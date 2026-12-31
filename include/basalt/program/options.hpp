@@ -106,6 +106,10 @@ struct CommonOptions {
     /// --max-running N: the most requests a model that batches runs at once (vLLM's max_num_seqs; 0: unset, one). The
     /// model sizes its batch windows and slot buffers from it (model::batch_window_rows).
     int max_running = model::flag_default::max_running;
+    /// --prefill-gap-ms MS: target blocking prefill slice latency in ms while other slots decode (0 = auto 900/600 ms).
+    int prefill_gap_ms = model::flag_default::prefill_gap_ms;
+    /// --prefill-min-chunk N: floor on concurrent prefill chunk size in tokens while other slots decode (0 = auto 512).
+    int prefill_min_chunk = model::flag_default::prefill_min_chunk;
     bool resident_budget_given = false;  // --resident-budget-gib on the command line
     bool pool_affinity_given = false;    // --pool-affinity on the command line
     bool pool_workers_given = false;     // --pool-workers on the command line
