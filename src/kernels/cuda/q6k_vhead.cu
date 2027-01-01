@@ -140,9 +140,9 @@ __global__ void q6k_vproxy_pack_kernel(const Q6KBlock* __restrict__ q6, int64_t 
 // column's rows are the same bits at every window width.
 template <int BPR>
 __global__ void __launch_bounds__(VRESCORE) q6k_vrescore_kernel(const Q6KBlock* __restrict__ w,
-                                                                const Q81Block* __restrict__ x, float* __restrict__ y,
-                                                                int n_out, int ncols, VScratch* __restrict__ vs,
-                                                                const int* __restrict__ col_from,
+                                                                const Q81Block* x, float* __restrict__ y,
+                                                                int n_out, int ncols, VScratch* vs,
+                                                                const int* col_from,
                                                                 int32_t* __restrict__ cand_ids,
                                                                 float* __restrict__ cand_logits,
                                                                 uint32_t* __restrict__ cand_count, int cand_cap) {
@@ -166,8 +166,8 @@ __global__ void __launch_bounds__(VRESCORE) q6k_vrescore_kernel(const Q6KBlock* 
         for (int i = tid; i < sc * XBLK * 8; i += blockDim.x) {
             const int b = c0 * XBLK + i / 8, pos = i % 8;
             const Q81Block* blk = x + b;
-            const unsigned dsb = __ldg(reinterpret_cast<const unsigned*>(&blk->ds));
-            xv[i] = make_int2(__ldg(reinterpret_cast<const int*>(blk->qs) + pos),
+            const unsigned dsb = *reinterpret_cast<const unsigned*>(&blk->ds);
+            xv[i] = make_int2(reinterpret_cast<const int*>(blk->qs)[pos],
                               __float_as_int(__low2float(*reinterpret_cast<const half2*>(&dsb))));
         }
         if (tid < sc) thr[tid] = __ldcg(&vs->thr[c0 + tid]);

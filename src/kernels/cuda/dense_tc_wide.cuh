@@ -50,7 +50,7 @@ __device__ __forceinline__ float wide_tree(const float (&r)[4][Q]) {
 // each other. Faster where the layout has many roles (kWideOne's 24: 2.1x on the 4096-in shape, 2.1x on the 512-out one); the
 // layouts of two roles keep the exchange form, whose four times as many warps hide the weight reads better.
 template<int Q, int TREE, int NW>
-__global__ void __launch_bounds__(NW * 32) dense_tc_wide_nb_kernel(PairMat m0, PairMat m1, const uint8_t* __restrict__ x,
+__global__ void __launch_bounds__(NW * 32) dense_tc_wide_nb_kernel(PairMat m0, PairMat m1, const uint8_t* x,
                                                                int n_in, int ncols, int nslot) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     extern __shared__ __align__(128) uint8_t smem[];
@@ -127,13 +127,13 @@ __global__ void __launch_bounds__(NW * 32) dense_tc_wide_nb_kernel(PairMat m0, P
                             const int k = 16 * u + 4 * hb + i4;
                             // columns past nc read the last column's data: they only feed output columns that are not stored
                             const uint8_t* xb = xg + ((size_t) gcl * nb32 + k) * kQ81;
-                            const uint32_t b0 = __ldg(reinterpret_cast<const unsigned int*>(xb + 4) + t);
-                            const uint32_t b1 = __ldg(reinterpret_cast<const unsigned int*>(xb + 20) + t);
+                            const uint32_t b0 = reinterpret_cast<const unsigned int*>(xb + 4)[t];
+                            const uint32_t b1 = reinterpret_cast<const unsigned int*>(xb + 20)[t];
                             float d8[2];
 #pragma unroll
                             for (int e = 0; e < 2; ++e)
-                                d8[e] = __low2float(__ldg(reinterpret_cast<const half2*>(
-                                    xg + ((size_t) min(2 * t + e, nc - 1) * nb32 + k) * kQ81)));
+                                d8[e] = __low2float(*reinterpret_cast<const half2*>(
+                                    xg + ((size_t) min(2 * t + e, nc - 1) * nb32 + k) * kQ81));
                             int d[4];
                             mma_k32(d, ld32(rowA + 32 * k + 4 * t), ld32(rowB + 32 * k + 4 * t),
                                     ld32(rowA + 32 * k + 16 + 4 * t), ld32(rowB + 32 * k + 16 + 4 * t), b0, b1);
@@ -167,7 +167,7 @@ __global__ void __launch_bounds__(NW * 32) dense_tc_wide_nb_kernel(PairMat m0, P
 }
 
 template<int Q, int TREE, int NW>
-__global__ void __launch_bounds__(NW * 32) dense_tc_wide_kernel(PairMat m0, PairMat m1, const uint8_t* __restrict__ x,
+__global__ void __launch_bounds__(NW * 32) dense_tc_wide_kernel(PairMat m0, PairMat m1, const uint8_t* x,
                                                                int n_in, int ncols, int nslot) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     extern __shared__ __align__(128) uint8_t smem[];
@@ -245,15 +245,15 @@ __global__ void __launch_bounds__(NW * 32) dense_tc_wide_kernel(PairMat m0, Pair
                             uint32_t b0 = 0, b1 = 0;
                             if (g < nc) {
                                 const uint8_t* xb = xg + ((size_t) g * nb32 + k) * kQ81;
-                                b0 = __ldg(reinterpret_cast<const unsigned int*>(xb + 4) + t);
-                                b1 = __ldg(reinterpret_cast<const unsigned int*>(xb + 20) + t);
+                                b0 = reinterpret_cast<const unsigned int*>(xb + 4)[t];
+                                b1 = reinterpret_cast<const unsigned int*>(xb + 20)[t];
                             }
                             float d8[2];
 #pragma unroll
                             for (int e = 0; e < 2; ++e) {
                                 const int col = 2 * t + e;
-                                d8[e] = col < nc ? __low2float(__ldg(reinterpret_cast<const half2*>(
-                                                       xg + ((size_t) col * nb32 + k) * kQ81)))
+                                d8[e] = col < nc ? __low2float(*reinterpret_cast<const half2*>(
+                                                       xg + ((size_t) col * nb32 + k) * kQ81))
                                                  : 0.0f;
                             }
                             int d[4];

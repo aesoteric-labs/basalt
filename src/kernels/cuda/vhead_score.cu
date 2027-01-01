@@ -37,10 +37,10 @@ __device__ __forceinline__ void emit_vscore_max(float& vmax, int lane, int ocol,
 template <int BPR, int NC>
 __global__ void __launch_bounds__(v_warps(BPR) * WARP) vhead_score_kernel(const uint4* __restrict__ wq,
                                                                           const uint4* __restrict__ sc,
-                                                                          const Q81Block* __restrict__ x,
+                                                                          const Q81Block* x,
                                                                           float* __restrict__ y, int n_out,
-                                                                          VScratch* __restrict__ vs,
-                                                                          const int* __restrict__ col_from) {
+                                                                          VScratch* vs,
+                                                                          const int* col_from) {
     constexpr int XBLK = v_xblk(BPR);
     constexpr int VQ = v_quads(BPR);
     constexpr int WARPS = v_warps(BPR);
@@ -84,8 +84,8 @@ __global__ void __launch_bounds__(v_warps(BPR) * WARP) vhead_score_kernel(const 
         const int grp = warp * 20 + j;
         if (g < NC) {
             const int* q = reinterpret_cast<const int*>(x[(size_t) g * XBLK + grp].qs);
-            bf[j][0] = (uint32_t) __ldg(q + t);
-            bf[j][1] = (uint32_t) __ldg(q + 4 + t);
+            bf[j][0] = (uint32_t) q[t];
+            bf[j][1] = (uint32_t) q[4 + t];
         } else {
             bf[j][0] = bf[j][1] = 0u;
         }
@@ -183,10 +183,10 @@ __device__ __forceinline__ void emit_vscore_wide_max(float (&vmax_s)[kMaxCols][1
 template <int BPR>
 __global__ void __launch_bounds__(v_warps(BPR) * WARP) vhead_score_wide_kernel(const uint4* __restrict__ wq,
                                                                                const uint4* __restrict__ sc,
-                                                                               const Q81Block* __restrict__ x,
+                                                                               const Q81Block* x,
                                                                                float* __restrict__ y, int n_out,
-                                                                               int ncols, VScratch* __restrict__ vs,
-                                                                               const int* __restrict__ col_from) {
+                                                                               int ncols, VScratch* vs,
+                                                                               const int* col_from) {
     constexpr int XBLK = v_xblk(BPR);
     constexpr int VQ = v_quads(BPR);
     constexpr int WARPS = v_warps(BPR);
@@ -262,8 +262,8 @@ __global__ void __launch_bounds__(v_warps(BPR) * WARP) vhead_score_wide_kernel(c
                     uint32_t b0 = 0u, b1 = 0u;
                     if (valid_g) {
                         const int* q = reinterpret_cast<const int*>(xg[jj].qs);
-                        b0 = (uint32_t) __ldg(q + t);
-                        b1 = (uint32_t) __ldg(q + 4 + t);
+                        b0 = (uint32_t) q[t];
+                        b1 = (uint32_t) q[4 + t];
                     }
                     int c[4];
                     mma_s8(c, a, b0, b1);
