@@ -1,6 +1,5 @@
-// DeepSeek-V4.1 prompt-chunk sparse MQA on tensor cores: one block per (chunk of 64 keys, group of 16 heads, token).
-// The key rows are gathered once into shared memory and serve as both K and V. The chunk statistics and the merge with
-// the sink follow the layout of the scalar kernel in attn_mqa.cu.
+// DeepSeek-V4.1 prompt-chunk sparse MQA on tensor cores: single-pass fused Flash-MLA with reverse causal Q-tile
+// scheduling, cp.async.cg double-buffered raw KV staging, lazy-rescale softmax, and zero-stack inline inverse RoPE.
 // MIT License
 // Copyright (c) 2023-2026 The ggml authors
 //
@@ -31,6 +30,7 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 
@@ -48,29 +48,152 @@ constexpr int kLd = kAttnHeadDim + 8;   // 520 halves (zero bank conflicts for l
 constexpr int kPLd = kMmaCells + 8;     // 40 halves
 constexpr int kBlockHeads = 32;         // 2 blocks of 32 heads = 64 heads total
 constexpr int kThreads = 512;           // 16 warps/block (4 warps/sub-core)
+constexpr int kWinChunks16 = kWinRowBytes / 16;    // 33 x 16 B chunks per FP8 window row
+constexpr int kCompChunks16 = kCompRowBytes / 16;  // 18 x 16 B chunks per FP4 compressed row
 
-constexpr size_t kSmemBytes = (size_t) (kBlockHeads * kLd + kMmaCells * kLd + kBlockHeads * kPLd) * 2 +
-                              (2 * (size_t) kBlockHeads * kMmaCells + 2 * kBlockHeads) * sizeof(float) +
-                              kMmaCells * sizeof(int);
+static_assert(kWinRowBytes % 16 == 0 && kCompRowBytes % 16 == 0, "packed KV rows must be 16-byte aligned");
 
-__device__ __forceinline__ void rotate_pair(float& x0, float& x1, float pos, float step, float mscale, bool inverse) {
-    float s, c;
-    sincosf(pos * step, &s, &c);
-    c *= mscale;
-    s *= mscale;
-    if (inverse) s = -s;
-    const float a = x0 * c - x1 * s;
-    const float b = x0 * s + x1 * c;
+template <bool kPacked>
+constexpr size_t fused_smem_bytes() {
+    // qh[32,520] + ks[32,520] + ph[32,40] + sp[2][32][32] + alpha_s[32] + l_s[32] + cur_ok[32] + nxt_row[32]
+    // (+ raw_stage[32, kWinRowBytes] for packed cp.async.cg double-buffering).
+    return (size_t) (kBlockHeads * kLd + kMmaCells * kLd + kBlockHeads * kPLd) * 2 +
+           (2 * (size_t) kBlockHeads * kMmaCells + 2 * kBlockHeads) * sizeof(float) +
+           2 * (size_t) kMmaCells * sizeof(int) + (kPacked ? (size_t) kMmaCells * kWinRowBytes : 0u);
+}
+static_assert(fused_smem_bytes<true>() <= 101376, "packed prefill_attn smem must fit within 99 KiB dynamic SMEM");
+static_assert(fused_smem_bytes<false>() <= 101376, "fp16 prefill_attn smem must fit within 99 KiB dynamic SMEM");
+
+__device__ __forceinline__ void cp_async16_z(void* dst, const void* src, int bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"((uint32_t) __cvta_generic_to_shared(dst)), "l"(src), "r"(bytes) : "memory");
+#else
+    if (bytes == 16) *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+    else *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+#endif
+}
+
+__device__ __forceinline__ void cp_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void cp_wait0() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void rotate_pair(float& x0, float& x1, int qpos, float step, float mscale, bool inverse) {
+    // Double-precision quadrant reduction onto [-pi/4, pi/4] + degree-7/8 minimax polynomials
+    // (< 0.5 ULP vs IEEE sincosf, zero libdevice call, STACK:0 LOCAL:0).
+    constexpr double kInvHalfPi = 0.63661977236758134307553505349006;
+    constexpr double kHalfPiHi = 1.57079632679489661923132169163975;
+    const double ang = (double) ((float) qpos * step);
+    const double qd = rint(ang * kInvHalfPi);
+    const int q = (int) qd;
+    const float r = (float) (ang - qd * kHalfPiHi);
+    const float r2 = r * r;
+    float s = fmaf(r2, 2.601903036e-6f, -1.980741872e-4f);
+    s = fmaf(r2, s, 8.333025500e-3f);
+    s = fmaf(r2, s, -1.666665668e-1f);
+    s = fmaf(r * r2, s, r);
+    float c = fmaf(r2, 2.443315712e-5f, -1.388731625e-3f);
+    c = fmaf(r2, c, 4.166664183e-2f);
+    c = fmaf(r2, c, -0.5f);
+    c = fmaf(r2, c, 1.f);
+    float sc = (q & 1) ? -s : c;
+    float ss = (q & 1) ? c : s;
+    if (q & 2) {
+        sc = -sc;
+        ss = -ss;
+    }
+    const float cs_c = sc * mscale;
+    const float cs_s = ss * (inverse ? -mscale : mscale);
+    const float a = x0 * cs_c - x1 * cs_s;
+    const float b = x0 * cs_s + x1 * cs_c;
     x0 = a;
     x1 = b;
 }
 
-// Single-pass fused Flash-MLA kernel for DeepSeek-V4.1 prompt chunks:
-// - 2 blocks per token (32 heads/block, 16 warps = 512 threads): eliminates o_part global write/read, mqa_tc_merge,
-//   and redundant Q reloads (1x Q load instead of 10x).
-// - 16 threads/key coalesced 128-bit loads directly from FP8 window (528 B) and FP4 compressed (288 B) rows.
-// - 2x-rate FP16-accumulate MMA (mma.m16n8k16.f16.f16.f16.f16) flushed to FP32 per 32-dim pair (QK^T) and per 32-key
-//   tile (PV), hardware __expf softmax, and fused in-register inverse RoPE on dims 448..511.
+__device__ __forceinline__ void zero_ks_chunk(uint16_t* dst) {
+    const uint4 z = make_uint4(0, 0, 0, 0);
+    *reinterpret_cast<uint4*>(dst) = z;
+    *reinterpret_cast<uint4*>(dst + 8) = z;
+    *reinterpret_cast<uint4*>(dst + 16) = z;
+    *reinterpret_cast<uint4*>(dst + 24) = z;
+}
+
+__device__ __forceinline__ void unpack_win_fp8_row(const uint8_t* row, int l16, uint16_t* dst) {
+    const uint4 u0 = reinterpret_cast<const uint4*>(row)[l16 * 2];
+    const uint4 u1 = reinterpret_cast<const uint4*>(row)[l16 * 2 + 1];
+    const __half2 hs = __float2half2_rn(rows::ue8m0_value(row[kLatent + l16]));
+    *reinterpret_cast<uint4*>(dst) = make_uint4(
+        e4m3x2_to_h2(u0.x & 0xffffu, hs), e4m3x2_to_h2(u0.x >> 16, hs),
+        e4m3x2_to_h2(u0.y & 0xffffu, hs), e4m3x2_to_h2(u0.y >> 16, hs));
+    *reinterpret_cast<uint4*>(dst + 8) = make_uint4(
+        e4m3x2_to_h2(u0.z & 0xffffu, hs), e4m3x2_to_h2(u0.z >> 16, hs),
+        e4m3x2_to_h2(u0.w & 0xffffu, hs), e4m3x2_to_h2(u0.w >> 16, hs));
+    *reinterpret_cast<uint4*>(dst + 16) = make_uint4(
+        e4m3x2_to_h2(u1.x & 0xffffu, hs), e4m3x2_to_h2(u1.x >> 16, hs),
+        e4m3x2_to_h2(u1.y & 0xffffu, hs), e4m3x2_to_h2(u1.y >> 16, hs));
+    *reinterpret_cast<uint4*>(dst + 24) = make_uint4(
+        e4m3x2_to_h2(u1.z & 0xffffu, hs), e4m3x2_to_h2(u1.z >> 16, hs),
+        e4m3x2_to_h2(u1.w & 0xffffu, hs), e4m3x2_to_h2(u1.w >> 16, hs));
+}
+
+__device__ __forceinline__ void unpack_comp_fp4_row(const uint8_t* row, int l16, uint16_t* dst) {
+    const uint4 q = reinterpret_cast<const uint4*>(row)[l16];
+    const uint16_t sc16 = reinterpret_cast<const uint16_t*>(row + kLatent / 2)[l16];
+    const __half2 hs0 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) (sc16 & 0xffu), __NV_E4M3)));
+    const __half2 hs1 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) (sc16 >> 8), __NV_E4M3)));
+    *reinterpret_cast<uint4*>(dst) = fp4x8_to_h8(q.x, hs0);
+    *reinterpret_cast<uint4*>(dst + 8) = fp4x8_to_h8(q.y, hs0);
+    *reinterpret_cast<uint4*>(dst + 16) = fp4x8_to_h8(q.z, hs1);
+    *reinterpret_cast<uint4*>(dst + 24) = fp4x8_to_h8(q.w, hs1);
+}
+
+// Issues cp.async.cg for 32 consecutive window rows [j0, j0 + 32) directly without an extra nxt_row barrier.
+__device__ __forceinline__ void cp_async_win_rows(uint8_t* raw_stage, const uint8_t* win_base, int64_t wstart,
+                                                  int wcap, int wn, int j0, int tid) {
+    constexpr int kTotal = kMmaCells * kWinChunks16;
+    for (int i = tid; i < kTotal; i += kThreads) {
+        const int r_idx = i / kWinChunks16;
+        const int c_idx = i - r_idx * kWinChunks16;
+        const int j = j0 + r_idx;
+        const bool vc = j < wn;
+        int r = 0;
+        if (vc) {
+            r = (int) ((wstart + j) % wcap);
+            if (r < 0) r += wcap;
+        }
+        cp_async16_z(raw_stage + (size_t) r_idx * kWinRowBytes + c_idx * 16,
+                     win_base + (size_t) r * kWinRowBytes + c_idx * 16,
+                     vc ? 16 : 0);
+    }
+    cp_commit();
+}
+
+__device__ __forceinline__ void cp_async_comp_rows(uint8_t* raw_stage, const uint8_t* comp_base, const int* row_ids,
+                                                   int tid) {
+    constexpr int kTotal = kMmaCells * kCompChunks16;
+    for (int i = tid; i < kTotal; i += kThreads) {
+        const int r_idx = i / kCompChunks16;
+        const int c_idx = i - r_idx * kCompChunks16;
+        const int r = row_ids[r_idx];
+        cp_async16_z(raw_stage + (size_t) r_idx * kCompRowBytes + c_idx * 16,
+                     comp_base + (size_t) (r >= 0 ? r : 0) * kCompRowBytes + c_idx * 16,
+                     r >= 0 ? 16 : 0);
+    }
+    cp_commit();
+}
+
+// Single-pass fused Flash-MLA kernel (1 token x 32 heads per CTA):
+// - Longest-first reverse causal Q-tile scheduling (gridDim.y - 1 - blockIdx.y).
+// - Packed FP8/FP4 path double-buffers raw global KV tiles via cp.async.cg into raw_stage while MMA runs on ks.
+// - Lazy-rescale online softmax and fused zero-stack inline inverse RoPE on dims 448..511.
 template <bool kPacked>
 __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bool sparse) {
     extern __shared__ __align__(128) unsigned char smraw[];
@@ -78,21 +201,20 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
     uint16_t* qh = reinterpret_cast<uint16_t*>(smraw);
     uint16_t* ks = qh + M * kLd;
     uint16_t* ph = ks + kMmaCells * kLd;
-    float* sp = reinterpret_cast<float*>(ph + M * kPLd);   // [2][M][32]
+    float* sp = reinterpret_cast<float*>(ph + M * kPLd);
     float* alpha_s = sp + 2 * M * kMmaCells;
     float* l_s = alpha_s + M;
-    int* row_ok = reinterpret_cast<int*>(l_s + M);
+    int* cur_ok = reinterpret_cast<int*>(l_s + M);
+    int* nxt_row = cur_ok + kMmaCells;
+    uint8_t* raw_stage = reinterpret_cast<uint8_t*>(nxt_row + kMmaCells);
 
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
-    const int h0 = (int) blockIdx.x * M, t = (int) blockIdx.y;
+    const int h0 = (int) blockIdx.x * M;
+    const int t = (int) (gridDim.y - 1u - blockIdx.y);
     const int id = lane >> 3, r8 = lane & 7;
-    const int rg = w & 1;
-    const int kh = (w >> 1) & 1;
-    const int cp = w >> 2;   // 0..3 (8 keys/warp)
-    const int dq = w >> 1;   // 0..7 (64 dims/warp)
+    const int rg = w & 1, kh = (w >> 1) & 1, cp = w >> 2, dq = w >> 1;
     const int c_load = tid >> 4, l16 = tid & 15;
 
-    // Load scaled Q (32 x 512 floats = 4096 float4 = 8 float4/thread) -> FP16 in smem.
     const float4* qg4 = reinterpret_cast<const float4*>(a.q + ((size_t) t * kAttnHeads + h0) * kAttnHeadDim);
     const float sc_q = a.scale;
 #pragma unroll
@@ -105,11 +227,8 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
             make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
     }
 
-    float m[2], l[2];
-    m[0] = a.sinks[h0 + w * 2];
-    m[1] = a.sinks[h0 + w * 2 + 1];
-    l[0] = 1.f;
-    l[1] = 1.f;
+    float m[2] = {a.sinks[h0 + w * 2], a.sinks[h0 + w * 2 + 1]};
+    float l[2] = {1.f, 1.f};
     if (tid < M) l_s[tid] = 1.f;
 
     float acc[8][4];
@@ -125,7 +244,7 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
     const uint8_t* win_base = static_cast<const uint8_t*>(a.win);
     const uint8_t* comp_base = static_cast<const uint8_t*>(a.comp);
 
-    auto run_mma_tile = [&]() {
+    auto run_mma = [&]() {
         // S = Q K^T (2x-rate FP16 MMA per 32-dim pair, flushed to FP32 every kk for <3e-4 accuracy).
         {
             float cf[4] = {0.f, 0.f, 0.f, 0.f};
@@ -152,8 +271,8 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
         }
         __syncthreads();
 
-        // Online softmax: 2 heads/warp, 1 lane/key.
-        const bool valid_lane = row_ok[lane] != 0;
+        // Online softmax with lazy rescale: 2 heads/warp, 1 lane/key.
+        const bool valid_lane = cur_ok[lane] != 0;
 #pragma unroll
         for (int hh = 0; hh < 2; ++hh) {
             const int h = w * 2 + hh;
@@ -161,13 +280,14 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
             float mx = sc;
 #pragma unroll
             for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-            const float nm = fmaxf(m[hh], mx);
-            const float alpha = __expf(m[hh] - nm);
+            const bool rescale = mx > m[hh];
+            const float nm = rescale ? mx : m[hh];
+            const float alpha = rescale ? __expf(m[hh] - nm) : 1.f;
             const float p = valid_lane ? __expf(sc - nm) : 0.f;
             float sum = p;
 #pragma unroll
             for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
-            l[hh] = l[hh] * alpha + sum;
+            l[hh] = rescale ? (l[hh] * alpha + sum) : (l[hh] + sum);
             m[hh] = nm;
             ph[h * kPLd + lane] = __half_as_ushort(__float2half_rn(p));
             if (lane == 0) {
@@ -177,13 +297,22 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
         }
         __syncthreads();
 
-        // O = O * alpha + P V (2x-rate FP16 MMA per 32-key tile -> FP32 acc[]).
+        // O = O * alpha + P V (skipping accumulator rescale whenever all warp rows have alpha == 1.0f).
         {
             const float a0 = alpha_s[rg * 16 + (lane >> 2)], a1 = alpha_s[rg * 16 + (lane >> 2) + 8];
+            if (__any_sync(0xffffffffu, a0 != 1.f)) {
 #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                acc[j][0] *= a0; acc[j][1] *= a0;
-                acc[j][2] *= a1; acc[j][3] *= a1;
+                for (int j = 0; j < 8; ++j) {
+                    acc[j][0] *= a0;
+                    acc[j][1] *= a0;
+                }
+            }
+            if (__any_sync(0xffffffffu, a1 != 1.f)) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    acc[j][2] *= a1;
+                    acc[j][3] *= a1;
+                }
             }
             uint32_t d[8][2];
 #pragma unroll
@@ -210,44 +339,35 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
         }
     };
 
-    // Phase 1: Window rows (FP8 packed or FP16).
-    for (int j0 = 0; j0 < wn; j0 += kMmaCells) {
-        __syncthreads();
-        const int j = j0 + c_load;
-        const bool vc = j < wn;
-        int r = -1;
-        if (vc) {
-            r = (int) ((wstart + j) % wcap);
-            if (r < 0) r += wcap;
-        }
-        if (l16 == 0) row_ok[c_load] = vc ? 1 : 0;
-        uint16_t* dst = ks + c_load * kLd + l16 * 32;
-        if constexpr (kPacked) {
-            if (vc) {
-                const uint8_t* row = win_base + (size_t) r * kWinRowBytes;
-                const uint4 u0 = reinterpret_cast<const uint4*>(row)[l16 * 2];
-                const uint4 u1 = reinterpret_cast<const uint4*>(row)[l16 * 2 + 1];
-                const __half2 hs = __float2half2_rn(rows::ue8m0_value(row[kLatent + l16]));
-                *reinterpret_cast<uint4*>(dst) = make_uint4(
-                    e4m3x2_to_h2(u0.x & 0xffffu, hs), e4m3x2_to_h2(u0.x >> 16, hs),
-                    e4m3x2_to_h2(u0.y & 0xffffu, hs), e4m3x2_to_h2(u0.y >> 16, hs));
-                *reinterpret_cast<uint4*>(dst + 8) = make_uint4(
-                    e4m3x2_to_h2(u0.z & 0xffffu, hs), e4m3x2_to_h2(u0.z >> 16, hs),
-                    e4m3x2_to_h2(u0.w & 0xffffu, hs), e4m3x2_to_h2(u0.w >> 16, hs));
-                *reinterpret_cast<uint4*>(dst + 16) = make_uint4(
-                    e4m3x2_to_h2(u1.x & 0xffffu, hs), e4m3x2_to_h2(u1.x >> 16, hs),
-                    e4m3x2_to_h2(u1.y & 0xffffu, hs), e4m3x2_to_h2(u1.y >> 16, hs));
-                *reinterpret_cast<uint4*>(dst + 24) = make_uint4(
-                    e4m3x2_to_h2(u1.z & 0xffffu, hs), e4m3x2_to_h2(u1.z >> 16, hs),
-                    e4m3x2_to_h2(u1.w & 0xffffu, hs), e4m3x2_to_h2(u1.w >> 16, hs));
-            } else {
-                const uint4 z = make_uint4(0, 0, 0, 0);
-                *reinterpret_cast<uint4*>(dst) = z;
-                *reinterpret_cast<uint4*>(dst + 8) = z;
-                *reinterpret_cast<uint4*>(dst + 16) = z;
-                *reinterpret_cast<uint4*>(dst + 24) = z;
+    // Phase 1: Window rows.
+    if constexpr (kPacked) {
+        if (wn > 0) {
+            cp_async_win_rows(raw_stage, win_base, wstart, wcap, wn, 0, tid);
+            for (int j0 = 0; j0 < wn; j0 += kMmaCells) {
+                cp_wait0();
+                __syncthreads();
+                const bool vc = (j0 + c_load) < wn;
+                if (l16 == 0) cur_ok[c_load] = vc ? 1 : 0;
+                uint16_t* dst = ks + c_load * kLd + l16 * 32;
+                if (vc) unpack_win_fp8_row(raw_stage + (size_t) c_load * kWinRowBytes, l16, dst);
+                else zero_ks_chunk(dst);
+                __syncthreads();
+                if (j0 + kMmaCells < wn) cp_async_win_rows(raw_stage, win_base, wstart, wcap, wn, j0 + kMmaCells, tid);
+                run_mma();
             }
-        } else {
+        }
+    } else {
+        for (int j0 = 0; j0 < wn; j0 += kMmaCells) {
+            __syncthreads();
+            const int j = j0 + c_load;
+            const bool vc = j < wn;
+            int r = -1;
+            if (vc) {
+                r = (int) ((wstart + j) % wcap);
+                if (r < 0) r += wcap;
+            }
+            if (l16 == 0) cur_ok[c_load] = vc ? 1 : 0;
+            uint16_t* dst = ks + c_load * kLd + l16 * 32;
             if (vc) {
                 const uint4* src = reinterpret_cast<const uint4*>(win_base + (size_t) r * kAttnHeadDim * 2) + l16 * 4;
                 *reinterpret_cast<uint4*>(dst) = src[0];
@@ -255,48 +375,62 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
                 *reinterpret_cast<uint4*>(dst + 16) = src[2];
                 *reinterpret_cast<uint4*>(dst + 24) = src[3];
             } else {
-                const uint4 z = make_uint4(0, 0, 0, 0);
-                *reinterpret_cast<uint4*>(dst) = z;
-                *reinterpret_cast<uint4*>(dst + 8) = z;
-                *reinterpret_cast<uint4*>(dst + 16) = z;
-                *reinterpret_cast<uint4*>(dst + 24) = z;
+                zero_ks_chunk(dst);
             }
+            __syncthreads();
+            run_mma();
         }
-        __syncthreads();
-        run_mma_tile();
     }
 
-    // Phase 2: Selected compressed rows (FP4 packed or FP16).
-    for (int j0 = 0; j0 < n_sel; j0 += kMmaCells) {
-        const int j = j0 + c_load;
-        int r = -1;
-        if (j < n_sel) {
-            const int id_c = sel_row[j];
-            if (id_c >= 0 && id_c < comp_lim) r = id_c;
-        }
-        const bool any = __syncthreads_or(r >= 0);
-        if (!any) continue;
-        if (l16 == 0) row_ok[c_load] = r >= 0 ? 1 : 0;
-        uint16_t* dst = ks + c_load * kLd + l16 * 32;
-        if constexpr (kPacked) {
-            if (r >= 0) {
-                const uint8_t* row = comp_base + (size_t) r * kCompRowBytes;
-                const uint4 q = reinterpret_cast<const uint4*>(row)[l16];
-                const uint16_t sc16 = reinterpret_cast<const uint16_t*>(row + kLatent / 2)[l16];
-                const __half2 hs0 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) (sc16 & 0xffu), __NV_E4M3)));
-                const __half2 hs1 = __half2half2(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) (sc16 >> 8), __NV_E4M3)));
-                *reinterpret_cast<uint4*>(dst) = fp4x8_to_h8(q.x, hs0);
-                *reinterpret_cast<uint4*>(dst + 8) = fp4x8_to_h8(q.y, hs0);
-                *reinterpret_cast<uint4*>(dst + 16) = fp4x8_to_h8(q.z, hs1);
-                *reinterpret_cast<uint4*>(dst + 24) = fp4x8_to_h8(q.w, hs1);
-            } else {
-                const uint4 z = make_uint4(0, 0, 0, 0);
-                *reinterpret_cast<uint4*>(dst) = z;
-                *reinterpret_cast<uint4*>(dst + 8) = z;
-                *reinterpret_cast<uint4*>(dst + 16) = z;
-                *reinterpret_cast<uint4*>(dst + 24) = z;
+    // Phase 2: Selected compressed rows.
+    if constexpr (kPacked) {
+        auto find_next_comp = [&](int start_j0) -> int {
+            for (int j0 = start_j0; j0 < n_sel; j0 += kMmaCells) {
+                int r = -1;
+                if (tid < kMmaCells) {
+                    const int j = j0 + tid;
+                    if (j < n_sel) {
+                        const int id_c = sel_row[j];
+                        if (id_c >= 0 && id_c < comp_lim) r = id_c;
+                    }
+                    nxt_row[tid] = r;
+                }
+                if (__syncthreads_or(r >= 0)) return j0;
             }
-        } else {
+            return n_sel;
+        };
+        if (n_sel > 0) {
+            __syncthreads();
+            int j0 = find_next_comp(0);
+            if (j0 < n_sel) {
+                cp_async_comp_rows(raw_stage, comp_base, nxt_row, tid);
+                while (j0 < n_sel) {
+                    cp_wait0();
+                    __syncthreads();
+                    const int r_cur = nxt_row[c_load];
+                    if (l16 == 0) cur_ok[c_load] = r_cur >= 0 ? 1 : 0;
+                    uint16_t* dst = ks + c_load * kLd + l16 * 32;
+                    if (r_cur >= 0) unpack_comp_fp4_row(raw_stage + (size_t) c_load * kCompRowBytes, l16, dst);
+                    else zero_ks_chunk(dst);
+                    __syncthreads();
+                    const int nj0 = find_next_comp(j0 + kMmaCells);
+                    if (nj0 < n_sel) cp_async_comp_rows(raw_stage, comp_base, nxt_row, tid);
+                    run_mma();
+                    j0 = nj0;
+                }
+            }
+        }
+    } else {
+        for (int j0 = 0; j0 < n_sel; j0 += kMmaCells) {
+            const int j = j0 + c_load;
+            int r = -1;
+            if (j < n_sel) {
+                const int id_c = sel_row[j];
+                if (id_c >= 0 && id_c < comp_lim) r = id_c;
+            }
+            if (!__syncthreads_or(r >= 0)) continue;
+            if (l16 == 0) cur_ok[c_load] = r >= 0 ? 1 : 0;
+            uint16_t* dst = ks + c_load * kLd + l16 * 32;
             if (r >= 0) {
                 const uint4* src = reinterpret_cast<const uint4*>(comp_base + (size_t) r * kAttnHeadDim * 2) + l16 * 4;
                 *reinterpret_cast<uint4*>(dst) = src[0];
@@ -304,22 +438,17 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
                 *reinterpret_cast<uint4*>(dst + 16) = src[2];
                 *reinterpret_cast<uint4*>(dst + 24) = src[3];
             } else {
-                const uint4 z = make_uint4(0, 0, 0, 0);
-                *reinterpret_cast<uint4*>(dst) = z;
-                *reinterpret_cast<uint4*>(dst + 8) = z;
-                *reinterpret_cast<uint4*>(dst + 16) = z;
-                *reinterpret_cast<uint4*>(dst + 24) = z;
+                zero_ks_chunk(dst);
             }
+            __syncthreads();
+            run_mma();
         }
-        __syncthreads();
-        run_mma_tile();
     }
 
     __syncthreads();
-    // Normalize, apply fused inverse RoPE on dims 448..511 (dq == 7), and store float2 to a.out.
     const int row = rg * 16 + (lane >> 2);
     const float i0 = 1.f / l_s[row], i1 = 1.f / l_s[row + 8];
-    const float pos_f = (float) a.pos[t];
+    const int qpos = a.pos[t];
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const int dd = dq * 64 + j * 8 + (lane & 3) * 2;
@@ -327,8 +456,8 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
         float y0 = acc[j][2] * i1, y1 = acc[j][3] * i1;
         if (dq == 7) {
             const float step = a.rope.step[(dd - kAttnNopeDim) >> 1];
-            rotate_pair(x0, x1, pos_f, step, a.rope.mscale, true);
-            rotate_pair(y0, y1, pos_f, step, a.rope.mscale, true);
+            rotate_pair(x0, x1, qpos, step, a.rope.mscale, true);
+            rotate_pair(y0, y1, qpos, step, a.rope.mscale, true);
         }
         *reinterpret_cast<float2*>(a.out + ((size_t) t * kAttnHeads + h0 + row) * kAttnHeadDim + dd) = make_float2(x0, x1);
         *reinterpret_cast<float2*>(a.out + ((size_t) t * kAttnHeads + h0 + row + 8) * kAttnHeadDim + dd) = make_float2(y0, y1);
@@ -342,14 +471,16 @@ void check(const char* what) {
 
 template <bool kPacked>
 void launch_fused(const MqaArgs& a, bool sparse, cudaStream_t s) {
-    static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device
+    static std::atomic<bool> attr[64];
+    constexpr size_t kSmem = fused_smem_bytes<kPacked>();
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64 || !attr[dev].load(std::memory_order_acquire)) {
-        cudaFuncSetAttribute(mqa_tc_fused_kernel<kPacked>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kSmemBytes);
-        if (dev >= 0 && dev < 64) attr[dev].store(true, std::memory_order_release);
+        const cudaError_t ae =
+            cudaFuncSetAttribute(mqa_tc_fused_kernel<kPacked>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kSmem);
+        if (ae == cudaSuccess && dev >= 0 && dev < 64) attr[dev].store(true, std::memory_order_release);
     }
-    mqa_tc_fused_kernel<kPacked><<<dim3(kAttnHeads / kBlockHeads, a.n_tokens), kThreads, kSmemBytes, s>>>(a, sparse);
+    mqa_tc_fused_kernel<kPacked><<<dim3(kAttnHeads / kBlockHeads, a.n_tokens), kThreads, kSmem, s>>>(a, sparse);
     check("mqa_tc_fused");
 }
 

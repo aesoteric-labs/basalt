@@ -331,6 +331,101 @@ void bench() {
                (double) n_comp * kIdxRowBytes);
 }
 
+void test_long_context(Verdict& v) {
+    // Exercises multi-block select_top (n_comp > 8192) and exact stride-8 shortlist (n_comp >= 32768)
+    // including an adversarial all-zero key cache that forces shortlist overflow fallback.
+    const auto freq = make_table();
+    Dev<uint16_t> wq(rand_bf16((size_t) kIdxHeads * kIdxDim * 1280, 61, 0.03f));
+    Dev<uint16_t> wp(rand_bf16((size_t) kIdxHeads * D, 62, 0.03f));
+    Dev<float> dfreq(freq);
+    for (int n_comp : {10000, 36000}) {
+        const int N = 12;
+        Dev<uint8_t> dik(key_rows(n_comp, 63 + (uint32_t) n_comp));
+        Dev<float> qr(randn((size_t) N * 1280, 64, 1.f)), x(randn((size_t) N * D, 65, 1.f));
+        std::vector<int32_t> pos(N);
+        for (int i = 0; i < N; ++i) pos[i] = (n_comp - N + i) * 2 + 1;
+        Dev<int32_t> dpos(pos);
+        for (IndexMode mode : {IndexMode::Full, IndexMode::Level1}) {
+            Dev<int32_t> ia((size_t) N * kTopK), na(N), ib((size_t) N * kTopK), nb(N);
+            Dev<int32_t> ca((size_t) N * kMaxCandBlocks), cna(N), cb((size_t) N * kMaxCandBlocks), cnb(N);
+            Dev<char> wa(indexer_workspace_bytes(n_comp)), wb(indexer_batch_workspace_bytes(N, n_comp));
+            IndexerArgs a;
+            a.mode = mode; a.ratio = 2; a.n_comp = n_comp; a.w_q = wq.p; a.w_proj = wp.p; a.rope_freq = dfreq.p;
+            a.comp_ik = dik.p; a.format = CacheFormat::Fp8; a.cand_blocks = 2048;
+            IndexerArgs b = a;
+            a.cand_ids = ca.p; a.cand_n = cna.p; a.out_ids = ia.p; a.out_n = na.p;
+            b.cand_ids = cb.p; b.cand_n = cnb.p; b.out_ids = ib.p; b.out_n = nb.p;
+            for (int off = 0; off < N; off += 4) {
+                IndexerArgs g = a;
+                g.cand_ids += (size_t) off * kMaxCandBlocks; g.cand_n += off;
+                g.out_ids += (size_t) off * kTopK; g.out_n += off;
+                indexer_select(g, qr.p + (size_t) off * 1280, x.p + (size_t) off * D, dpos.p + off, 4, wa.p, nullptr);
+            }
+            indexer_select_batch(b, qr.p, x.p, dpos.p, N, wb.p, nullptr);
+            check(cudaDeviceSynchronize(), "long_context");
+            const auto ga = ia.down(), gb = ib.down(), ra = na.down(), rb = nb.down();
+            size_t diff = 0, total = 0;
+            for (int t = 0; t < N; ++t) {
+                std::set<int> s(ga.begin() + (size_t) t * kTopK, ga.begin() + (size_t) t * kTopK + ra[t]);
+                for (int i = 0; i < rb[t]; ++i) diff += s.count(gb[(size_t) t * kTopK + i]) ? 0 : 1;
+                diff += (size_t) std::abs(ra[t] - rb[t]);
+                total += (size_t) ra[t];
+            }
+            std::printf("long_context n_comp=%d mode=%d: %zu of %zu ids differ\n", n_comp, (int) mode, diff, total);
+            v.expect(diff * 200 <= total, "long-context indexer_select_batch vs decode-width indexer");
+        }
+    }
+    // Adversarial all-zero index keys at n_comp = 36000: forces overflow fallback and exact tie-breaking [0..kTopK).
+    {
+        const int n_comp = 36000, N = 8;
+        Dev<uint8_t> dik(std::vector<uint8_t>((size_t) n_comp * kIdxRowBytes, 0));
+        Dev<float> qr(randn((size_t) N * 1280, 66, 1.f)), x(randn((size_t) N * D, 67, 1.f));
+        std::vector<int32_t> pos(N);
+        for (int i = 0; i < N; ++i) pos[i] = (n_comp - N + i) * 2 + 1;
+        Dev<int32_t> dpos(pos), ib((size_t) N * kTopK), nb(N);
+        Dev<char> wb(indexer_batch_workspace_bytes(N, n_comp));
+        IndexerArgs b;
+        b.mode = IndexMode::Full; b.ratio = 2; b.n_comp = n_comp; b.w_q = wq.p; b.w_proj = wp.p; b.rope_freq = dfreq.p;
+        b.comp_ik = dik.p; b.format = CacheFormat::Fp8; b.out_ids = ib.p; b.out_n = nb.p;
+        indexer_select_batch(b, qr.p, x.p, dpos.p, N, wb.p, nullptr);
+        check(cudaDeviceSynchronize(), "long_context_overflow");
+        const auto gb = ib.down(), rb = nb.down();
+        bool ok = true;
+        for (int t = 0; t < N; ++t) {
+            ok = ok && (rb[t] == kTopK);
+            for (int i = 0; i < kTopK && ok; ++i) ok = (gb[(size_t) t * kTopK + i] == i);
+        }
+        v.expect(ok, "shortlist adversarial all-zero overflow fallback exact [0..kTopK)");
+    }
+    // 3000 identical positive keys + 33000 zero keys at n_comp = 36000: enters topk_shortlist_kernel (cnt <= 8192)
+    // and triggers its s_tie_cnt > kTopkMax (2048) delegation to idx_score_overflow_topk_kernel.
+    {
+        const int n_comp = 36000, N = 4, n_tie = 3000;
+        std::vector<uint8_t> raw((size_t) n_comp * kIdxRowBytes, 0);
+        const auto one_row = packed_rows(1, kIdxDim, kIdxRowBytes, Round::Fp4Pow2, 77);
+        for (int r = 0; r < n_tie; ++r) {
+            std::memcpy(&raw[(size_t) (r * 11 + 3) * kIdxRowBytes], one_row.data(), kIdxRowBytes);
+        }
+        Dev<uint8_t> dik(raw);
+        Dev<float> qr(randn((size_t) N * 1280, 68, 1.f)), x(randn((size_t) N * D, 69, 1.f));
+        std::vector<int32_t> pos(N);
+        for (int i = 0; i < N; ++i) pos[i] = (n_comp - N + i) * 2 + 1;
+        Dev<int32_t> dpos(pos), ia((size_t) N * kTopK), na(N), ib((size_t) N * kTopK), nb(N);
+        Dev<char> wa(indexer_workspace_bytes(n_comp)), wb(indexer_batch_workspace_bytes(N, n_comp));
+        IndexerArgs a;
+        a.mode = IndexMode::Full; a.ratio = 2; a.n_comp = n_comp; a.w_q = wq.p; a.w_proj = wp.p; a.rope_freq = dfreq.p;
+        a.comp_ik = dik.p; a.format = CacheFormat::Fp8;
+        IndexerArgs b = a;
+        a.out_ids = ia.p; a.out_n = na.p;
+        b.out_ids = ib.p; b.out_n = nb.p;
+        indexer_select(a, qr.p, x.p, dpos.p, N, wa.p, nullptr);
+        indexer_select_batch(b, qr.p, x.p, dpos.p, N, wb.p, nullptr);
+        check(cudaDeviceSynchronize(), "long_context_tie_delegate");
+        v.expect(ia.down() == ib.down() && na.down() == nb.down(),
+                 "shortlist s_tie_cnt > kTopkMax delegation matches dense decode indexer");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -343,6 +438,7 @@ int main() {
         test_indexer(v);
     }
     g_fmt = CacheFormat::Fp8;
+    test_long_context(v);
     bench();
     std::printf(v.failures ? "FAILED\n" : "PASS\n");
     return v.failures ? 1 : 0;

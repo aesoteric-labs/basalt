@@ -36,8 +36,9 @@ struct AttnBatchSeg {
 class AttnBatch {
 public:
     virtual ~AttnBatch() = default;
-    /// Attention of `layer` over T tokens at pos0.. (x: normed input [T][n_embd]; out: [T][n_embd]). Layers run in order
-    /// 0..n-1 for one chunk; the layer-0 call starts a chunk.
+    /// Attention of `layer` over T tokens at pos0.. (x: normed input [T][n_embd]; out: [T][n_embd], or nullptr for
+    /// final-layer KV-write-only mode that updates only the window ring). Layers run in order 0..n-1 for one chunk;
+    /// the layer-0 call starts a chunk.
     virtual bool run(int layer, int64_t pos0, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
     /// Uploads per-token positions, window bounds and visible compressed-row limits for `n_segs` disjoint prompt
     /// segments packed contiguously into `[0 .. sum n_tokens)` ahead of `run_segment()` calls across layers.

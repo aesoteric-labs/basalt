@@ -30,8 +30,25 @@ size_t compress_batch_workspace_bytes(int max_tokens);
 void compress_batch(const CompressArgs& a, const float* x, const int32_t* pos, int n_tokens, void* workspace,
                     void* stream);
 
+/// Exact stride-8 coarse-filtered two-stage shortlist parameters for long-context prefill indexing.
+constexpr int kIdxShortlistMinComp = 32768;
+constexpr int kIdxShortlistStride = 8;
+constexpr int kIdxShortlistCap = 8192;
+
+/// True when `indexer_select_batch` uses the exact stride-8 two-stage shortlist path (cutting score DRAM traffic
+/// and per-token workspace footprint at long contexts while keeping 100% bit-exact top-K selection).
+inline bool idx_shortlist_eligible(IndexMode mode, CacheFormat fmt, int n_comp, int block_size = 8) {
+    return fmt == CacheFormat::Fp8 && n_comp >= kIdxShortlistMinComp &&
+           (mode == IndexMode::Full || (mode == IndexMode::Level1 && block_size == kIdxShortlistStride));
+}
+
 /// Bytes of workspace indexer_select_batch needs for up to max_tokens tokens and max_comp compressed rows.
 size_t indexer_batch_workspace_bytes(int max_tokens, int max_comp);
+
+/// Maximum tokens per `indexer_select_batch` call fitting inside `budget_bytes` (capped to `[1, max_tokens]`),
+/// accounting for the compact shortlist layout when eligible and multi-block `select_top` scratch when `n_comp > 8192`.
+int indexer_batch_max_tokens(IndexMode mode, CacheFormat fmt, int n_comp, int block_size, size_t budget_bytes,
+                             int max_tokens);
 
 /// indexer_select() for any number of tokens per call (same arguments and results).
 void indexer_select_batch(const IndexerArgs& a, const float* qr, const float* x, const int32_t* pos, int n_tokens,

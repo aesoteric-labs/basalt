@@ -18,6 +18,7 @@ struct Case {
     bool masked_ids;
     std::vector<int> win_n;
     bool fp16 = false;   ///< the caches' fp16 rows instead of the packed ones
+    bool contiguous_win = false;   ///< consecutive window starts/positions exercising coalesced_win fast path
 };
 
 std::vector<double> reference(const Case& c, const std::vector<float>& q, const std::vector<float>& win,
@@ -99,10 +100,12 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
     const auto wrows = packed(win, true, c.fp16), crows = packed(comp, false, c.fp16);
     std::mt19937 g(seed + 4);
     std::vector<int32_t> sel((size_t) c.T * std::max(c.n_sel, 1)), limit(c.T), wstart(c.T), pos(c.T), wn(c.win_n);
+    const int base_ws = (int) (g() % 1000);
+    const int base_pos = 3000 + (int) (g() % 50000);
     for (int t = 0; t < c.T; ++t) {
         limit[t] = c.masked_ids ? c.n_comp * 3 / 4 : c.n_comp;
-        wstart[t] = (int) (g() % 1000);
-        pos[t] = 3000 + (int) (g() % 50000);
+        wstart[t] = c.contiguous_win ? (base_ws + t) : (int) (g() % 1000);
+        pos[t] = c.contiguous_win ? (base_pos + t) : (3000 + (int) (g() % 50000));
         for (int i = 0; i < c.n_sel; ++i) {
             int id = (int) (g() % c.n_comp);
             if (c.masked_ids && g() % 7 == 0) id = -1;
@@ -113,7 +116,8 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
     const auto ref = reference(c, q, win, comp, sel, limit, wstart, sinks, pos, rope);
 
     Dev<uint8_t> wdev(wrows), cdev(crows);
-    Dev<float> dq(q), dsink(sinks), dout((size_t) c.T * 64 * 512), dws(sparse_mqa_workspace_floats(c.T, c.n_sel));
+    Dev<float> dq(q), dsink(sinks), dout((size_t) c.T * 64 * 512),
+        dws(sparse_mqa_workspace_floats(std::min(c.T, kAttnMaxTokens), c.n_sel));
     Dev<int32_t> dsel(sel), dlim(limit), dws0(wstart), dwn(wn), dpos(pos);
 
     MqaArgs a;
@@ -128,12 +132,19 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
     const auto got = dout.down();
     const auto e = dstest::compare(got, ref, 1e-2);
     Dev<float> dscalar((size_t) c.T * 64 * 512);
-    {
+    for (int t0 = 0; t0 < c.T; t0 += kAttnMaxTokens) {
         MqaArgs b = a;
-        b.out = dscalar.p;
+        b.n_tokens = std::min(kAttnMaxTokens, c.T - t0);
+        b.q = dq.p + (size_t) t0 * 64 * 512;
+        b.win_start = dws0.p + t0;
+        b.win_n = dwn.p + t0;
+        b.sel = c.n_sel ? dsel.p + (size_t) t0 * c.n_sel : nullptr;
+        b.comp_limit = dlim.p + t0;
+        b.pos = dpos.p + t0;
+        b.out = dscalar.p + (size_t) t0 * 64 * 512;
         sparse_mqa(b, dws.p, s);
-        dstest::check(cudaStreamSynchronize(s), "scalar");
     }
+    dstest::check(cudaStreamSynchronize(s), "scalar");
     const auto es = dstest::compare(got, dscalar.down(), 1e-2);
 
     // token t alone must give the same bits as inside the batch
@@ -176,6 +187,8 @@ int main() {
         {"short sel T2", {2, 200, 128, 300, false, {128, 20}}},
         {"window only T4", {4, 0, 128, 10, false, {128, 5, 77, 1}}},
         {"nothing visible T2", {2, 64, 128, 100, true, {0, 3}}},
+        {"causal batch T16", {16, 512, 256, 3000, true, std::vector<int>(16, 128), false, true}},
+        {"causal fp16 T16", {16, 512, 256, 3000, true, std::vector<int>(16, 96), true, true}},
     };
     for (auto& r : rows) {
         const auto res = run(r.c, 100 + (uint32_t) (&r - &rows[0]), false, r.name);
