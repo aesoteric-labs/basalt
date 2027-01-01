@@ -105,7 +105,7 @@ __device__ __forceinline__ void down_out_narrow_group(
                 const int e = sg.e;
                 const int nc = min(4, sg.e1 - e);
                 const size_t xrow = ((size_t) e + min(eb, nc - 1)) * (size_t) n_in;
-                const uint2* __restrict__ xh = (const uint2*) ((gid >= 4 ? x.lo : x.hi) + xrow) + tig;
+                const uint2* xh = (const uint2*) ((gid >= 4 ? x.lo : x.hi) + xrow) + tig;
                 const uint32_t inv_off0 = (uint32_t) (e + min(ec0, nc - 1)) * (uint32_t) nb;
                 const uint32_t inv_off1 = (uint32_t) (e + min(ec1, nc - 1)) * (uint32_t) nb;
                 const uint32_t* tiles = (const uint32_t*) (sg.blob + (size_t) sg.down_off) +

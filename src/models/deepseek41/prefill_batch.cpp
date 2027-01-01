@@ -500,6 +500,7 @@ bool PrefillImpl::chunk_batch(const BatchSegment* segs, const int* row0, int n_s
             }
             run_router(il, cd.normed, bias, T_ffn, ra, cd, st);
             if (cd.ffn) {
+                cd.ffn->set_hist_segments(ffn_keep.data(), n_segs);
                 cd.ffn->prepare_routed(il, T_ffn, cd.ids, st, cd.normed);
                 if (!cd.ffn->shared(il, T_ffn, cd.normed, cd.sh, st, err)) return fail(err);
                 if (!cd.ffn->routed(il, T_ffn, cd.normed, cd.ids, cd.rw, cd.moe, st, err)) return fail(err);

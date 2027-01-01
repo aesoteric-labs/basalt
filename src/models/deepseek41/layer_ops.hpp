@@ -79,8 +79,12 @@ public:
         return false;
     }
     /// The workspaces of attention_batch and compress_batch for chunks of up to `max_tokens`: a prompt's, opened and
-    /// released with its other workspaces so the expert tier plans for them.
-    virtual bool open_batch(int max_tokens, std::string& err) { (void) max_tokens; (void) err; return true; }
+    /// released with its other workspaces so the expert tier plans for them. Optional `attn_sub_cap` (< `max_tokens`)
+    /// keeps fixed dense/MQA/indexer scratch compact for joined-chunk MoE prefill.
+    virtual bool open_batch(int max_tokens, std::string& err, int attn_sub_cap = 0) {
+        (void) max_tokens; (void) err; (void) attn_sub_cap;
+        return true;
+    }
     virtual void close_batch() {}
     /// Segment bounds for a multi-prompt coalesced prefill batch sharing this ops' open AttnBatch workspace.
     struct BatchAttnSeg {

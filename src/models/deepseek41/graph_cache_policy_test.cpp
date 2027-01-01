@@ -2,6 +2,7 @@
 #include "models/deepseek41/graph_cache_policy.hpp"
 
 #include <cstdio>
+#include <set>
 #include <vector>
 
 using namespace basalt::models::deepseek41;
@@ -380,6 +381,37 @@ int main() {
             CHECK(v >= 0);
             CHECK(lru.size() == kBatchMaxCachedBuckets);
         }
+    }
+
+    // 5. batch_window_rows_class quantization: exact 1..6, canonical high-C widths, <= kBatchMaxCachedBuckets across 1..64
+    {
+        CHECK(batch_window_rows_class(0) == 0);
+        CHECK(batch_window_rows_class(-1) == -1);
+        std::set<int> distinct;
+        int prev = 0;
+        for (int r = 1; r <= 64; ++r) {
+            const int q = batch_window_rows_class(r);
+            CHECK(q >= 1 && q <= r);
+            CHECK(q >= prev);
+            CHECK(batch_window_rows_class(q) == q);
+            if (r <= 6) CHECK(q == r);
+            distinct.insert(q);
+            prev = q;
+        }
+        CHECK((int) distinct.size() <= kBatchMaxCachedBuckets);
+        CHECK((int) distinct.size() == 16);
+        // Key operating points across C=1, 2, 4, 8, 16, 32 are preserved exactly
+        for (int exact : {1, 2, 3, 4, 5, 6, 8, 12, 16, 20, 24, 32, 40, 48, 56, 64})
+            CHECK(batch_window_rows_class(exact) == exact);
+        // Sweeping all R = 1..64 through BatchGraphLru<kBatchMaxCachedBuckets> produces zero evictions
+        BatchGraphLru<kBatchMaxCachedBuckets> lru;
+        for (int pass = 0; pass < 3; ++pass) {
+            for (int r = 1; r <= 64; ++r) {
+                const int key = batch_graph_key(batch_window_rows_class(r), false);
+                CHECK(lru.touch(key) == -1);
+            }
+        }
+        CHECK(lru.size() == (int) distinct.size());
     }
 
     if (g_fail) return 1;

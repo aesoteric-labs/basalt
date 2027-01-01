@@ -345,7 +345,7 @@ void launch_mma(const AttnArgs& a, int rows, int min_keys, int64_t max_keys, int
                  std::min(shards, widest.splits) * blocks_per_shard, mma_makespan(shards, widest, blocks_per_shard, slots)};
     }
     const auto& pdl = bk::pdl_state();
-    const int prime_span = Narrow && !Direct && pdl.on && pdl.plain == 0 && a.seg.at.n == 0 && a.seg.at_d == nullptr &&
+    const int prime_span = Narrow && !Direct && pdl.can_pdl() && a.seg.at.n == 0 && a.seg.at_d == nullptr &&
                            a.min_full_keys >= min_keys && max_keys <= a.cap ? span_of((int) a.min_full_keys, device.slices) : 0;
     if (info) info->prime_span = prime_span;
     const dim3 grid(segments, kKvHeads, shards);

@@ -451,7 +451,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     // skipped is a lookup window too and must reach the rate, or the rate freezes at the value that started the skipping
     // and a bad decision can never be unlearned. (w.sfx_skip is the NEXT window's match, never this one's.)
     if (fin == nullptr) {
-        if (w.solo || !w.drafting) {
+        if (w.solo) {
             const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() - s.window_capture_ms();
             if (!w.from_grammar) {
                 if (w.from_sfx) {
@@ -492,6 +492,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
                 sl.spec_cal.decay_tokens((double) std::max(1, a + 1));
             }
         } else {
+            bpolicy->observe(true, T, a, w.match, 0.0);
             sl.spec_cal.decay_tokens((double) std::max(1, a + 1));
         }
     }

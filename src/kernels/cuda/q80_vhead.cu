@@ -113,9 +113,9 @@ __global__ void q80_vproxy_pack_kernel(const Q80Block* __restrict__ q80, int64_t
 // same bits at every window width.
 template <int BPR>
 __global__ void __launch_bounds__(VRESCORE) q80_vrescore_kernel(const Q80Block* __restrict__ w,
-                                                                const Q81Block* __restrict__ x, float* __restrict__ y,
-                                                                int n_out, int ncols, VScratch* __restrict__ vs,
-                                                                const int* __restrict__ col_from,
+                                                                const Q81Block* x, float* __restrict__ y,
+                                                                int n_out, int ncols, VScratch* vs,
+                                                                const int* col_from,
                                                                 int32_t* __restrict__ cand_ids,
                                                                 float* __restrict__ cand_logits,
                                                                 uint32_t* __restrict__ cand_count, int cand_cap) {
@@ -141,9 +141,9 @@ __global__ void __launch_bounds__(VRESCORE) q80_vrescore_kernel(const Q80Block* 
             const int blk_local = i >> 2, pos = i & 3;
             const Q81Block* blk = x + c0 * XBLK + blk_local;
             const int* q8 = reinterpret_cast<const int*>(blk->qs) + 2 * pos;
-            xq[i] = make_int2(__ldg(q8), __ldg(q8 + 1));
+            xq[i] = make_int2(q8[0], q8[1]);
             if (pos == 0) {
-                const unsigned dsb = __ldg(reinterpret_cast<const unsigned*>(&blk->ds));
+                const unsigned dsb = *reinterpret_cast<const unsigned*>(&blk->ds);
                 xd[blk_local] = __low2float(*reinterpret_cast<const half2*>(&dsb));
             }
         }
