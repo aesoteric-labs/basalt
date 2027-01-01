@@ -780,8 +780,10 @@ bool KernelOps::ensure_tier(std::string& err) {
         // the plan at replay): no copy-engine job queues behind the promotion copies, and the host sync at the top of
         // each layer orders their reuse; the other plans travel in a kernel's parameters
         if (!c.host((void**) &c.h_plan, sizeof(ExpertPlan), kMapped) || !c.host((void**) &c.h_ids, kLookupK * 4, kMapped) ||
-            !c.host((void**) &c.h_join, 64, kMapped) || cudaHostGetDevicePointer((void**) &c.d_join, c.h_join, 0) != cudaSuccess ||
+            !c.host((void**) &c.h_w, kLookupK * 4, kMapped) || !c.host((void**) &c.h_join, 64, kMapped) ||
+            cudaHostGetDevicePointer((void**) &c.d_join, c.h_join, 0) != cudaSuccess ||
             cudaHostGetDevicePointer(&c.d_plan_host, c.h_plan, 0) != cudaSuccess ||
+            cudaHostGetDevicePointer((void**) &c.d_w_host, c.h_w, 0) != cudaSuccess ||
             cudaHostGetDevicePointer((void**) &c.d_ids_host, c.h_ids, 0) != cudaSuccess) {
             err = "deepseek41: cannot allocate the pinned expert staging";
             return false;
@@ -832,6 +834,8 @@ bool KernelOps::ensure_tier(std::string& err) {
     d_plan_host_ = sc_->d_plan_host;
     h_ids_ = sc_->h_ids;
     d_ids_host_ = sc_->d_ids_host;
+    h_w_ = sc_->h_w;
+    d_w_host_ = sc_->d_w_host;
     h_join_ = sc_->h_join;
     d_join_ = sc_->d_join;
     DsModel::SharedTier& shared = m_.shared_tier(card_);
@@ -934,7 +938,7 @@ bool KernelOps::routed_experts(int il, const float* x, const int32_t* ids, const
                     std::string& err) {
     if (!ensure_tier(err)) return false;
     stage_rows(1, x, stream);
-    stage_ids(1, ids, stream);
+    stage_ids(1, ids, stream, w);
     return routed_experts_staged(il, x, ids, w, out, stream, err);
 }
 

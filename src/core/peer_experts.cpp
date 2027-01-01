@@ -61,6 +61,7 @@ void PeerExperts::close() {
         if (d_q8_) cudaFree(d_q8_);
         if (d_scratch_) cudaFree(d_scratch_);
         if (h_x_) cudaFreeHost(h_x_);
+        if (h_q8_) cudaFreeHost(h_q8_);
         if (h_out_) cudaFreeHost(h_out_);
         if (h_meta_) cudaFreeHost(h_meta_);
         if (go_) cudaFreeHost(go_);
@@ -86,9 +87,11 @@ void PeerExperts::close() {
     fetch_ev_ = nullptr;
     h_fplan_ = fplan_map_ = d_fplan_ = nullptr;
     fetched_groups_ = fetched_rows_ = 0;
+    fetched_reduce_toks_ = 0;
     marks_.clear();
     marks_made_ = 0;
     d_x_ = d_out_ = h_x_ = h_out_ = nullptr;
+    h_q8_ = nullptr;
     d_meta_ = h_meta_ = d_scratch_ = nullptr;
     d_scratch_bytes_ = 0;
     d_q8_ = nullptr;
@@ -100,11 +103,15 @@ void PeerExperts::close() {
     meta_map_ = nullptr;
     x_host_ = nullptr;
     x_map_ = nullptr;
+    x_q8_host_ = nullptr;
+    x_q8_map_ = nullptr;
     go_ = go_map_ = nullptr;
     go_seq_ = 0;
     n_ff_ = 0;
     armed_ = false;
     armed_stq_ = false;
+    armed_reduce_ = false;
+    armed_active_tok_ = 0;
     armed_layer_ = 0;
     queued_ = false;
     plan_experts_.clear();
@@ -208,6 +215,7 @@ bool PeerExperts::prepare(int device, ExpertSource& src, int64_t n_layers, int64
         ck(cudaEventCreateWithFlags(&refill_ev_, cudaEventDisableTiming), "event", err) &&
         ck(cudaEventCreateWithFlags(&evict_ev_, cudaEventDisableTiming), "event", err) &&
         ck(cudaHostAlloc((void**) &h_x_, (size_t) g_cap * n_embd * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "input staging", err) &&
+        ck(cudaHostAlloc((void**) &h_q8_, (size_t) g_cap * act_row_bytes(n_embd), cudaHostAllocPortable | cudaHostAllocMapped), "q8 input staging", err) &&
         ck(cudaHostAlloc((void**) &h_out_, (size_t) g_cap * n_embd * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "result staging", err) &&
         ck(cudaHostAlloc(&h_meta_, sizeof(Meta), cudaHostAllocPortable | cudaHostAllocMapped), "plan staging", err) &&
         ck(cudaMalloc((void**) &d_x_, (size_t) g_cap * n_embd * sizeof(float)), "input", err) &&
@@ -251,6 +259,7 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
         ck(cudaHostGetDevicePointer((void**) &go_map_, go_, 0), "mapped plan word", err) &&
         ck(cudaMalloc(&d_meta_, sizeof(Meta)), "plan", err) &&
         ck(cudaMalloc((void**) &d_x_, row_bytes * g_cap), "input", err) &&
+        ck(cudaHostAlloc((void**) &h_q8_, (size_t) g_cap * act_row_bytes(n_embd), cudaHostAllocPortable | cudaHostAllocMapped), "q8 input staging", err) &&
         ck(cudaMalloc((void**) &d_out_, row_bytes * g_cap), "rows", err) &&
         ck(cudaMalloc((void**) &d_q8_, (size_t) g_cap * act_row_bytes(n_embd)), "activation rows", err) &&
         ck(cudaMalloc(&d_scratch_, scratch), "scratch", err);
@@ -444,7 +453,8 @@ bool PeerExperts::verify_fill(std::string& err) {
 }
 
 bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
-                         const int32_t* kind, std::string& err, float* out) {
+                         const int32_t* kind, std::string& err, float* out, const float* weights,
+                         const int32_t* reduce_dst) {
     const auto& lay = basalt::kernels::cpu::expert_layout();
     if (!lay.native) {
         err = "peer experts: only native packs are supported";
@@ -455,7 +465,7 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
     L.gate_softcap = f.gate_softcap;
     L.up_softcap = f.up_softcap;
     L.gelu = f.gelu;
-    return launch_layout(layer, L, x, ids, n_tok, k, kind, err, out);
+    return launch_layout(layer, L, x, ids, n_tok, k, kind, err, out, weights, reduce_dst);
 }
 bool PeerExperts::idle(std::string& err) {
     const auto t0 = std::chrono::steady_clock::now();

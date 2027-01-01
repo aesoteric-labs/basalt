@@ -21,6 +21,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace basalt::core {
@@ -92,31 +93,80 @@ public:
     bool active() const { return open_.load(std::memory_order_acquire); }
     uint64_t granule() const { return gran_; }
 
-    /// A page: a free one of the floor, else one created now (counted above the floor). 0 when the device has none to give;
-    /// `out_of_memory` then says whether that was the cause.
+    /// A page: a free one of the floor, else one created now (counted above the floor), with initial refcount 1.
+    /// 0 when the device has none to give; `out_of_memory` then says whether that was the cause.
     unsigned long long take(bool* out_of_memory = nullptr) {
         const std::lock_guard<std::mutex> lk(mu_);
         if (out_of_memory) *out_of_memory = false;
+        unsigned long long h = 0;
         if (!free_.empty()) {
-            const unsigned long long h = free_.back();   // the latest given first: warm in the TLB
+            h = free_.back();   // the latest given first: warm in the TLB
             free_.pop_back();
-            return h;
+        } else {
+            h = src_.create(gran_, out_of_memory);
+            if (h == 0) return 0;
+            ++owned_;
         }
-        const unsigned long long h = src_.create(gran_, out_of_memory);
-        if (h == 0) return 0;
-        ++owned_;
+        refs_[h] = 1;
+        ++total_mappings_;
         return h;
     }
-    /// A page back, unmapped everywhere: kept while the floor is not whole, released otherwise.
-    void give(unsigned long long h) {
-        if (h == 0) return;
+    /// Increments the reference count of a live checked-out page (for cross-slot CoW sharing).
+    /// Returns false without modifying state if `h` is 0 or not currently live.
+    bool retain(unsigned long long h) {
+        if (h == 0) return false;
         const std::lock_guard<std::mutex> lk(mu_);
+        const auto it = refs_.find(h);
+        if (it == refs_.end() || it->second == 0) return false;
+        ++it->second;
+        ++total_mappings_;
+        return true;
+    }
+    /// Decrements the reference count of `h`. Returns true iff the refcount reached 0 and the physical page was
+    /// returned to the floor free list or released to the page source. Safe against double-free: unknown or already
+    /// freed handles return false without modifying state.
+    bool release_ref(unsigned long long h) {
+        if (h == 0) return false;
+        const std::lock_guard<std::mutex> lk(mu_);
+        const auto it = refs_.find(h);
+        if (it == refs_.end() || it->second == 0) return false;
+        --total_mappings_;
+        if (--it->second > 0) return false;
+        refs_.erase(it);
         if (owned_ <= floor_) {
             free_.push_back(h);
-            return;
+            return true;
         }
         src_.release(h);
         --owned_;
+        return true;
+    }
+    /// A page reference dropped, unmapped from the caller's range: kept while still referenced or while the floor is
+    /// not whole, released otherwise.
+    void give(unsigned long long h) { (void) release_ref(h); }
+    /// Current reference count of `h` (0 if free or unknown).
+    uint32_t refcount(unsigned long long h) const {
+        if (h == 0) return 0;
+        const std::lock_guard<std::mutex> lk(mu_);
+        const auto it = refs_.find(h);
+        return it == refs_.end() ? 0u : it->second;
+    }
+    /// True when `h` is live and mapped by more than one virtual range (Copy-on-Write shared).
+    bool is_shared(unsigned long long h) const { return refcount(h) > 1u; }
+    /// Distinct physical pages currently checked out (mapped by at least one range).
+    uint64_t live_pages() const {
+        const std::lock_guard<std::mutex> lk(mu_);
+        return refs_.size();
+    }
+    /// Sum of reference counts across all live pages (>= live_pages()).
+    uint64_t total_mappings() const {
+        const std::lock_guard<std::mutex> lk(mu_);
+        return total_mappings_;
+    }
+    /// Duplicate physical pages avoided by Copy-on-Write sharing (total_mappings() - live_pages()).
+    uint64_t shared_savings_pages() const {
+        const std::lock_guard<std::mutex> lk(mu_);
+        return total_mappings_ > refs_.size() ? total_mappings_ - refs_.size() : 0;
     }
     /// The free pages of the floor: what take() hands out without creating.
     uint64_t free_pages() const {
@@ -141,8 +191,9 @@ private:
     }
     mutable std::mutex mu_;   // a prompt read on a worker thread maps beside the serving thread
     std::vector<unsigned long long> free_;
+    std::unordered_map<unsigned long long, uint32_t> refs_;
     PageSource src_;
-    uint64_t gran_ = 0, owned_ = 0;
+    uint64_t gran_ = 0, owned_ = 0, total_mappings_ = 0;
     std::atomic<uint64_t> floor_{0};
     std::atomic<bool> open_{false};
 };

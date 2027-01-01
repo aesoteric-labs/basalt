@@ -173,6 +173,7 @@ struct CardScratch {
     float* ex_rows = nullptr;
     ExpertPlan* h_plan = nullptr;
     int32_t *h_ids = nullptr, *d_ids_host = nullptr;
+    float *h_w = nullptr, *d_w_host = nullptr;       // mapped router weights for on-peer weighted top-K reduction
     uint32_t *h_join = nullptr, *d_join = nullptr;   // the word a layer's weighted sum waits for (mapped)
     uint32_t join_seq = 0;                           // the value it was last armed with
     bool ids_read = false;                           // a layer took the mapped ids and has not cleared them yet
@@ -195,6 +196,7 @@ struct CardScratch {
     bool stage_db_ready = false;
     cudaStream_t miss_st = nullptr;                  // side stream for miss-layer expert kernels + wsum + signal_done
     int32_t *h_ids_stage = nullptr, *d_ids_stage = nullptr;       // [nl_card * kLookupK] per-layer mapped host IDs
+    float *h_w_stage = nullptr, *d_w_stage = nullptr;             // [nl_card * kLookupK] per-layer mapped host weights
     uint32_t *h_miss_ready = nullptr, *d_miss_ready = nullptr;    // [nl_card * kDevDoorbellStride] GPU->host ready
     uint32_t *h_miss_abort = nullptr, *d_miss_abort = nullptr;    // [1] host->GPU per-card abort generation
     uint32_t* d_miss_done = nullptr;                              // [nl_card * kDevDoorbellStride] miss_st->stream_
@@ -304,6 +306,8 @@ public:
     size_t cache_bytes(int64_t positions) const override;
     bool save_cache(void* stream, int64_t positions, std::vector<core::ConversationKv>& kv, std::string& err) override;
     bool restore_cache(void* stream, const std::vector<core::ConversationKv>& kv, std::string& err) override;
+    bool share_prefix_from(LayerOps& src, int64_t positions, void* stream, std::string& err) override;
+    bool ensure_writable(int64_t from_pos, int64_t to_pos, void* stream, std::string& err) override;
     size_t turn_bytes() const override;
     void turn_regions(std::vector<core::DeviceRegion>& out) const override;
 
@@ -328,7 +332,8 @@ public:
                                  float* out, void* stream, std::string& err) override;
 
     bool compress_batch(int il, int64_t pos0, int n_tokens, const float* x, void* stream, std::string& err) override {
-        return ensure_positions(pos0 + n_tokens, err) && batch_open(err) && batch_->compress_only(il, pos0, n_tokens, x, stream, err);
+        return ensure_positions(pos0 + n_tokens, err) && ensure_writable(pos0, pos0 + n_tokens, stream, err) &&
+               batch_open(err) && batch_->compress_only(il, pos0, n_tokens, x, stream, err);
     }
     bool stage_token(int64_t pos, int T, void* stream, std::string& err) override;
     void commit_window(int64_t next_pos, void* stream) override;
@@ -407,7 +412,9 @@ public:
     void stage_rows(int T, const float* x, void* stream) override;
     void stage_rows_mapped(int T, const float* x, void* stream) override;
 
-    void stage_ids(int T, const int32_t* ids, void* stream) override {
+    void stage_ids(int T, const int32_t* ids, void* stream, const float* weights = nullptr) override {
+        if (weights != nullptr && tier_ && !tier_->peers().empty() && d_w_host_ != nullptr)
+            copy_words(weights, d_w_host_, T * g_.n_used, stream);
         copy_words(ids, d_ids_host_, T * g_.n_used, stream);   // after the rows: the host goes on once all of them landed
     }
     bool routed_experts(int il, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
@@ -419,6 +426,7 @@ public:
     // Miss handoff context passed into routed_shared_window_impl while a whole-stage CUDA graph is paused on stream_.
     struct StageMissHandoff {
         const int32_t* ids_src = nullptr;
+        const float* w_src = nullptr;
         cudaStream_t main_stream = nullptr;
         cudaStream_t miss_stream = nullptr;
         const volatile uint32_t* h_ready = nullptr;
@@ -513,6 +521,7 @@ private:
     ExpertPlan* h_plan_ = nullptr;
     float *h_x_ = nullptr, *h_rows_ = nullptr, *d_rows_ = nullptr, *d_x_host_ = nullptr;
     int32_t *h_ids_ = nullptr, *h_pos_ = nullptr, *d_ids_host_ = nullptr;
+    float *h_w_ = nullptr, *d_w_host_ = nullptr;
     uint32_t *h_join_ = nullptr, *d_join_ = nullptr;   // the word a layer's weighted sum waits for (mapped)
     int64_t staged_pos_ = -1;
     std::shared_ptr<core::ExpertTier> tier_;

@@ -202,7 +202,7 @@ bool Session::enqueue_batch_post_attn_ffn(int il, int R, bool dev_moe, bool stag
                                                                  sh_q8_ready, defer_wsum, cur_);
         if (!ok) return false;
     } else {
-        ops_->stage_ids(R, ids_, st);
+        ops_->stage_ids(R, ids_, st, rw_);
         if (!ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_, sh_q8_ready)) return false;
     }
     // Join mix_st_ after FFN kernels so hc_mixes(ffn) overlaps router, shared expert, and device-side routed MoE

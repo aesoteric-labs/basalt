@@ -280,6 +280,37 @@ __global__ void scatter_rows_kernel(const float4* __restrict__ src, float4* dst,
     float4* d = dst + (int64_t) rows[r] * w4;
     for (int64_t i = threadIdx.x; i < w4; i += blockDim.x) d[i] = s[i];
 }
+__global__ void gather_rows_kernel(const float4* __restrict__ src, float4* __restrict__ dst,
+                                   const int32_t* __restrict__ src_rows, int64_t w4,
+                                   const int32_t* __restrict__ count) {
+    const int64_t r = blockIdx.x;
+    if (count && r >= *count) return;
+    const float4* s = src + (int64_t) src_rows[r] * w4;
+    float4* d = dst + r * w4;
+    for (int64_t i = threadIdx.x; i < w4; i += blockDim.x) d[i] = s[i];
+}
+__global__ void reduce_weighted_rows_kernel(const float4* __restrict__ src, float4* dst,
+                                            const int32_t* __restrict__ tok_start, const int32_t* __restrict__ src_rows,
+                                            const float* __restrict__ weights, const int32_t* __restrict__ dst_rows,
+                                            int64_t w4, const int32_t* __restrict__ tok_count) {
+    const int64_t m = blockIdx.x;
+    if (tok_count && m >= *tok_count) return;
+    const int32_t lo = tok_start[m];
+    const int32_t hi = tok_start[m + 1];
+    float4* d = dst + (int64_t) dst_rows[m] * w4;
+    for (int64_t i = threadIdx.x; i < w4; i += blockDim.x) {
+        float ax = 0.0f, ay = 0.0f, az = 0.0f, aw = 0.0f;
+        for (int32_t j = lo; j < hi; ++j) {
+            const float w = weights[j];
+            const float4 v = src[(int64_t) src_rows[j] * w4 + i];
+            ax = __fmaf_rn(w, v.x, ax);
+            ay = __fmaf_rn(w, v.y, ay);
+            az = __fmaf_rn(w, v.z, az);
+            aw = __fmaf_rn(w, v.w, aw);
+        }
+        d[i] = make_float4(ax, ay, az, aw);
+    }
+}
 }  // namespace
 void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t n, int64_t width, void* stream,
                       const int32_t* count) {
@@ -290,6 +321,28 @@ void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t
     }
     scatter_rows_kernel<<<(unsigned) n, 128, 0, (cudaStream_t) stream>>>((const float4*) src, (float4*) dst, rows, width / 4,
                                                                          count);
+}
+void gather_rows_f32(const float* src, float* dst, const int32_t* src_rows, int64_t n, int64_t width, void* stream,
+                     const int32_t* count) {
+    if (n <= 0) return;
+    if ((width & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
+        basalt::log::error("basalt", "gather_rows_f32: width must be a multiple of 4 and both pointers 16-byte aligned");
+        std::exit(1);
+    }
+    gather_rows_kernel<<<(unsigned) n, 128, 0, (cudaStream_t) stream>>>((const float4*) src, (float4*) dst, src_rows,
+                                                                        width / 4, count);
+}
+void reduce_weighted_rows_f32(const float* src, float* dst, const int32_t* tok_start, const int32_t* src_rows,
+                              const float* weights, const int32_t* dst_rows, int64_t max_tokens, int64_t width,
+                              void* stream, const int32_t* tok_count) {
+    if (max_tokens <= 0) return;
+    if ((width & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
+        basalt::log::error("basalt",
+                           "reduce_weighted_rows_f32: width must be a multiple of 4 and both pointers 16-byte aligned");
+        std::exit(1);
+    }
+    reduce_weighted_rows_kernel<<<(unsigned) max_tokens, 128, 0, (cudaStream_t) stream>>>(
+        (const float4*) src, (float4*) dst, tok_start, src_rows, weights, dst_rows, width / 4, tok_count);
 }
 void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows,
                            const int32_t* count, void* stream) {

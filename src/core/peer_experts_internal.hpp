@@ -26,8 +26,13 @@ struct Meta {                           // one block, uploaded with one copy per
     int32_t start[kMetaMax + 1];
     int32_t dst[kMetaMax];
     int32_t tok[kMetaMax];
-    int32_t count[4];                   // [0] groups, [1] entries
-    int32_t out_row[kMetaMax];          // multi-GPU: compact row -> entry row in the host `out`
+    int32_t count[8];                   // [0] groups, [1] entries, [2] active_tok, [3] scatter_rows, [4] reduce_toks
+    int32_t out_row[kMetaMax];          // scatter: compact row -> entry row in the output buffer
+    int32_t active_tok[kMetaMax];       // compaction: compact token m -> original token index
+    int32_t reduce_start[kMetaMax + 1]; // weighted top-K reduction CSR bounds per active token
+    int32_t reduce_src[kMetaMax];       // weighted reduction: row index in peer d_out_
+    int32_t reduce_dst[kMetaMax];       // weighted reduction: output row index
+    float reduce_w[kMetaMax];           // weighted reduction: router weight per entry
     uint32_t vec_off[kMetaMax];         // STQ/EXL3 v8: per-group scale vector byte offset
     uint32_t dn_off[kMetaMax];          // STQ/EXL3 v8: per-group down matrix byte offset
     int32_t gu_idx[kMetaMax];           // STQ/EXL3 v8: bucketed group indices for gate/up

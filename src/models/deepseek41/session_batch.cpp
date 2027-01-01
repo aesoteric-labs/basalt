@@ -759,7 +759,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                                          lossy_->route_counts(), st);
             DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
             kernels::pdl_state().plain = 1;
-            ops_->stage_ids(R, ids_, st);
+            ops_->stage_ids(R, ids_, st, rw_);
             if (!ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_)) return false;
         }
         if (drafter_ && il == feat_last_) {

@@ -386,6 +386,36 @@ __global__ void rows_xh_copy_kernel(const float* __restrict__ x, int words, unsi
     xh[i] = v;
 }
 
+template<bool BF>
+__global__ void rows_xh_active_copy_kernel(const float* __restrict__ x, int row_words, int max_words, unsigned rblocks,
+                                           const uint32_t* __restrict__ src, uint32_t* __restrict__ dst, int n_words,
+                                           const int32_t* __restrict__ active_tok,
+                                           const int32_t* __restrict__ active_count, uint32_t* __restrict__ xh) {
+    if (blockIdx.x >= rblocks) {
+        const int w = (int) (blockIdx.x - rblocks) * blockDim.x + threadIdx.x;
+        if (w < n_words) dst[w] = src[w];
+        return;
+    }
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= max_words) return;
+    const int n_act = *active_count;
+    const int row = i / row_words;
+    if (row >= n_act) return;
+    const int col_w = i - row * row_words;
+    const int src_row = active_tok[row];
+    const float* xr = x + (size_t) src_row * (size_t) (row_words * 2);
+    const int g = col_w >> 3, j = col_w & 7;
+    uint32_t v;
+    if constexpr (BF) {
+        const __nv_bfloat162 h = __floats2bfloat162_rn(xr[(size_t) g * 16 + j], xr[(size_t) g * 16 + j + 8]);
+        v = *reinterpret_cast<const uint32_t*>(&h);
+    } else {
+        const __half2 h = __floats2half2_rn(xr[(size_t) g * 16 + j], xr[(size_t) g * 16 + j + 8]);
+        v = *reinterpret_cast<const uint32_t*>(&h);
+    }
+    xh[i] = v;
+}
+
 bool layout_dims_ok(const NativeExpertLayout& L) {
     return (L.n_embd == kHidden && L.n_ff == kFf) || (L.n_embd == kInkWidth && L.n_ff == kInkFf);
 }
@@ -416,6 +446,24 @@ void rows_xh(const NativeExpertLayout& L, const float* x, int rows, uint16_t* xh
         rows_xh_copy_kernel<false><<<rblocks + cblocks, 256, 0, s>>>(x, words, rblocks, (const uint32_t*) src, (uint32_t*) dst,
                                                                      n_words, reinterpret_cast<uint32_t*>(xh));
     check("moe rows_xh");
+}
+
+void rows_xh_active(const NativeExpertLayout& L, const float* x, int max_rows, uint16_t* xh, const void* src, void* dst,
+                    int n_words, const int32_t* active_tok, const int32_t* active_count, void* stream) {
+    const int row_words = (int) L.n_embd / 2;
+    const int max_words = max_rows * row_words;
+    const unsigned rblocks = (unsigned) ((max_words + 255) / 256), cblocks = (unsigned) ((n_words + 255) / 256);
+    if (rblocks + cblocks == 0) return;
+    const cudaStream_t s = (cudaStream_t) stream;
+    if (L.gu_type == xt::kMxfp8)
+        rows_xh_active_copy_kernel<true><<<rblocks + cblocks, 256, 0, s>>>(
+            x, row_words, max_words, rblocks, (const uint32_t*) src, (uint32_t*) dst, n_words, active_tok, active_count,
+            reinterpret_cast<uint32_t*>(xh));
+    else
+        rows_xh_active_copy_kernel<false><<<rblocks + cblocks, 256, 0, s>>>(
+            x, row_words, max_words, rblocks, (const uint32_t*) src, (uint32_t*) dst, n_words, active_tok, active_count,
+            reinterpret_cast<uint32_t*>(xh));
+    check("moe rows_xh_active");
 }
 
 void gate_up_layout(const NativeExpertLayout& L, int n_expert, const TilePlan& p, const uint16_t* xh, uint16_t* h, void* stream) {
