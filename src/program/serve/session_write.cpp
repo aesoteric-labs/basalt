@@ -423,13 +423,15 @@ bool SessionRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string
         const int64_t pos = (int64_t) src.ids.size();
         if (!src.cached || src.active || src.partial || src.swapped || !src.imgs.empty() || pos == 0 ||
             !slot_copy_possible(b, pos)) { e = "the idle prefix is no longer available"; return false; }
-        auto r = session().copy_idle_end(*sessions_[(size_t) b], pos);
+        basalt::model::Result r = session().copy_idle_end(*sessions_[(size_t) b], pos);
+        if (r.ok()) r = session().set_history(src.ids.data(), pos);
         if (!r.ok()) { e = r.message; return false; }
         return true;
     }
     const int64_t pos = (int64_t) at->ids.size();
     basalt::model::Result r = session().copy_cells_from(*sessions_[(size_t) b], pos);
     if (r.ok()) r = restore_running_from(at->state_a, pos);
+    if (r.ok()) r = session().set_history(at->ids.data(), pos);
     if (!r.ok()) { e = r.message; return false; }
     return true;
 }

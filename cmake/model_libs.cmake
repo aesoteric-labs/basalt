@@ -434,7 +434,7 @@ add_library(model_deepseek41 STATIC src/models/deepseek41/adapter.cpp src/models
   src/models/deepseek41/proj_edit.cpp src/models/deepseek41/proj_edit.cu
   src/models/deepseek41/weight_override.cpp)
 target_include_directories(model_deepseek41 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
-target_link_libraries(model_deepseek41 PUBLIC model tokenizer serve_shared deepseek41_kernels deepseek41_attn deepseek41_vision expert_tier tiers mmq peer_share session_core kernels core ${_gpu_runtime_target})
+target_link_libraries(model_deepseek41 PUBLIC model tokenizer serve_shared deepseek41_kernels deepseek41_attn deepseek41_vision expert_tier tiers mmq peer_share prefill_stq_fp16 prefill_dense_tc session_core kernels core ${_gpu_runtime_target})
 endif()
 
 if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE)

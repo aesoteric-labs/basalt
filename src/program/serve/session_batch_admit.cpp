@@ -435,8 +435,7 @@ Flow SessionRuntime::run_batch_admit(const std::vector<std::string>& lines) {
                 const int prev_active = active_;
                 set_active(m.slot);
                 std::string cerr;
-                const bool copied = copy_from_slot(ldr.slot, ck, cerr) &&
-                                    slot_session(m.slot).set_history(fq.ids32.data(), copy_pos).ok();
+                const bool copied = copy_from_slot(ldr.slot, ck, cerr);
                 set_active(prev_active);
                 if (copied) {
                     for (const ConvCheckpoint& c : ldr.checks) {
