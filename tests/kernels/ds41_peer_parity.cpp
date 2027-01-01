@@ -255,7 +255,7 @@ void one_pair(int gu, int d, bool bench, const float* h_x, float* h_rows, cudaSt
     }
 
     // on-peer weighted top-K reduction (multi-token, multi-peer-expert, resident-only and resident + fetched, with
-    // inactive token 1 untouched and custom reduce_dst override): exact FP32 ascending-k accumulation
+    // inactive token 1 untouched and custom reduce_dst override): exact FP32 FMA ascending-k accumulation
     {
         constexpr int kTok = 3, kK = 2;
         const float w[kTok * kK] = {0.35f, 0.65f, 0.50f, 0.50f, 0.25f, 0.75f};
@@ -265,15 +265,28 @@ void one_pair(int gu, int d, bool bench, const float* h_x, float* h_rows, cudaSt
         const int32_t kind_mix[kTok * kK] = {3, 2, 0, 0, 3, 2};
         const int32_t dst_ovr[kTok] = {0, -1, 4};
         bool ok = true;
+        std::vector<float> ref_row((size_t) H);
         // Resident-only reduction into default token rows [0, 2]
         for (int i = 0; i < kTok * kK * H; ++i) h_rows[i] = -3.0f;
         ok = ok && peer.arm(Lp, h_x, kTok, kK, 2, err) && peer.raise(0, ids_res, kind_res, err, w) &&
              peer.finish(nullptr, err);
         for (int t : {0, 2}) {
             for (int c = 0; c < H; ++c) {
-                const float ref = w[t * kK + 0] * main_rows[(size_t) ids_res[t * kK + 0] * H + (size_t) c] +
-                                  w[t * kK + 1] * main_rows[(size_t) ids_res[t * kK + 1] * H + (size_t) c];
-                if (std::fabs(h_rows[(size_t) t * H + (size_t) c] - ref) > 1e-6f) { ok = false; break; }
+                float acc = 0.0f;
+                acc = std::fmaf(w[t * kK + 0], main_rows[(size_t) ids_res[t * kK + 0] * H + (size_t) c], acc);
+                acc = std::fmaf(w[t * kK + 1], main_rows[(size_t) ids_res[t * kK + 1] * H + (size_t) c], acc);
+                ref_row[(size_t) c] = acc;
+            }
+            if (std::memcmp(h_rows + (size_t) t * H, ref_row.data(), (size_t) H * sizeof(float)) != 0) {
+                for (int c = 0; c < H; ++c) {
+                    const float got = h_rows[(size_t) t * H + (size_t) c];
+                    if (std::memcmp(&got, &ref_row[(size_t) c], sizeof(float)) != 0) {
+                        std::printf("  reduce res mismatch t=%d c=%d got=%.9g ref=%.9g diff=%.3e\n", t, c, got,
+                                    ref_row[(size_t) c], std::fabs(got - ref_row[(size_t) c]));
+                        break;
+                    }
+                }
+                ok = false;
             }
         }
         for (int c = 0; c < H; ++c) ok = ok && h_rows[(size_t) 1 * H + (size_t) c] == -3.0f;
@@ -286,16 +299,28 @@ void one_pair(int gu, int d, bool bench, const float* h_x, float* h_rows, cudaSt
         for (int t : {0, 2}) {
             const int dr = dst_ovr[t];
             for (int c = 0; c < H; ++c) {
-                const float ref = w[t * kK + 0] * main_rows[(size_t) ids_mix[t * kK + 0] * H + (size_t) c] +
-                                  w[t * kK + 1] * main_rows[(size_t) ids_mix[t * kK + 1] * H + (size_t) c];
-                if (std::fabs(h_rows[(size_t) dr * H + (size_t) c] - ref) > 1e-6f) { ok = false; break; }
+                float acc = 0.0f;
+                acc = std::fmaf(w[t * kK + 0], main_rows[(size_t) ids_mix[t * kK + 0] * H + (size_t) c], acc);
+                acc = std::fmaf(w[t * kK + 1], main_rows[(size_t) ids_mix[t * kK + 1] * H + (size_t) c], acc);
+                ref_row[(size_t) c] = acc;
+            }
+            if (std::memcmp(h_rows + (size_t) dr * H, ref_row.data(), (size_t) H * sizeof(float)) != 0) {
+                for (int c = 0; c < H; ++c) {
+                    const float got = h_rows[(size_t) dr * H + (size_t) c];
+                    if (std::memcmp(&got, &ref_row[(size_t) c], sizeof(float)) != 0) {
+                        std::printf("  reduce mix mismatch t=%d dr=%d c=%d got=%.9g ref=%.9g diff=%.3e\n", t, dr, c,
+                                    got, ref_row[(size_t) c], std::fabs(got - ref_row[(size_t) c]));
+                        break;
+                    }
+                }
+                ok = false;
             }
         }
         for (int r : {1, 2, 3, 5})
             for (int c = 0; c < H; ++c) ok = ok && h_rows[(size_t) r * H + (size_t) c] == -3.0f;
         check(ok, "on-peer weighted top-K reduction (resident + fetched)");
         std::printf("%-7s/%-7s on-peer weighted top-K reduction (multi-token, resident & fetched): %s\n", nm(gu), nm(d),
-                    ok ? "ok" : (err.empty() ? "WRONG" : err.c_str()));
+                    ok ? "bitwise same" : (err.empty() ? "WRONG" : err.c_str()));
     }
 
     // an exchange in pieces as the tier queues them, landed by its mark: slot 0's bytes out, the next blob's in; then
@@ -621,16 +646,32 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s, bool bench) {
             for (int t : {0, 2}) {
                 const int dr = dst_ovr[t];
                 for (int c = 0; c < H; ++c) {
-                    ref_row[(size_t) c] = w[t * kK + 0] * main_rows[(size_t) ids_mix[t * kK + 0] * H + (size_t) c] +
-                                          w[t * kK + 1] * main_rows[(size_t) ids_mix[t * kK + 1] * H + (size_t) c];
+                    float acc = 0.0f;
+                    acc = std::fmaf(w[t * kK + 0], main_rows[(size_t) ids_mix[t * kK + 0] * H + (size_t) c], acc);
+                    acc = std::fmaf(w[t * kK + 1], main_rows[(size_t) ids_mix[t * kK + 1] * H + (size_t) c], acc);
+                    ref_row[(size_t) c] = acc;
                 }
-                red_ok = red_ok && rows_match(h_rows + (size_t) dr * H, ref_row.data(), red_abs, red_rel);
+                if (!rows_match(h_rows + (size_t) dr * H, ref_row.data(), red_abs, red_rel)) {
+                    for (int c = 0; c < H; ++c) {
+                        const float got = h_rows[(size_t) dr * H + (size_t) c];
+                        if (std::memcmp(&got, &ref_row[(size_t) c], sizeof(float)) != 0) {
+                            std::printf("  STQ reduce mismatch t=%d dr=%d c=%d got=%.9g ref=%.9g diff=%.3e\n", t, dr, c,
+                                        got, ref_row[(size_t) c], std::fabs(got - ref_row[(size_t) c]));
+                            break;
+                        }
+                    }
+                    red_ok = false;
+                }
             }
             for (int r : {1, 2, 3, 5})
                 for (int c = 0; c < H; ++c) red_ok = red_ok && h_rows[(size_t) r * H + (size_t) c] == -4.0f;
             check(red_ok, "STQ v8 on-peer weighted top-K reduction");
-            std::printf("STQ-v8 /mixed   on-peer weighted top-K reduction (multi-token, resident & fetched): %s\n",
-                        red_ok ? "ok" : (err.empty() ? "WRONG" : err.c_str()));
+            if (same_mma)
+                std::printf("STQ-v8 /mixed   on-peer weighted top-K reduction (multi-token, resident & fetched): %s\n",
+                            red_ok ? "bitwise same" : (err.empty() ? "WRONG" : err.c_str()));
+            else
+                std::printf("STQ-v8 /mixed   on-peer weighted top-K reduction (multi-token, resident & fetched): %s (max_abs %.2e, max_rel %.2e)\n",
+                            red_ok ? "ok" : (err.empty() ? "WRONG" : err.c_str()), red_abs, red_rel);
         }
 
         // 3. P2P direct scatter to primary GPU 0 VRAM (resident + fetched + fetched-only + fallback)
@@ -683,6 +724,47 @@ void stq_v8_mixed(const float* h_x, float* h_rows, cudaStream_t s, bool bench) {
                     }
                 }
                 ++rd_idx;
+            }
+            // P2P direct on-peer weighted top-K reduction into primary GPU 0 VRAM (resident + fetched + dst_ovr)
+            {
+                const float w[kTok * kK] = {0.4f, 0.6f, 0.5f, 0.5f, 0.3f, 0.7f};
+                const int32_t ids_mix[kTok * kK] = {5, 1, 0, 7, 4, 2};
+                const int32_t kind_mix[kTok * kK] = {3, 2, 0, 0, 3, 2};
+                const int32_t dst_ovr[kTok] = {0, -1, 4};
+                ck(cudaMemcpy(d_p2p, sentinel.data(), sentinel.size() * sizeof(float), cudaMemcpyHostToDevice),
+                   "p2p red init");
+                ck(cudaDeviceSynchronize(), "p2p red init sync");
+                for (int i = 0; i < kTok * kK * H; ++i) h_rows[i] = -2.0f;
+                bool p2p_red_ok = peer.arm(Lp, h_x, kTok, kK, 2, err);
+                for (int e : {5, 4})
+                    p2p_red_ok = p2p_red_ok && peer.fetch(e, pinned + slot * (size_t) e, lay[(size_t) e].bytes) != nullptr;
+                p2p_red_ok = p2p_red_ok && peer.raise(0, ids_mix, kind_mix, err, w, dst_ovr) &&
+                             peer.run_fetched(err) && peer.finish(nullptr, err);
+                ck(cudaMemcpy(got_p2p.data(), d_p2p, got_p2p.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                   "p2p red d2h");
+                std::vector<float> ref_row((size_t) H);
+                for (int t : {0, 2}) {
+                    const int dr = dst_ovr[t];
+                    for (int c = 0; c < H; ++c) {
+                        float acc = 0.0f;
+                        acc = std::fmaf(w[t * kK + 0], main_rows[(size_t) ids_mix[t * kK + 0] * H + (size_t) c], acc);
+                        acc = std::fmaf(w[t * kK + 1], main_rows[(size_t) ids_mix[t * kK + 1] * H + (size_t) c], acc);
+                        ref_row[(size_t) c] = acc;
+                    }
+                    if (!rows_match(got_p2p.data() + (size_t) dr * H, ref_row.data(), p2p_abs, p2p_rel)) {
+                        std::printf("  P2P reduce mismatch t=%d dr=%d got[0]=%.9g ref[0]=%.9g\n", t, dr,
+                                    got_p2p[(size_t) dr * H], ref_row[0]);
+                        p2p_red_ok = false;
+                    }
+                }
+                for (int r : {1, 2, 3, 5})
+                    for (int c = 0; c < H; ++c)
+                        if (got_p2p[(size_t) r * H + (size_t) c] != -1.0f) { p2p_red_ok = false; break; }
+                for (int i = 0; i < kTok * kK * H; ++i)
+                    if (h_rows[i] != -2.0f) { p2p_red_ok = false; break; }
+                std::printf("STQ-v8 /mixed   P2P direct on-peer weighted top-K reduction -> GPU 0 VRAM: %s\n",
+                            p2p_red_ok ? (same_mma ? "bitwise same" : "ok") : "FAIL");
+                p2p_ok = p2p_ok && p2p_red_ok;
             }
             // Stress-test production wait_word + P2P visibility ordering over 100 iterations on GPU 0's stream
             {

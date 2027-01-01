@@ -217,7 +217,8 @@ inline void peer_reduce_reference_cpu(const PeerActivePlan& plan, const float* d
         for (int64_t c = 0; c < width; ++c) {
             float acc = 0.0f;
             for (int j = lo; j < hi; ++j) {
-                acc += plan.reduce_w[(size_t) j] * d_out[(size_t) plan.reduce_src[(size_t) j] * (size_t) width + (size_t) c];
+                acc = std::fmaf(plan.reduce_w[(size_t) j],
+                                d_out[(size_t) plan.reduce_src[(size_t) j] * (size_t) width + (size_t) c], acc);
             }
             row_dst[c] = acc;
         }

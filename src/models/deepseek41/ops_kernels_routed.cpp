@@ -108,7 +108,6 @@ bool KernelOps::routed_shared_window_impl(int il, int T, const float* w, float* 
     int n_fetched = tier_->fetch_rows(tl, lk, start, /*pipeline_waves=*/true, /*multi_chunk=*/true, /*progressive=*/true);
     // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
     // experts it fetched over its own link are planned beside the ones it holds
-    const float* layer_w = handoff ? handoff->w_src : ((!tier_->peers().empty() && h_w_ != nullptr) ? h_w_ : nullptr);
     int32_t first_peer_row[kMaxRows];
     bool peer_reduce = false;
     core::JoinWord jw;
@@ -128,6 +127,27 @@ bool KernelOps::routed_shared_window_impl(int il, int T, const float* w, float* 
                         ++peer_active_toks;
                     }
                     ++peer_entries;
+                }
+            }
+        }
+        const float* layer_w = nullptr;
+        if (peer_entries > peer_active_toks) {
+            if (!dev_hits_done) {
+                layer_w = h_w_;
+            } else if (w != nullptr) {
+                // Lazy D2H of router weights only on miss layers where on-peer weighted reduction saves return rows;
+                // avoids staging weights inside the whole-stage graph on all-hit or non-reduced layers.
+                float* w_dst = (handoff && handoff->w_src) ? const_cast<float*>(handoff->w_src) : h_w_;
+                cudaStream_t copy_st = handoff ? (cudaStream_t) handoff->miss_stream : (sc_ ? sc_->miss_st : nullptr);
+                if (w_dst != nullptr && copy_st != nullptr) {
+                    core::OnDevice here(dev_);
+                    if (cudaMemcpyAsync(w_dst, w, (size_t) (T * K) * sizeof(float), cudaMemcpyDeviceToHost, copy_st) ==
+                            cudaSuccess &&
+                        cudaStreamSynchronize(copy_st) == cudaSuccess) {
+                        layer_w = w_dst;
+                    } else {
+                        (void) cudaGetLastError();
+                    }
                 }
             }
         }

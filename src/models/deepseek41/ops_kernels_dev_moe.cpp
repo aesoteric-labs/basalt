@@ -220,12 +220,6 @@ bool KernelOps::enqueue_dev_moe_graph_impl(int il, int T, const float* x, const 
     }
 #endif
     int32_t* ids_dst = stage_mode ? (sc_->d_ids_stage + (size_t) li * (size_t) kLookupK) : d_ids_host_;
-    const bool want_peer_w = w != nullptr && !tier_->peers().empty();
-    float* w_dst = want_peer_w ? (stage_mode ? (sc_->d_w_stage + (size_t) li * (size_t) kLookupK) : d_w_host_) : nullptr;
-    if (w_dst != nullptr) {
-        copy_words(w, w_dst, n_entries, stream);
-        kernels::pdl_state().plain = 1;
-    }
     static_assert(offsetof(Ds41DevMoePlan, n_hits) == offsetof(Ds41DevMoePlan, n_groups) + 4 &&
                       offsetof(Ds41DevMoePlan, n_misses) == offsetof(Ds41DevMoePlan, n_groups) + 8 &&
                       offsetof(Ds41DevMoePlan, n_dropped) == offsetof(Ds41DevMoePlan, n_groups) + 12 &&

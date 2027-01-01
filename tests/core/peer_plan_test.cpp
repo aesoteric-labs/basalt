@@ -195,7 +195,7 @@ void test_randomized_reduction_equivalence() {
                 const size_t idx = (size_t) (t * K + j);
                 if (kind[idx] != 2 && kind[idx] != 3) continue;
                 any_peer = true;
-                for (int c = 0; c < kWidth; ++c) ref[(size_t) c] += w[idx] * synth(t, ids[idx], c);
+                for (int c = 0; c < kWidth; ++c) ref[(size_t) c] = std::fmaf(w[idx], synth(t, ids[idx], c), ref[(size_t) c]);
             }
             if (!any_peer) {
                 if (!use_override) {

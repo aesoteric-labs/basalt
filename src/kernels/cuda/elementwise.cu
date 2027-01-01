@@ -303,10 +303,10 @@ __global__ void reduce_weighted_rows_kernel(const float4* __restrict__ src, floa
         for (int32_t j = lo; j < hi; ++j) {
             const float w = weights[j];
             const float4 v = src[(int64_t) src_rows[j] * w4 + i];
-            ax += w * v.x;
-            ay += w * v.y;
-            az += w * v.z;
-            aw += w * v.w;
+            ax = __fmaf_rn(w, v.x, ax);
+            ay = __fmaf_rn(w, v.y, ay);
+            az = __fmaf_rn(w, v.z, az);
+            aw = __fmaf_rn(w, v.w, aw);
         }
         d[i] = make_float4(ax, ay, az, aw);
     }

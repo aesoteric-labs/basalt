@@ -287,7 +287,21 @@ bool PeerExperts::launch_stq_v8(int64_t layer, void* h_meta, const void* meta_ma
     }
     if (meta_map != nullptr) {
         std::atomic_thread_fence(std::memory_order_release);
-        basalt::kernels::copy_i32_from_mapped_wide((int32_t*) d_meta, (const int32_t*) meta_map, kFullMetaWords, s);
+        if (reduce_toks > 0) {
+            basalt::kernels::copy_i32_from_mapped_wide((int32_t*) d_meta, (const int32_t*) meta_map, kFullMetaWords, s);
+        } else {
+            // Skip active_tok and reduce_* (20 KB) when on-peer reduction is inactive so C=1/non-reduced STQ copies
+            // match the compact 40 KB baseline.
+            basalt::kernels::MappedSegs segs{};
+            segs.count = 2;
+            segs.dst[0] = (int32_t*) d_meta;
+            segs.src[0] = (const int32_t*) meta_map;
+            segs.n[0] = (int) (offsetof(Meta, active_tok) / 4);
+            segs.dst[1] = (int32_t*) ((uint8_t*) d_meta + offsetof(Meta, vec_off));
+            segs.src[1] = (const int32_t*) ((const uint8_t*) meta_map + offsetof(Meta, vec_off));
+            segs.n[1] = (int) ((sizeof(Meta) - offsetof(Meta, vec_off)) / 4);
+            basalt::kernels::copy_i32_segs_from_mapped(segs, s);
+        }
     } else if (!ck(cudaMemcpyAsync(d_meta, h_meta, sizeof(Meta), cudaMemcpyHostToDevice, s), "stq plan", err)) {
         return false;
     }
@@ -583,8 +597,12 @@ bool PeerExperts::raise(int64_t layer, const int32_t* ids, const int32_t* kind, 
         if (active_tok == 0) return true;
         On on(device_);
         std::atomic_thread_fence(std::memory_order_release);
-        const Meta* hm_map = (const Meta*) meta_map_;
-        basalt::kernels::gather_rows_f32(x_map_, d_x_, hm_map->active_tok, active_tok, n_embd_, stream_);
+        if (active_tok == armed_tok_) {
+            basalt::kernels::exl3_copy_rows(x_map_, d_x_, armed_tok_ * n_embd_, stream_);
+        } else {
+            const Meta* hm_map = (const Meta*) meta_map_;
+            basalt::kernels::gather_rows_f32(x_map_, d_x_, hm_map->active_tok, active_tok, n_embd_, stream_);
+        }
         queued_ = true;
         if (groups > 0 && !launch_stq_v8(layer, h_meta_, meta_map_, d_meta_, plan_experts_, groups, rows, stream_, err,
                                          nullptr, /*emit_scatter=*/!armed_reduce_,
