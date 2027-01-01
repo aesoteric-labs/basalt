@@ -82,6 +82,29 @@ class ConfigCheck(unittest.TestCase):
         self.assertEqual(self.check({"version": 2, "engine": {"ram-reserve-mib": 0, "conversation-cache-slots": 4},
                                      "models": [{"model": "m"}]}), [])
 
+    def test_prefill_throughput_flags_pass_through_and_validate(self):
+        self.assertEqual(
+            self.check(
+                {"version": 2, "engine": {"prefill-gap-ms": 4000, "prefill-min-chunk": 4096}, "models": [{"model": "m"}]},
+                {"--prefill-gap-ms", "--prefill-min-chunk"},
+            ),
+            [],
+        )
+        for flag in ("prefill-gap-ms", "prefill-min-chunk"):
+            for bad in (-1, "4k", "1.5", 9999999999999):
+                errors = self.check({"version": 2, "engine": {flag: bad}, "models": [{"model": "m"}]})
+                self.assertEqual(
+                    [(e["path"], e["message"]) for e in errors],
+                    [("engine", f"--{flag} needs a nonnegative integer within range")],
+                    (flag, bad),
+                )
+        _, _, file_words, cli_words = config.parse_settings(
+            config.build_parser(),
+            ["--model", "m.basalt", "--prefill-gap-ms=4000", "--prefill-min-chunk", "4096"],
+        )
+        self.assertEqual(file_words, [])
+        self.assertEqual(cli_words, ["--prefill-gap-ms", "4000", "--prefill-min-chunk", "4096"])
+
     def test_a_file_that_cannot_be_read(self):
         self.assertEqual(self.check("{")[0]["path"], None)
         self.assertIn("not valid JSON", self.check("{")[0]["message"])

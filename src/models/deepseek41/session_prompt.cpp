@@ -1,4 +1,5 @@
 // src/models/deepseek41/session_prompt.cpp - Session prompt prefill: chunks, images, embeddings, the prompt path open and close, and the feature taps.
+#include "models/deepseek41/prefill_joined_plan.hpp"
 #include "models/deepseek41/session_internal.hpp"
 
 namespace basalt::models::deepseek41 {
@@ -46,7 +47,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             const bool bounded_lend = can_bounded_lend();
             const int first_min = prefillp::min_prefill_chunk(pdims, plan_tokens, bounded_lend);
             if (prefill_ && !prefillp::reuse_prompt_workspace(pdims, prefill_->capacity(), plan_tokens, short_prompt_,
-                                                              between_hold_, r.between)) {
+                                                              between_hold_, r.between,
+                                                              r.grow_workspace ? prefill_planned_ : 0)) {
                 if (short_prompt_) {
                     release_held_prompt();
                 } else {
@@ -58,6 +60,12 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (!prefill_ && plan_tokens >= kLendTierTokens) lend_tiers(prefill_lend_bytes(plan_tokens));
             // the caches take their memory before the prompt workspaces do
             if (!ensure_positions_for_prompt(r.pos + r.n_tokens, err)) return positions_failed(err);
+            // Under explicit pacing overrides on packs that expand above the default concurrent chunk, top up bounded
+            // partial lending if KV growth reduced free VRAM before make_prefill_fit().
+            if (!prefill_ && r.grow_workspace && bounded_lend &&
+                prefillp::concurrent_max_chunk(pdims, bounded_lend) > prefillp::concurrent_chunk(pdims, bounded_lend) &&
+                plan_tokens > prefillp::concurrent_chunk(pdims, bounded_lend))
+                lend_tiers(prefill_lend_bytes(plan_tokens));
             if (!prefill_ && !make_prefill_fit(plan_tokens, err, first_min)) {
                 // a long context's caches left no room: a short prompt/tail runs decode windows
                 // beside the hot VRAM tier without lending it or wiping cached batch CUDA graphs;
@@ -389,6 +397,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int min_chunk) {
         }
         if (shared->rebind(ops_a, sts, nc_, err)) {
             prefill_ = std::move(shared);
+            prefill_planned_ = 0;
             m_.held_prompt().set(this, /*is_between_hold=*/false, [this] { release_held_prompt(); },
                                  [this] { detach_short_prompt(); });
             return true;
@@ -434,11 +443,14 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int min_chunk) {
         plan_t = tokens;
         fit = prefillp::plan_chunk(d, free_b, margin, plan_t, prefillp::kMaxChunk, eff_min);
     }
-    if (!fit.chunk) {
+    const prefillp::JoinedWorkspacePlan joined =
+        !beside ? prefillp::plan_joined_moe_workspace(d, free_b, margin, plan_t, fit.chunk, prefillp::kMaxChunk, eff_min)
+                : prefillp::JoinedWorkspacePlan{};
+    if (!fit.chunk && !joined.joined) {
         err = "deepseek41: " + fit.error;
         return false;
     }
-    for (int cap = fit.chunk; cap >= eff_min; cap /= 2) {
+    auto try_open = [&](int cap, int attn_cap) -> bool {
         std::string e;
         LayerOps* ops_a[kMaxSplitCards] = {};
         void* sts[kMaxSplitCards] = {};
@@ -446,8 +458,10 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int min_chunk) {
             ops_a[c] = op_[(size_t) c].get();
             sts[c] = stream_on(c);
         }
-        prefill_ = split_ ? make_prefill(m_, ops_a, sts, nc_, cap, e) : make_prefill(m_, *op_[0], stream_on(0), cap, e);
-        const uint64_t after = prefillp::chunk_bytes(d, cap, plan_t) - prefillp::workspace_bytes(d, cap) + margin;
+        prefill_ = split_ ? make_prefill(m_, ops_a, sts, nc_, cap, e, attn_cap)
+                          : make_prefill(m_, *op_[0], stream_on(0), cap, e, attn_cap);
+        const uint64_t after = prefillp::joined_chunk_bytes(d, cap, attn_cap, plan_t) -
+                               prefillp::joined_workspace_bytes(d, cap, attn_cap) + margin;
         bool fits = prefill_ != nullptr;
         for (int c = 0; fits && c < nc_; ++c) {
             uint64_t f = 0;
@@ -456,6 +470,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int min_chunk) {
         }
         if (fits) {
             cudaGetLastError();   // a larger size that did not fit left its error behind
+            prefill_planned_ = short_prompt_ ? 0 : prefillp::target_chunk(tokens);
             if (short_prompt_) {
                 m_.set_shared_prefill(prefill_);
                 m_.held_prompt().set(this, /*is_between_hold=*/false, [this] { release_held_prompt(); },
@@ -468,6 +483,25 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int min_chunk) {
             prefill_.reset();
         }
         if (!e.empty()) err = e;
+        return false;
+    };
+    if (joined.joined) {
+        int ok_attn = 0;
+        if (try_open(joined.moe_cap, joined.attn_cap)) {
+            ok_attn = joined.attn_cap;
+        } else if (joined.attn_cap > prefillp::kMinChunk && prefillp::kMinChunk < joined.moe_cap &&
+                   try_open(joined.moe_cap, prefillp::kMinChunk)) {
+            ok_attn = prefillp::kMinChunk;
+        }
+        if (ok_attn > 0) {
+            basalt::log::info("basalt deepseek41",
+                              "joined-chunk MoE prefill: %d-token MoE sweep over %d-token attention sub-chunks",
+                              joined.moe_cap, ok_attn);
+            return true;
+        }
+    }
+    for (int cap = fit.chunk; cap >= eff_min; cap /= 2) {
+        if (try_open(cap, 0)) return true;
     }
     if (err.empty()) err = "deepseek41: not enough free device memory for the prompt workspaces";
     return false;
@@ -672,6 +706,7 @@ void Session::detach_short_prompt() {
     if (prefill_) prefill_->detach();
     prefill_.reset();
     short_prompt_ = false;
+    prefill_planned_ = 0;
 }
 
 void Session::drop_prefill() {
@@ -688,6 +723,7 @@ void Session::drop_prefill() {
     }
     short_prompt_ = false;
     between_hold_ = false;
+    prefill_planned_ = 0;
     if (owns_shared) m_.clear_shared_prefill();
 }
 

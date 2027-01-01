@@ -221,7 +221,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         if (!v.empty() && v.back() / K == p / K) unique_tok = false;
         v.push_back(p);
     }
-    record_route_hist(il, by);
+    record_route_hist(il, T, by);
     std::vector<StqActiveExp> res_small, other, peer_list, ram_list;
     double main_bytes = 0;
     for (int e = 0; e < NE; ++e) {
@@ -366,8 +366,8 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         else nonres_large.push_back(ae);
     }
 
-    // Order `other_small`: VRAM-resident (if any), then already-prefetched ring hits in earliest-staged order so
-    // wave 0 runs with zero PCIe wait, then remaining pinned-RAM experts grouped by layout, then peer/file experts.
+    // Order `other_small` by readiness tier (VRAM -> prefetched ring hit in earliest-staged order -> remaining pinned
+    // RAM -> peer -> file) so wave 0 runs with zero PCIe wait, grouping by layout then ascending row count and id.
     std::stable_sort(other_small.begin(), other_small.end(), [&](const StqActiveExp& a, const StqActiveExp& b) {
         auto tier_rank = [&](const StqActiveExp& x, uint64_t& hit_stamp) -> int {
             if (x.src.dev) return 0;
@@ -376,7 +376,8 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
                 hit_stamp = stq_ring_.slot(s).stamp;
                 return 1;
             }
-            return x.src.pinned ? 2 : 3;
+            return 1 + static_cast<int>(prefillp::expert_readiness_tier(false, x.src.pinned != nullptr,
+                                                                        x.src.peer != nullptr));
         };
         uint64_t sa = 0, sb = 0;
         const int ra = tier_rank(a, sa), rb = tier_rank(b, sb);
@@ -384,20 +385,27 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         if (ra == 1 && sa != sb) return sa < sb;
         if (a.L.gu_type != b.L.gu_type) return a.L.gu_type < b.L.gu_type;
         if (a.L.d_type != b.L.d_type) return a.L.d_type < b.L.d_type;
+        if (a.ne != b.ne) return a.ne < b.ne;
         return a.e < b.e;
     });
 
-    // Order `vram_large` and `nonres_large` by layout so consecutive batches share an identical NativeExpertLayout;
-    // pinned-RAM experts lead `nonres_large` in the exact blind-prefetch key order (ring hits first per layout).
-    auto by_layout = [](const StqActiveExp& a, const StqActiveExp& b) {
-        if (a.L.gu_type != b.L.gu_type) return a.L.gu_type < b.L.gu_type;
-        if (a.L.d_type != b.L.d_type) return a.L.d_type < b.L.d_type;
+    // Order `vram_large` by layout (when batching dequant) then ascending row count and id; order `nonres_large` by
+    // readiness tier (pinned RAM -> peer -> file), then layout and blind-prefetch key order (ring hits first).
+    const bool group_large_rates = stq_dq_batch_ > 1;
+    std::stable_sort(vram_large.begin(), vram_large.end(), [&](const StqActiveExp& a, const StqActiveExp& b) {
+        if (group_large_rates) {
+            if (a.L.gu_type != b.L.gu_type) return a.L.gu_type < b.L.gu_type;
+            if (a.L.d_type != b.L.d_type) return a.L.d_type < b.L.d_type;
+        }
+        if (a.ne != b.ne) return a.ne < b.ne;
         return a.e < b.e;
-    };
-    std::stable_sort(vram_large.begin(), vram_large.end(), by_layout);
+    });
     std::stable_sort(nonres_large.begin(), nonres_large.end(), [&](const StqActiveExp& a, const StqActiveExp& b) {
-        const bool pa = a.src.pinned != nullptr, pb = b.src.pinned != nullptr;
-        if (pa != pb) return pa > pb;
+        const uint8_t ta = static_cast<uint8_t>(
+            prefillp::expert_readiness_tier(false, a.src.pinned != nullptr, a.src.peer != nullptr));
+        const uint8_t tb = static_cast<uint8_t>(
+            prefillp::expert_readiness_tier(false, b.src.pinned != nullptr, b.src.peer != nullptr));
+        if (ta != tb) return ta < tb;
         if (a.L.gu_type != b.L.gu_type) return a.L.gu_type < b.L.gu_type;
         if (a.L.d_type != b.L.d_type) return a.L.d_type < b.L.d_type;
         const int sa = stq_ring_.find_ready(il, a.e), sb = stq_ring_.find_ready(il, b.e);

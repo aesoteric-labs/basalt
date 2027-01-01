@@ -86,6 +86,12 @@ public:
     /// instead of a matrix-vector product per 8 tokens. False, with nothing done, when MMQ does not cover W's format.
     virtual bool dense_rows(const void* w, int type, int rows, int cols, const float* x, int n_tokens, float* out,
                             void* stream) = 0;
+    /// Optional segment lengths packed into the next `routed()` call (multi-prompt coalesced batches) so prompt-end
+    /// recency weighting decays each segment relative to its own end token. Cleared by `chunk_layers()` and `detach()`.
+    virtual void set_hist_segments(const int* lens, int n) {
+        (void) lens;
+        (void) n;
+    }
     /// Recency-decayed per-layer expert routing histogram ([tier_layers * n_expert], layer-major over this card's
     /// tier layers), accumulated without extra D2H from the router ids already staged on the host.
     virtual const std::vector<float>& route_hist() const {

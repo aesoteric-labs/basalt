@@ -14,8 +14,9 @@ in `basalt` itself and in `basalt-bench`. The server also supports `gpu-mode poo
 
 - Cards are numbered as `nvidia-smi` numbers them. The first card listed is the main card; `all` is every visible card in order, so
   GPU 0 is the main card. When `CUDA_VISIBLE_DEVICES` is set, the numbers count within its list.
-- The main card must be Blackwell (sm_120). A later card must be sm_120 too, except a peer card of sm_89 (Ada) in a build with
-  `-DPEER_ADA=ON`, or of sm_86 (Ampere) in one with `-DPEER_AMPERE=ON` ([older peer card](#an-older-peer-card)).
+- The main card must be Blackwell (sm_120). A later card must be sm_120 too, except a peer card (or a trailing peer card in
+  DeepSeek-V4.1-Flash's `split` mode) of sm_89 (Ada) in a build with `-DPEER_ADA=ON`, of sm_86 or sm_80 (Ampere) with
+  `-DPEER_AMPERE=ON`, or of sm_75 (Turing, STQ/EXL3 routed experts only) with `-DPEER_TURING=ON` ([older peer card](#an-older-peer-card)).
 - A number past the visible cards or a card listed twice stops the start with an error.
 - **Idle cards:** with `gpu` unset and more cards visible, every model warns once at start (`GPU 1 (RTX 5060 Ti) unused; to use
   more cards set gpu (0,1 or all) and gpu-mode`), in the CLI, the server and the bench. It is a warning, not an error. Naming a
@@ -131,7 +132,7 @@ A card the plan does not use is left out; the flag is refused without `--gpu-pla
 | Model | peer | split | tensor |
 | --- | --- | --- | --- |
 | [Qwen3.8-Flash-Next](../models/qwen38-flash-next.md#memory) | up to 4 cards: experts and prompt layers | up to 8 cards | refused |
-| [DeepSeek-V4.1-Flash](../models/deepseek41.md#cards) | up to 5 cards: experts, a block of layers each | 2 cards | refused |
+| [DeepSeek-V4.1-Flash](../models/deepseek41.md#cards) | up to 5 cards: experts, a block of layers each | up to 6 cards: 2–3 compute cards + optional trailing peer cards | refused |
 | [Hy4-flash](../models/hy4-flash.md#cards) | up to 4 cards: experts, a block of layers each | 2 cards: layers up to a cut, the rest with the head | refused |
 | [Qwen3.8-27B](../models/qwen38-27b.md#cards) | 2 cards: the last layers of long prompts | up to 8 cards | refused |
 | [Inkling 2 Mini](../models/inkling2.md#two-cards) | 2 cards: the experts that spill from the main card | 2 cards | refused |
@@ -282,24 +283,30 @@ and the expert tiers across both cards.
 
 ## An older peer card
 
-Two older architectures can be built for the peer's kernels, each beside an sm_120 main card: sm_89 (Ada) with the
-`-DPEER_ADA=ON` build flag and sm_86 or sm_80 (Ampere) with `-DPEER_AMPERE=ON` (both off by default to keep build times down). Without it, or for any other pre-Blackwell card, the card is refused at the start.
+Three older architectures can be built for the peer's kernels, each beside a main-arch card: sm_89 (Ada) with
+`-DPEER_ADA=ON`, sm_86 or sm_80 (Ampere) with `-DPEER_AMPERE=ON`, and sm_75 (Turing, DeepSeek-V4.1-Flash STQ/EXL3 routed
+experts only) with `-DPEER_TURING=ON` (all off by default to keep build times down). Without the flag, or for any other older
+card, the card is refused at the start.
 What such a peer does:
 
-- It holds experts and computes their rows with the standard-CUDA kernels (Q8_1/Q2_0, NVFP4 and the GGUF i-quant rows, dp4a
-  arithmetic), in a decode window and in a prompt's expert blocks alike. Its rows reach the main card over the host: no
-  consumer card can read another card's memory, and the tier scatters them into the pinned block the main card already
-  reads. A model that stages its prompts lets the peer read its experts' share of a prompt chunk too, under the
-  slower-card rule (chunks up to 2,559 rows); a model that states no prompt chunk gives its peer no staging buffers.
+- Ada and Ampere peers hold experts and compute their rows with the standard-CUDA kernels (Q8_1/Q2_0, NVFP4, STQ/EXL3 and the
+  GGUF i-quant rows, dp4a arithmetic), in a decode window and in a prompt's expert blocks alike. A Turing (`sm_75`) peer runs
+  STQ/EXL3 routed experts only (decode via two-step `m16n8k8` FP32 accumulation and prefill via FP16 dequant + cuBLAS GEMM;
+  non-STQ packs are refused at load). Its rows reach the main card over the host: no consumer card can read another card's
+  memory, and the tier scatters them into the pinned block the main card already reads. A model that stages its prompts lets the
+  peer read its experts' share of a prompt chunk too, under the slower-card rule (chunks up to 2,559 rows); a model that states
+  no prompt chunk gives its peer no staging buffers.
 - It does not run the main card's work: the dense weights, the KV cache, the drafter, TMA and the FP4 tensor-core expert kernels stay
-  on the Blackwell card. Flash-Next's and Hy4-flash's NVFP4 experts run on the peer through the integer NVFP4 rows (the per-16-scale
+  on the main-arch cards. Flash-Next's and Hy4-flash's NVFP4 experts run on Ada/Ampere peers through the integer NVFP4 rows (the per-16-scale
   dot of `mmq_nvfp4`); another model's NVFP4 experts are main-card only. From 1,024 rows Flash-Next's main card reads its NVFP4
   experts on the FP4 tensor cores, so beside it the peer's share binds a chunk sooner: Flash-Next's peer takes NVFP4 chunks up to
   767 rows (RTX 5090 with an RTX 4080 peer: x1.36 at 512 rows; with 2,559 rows the share was x0.85 at 1,000 rows and x0.69 at 2,048).
-- Flash-Next's two-stage verify head gives the peer its share of the vocabulary (`q80p_vhead`), as on an sm_120 peer.
-- Flash-Next, GLM-5.3-Flash, DeepSeek and Hy4-flash take an sm_89 or sm_86 peer (DeepSeek and Hy4-flash stage their prompt-share
-  activation there too); the 27B and Inkling refuse the card (`gpu-mode peer: GPU 1 (RTX 4060 Ti) is sm_89; Qwen3.8-27B runs peer on sm_120 cards`).
-  Split and tensor need sm_120 cards
+- Flash-Next's two-stage verify head gives an Ada/Ampere peer its share of the vocabulary (`q80p_vhead`), as on an sm_120 peer.
+- Flash-Next, GLM-5.3-Flash, DeepSeek and Hy4-flash take an sm_89 or sm_86/sm_80 peer (DeepSeek and Hy4-flash stage their
+  prompt-share activation there too); DeepSeek also takes an sm_75 peer for STQ/EXL3 packs. The 27B and Inkling refuse older
+  peers (`gpu-mode peer: GPU 1 (RTX 4060 Ti) is sm_89; Qwen3.8-27B runs peer on sm_120 cards`).
+  DeepSeek's `split` mode (`split_peer`) also accepts trailing Ada, Ampere, or Turing peer cards past its first two compute
+  stages (`idx >= 2`); other models' `split` modes and all `tensor` modes require main-arch cards
   (`gpu-mode split: GPU 1 (RTX 4060 Ti) is sm_89; split and tensor run on sm_120 cards`).
 
 Three or more cards are community-tested: the path is checked on two cards. Reports from machines with three or four cards are

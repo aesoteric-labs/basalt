@@ -89,12 +89,12 @@ __device__ __forceinline__ void gu_paired_chunk(const uint8_t* __restrict__ gw_r
             for (int c = 0; c < NC; ++c) {
                 const Q81* xb = x + (size_t) s_tok[c] * nb + b;
                 const int* qp = reinterpret_cast<const int*>(xb->qs);
-                const float xd = __low2float(__ldg(&xb->ds));
+                const float xd = __low2float(xb->ds);
                 int dg = 0;
 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
-                    dg = __dp4a(w_lo[k], __ldg(qp + k), dg);
-                    dg = __dp4a(w_hi[k], __ldg(qp + k + 4), dg);
+                    dg = __dp4a(w_lo[k], qp[k], dg);
+                    dg = __dp4a(w_hi[k], qp[k + 4], dg);
                 }
                 acc_g[c] += sg * (xd * (float) dg);
             }
@@ -107,12 +107,12 @@ __device__ __forceinline__ void gu_paired_chunk(const uint8_t* __restrict__ gw_r
             for (int c = 0; c < NC; ++c) {
                 const Q81* xb = x + (size_t) s_tok[c] * nb + b;
                 const int* qp = reinterpret_cast<const int*>(xb->qs);
-                const float xd = __low2float(__ldg(&xb->ds));
+                const float xd = __low2float(xb->ds);
                 int du = 0;
 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
-                    du = __dp4a(w_lo[k], __ldg(qp + k), du);
-                    du = __dp4a(w_hi[k], __ldg(qp + k + 4), du);
+                    du = __dp4a(w_lo[k], qp[k], du);
+                    du = __dp4a(w_hi[k], qp[k + 4], du);
                 }
                 acc_u[c] += su * (xd * (float) du);
             }
@@ -194,7 +194,7 @@ __global__ void __launch_bounds__(512, 2) k_gate_up_cpasync(const uint8_t* __res
 }
 
 template <int NFF_BLKS, int NC>
-__device__ __forceinline__ void down_pair_dot(const uint8_t* __restrict__ sw_w, const Q81* __restrict__ h,
+__device__ __forceinline__ void down_pair_dot(const uint8_t* __restrict__ sw_w, const Q81* h,
                                               const int* __restrict__ s_pair, int lane, int n_out, int r0,
                                               float* __restrict__ d) {
     constexpr int kRowB = NFF_BLKS * kMxfp4BlockBytes;
@@ -219,12 +219,12 @@ __device__ __forceinline__ void down_pair_dot(const uint8_t* __restrict__ sw_w, 
                 for (int c = 0; c < NC; ++c) {
                     const Q81* hb = h + (size_t) s_pair[c] * NFF_BLKS + b;
                     const int* qp = reinterpret_cast<const int*>(hb->qs);
-                    const float xd = __low2float(__ldg(&hb->ds));
+                    const float xd = __low2float(hb->ds);
                     int s0 = 0;
 #pragma unroll
                     for (int k = 0; k < 4; ++k) {
-                        s0 = __dp4a(w_lo[k], __ldg(qp + k), s0);
-                        s0 = __dp4a(w_hi[k], __ldg(qp + k + 4), s0);
+                        s0 = __dp4a(w_lo[k], qp[k], s0);
+                        s0 = __dp4a(w_hi[k], qp[k + 4], s0);
                     }
                     a0[c] += sc0 * (xd * (float) s0);
                 }
@@ -237,12 +237,12 @@ __device__ __forceinline__ void down_pair_dot(const uint8_t* __restrict__ sw_w, 
                 for (int c = 0; c < NC; ++c) {
                     const Q81* hb = h + (size_t) s_pair[c] * NFF_BLKS + b;
                     const int* qp = reinterpret_cast<const int*>(hb->qs);
-                    const float xd = __low2float(__ldg(&hb->ds));
+                    const float xd = __low2float(hb->ds);
                     int s1 = 0;
 #pragma unroll
                     for (int k = 0; k < 4; ++k) {
-                        s1 = __dp4a(w_lo[k], __ldg(qp + k), s1);
-                        s1 = __dp4a(w_hi[k], __ldg(qp + k + 4), s1);
+                        s1 = __dp4a(w_lo[k], qp[k], s1);
+                        s1 = __dp4a(w_hi[k], qp[k + 4], s1);
                     }
                     a1[c] += sc1 * (xd * (float) s1);
                 }

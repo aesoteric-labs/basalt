@@ -489,6 +489,24 @@ class PrefillBatchTests(unittest.TestCase):
         self.assertFalse(is_coalesce_eligible(None, [], "", 0, 4))
         self.assertFalse(is_coalesce_eligible(None, [], "", 4096, 1))
 
+    def test_expanded_prefill_batch_cap_coalesces_wide_prompts(self):
+        self.start(cap=8192)
+        out = {}
+        t0 = threading.Thread(target=lambda: out.setdefault("h", self.run_req("HOLDCTL:x")))
+        t0.start()
+        time.sleep(0.03)
+        t1 = threading.Thread(target=lambda: out.setdefault("a", self.run_req("wide1:" + "a" * 3000)))
+        t2 = threading.Thread(target=lambda: out.setdefault("b", self.run_req("wide2:" + "b" * 3000)))
+        t1.start()
+        t2.start()
+        for t in (t0, t1, t2):
+            t.join(15)
+        self.assertEqual(out["a"], "ans:wide1")
+        self.assertEqual(out["b"], "ans:wide2")
+        bgenm = [l for l in self.log_lines() if l.startswith("BGENM 2 ")]
+        self.assertEqual(len(bgenm), 1, self.log_lines())
+        self.assertFalse(any(self.engine.slot_busy))
+
 
 if __name__ == "__main__":
     unittest.main()

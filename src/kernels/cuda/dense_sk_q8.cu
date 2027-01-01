@@ -121,7 +121,7 @@ template <int TREE, int BM, int BN, int WM, int WN, int ST>
 __global__ void __launch_bounds__(32 * WM * WN)
 dense_sk_q8_mma_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, int n0,
                        const uint8_t* __restrict__ w1, float* __restrict__ y1, int n1,
-                       const uint8_t* __restrict__ x, int n_in, int ncols) {
+                       const uint8_t* x, int n_in, int ncols) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int NT = 32 * WM * WN;
     constexpr int TM = BM / WM, TN = BN / WN, MI = TM / 16, NI = TN / 8;

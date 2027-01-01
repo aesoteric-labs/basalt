@@ -16,6 +16,7 @@
 #include "models/deepseek41/session.hpp"
 #include "basalt/ggml/ggml.h"
 
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -138,8 +139,22 @@ struct WindowRows {
     uint32_t *router_cnt = nullptr, *pred_router_cnt = nullptr;
     // Device-indirect per-row DSpark feature tap destination pointers ([kMaxRows]), uploaded via put_words per card.
     float** d_tap_dst = nullptr;
-    // Batched multi-slot sampled decode draws on head_ (up to kMaxRows rows in one sample_rows_sorted launch).
+    // Batched Engram coalescing on cards owning Engram layers (sized for max(kMaxWindow, batch_rows)).
+    float *batch_ekv = nullptr, *batch_erow = nullptr, *h_batch_erow = nullptr;
+    uint8_t *batch_eraw = nullptr, *h_batch_eraw = nullptr;
+    int batch_engram_rows = 0, batch_engram_gpu_dequant = 0;   // 0: CPU fallback, 1: MXFP8 GPU, 2: IQ/Q6_K GPU
+    std::vector<int> engram_card_slot;
+    // Batched multi-slot decode draws on head_ (up to kMaxRows rows in one sample_rows_sorted or argmax_rows launch).
+    struct BatchDrawnRow {
+        int32_t id;
+        int32_t q_ids[kDsparkQMax];
+        float q_p[kDsparkQMax];
+    };
     int32_t* h_batch_pick = nullptr;
+    BatchDrawnRow *h_batch_drawn = nullptr, *d_batch_drawn = nullptr;
+    float *h_batch_alpha = nullptr, *d_batch_alpha = nullptr;
+    int batch_drawn_count = 0;
+    bool batch_draw_greedy = false;
     kernels::SamplerParams batch_row_p[kMaxRows]{};
     ~WindowRows() {
         core::OnDevice here(dev);
@@ -299,6 +314,10 @@ public:
     // decoding, keep the wider kHomeChunk grid (8192).
     int prefill_window_rows() const override { return prefillp::concurrent_chunk(m_.prompt_dims(), can_bounded_lend()); }
     int prefill_alone_rows() const override { return prefillp::kHomeChunk; }
+    int prefill_concurrent_max_rows() const override {
+        return prefillp::concurrent_max_chunk(m_.prompt_dims(), can_bounded_lend());
+    }
+    bool prefill_canonical_grid() const override { return false; }
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
 
     // ---- batch windows (docs/architecture/batching.md): several sessions' windows in one pass through the weights, on this
@@ -308,6 +327,9 @@ public:
     // over every row. The host places the experts layer by layer, so the forward runs directly every window
     // (batch_captured false). A batch window holds DsModel::batch_rows() rows, a segment at most a session's own window (kMaxT).
     int batch_rows() const override { return m_.batch_rows(); }
+    int window_rows_class(int rows) const override {
+        return use_batch_graphs_ ? batch_window_rows_class(rows) : rows;
+    }
     // a window's cost a row is its missed experts' (the CPU's and the bus's), which wider windows share: with routed_experts()
     // the engine fits a single-window cost model (DraftCost) and prices each draft row against it instead of splitting rounds
     bool measured_rounds() const override { return true; }
@@ -456,8 +478,10 @@ private:
     void engram_issue_prev(const int32_t* tokens, int n, int64_t pos, int from, int slot, bool first, const int32_t* prev);
     void engram_issue(const int32_t* tokens, int n, int64_t pos, int from, int slot, bool first);
     void finish_read(ngram::PleReader::Ticket& t);
+    bool engram_collect_of(size_t k, std::string& err);
     bool engram_rows_of(size_t k, int T, std::string& err);
     bool engram_project_of(int il, int T, void* s, float* erow, void* q8, float* ekv);
+    bool run_batch_engram_layer(int il, int c, const model::BatchView& v, void* st);
     void prepare_row0(int32_t token, int64_t pos);
     bool take_row0(int32_t token, int64_t pos);
     void drop_row0();
@@ -733,6 +757,7 @@ private:
     std::shared_ptr<Prefill> prefill_;
     bool short_prompt_ = false;   // prefill_ is a short read's and stays between reads
     bool between_hold_ = false;   // prefill_ is a bounded-lend concurrent workspace kept open across between-window chunks
+    int prefill_planned_ = 0;     // power-of-two target_chunk attempted by make_prefill_fit when prefill_ was allocated
     bool in_prompt_ = false;      // a multi-chunk prompt is in flight (more chunks follow)
     int reopen_plan_ = 0;         // a read closed between its chunks for the windows: the tokens its path was planned for
     std::unique_ptr<VisionEncoder> vis_;
@@ -782,6 +807,13 @@ private:
     int batch_cert_row0_ = 0;
     int batch_vhead_topp_rows_ = 0;
     std::vector<Session*> batch_vhead_topp_sessions_;
+    struct BatchDrawnAlphaSpan {
+        Session* s = nullptr;
+        int off = 0;
+        int n = 0;
+    };
+    BatchDrawnAlphaSpan batch_drawn_alpha_[kMaxRows]{};
+    int batch_drawn_alpha_n_ = 0;
     float* h_emb_ = nullptr;    // a window's embeddings (one stream; broadcast to four on device), pinned
     bool fused_ = false;
     bool use_batch_graphs_ = true;

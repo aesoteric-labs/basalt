@@ -185,6 +185,7 @@ struct PrefillRequest {
                                          ///< leave them part of the card
     bool between = false;                ///< other sessions' decode windows run between this read's chunks (on the same thread)
     bool others = false;                 ///< other sessions are decoding: their windows go on after this read
+    bool grow_workspace = false;         ///< explicit pacing override active: allow held concurrent workspaces to grow to wider chunks
     const int32_t* next_tokens = nullptr;///< optional: tokens of the next grid chunk right after tokens[0..n_tokens) for prefetch
     int next_n = 0;                      ///< count of tokens at next_tokens (0: none)
     const PrefillImageSpan* images = nullptr; ///< optional: sorted image blocks inside [pos, pos + n_tokens)
@@ -216,6 +217,14 @@ public:
     /// prefill_window_rows(); streaming-MoE models can return a wider chunk here so solo reads on slots >= 1 do not
     /// stream their RAM expert tier twice as often.
     virtual int prefill_alone_rows() const { return prefill_window_rows(); }
+    /// Widest concurrent (`between`-windows) prefill chunk this session allows when explicit pacing overrides
+    /// (`--prefill-gap-ms` / `--prefill-min-chunk`) are enabled. Defaults to `prefill_window_rows()` so models stay
+    /// within their standard concurrent ceiling unless they opt in.
+    virtual int prefill_concurrent_max_rows() const { return prefill_window_rows(); }
+    /// True when the serving loop must keep full-width concurrent chunks aligned to canonical multiples of
+    /// `prefill_window_rows()` (default true, required by models that split internally on the canonical grid).
+    /// Models whose prefill handles arbitrary full-width offsets safely under custom pacing overrides may return false.
+    virtual bool prefill_canonical_grid() const { return true; }
     /// The fewest rows a chunk of that grid holds; a shorter first or last one is read with its neighbor (a model whose
     /// prompt path computes a short chunk in another precision). 0: the first and last chunks are what the grid leaves.
     virtual int prefill_alone_min_rows() const { return 0; }
@@ -259,6 +268,9 @@ public:
     /// A model whose batch rounds always draft and give every slot its whole draft window within round_rows(): no
     /// round without drafts, no per-slot or per-round draft share below what round_rows() holds.
     virtual bool full_draft_windows() const { return false; }
+    /// True when a continuing slot that requests zero drafts for the next round can safely omit `draft_batch`
+    /// (its drafter state is updated in `decode_kept` / `batch_reserve` rather than inside `draft_batch`).
+    virtual bool can_skip_draft_batch() const { return true; }
     /// The routed experts a layer has and a token picks (0, 0: a dense model), for the round's draft cost model.
     virtual std::pair<int, int> routed_experts() const { return {0, 0}; }
     /// The windows reqs[0..n) of the distinct sessions[0..n) (sessions of one model, this one among them) as one batch, the

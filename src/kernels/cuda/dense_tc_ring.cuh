@@ -23,7 +23,7 @@ namespace {
 // IQ3_S, the codebook
 template<int TYPE, int S, int MT, int KS>
 __device__ __forceinline__ void dense_tc_block(int blk, int nblk, uint8_t* smem, const uint8_t* __restrict__ w,
-                                               const uint8_t* __restrict__ x, float* __restrict__ y, int n_in,
+                                               const uint8_t* x, float* __restrict__ y, int n_in,
                                                int n_out, int ncols) {
     constexpr int SB = Fmt<TYPE>::SB, CB = 2 * KS * SB, RS = row_stride(KS * SB), R = 16 * MT, SLOT = R * RS;
     constexpr int NU = RS / 16, NT = MT * KS * 128;
@@ -77,14 +77,14 @@ __device__ __forceinline__ void dense_tc_block(int blk, int nblk, uint8_t* smem,
             xf.b0[i] = xf.b1[i] = 0;
             if (g < ncols) {
                 const uint8_t* xb = x + ((size_t) g * nb32 + k) * kQ81;
-                xf.b0[i] = __ldg(reinterpret_cast<const unsigned int*>(xb + 4) + t);
-                xf.b1[i] = __ldg(reinterpret_cast<const unsigned int*>(xb + 20) + t);
+                xf.b0[i] = reinterpret_cast<const unsigned int*>(xb + 4)[t];
+                xf.b1[i] = reinterpret_cast<const unsigned int*>(xb + 20)[t];
             }
 #pragma unroll
             for (int e = 0; e < 2; ++e) {
                 const int col = 2 * t + e;
-                xf.d8[i][e] = col < ncols ? __low2float(__ldg(reinterpret_cast<const half2*>(
-                                                x + ((size_t) col * nb32 + k) * kQ81)))
+                xf.d8[i][e] = col < ncols ? __low2float(*reinterpret_cast<const half2*>(
+                                                x + ((size_t) col * nb32 + k) * kQ81))
                                           : 0.0f;
             }
         }
@@ -128,7 +128,7 @@ __device__ __forceinline__ void dense_tc_block(int blk, int nblk, uint8_t* smem,
 
 template<int TYPE, int S, int MT, int KS>
 __global__ void __launch_bounds__(MT * KS * 128) dense_tc_kernel(const uint8_t* __restrict__ w,
-                                                                 const uint8_t* __restrict__ x, float* __restrict__ y,
+                                                                 const uint8_t* x, float* __restrict__ y,
                                                                  int n_in, int n_out, int ncols) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ __align__(128) uint8_t smem[];
@@ -148,7 +148,7 @@ __global__ void __launch_bounds__(MT * KS * 128) dense_tc_kernel(const uint8_t* 
 // (one per row, DEC_DTC2 & 32: one_row_stride)
 template<int TYPE>
 __device__ __forceinline__ void dense_tc_tile_block(int blk, int nblk, uint8_t* smem, const uint8_t* __restrict__ w,
-                                                    const uint8_t* __restrict__ x, float* __restrict__ y, int n_in,
+                                                    const uint8_t* x, float* __restrict__ y, int n_in,
                                                     int n_out, int ncols, int rs) {
     constexpr int SB = Fmt<TYPE>::SB, CB = 2 * SB;
     uint64_t* bar = reinterpret_cast<uint64_t*>(smem);
@@ -244,14 +244,14 @@ __device__ __forceinline__ void dense_tc_tile_block(int blk, int nblk, uint8_t* 
                 xf.b0[k4] = xf.b1[k4] = 0;
                 if (g < ncols) {
                     const uint8_t* xb = x + ((size_t) g * nb32 + k) * kQ81;
-                    xf.b0[k4] = __ldg(reinterpret_cast<const unsigned int*>(xb + 4) + t);
-                    xf.b1[k4] = __ldg(reinterpret_cast<const unsigned int*>(xb + 20) + t);
+                    xf.b0[k4] = reinterpret_cast<const unsigned int*>(xb + 4)[t];
+                    xf.b1[k4] = reinterpret_cast<const unsigned int*>(xb + 20)[t];
                 }
 #pragma unroll
                 for (int e = 0; e < 2; ++e) {
                     const int col = 2 * t + e;
-                    xf.d8[k4][e] = col < ncols ? __low2float(__ldg(reinterpret_cast<const half2*>(
-                                                     x + ((size_t) col * nb32 + k) * kQ81)))
+                    xf.d8[k4][e] = col < ncols ? __low2float(*reinterpret_cast<const half2*>(
+                                                     x + ((size_t) col * nb32 + k) * kQ81))
                                                : 0.0f;
                 }
             }
@@ -286,7 +286,7 @@ __device__ __forceinline__ void dense_tc_tile_block(int blk, int nblk, uint8_t* 
 
 template<int TYPE>
 __global__ void __launch_bounds__(256) dense_tc_tile_kernel(const uint8_t* __restrict__ w,
-                                                           const uint8_t* __restrict__ x, float* __restrict__ y,
+                                                           const uint8_t* x, float* __restrict__ y,
                                                            int n_in, int n_out, int ncols, int rs) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     extern __shared__ __align__(128) uint8_t smem[];
@@ -306,7 +306,7 @@ __global__ void __launch_bounds__(256) dense_tc_tile_kernel(const uint8_t* __res
 // 128-byte aligned
 template<int TYPE, int NW>
 __device__ __forceinline__ void dense_tc_one_block(int blk, int split, uint8_t* smem, const uint8_t* __restrict__ w,
-                                                   const uint8_t* __restrict__ x, float* __restrict__ y, int n_in,
+                                                   const uint8_t* x, float* __restrict__ y, int n_in,
                                                    int n_out, int ncols) {
     constexpr int SB = Fmt<TYPE>::SB, CB = 2 * SB, NG = NW / 4;
     uint64_t* bar = reinterpret_cast<uint64_t*>(smem);
@@ -345,14 +345,14 @@ __device__ __forceinline__ void dense_tc_one_block(int blk, int split, uint8_t* 
             xf.b0[k4] = xf.b1[k4] = 0;
             if (g < ncols) {
                 const uint8_t* xb = x + ((size_t) g * nb32 + k) * kQ81;
-                xf.b0[k4] = __ldg(reinterpret_cast<const unsigned int*>(xb + 4) + t);
-                xf.b1[k4] = __ldg(reinterpret_cast<const unsigned int*>(xb + 20) + t);
+                xf.b0[k4] = reinterpret_cast<const unsigned int*>(xb + 4)[t];
+                xf.b1[k4] = reinterpret_cast<const unsigned int*>(xb + 20)[t];
             }
 #pragma unroll
             for (int e = 0; e < 2; ++e) {
                 const int col = 2 * t + e;
-                xf.d8[k4][e] = col < ncols ? __low2float(__ldg(reinterpret_cast<const half2*>(
-                                                 x + ((size_t) col * nb32 + k) * kQ81)))
+                xf.d8[k4][e] = col < ncols ? __low2float(*reinterpret_cast<const half2*>(
+                                                 x + ((size_t) col * nb32 + k) * kQ81))
                                            : 0.0f;
             }
         }
@@ -407,7 +407,7 @@ __device__ __forceinline__ void dense_tc_one_block(int blk, int split, uint8_t* 
 
 template<int TYPE, int NW>
 __global__ void __launch_bounds__(NW * 32) dense_tc_one_kernel(const uint8_t* __restrict__ w,
-                                                              const uint8_t* __restrict__ x, float* __restrict__ y,
+                                                              const uint8_t* x, float* __restrict__ y,
                                                               int n_in, int n_out, int ncols, int split) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     extern __shared__ __align__(128) uint8_t smem[];

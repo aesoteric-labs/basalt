@@ -9,6 +9,7 @@
 #include "basalt/model/kv_formats.hpp"
 #include "basalt/models/builtin.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/program/gpu_select.hpp"
 #include "basalt/program/options.hpp"
 #include "basalt/program/grammar/grammar.hpp"
 #include "basalt/program/grammar/schema.hpp"
@@ -105,6 +106,9 @@ int main(int argc, char** argv) {
 #endif
     check(model::adapter_names().size() == built, "registering twice keeps one adapter per name");
     if (const model::ModelAdapter* ds = model::find_adapter("deepseek41")) {
+        const program::GpuModes gm = ds->gpu_modes();
+        check(gm.peer >= 2 && gm.split >= 3 && gm.peer_ada && gm.split_peer && gm.peer_turing,
+              "deepseek41 declares peer, split+peer, peer_ada and peer_turing");
         model::Started started;
         check(ds->start({}, started).status == model::Status::Error, "deepseek41 start without a path is an error");
         const auto o = ds->make_options();
@@ -153,6 +157,8 @@ int main(int argc, char** argv) {
         return o->lossy;
     };
     if (const model::ModelAdapter* q = model::find_adapter("qwen4exp")) {
+        const program::GpuModes qm = q->gpu_modes();
+        check(!qm.split_peer && !qm.peer_turing, "qwen4exp does not declare split_peer or peer_turing");
         const auto o = q->make_options();
         o->spec_given = true;
         o->spec = 1;

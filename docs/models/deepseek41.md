@@ -113,23 +113,26 @@ bin/basalt serve DeepSeek-V4.1-Flash-1017-STQ-1.75bpw-Q8Trunk.basalt --gpu 0,1 -
 ## Cards
 
 `gpu` names the cards and `gpu-mode` what they do ([GPUs](../configuration/gpus.md)); `"gpu": "0,1", "gpu-mode": "peer"`, or `"gpu":
-"all"`. The model runs `peer` on up to five cards (the main card and four peers) and `split` on two; `tensor` is refused with the
-modes it runs.
+"all"`. The model runs `peer` on up to five cards (the main card and four peers) and `split` on up to six (two or three compute
+stages plus optional trailing peer cards); `tensor` is refused with the modes it runs.
 
 - **Peer:** each card after the main one holds the second-card experts of one contiguous block of layers, the blocks sized to each
   card's free memory (or by `gpu-share`) so that every layer keeps the same number of peer slots. A peer that would hold nothing is
   refused. The peer computes its experts in every decode window and its share of each prompt chunk. An sm_89 peer is taken in a
-  `-DPEER_ADA=ON` build, and an sm_86 or sm_80 peer in a `-DPEER_AMPERE=ON` build ([older peer card](../configuration/gpus.md#an-older-peer-card)). Best for strongly asymmetric pairs (such as a large main card with a smaller/slower peer) or
+  `-DPEER_ADA=ON` build, an sm_86 or sm_80 peer in a `-DPEER_AMPERE=ON` build, and an sm_75 peer (STQ/EXL3 routed experts only)
+  in a `-DPEER_TURING=ON` build ([older peer card](../configuration/gpus.md#an-older-peer-card)). Best for strongly asymmetric pairs (such as a large main card with a smaller/slower peer) or
   three to five cards.
-- **Split:** a two-card layer split: the first card runs embeddings, vision, and layers `0..cut-1`, the second runs layers `cut..39`
-  with the output head and sampling; each card runs its own expert tier over one shared CPU expert pool, and the DSpark drafter is
+- **Split:** a two- or three-card layer split (with optional trailing peer cards at `idx >= 2`, including older Ada, Ampere, or
+  STQ-only Turing peers): the first card runs embeddings, vision, and the early layers, the last compute stage runs the final
+  layers with the output head and sampling; each compute card runs its own expert tier over one shared CPU expert pool (plus any
+  trailing peer cards as shared expert stores), and the DSpark drafter is
   placed dynamically on whichever card balances memory better (streaming target features asynchronously across the cut). The cut is
-  chosen automatically from live free VRAM on cache-owning layer boundaries. Best for two symmetric smaller cards (such as two 16 GB
-  cards), where splitting dense weights and KV caches raises per-layer VRAM residency on both cards; on strongly asymmetric pairs,
+  chosen automatically from live free VRAM on cache-owning layer boundaries. Best for symmetric cards, where splitting dense
+  weights and KV caches raises per-layer VRAM residency on every stage; on strongly asymmetric pairs,
   `peer` stays faster because the slower card paces its layers.
 - **Quality:** against one card a peer differs at CPU-against-GPU expert rounding (KLD 0.01 on the reference's own picks, BF16 KLD gate
   0.2805 against 0.2794); the same text with the tier frozen.
-- **STQ (`v8`) packs:** supported on single GPU, two-GPU `split`, and multi-GPU `peer` (including `-DPEER_ADA=ON` for sm_89 and `-DPEER_AMPERE=ON` for sm_86 / sm_80 peer cards). When host RAM holds the remaining experts with zero file spill, peer slots pack to each expert's exact 256-byte-aligned blob size; prompts >= 64 tokens split peer-homed and rate-balanced RAM experts across the cards in parallel (`StqPeerPrefill`), falling back to single-card staging if peer VRAM is tight.
+- **STQ (`v8`) packs:** supported on single GPU, multi-GPU `split` (including trailing peer cards), and multi-GPU `peer` (including `-DPEER_ADA=ON` for sm_89, `-DPEER_AMPERE=ON` for sm_86 / sm_80, and `-DPEER_TURING=ON` for sm_75 peer cards). When host RAM holds the remaining experts with zero file spill, peer slots pack to each expert's exact 256-byte-aligned blob size; prompts >= 64 tokens split peer-homed and rate-balanced RAM experts across the cards in parallel (`StqPeerPrefill`), falling back to single-card staging if peer VRAM is tight.
 - **Ampere (`sm_86`), Hopper (`sm_90a`), and Blackwell (`sm_100a`) builds:** in this fork, `deepseek41` also builds for `sm_86` (e.g. RTX A6000 / RTX 3090, `-DBASALT_MODELS=deepseek41 -DCMAKE_CUDA_ARCHITECTURES=86`), `sm_90a` (`90`), and `sm_100a` (`100`) across single GPU, `split`, and `peer` modes.
 
 ## Long prompts
@@ -212,7 +215,9 @@ One request runs at a time unless `--max-running N` asks for up to 64 slots, on 
 rings, compressor state, logits and drafter rows are one region of the card's KV pool, mapped with its first position, and its
 compressed caches come from the same pool as the conversation grows; the expert tier is sized beside one conversation of the whole
 context, as with one slot. A slot's prompt reads in 4,096-token chunks of the canonical grid with the other slots' windows between
-them ([continuous batching](../architecture/continuous.md#experts-in-ram)). With experts in RAM a batch's rows reach other experts
+them ([continuous batching](../architecture/continuous.md#experts-in-ram)); with `--prefill-gap-ms` or `--prefill-min-chunk`,
+STQ/EXL3 packs with bounded tier lending may expand concurrent chunks up to 8,192 tokens and advance full-width chunks directly
+from the current position to avoid leading alignment slivers. With experts in RAM a batch's rows reach other experts
 than one slot's window, so a request's tokens are not the same alone and batched.
 
 ## Runtime edits and weight overrides

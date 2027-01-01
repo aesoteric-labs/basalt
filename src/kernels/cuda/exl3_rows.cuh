@@ -35,10 +35,20 @@ struct RowsArgs {
 };
 
 // d += A B on the tensor cores: A 16 x 16 fp16 (four registers of the A fragment), B 16 x 8 fp16, d 16 x 8 fp32.
+// Below sm_80 (Turing sm_75), decompose into two m16n8k8 HMMA steps over k = 0..7 ({a0, a1} x b0) and k = 8..15 ({a2, a3} x b1).
 __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(b0));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[2]), "r"(a[3]), "r"(b1));
+#endif
 }
 
 // One tile's A fragment from lane l's eight states.  mul1: lane l's eight steps are outputs l / 4 (steps 0..3) and
@@ -87,15 +97,15 @@ __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, in
     // the entry of B column gid, and of C columns 2 tig, 2 tig + 1
     const int eb = NARROW ? (gid & 3) : gid, ec0 = NARROW ? (2 * tig) & 3 : 2 * tig, ec1 = ec0 + 1;
     const size_t xrow = (row0 + min(eb, nc - 1)) * (size_t) n_in;
-    const uint2* __restrict__ xh = (const uint2*) ((NARROW && gid >= 4 ? x.lo : x.hi) + xrow) + tig;
-    const uint2* __restrict__ xl = (const uint2*) (x.lo + xrow) + tig;
-    const float* __restrict__ inv0 = x.inv + (row0 + min(ec0, nc - 1)) * (size_t) nb;
-    const float* __restrict__ inv1 = x.inv + (row0 + min(ec1, nc - 1)) * (size_t) nb;
+    const uint2* xh = (const uint2*) ((NARROW && gid >= 4 ? x.lo : x.hi) + xrow) + tig;
+    const uint2* xl = (const uint2*) (x.lo + xrow) + tig;
+    const float* inv0 = x.inv + (row0 + min(ec0, nc - 1)) * (size_t) nb;
+    const float* inv1 = x.inv + (row0 + min(ec1, nc - 1)) * (size_t) nb;
     float rh[4] = {0.f, 0.f, 0.f, 0.f}, rl[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll 1
     for (int b = b0; b < b1; ++b) {
         const uint32_t* __restrict__ tb = tiles + (size_t) (8 * b) * tile_stride<K2, N>();
-        const float s0 = __ldg(inv0 + b), s1 = __ldg(inv1 + b);
+        const float s0 = inv0[b], s1 = inv1[b];
         float dh[4] = {0.f, 0.f, 0.f, 0.f}, dl[4] = {0.f, 0.f, 0.f, 0.f};
         if constexpr (N > 0) {
 #pragma unroll 1
@@ -109,8 +119,8 @@ __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, in
                     for (int j = 0; j < LW::NW; ++j) w[i][j] = __ldg(th + i * tile_stride<K2, N>() + lw.idx[j]);
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
-                    h[i] = __ldg(xh + 32 * b + 16 * half + 4 * i);
-                    if constexpr (!NARROW) l[i] = __ldg(xl + 32 * b + 16 * half + 4 * i);
+                    h[i] = xh[32 * b + 16 * half + 4 * i];
+                    if constexpr (!NARROW) l[i] = xl[32 * b + 16 * half + 4 * i];
                 }
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
@@ -130,8 +140,8 @@ __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, in
                 for (int j = 0; j < LW::NW; ++j) w[i][j] = __ldg(tb + i * tile_stride<K2, N>() + lw.idx[j]);
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                h[i] = __ldg(xh + 32 * b + 4 * i);
-                if constexpr (!NARROW) l[i] = __ldg(xl + 32 * b + 4 * i);
+                h[i] = xh[32 * b + 4 * i];
+                if constexpr (!NARROW) l[i] = xl[32 * b + 4 * i];
             }
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
@@ -318,10 +328,10 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
     const int gid = lane >> 2, tig = lane & 3, nb = n_in / kHad;
     const int eb = NARROW ? (gid & 3) : gid, ec0 = NARROW ? (2 * tig) & 3 : 2 * tig, ec1 = ec0 + 1;
     const size_t xrow = (row0 + min(eb, nc - 1)) * (size_t) n_in;
-    const uint2* __restrict__ xh = (const uint2*) ((NARROW && gid >= 4 ? x.lo : x.hi) + xrow) + tig;
-    const uint2* __restrict__ xl = (const uint2*) (x.lo + xrow) + tig;
-    const float* __restrict__ inv0 = x.inv + (row0 + min(ec0, nc - 1)) * (size_t) nb;
-    const float* __restrict__ inv1 = x.inv + (row0 + min(ec1, nc - 1)) * (size_t) nb;
+    const uint2* xh = (const uint2*) ((NARROW && gid >= 4 ? x.lo : x.hi) + xrow) + tig;
+    const uint2* xl = (const uint2*) (x.lo + xrow) + tig;
+    const float* inv0 = x.inv + (row0 + min(ec0, nc - 1)) * (size_t) nb;
+    const float* inv1 = x.inv + (row0 + min(ec1, nc - 1)) * (size_t) nb;
     float rh[4] = {0.f, 0.f, 0.f, 0.f}, rl[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll 1
     for (int b = b0; b < b1; ++b) {
@@ -338,8 +348,8 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
                 for (int j = 0; j < LW::NW; ++j) w[i][j] = __ldg(th + (size_t) i * (size_t) n + lw.idx[j]);
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                h[i] = __ldg(xh + 32 * b + 16 * half + 4 * i);
-                if constexpr (!NARROW) l[i] = __ldg(xl + 32 * b + 16 * half + 4 * i);
+                h[i] = xh[32 * b + 16 * half + 4 * i];
+                if constexpr (!NARROW) l[i] = xl[32 * b + 16 * half + 4 * i];
             }
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
@@ -349,7 +359,7 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
                 if constexpr (!NARROW) mma16816(dl, a, l[i].x, l[i].y);
             }
         }
-        const float s0 = __ldg(inv0 + b), s1 = __ldg(inv1 + b);
+        const float s0 = inv0[b], s1 = inv1[b];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             rh[j] = fmaf(dh[j], j & 1 ? s1 : s0, rh[j]);
