@@ -64,9 +64,7 @@ bool PrefillImpl::init(std::string& err) {
     for (int a = 0; a < nc_; ++a) {
         for (int b = 0; b < nc_; ++b) {
             if (a == b || dev_[a] == dev_[b]) continue;
-            int can = 0;
-            cudaDeviceCanAccessPeer(&can, dev_[a], dev_[b]);
-            peer_mat_[a][b] = can != 0;
+            peer_mat_[a][b] = core::peer_access_verified(dev_[a], dev_[b]) && core::peer_access_verified(dev_[b], dev_[a]);
         }
     }
     for (int k = 0; k + 1 < nc_; ++k) {
@@ -172,6 +170,7 @@ bool PrefillImpl::init(std::string& err) {
     }
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(dev_[c]);
+        (void) core::warm_pcie_d2h_fence(dev_[c]);
         if (cudaEventCreateWithFlags(&rep_ev_[c], cudaEventDisableTiming) != cudaSuccess) {
             err = "cannot create a CUDA event";
             return false;
@@ -492,6 +491,13 @@ bool PrefillImpl::replicate_kv_after(int src, int il, int64_t pos0, int T, int T
                     DS_CUDA(cudaMemcpyAsync(rep_host_.h_cand, src_cand, cand_bytes, cudaMemcpyDeviceToHost, st_[src]));
                     DS_CUDA(cudaMemcpyAsync(rep_host_.h_cand_n, src_cand_n, cand_n_bytes, cudaMemcpyDeviceToHost, st_[src]));
                 }
+                const core::D2hFenceSpan fence_spans[] = {
+                    {rep_host_.h_kv, kv_bytes},
+                    {rep_host_.h_ik, ik_bytes},
+                    {Tf > 0 ? rep_host_.h_cand : nullptr, Tf > 0 ? cand_bytes : 0},
+                    {Tf > 0 ? rep_host_.h_cand_n : nullptr, Tf > 0 ? cand_n_bytes : 0},
+                };
+                DS_CUDA(core::flush_d2h_tails_batch(fence_spans, std::size(fence_spans), st_[src]));
                 DS_CUDA(cudaStreamSynchronize(st_[src]));
                 host_staged = true;
             }
@@ -538,6 +544,8 @@ bool PrefillImpl::hand_off(int cut, int r0, int rows, float*& pre_prev) {
             core::OnDevice here(dev_[cut]);
             DS_CUDA(cudaMemcpyAsync(h_x_, a.x + x_off, xb, cudaMemcpyDeviceToHost, st_[cut]));
             DS_CUDA(cudaMemcpyAsync(h_c_, ca + c_off, czb, cudaMemcpyDeviceToHost, st_[cut]));
+            const core::D2hFenceSpan fence_spans[] = {{h_x_, xb}, {h_c_, czb}};
+            DS_CUDA(core::flush_d2h_tails_batch(fence_spans, std::size(fence_spans), st_[cut]));
             DS_CUDA(cudaStreamSynchronize(st_[cut]));
         }
         core::OnDevice here(dev_[cut + 1]);

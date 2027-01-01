@@ -236,6 +236,8 @@ std::string meminfo_path() { return std::string(); }
 std::string self_cgroup_path() { return std::string(); }
 std::string cgroup_root() { return std::string(); }
 std::string nvidia_driver_params_path() { return std::string(); }
+std::string kernel_cmdline() { return std::string(); }
+PciDeviceTopology pci_device_topology(const std::string&) { return PciDeviceTopology{}; }
 
 ProcessMemory process_memory() {
     ProcessMemory m;
@@ -303,6 +305,44 @@ std::string meminfo_path() { return "/proc/meminfo"; }
 std::string self_cgroup_path() { return "/proc/self/cgroup"; }
 std::string cgroup_root() { return "/sys/fs/cgroup"; }
 std::string nvidia_driver_params_path() { return "/proc/driver/nvidia/params"; }
+
+std::string kernel_cmdline() {
+    std::ifstream in("/proc/cmdline");
+    if (!in.is_open()) return std::string();
+    std::string line;
+    std::getline(in, line);
+    return line;
+}
+
+PciDeviceTopology pci_device_topology(const std::string& pci_bus_id) {
+    PciDeviceTopology out;
+    if (pci_bus_id.empty()) return out;
+    std::string bdf = pci_bus_id;
+    for (char& c : bdf) c = (char) std::tolower((unsigned char) c);
+    // Reject path traversal or malformed strings before touching sysfs.
+    if (bdf.find('/') != std::string::npos || bdf.find('\\') != std::string::npos || bdf.find("..") != std::string::npos)
+        return out;
+    const std::filesystem::path dev_link = std::filesystem::path("/sys/bus/pci/devices") / bdf;
+    std::error_code ec;
+    const std::filesystem::path resolved = std::filesystem::canonical(dev_link, ec);
+    if (ec || resolved.empty()) return out;
+    out.available = true;
+    out.canonical_path = resolved.string();
+    const std::filesystem::path group_link = dev_link / "iommu_group";
+    const std::filesystem::path group_path = std::filesystem::canonical(group_link, ec);
+    if (!ec && !group_path.empty()) {
+        out.iommu_group = group_path.filename().string();
+        std::ifstream tf(group_path / "type");
+        if (tf.is_open()) {
+            std::string t;
+            std::getline(tf, t);
+            while (!t.empty() && (t.back() == '\r' || t.back() == '\n' || t.back() == ' ' || t.back() == '\t'))
+                t.pop_back();
+            out.iommu_type = std::move(t);
+        }
+    }
+    return out;
+}
 
 ProcessMemory process_memory() {
     ProcessMemory m;

@@ -142,7 +142,7 @@ public:
     /// runs gate/up tasks of any group meanwhile, so no group waits on another group's unclaimed work. False, with
     /// nothing changed, unless 2..kMaxGroups groups and at least as many workers (and on Windows).
     bool split_by_groups(const std::vector<std::vector<int>>& groups);
-    static constexpr int kMaxGroups = 4;
+    static constexpr int kMaxGroups = 16;
     int groups() const { return n_groups_; }
     /// The group of the processor the calling thread runs on (0 without split_by_groups).
     int group_here() const;
@@ -352,9 +352,13 @@ private:
     int part_row(int part, int parts, int rows) const;
     /// Granularity-aligned variant for STQ/EXL3 (exact multiples of `gran`, single-block tail, zero empty tasks).
     int part_row_gran(int part, int parts, int rows, int gran) const;
+    static int part_row_gran_tail(int part, int parts, int rows, int gran, int tail);
     /// Sets up one batch of at most kMaxSplitMulti experts: its parts per expert; the tasks it makes and the gate/up
     /// share of its bytes.
     int split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int n, double& gu_share);
+    /// Publishes one prepared native batch of at most kMaxSplitMulti experts in grouped mode (9) when L3 groups are
+    /// active and fit the layer dimensions, or flat mode (8) otherwise; returns total task count and sets `epoch_out`.
+    int publish_native_batch(const NativeFmt& f, ExpertJobMulti* jobs, int nb, double& gu_share, uint32_t& epoch_out);
     // a started batch: its epoch, tasks (0: none), experts, gate/up share and start
     uint32_t pend_epoch_ = 0;
     int pend_tasks_ = 0, pend_n_ = 0;
@@ -367,5 +371,23 @@ private:
     PoolAffinity affinity_ = PoolAffinity::All;
     CpuTopology topo_;
 };
+
+/// Filters raw L3 cache groups (`platform::cpu_l3_groups`) to `allowed_cores` (when non-empty), deduplicates CPUs,
+/// drops empty groups, and merges adjacent groups within the same 64-CPU processor group into at most `max_groups`
+/// balanced locality groups if needed.
+std::vector<std::vector<int>> normalize_l3_groups(const std::vector<std::vector<int>>& raw_groups,
+                                                  const std::vector<int>& allowed_cores,
+                                                  int max_groups = ExpertPool::kMaxGroups);
+
+/// Assigns `n_workers` workers round-robin across L3/CCD `groups` without oversubscribing smaller groups before
+/// larger ones have received their share (returns a vector of group indices of length `n_workers`).
+std::vector<int> round_robin_group_assignment(const std::vector<std::vector<int>>& groups, int n_workers);
+
+/// Sorts expert jobs in Longest-Processing-Time-first order (descending `nt`, stable on ties) to minimize barrier
+/// tail latency across parallel workers.
+void sort_jobs_lpt(ExpertJobMulti* jobs, int n);
+
+/// Granularity-aligned variant of `ExpertPool::group_rows` for block-aligned formats (EXL3/STQ).
+void group_rows_gran(int g, int groups, int rows, int gran, int& lo, int& hi);
 
 }  // namespace basalt::kernels::cpu

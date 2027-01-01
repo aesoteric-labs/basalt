@@ -1,7 +1,9 @@
 // src/models/deepseek41/ops_kernels_attn.cpp - KernelOps attention: compressor arguments, attention rows and the tier check.
 #include "models/deepseek41/ops_kernels_internal.hpp"
 #include "basalt/core/pcie_d2h_fence.hpp"
+#include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/platform/cpu.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -880,6 +882,16 @@ bool KernelOps::ensure_tier(std::string& err) {
         return false;
     }
     if (!t->open(r, h_rows_, *reads, err)) return false;
+    if (t->pool() && t->pool()->groups() == 0) {
+        const std::vector<int> phys = kernels::cpu::physical_cores(/*skip_first=*/true, t->pool()->affinity());
+        const std::vector<int> allowed = t->pool()->workers() <= (int) phys.size() ? phys : std::vector<int>{};
+        const int max_g = std::min(kernels::cpu::ExpertPool::kMaxGroups, t->pool()->workers());
+        const auto l3 = kernels::cpu::normalize_l3_groups(platform::cpu_l3_groups(), allowed, max_g);
+        if (t->pool()->split_by_groups(l3)) {
+            basalt::log::info("basalt deepseek41", "CPU expert pool: pinned %d workers round-robin across %d L3 groups",
+                              t->pool()->workers(), t->pool()->groups());
+        }
+    }
     int p2p_peers = 0;
     for (const auto& p : t->peers()) {
         if (p && p->set_p2p_out(dev_, ex_rows_)) ++p2p_peers;

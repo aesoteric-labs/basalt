@@ -2,10 +2,12 @@
 #pragma once
 
 #include "basalt/artifact/dequant.hpp"
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/pcie_d2h_fence.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -31,6 +33,7 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <iterator>
 #include <thread>
 #include <type_traits>
 #include <utility>

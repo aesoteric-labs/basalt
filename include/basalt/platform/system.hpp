@@ -99,6 +99,19 @@ std::string cgroup_root();
 /// Path to the NVIDIA kernel driver parameter file on Linux, or empty on platforms without procfs.
 std::string nvidia_driver_params_path();
 
+/// The kernel boot command line on Linux, or empty on platforms without it.
+std::string kernel_cmdline();
+
+/// Host PCIe and IOMMU sysfs topology for a single PCI device (BDF such as "0000:01:00.0").
+/// `available` is false where the OS does not expose sysfs PCIe topology (e.g. Windows or restricted containers).
+struct PciDeviceTopology {
+    bool available = false;
+    std::string canonical_path;   ///< Resolved device path through its root complex and upstream bridges
+    std::string iommu_group;      ///< IOMMU group id (e.g. "12"), empty if none
+    std::string iommu_type;       ///< IOMMU group type ("DMA", "DMA-FQ", "identity"), empty if unreadable or absent
+};
+PciDeviceTopology pci_device_topology(const std::string& pci_bus_id);
+
 /// This process's own memory use, for the stall report. Every field is 0 where the OS gives no reading.
 struct ProcessMemory {
     unsigned long long faults = 0;       ///< page faults (hard ones on Linux, all of them on Windows)

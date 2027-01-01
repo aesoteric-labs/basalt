@@ -124,9 +124,8 @@ bool Session::init(std::string& err) {
         for (int a = 0; a < nc_; ++a) {
             for (int b = 0; b < nc_; ++b) {
                 if (a == b || cs_[(size_t) a].dev == cs_[(size_t) b].dev) continue;
-                int can = 0;
-                cudaDeviceCanAccessPeer(&can, cs_[(size_t) a].dev, cs_[(size_t) b].dev);
-                peer_pair_[a][b] = can != 0;
+                peer_pair_[a][b] = core::peer_access_verified(cs_[(size_t) a].dev, cs_[(size_t) b].dev) &&
+                                   core::peer_access_verified(cs_[(size_t) b].dev, cs_[(size_t) a].dev);
             }
         }
         for (int c = 0; c + 1 < nc_; ++c) peer_[c] = peer_pair_[c][c + 1];
@@ -613,9 +612,13 @@ bool Session::hand_off_out(int cut, int R, int slot, int n_segs, Session* const*
             return fail("the candidate rows' copy to the hand-off staging failed");
     }
     if (!peer_[cut] && cs_[(size_t) cut].dev != cs_[(size_t) cut + 1].dev) {
+        std::vector<core::D2hFenceSpan> fence_spans;
+        fence_spans.reserve(4 + (rep_il >= 0 ? (size_t) n_segs * 2 : 0));
         if (cudaMemcpyAsync(wr.h_handoff[slot], x_, xb, cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
             cudaMemcpyAsync(wr.h_coef[slot], coef_f_[pf], czb, cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
             return fail("the rows' copy to the pinned hand-off staging failed");
+        fence_spans.push_back({wr.h_handoff[slot], xb});
+        fence_spans.push_back({wr.h_coef[slot], czb});
         if (rep_il >= 0) {
             const size_t cb = (size_t) R * kMaxCandBlocks * sizeof(int32_t), cnb = (size_t) R * sizeof(int32_t);
             const uint64_t lat_b = ctxp::latent_row_bytes(m_.cache_format());
@@ -623,18 +626,26 @@ bool Session::hand_off_out(int cut, int R, int slot, int n_segs, Session* const*
             if (cudaMemcpyAsync(wr.h_cand[slot], op_[(size_t) cut]->decode_cand_ids(), cb, cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
                 cudaMemcpyAsync(wr.h_cand_n[slot], op_[(size_t) cut]->decode_cand_n(), cnb, cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
                 return fail("the candidate rows' copy to pinned staging failed");
+            fence_spans.push_back({wr.h_cand[slot], cb});
+            fence_spans.push_back({wr.h_cand_n[slot], cnb});
             size_t row_off = 0;
             for (int i = 0; i < n_segs; ++i) {
                 const uint8_t* skv = segs[i]->op_[(size_t) cut]->comp_kv_ptr(rep_il);
                 const uint8_t* sik = segs[i]->op_[(size_t) cut]->comp_ik_ptr(rep_il);
-                if (cudaMemcpyAsync(wr.h_kv_rep[slot] + row_off * lat_b, skv + (size_t) pos[i] * lat_b,
-                                    (size_t) nr[i] * lat_b, cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
-                    cudaMemcpyAsync(wr.h_ik_rep[slot] + row_off * idx_b, sik + (size_t) pos[i] * idx_b,
-                                    (size_t) nr[i] * idx_b, cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
+                uint8_t* const hkv = wr.h_kv_rep[slot] + row_off * lat_b;
+                uint8_t* const hik = wr.h_ik_rep[slot] + row_off * idx_b;
+                const size_t kv_n = (size_t) nr[i] * lat_b;
+                const size_t ik_n = (size_t) nr[i] * idx_b;
+                if (cudaMemcpyAsync(hkv, skv + (size_t) pos[i] * lat_b, kv_n, cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
+                    cudaMemcpyAsync(hik, sik + (size_t) pos[i] * idx_b, ik_n, cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
                     return fail("the replicated KV copy to pinned staging failed");
+                fence_spans.push_back({hkv, kv_n});
+                fence_spans.push_back({hik, ik_n});
                 row_off += (size_t) nr[i];
             }
         }
+        if (core::flush_d2h_tails_batch(fence_spans.data(), fence_spans.size(), stream_) != cudaSuccess)
+            return fail("the pinned hand-off D2H tail fence failed");
     }
     if (core::window_sync::host_sync(stream_) != cudaSuccess)
         return fail("the hand-off found card " + std::to_string(cut) + " still working");
@@ -796,14 +807,20 @@ bool Session::carry_feature_slots(Session& s, int T, int src_card, int dst_card)
     }
     {
         core::OnDevice here(src_dev);
+        std::vector<core::D2hFenceSpan> fence_spans;
+        fence_spans.reserve(feat_layers_.size() * (size_t) std::max(T, 0));
         for (size_t sl = 0; sl < feat_layers_.size(); ++sl) {
             if (feat_layers_[sl] < 0 || m_.card_of(feat_layers_[sl]) != src_card) continue;
-            for (int r = 0; r < T; ++r)
-                if (cudaMemcpyAsync(h_feat_ + ((size_t) sl * kMaxWindow + r) * n, s.dfeat_on(src_card) + (size_t) r * ff + sl * n,
+            for (int r = 0; r < T; ++r) {
+                float* const dst_h = h_feat_ + ((size_t) sl * kMaxWindow + r) * n;
+                if (cudaMemcpyAsync(dst_h, s.dfeat_on(src_card) + (size_t) r * ff + sl * n,
                                     n * sizeof(float), cudaMemcpyDeviceToHost, src_st) != cudaSuccess)
                     return fail("cannot read the feature rows across the cut");
+                fence_spans.push_back({dst_h, n * sizeof(float)});
+            }
         }
-        if (core::window_sync::host_sync(src_st) != cudaSuccess)
+        if (core::flush_d2h_tails_batch(fence_spans.data(), fence_spans.size(), src_st) != cudaSuccess ||
+            core::window_sync::host_sync(src_st) != cudaSuccess)
             return fail("cannot read the feature rows across the cut");
     }
     {

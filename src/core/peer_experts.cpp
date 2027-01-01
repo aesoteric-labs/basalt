@@ -1,5 +1,6 @@
 // src/core/peer_experts.cpp - the peer expert tier: open, close, fill, adapt, reassign, place, sleep and wake.
 #include "peer_experts_internal.hpp"
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/pcie_d2h_fence.hpp"
@@ -329,18 +330,7 @@ bool PeerExperts::set_p2p_out(int dst_device, float* dst_rows) {
     if (device_ < 0 || dst_device < 0 || dst_device == device_ || dst_rows == nullptr) return false;
     if (((uintptr_t) dst_rows & 127) != 0 || n_embd_ <= 0 || ((size_t) n_embd_ * sizeof(float)) % 128 != 0)
         return false;
-    int can = 0;
-    if (cudaDeviceCanAccessPeer(&can, device_, dst_device) != cudaSuccess || !can) {
-        (void) cudaGetLastError();
-        return false;
-    }
-    On on(device_);
-    const cudaError_t e = cudaDeviceEnablePeerAccess(dst_device, 0);
-    if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) {
-        (void) cudaGetLastError();
-        return false;
-    }
-    if (e == cudaErrorPeerAccessAlreadyEnabled) (void) cudaGetLastError();
+    if (!peer_access_verified(device_, dst_device)) return false;
     p2p_rows_ = dst_rows;
     return true;
 }
