@@ -1,4 +1,5 @@
 // src/models/deepseek41/session_prompt.cpp - Session prompt prefill: chunks, images, embeddings, the prompt path open and close, and the feature taps.
+#include "models/deepseek41/prefill_joined_plan.hpp"
 #include "models/deepseek41/session_internal.hpp"
 
 namespace basalt::models::deepseek41 {
@@ -442,11 +443,14 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int min_chunk) {
         plan_t = tokens;
         fit = prefillp::plan_chunk(d, free_b, margin, plan_t, prefillp::kMaxChunk, eff_min);
     }
-    if (!fit.chunk) {
+    const prefillp::JoinedWorkspacePlan joined =
+        !beside ? prefillp::plan_joined_moe_workspace(d, free_b, margin, plan_t, fit.chunk, prefillp::kMaxChunk, eff_min)
+                : prefillp::JoinedWorkspacePlan{};
+    if (!fit.chunk && !joined.joined) {
         err = "deepseek41: " + fit.error;
         return false;
     }
-    for (int cap = fit.chunk; cap >= eff_min; cap /= 2) {
+    auto try_open = [&](int cap, int attn_cap) -> bool {
         std::string e;
         LayerOps* ops_a[kMaxSplitCards] = {};
         void* sts[kMaxSplitCards] = {};
@@ -454,8 +458,10 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int min_chunk) {
             ops_a[c] = op_[(size_t) c].get();
             sts[c] = stream_on(c);
         }
-        prefill_ = split_ ? make_prefill(m_, ops_a, sts, nc_, cap, e) : make_prefill(m_, *op_[0], stream_on(0), cap, e);
-        const uint64_t after = prefillp::chunk_bytes(d, cap, plan_t) - prefillp::workspace_bytes(d, cap) + margin;
+        prefill_ = split_ ? make_prefill(m_, ops_a, sts, nc_, cap, e, attn_cap)
+                          : make_prefill(m_, *op_[0], stream_on(0), cap, e, attn_cap);
+        const uint64_t after = prefillp::joined_chunk_bytes(d, cap, attn_cap, plan_t) -
+                               prefillp::joined_workspace_bytes(d, cap, attn_cap) + margin;
         bool fits = prefill_ != nullptr;
         for (int c = 0; fits && c < nc_; ++c) {
             uint64_t f = 0;
@@ -477,6 +483,25 @@ bool Session::make_prefill_fit(int tokens, std::string& err, int min_chunk) {
             prefill_.reset();
         }
         if (!e.empty()) err = e;
+        return false;
+    };
+    if (joined.joined) {
+        int ok_attn = 0;
+        if (try_open(joined.moe_cap, joined.attn_cap)) {
+            ok_attn = joined.attn_cap;
+        } else if (joined.attn_cap > prefillp::kMinChunk && prefillp::kMinChunk < joined.moe_cap &&
+                   try_open(joined.moe_cap, prefillp::kMinChunk)) {
+            ok_attn = prefillp::kMinChunk;
+        }
+        if (ok_attn > 0) {
+            basalt::log::info("basalt deepseek41",
+                              "joined-chunk MoE prefill: %d-token MoE sweep over %d-token attention sub-chunks",
+                              joined.moe_cap, ok_attn);
+            return true;
+        }
+    }
+    for (int cap = fit.chunk; cap >= eff_min; cap /= 2) {
+        if (try_open(cap, 0)) return true;
     }
     if (err.empty()) err = "deepseek41: not enough free device memory for the prompt workspaces";
     return false;
