@@ -126,8 +126,8 @@ void test_path_selection() {
     CHECK(select_stq_prefill_path(5120, 2304, 32.0f, false, 120) == StqPrefillPath::CublasF16RowScaled);
     CHECK(select_stq_prefill_path(5120, 100, 10.0f, false, 86) == StqPrefillPath::CublasF16RowScaled);
     CHECK(select_stq_prefill_path(100, 2304, 10.0f, false, 86) == StqPrefillPath::CublasF16RowScaled);
-    // sm_75 uses Path A (no mma.m16n8k16).
-    CHECK(select_stq_prefill_path(5120, 2304, 10.0f, false, 75) == StqPrefillPath::CublasF16RowScaled);
+    // sm_75 (cc < 80) stays on exact CublasF32 to avoid full-K FP16-acc drift on mixed-arch peer cards.
+    CHECK(select_stq_prefill_path(5120, 2304, 10.0f, false, 75) == StqPrefillPath::CublasF32);
     // Below sm_70 or invalid dims use CublasF32.
     CHECK(select_stq_prefill_path(5120, 2304, 10.0f, false, 61) == StqPrefillPath::CublasF32);
     CHECK(select_stq_prefill_path(0, 2304, 10.0f, false, 120) == StqPrefillPath::CublasF32);

@@ -340,9 +340,18 @@ bool try_dense_tc_grouped(ProjRole role, int layer, const void* w, int weight_ty
         }
     }
 
-    const size_t q8_need = kernels::native_q8_1_bytes(cols, n_tokens * n_groups);
+    const int total_cols = n_tokens * n_groups;
+    const size_t row_q8_bytes = kernels::native_q8_1_bytes(cols, 1);
+    const size_t q8_need = (size_t) total_cols * row_q8_bytes;
     if (q8_need > scratch_bytes || (((uintptr_t) w & 15u) != 0) || (((uintptr_t) scratch & 15u) != 0)) return false;
-    kernels::native_quantize_q8_1(x_f32, scratch, cols, n_tokens * n_groups, stream);
+    // native_quantize_q8_1 enforces 1 <= ncols <= 320; columns quantize independently into contiguous Q8_1 rows.
+    constexpr int kMaxQuantCols = 320;
+    auto* const q8_dst = static_cast<uint8_t*>(scratch);
+    for (int c0 = 0; c0 < total_cols; c0 += kMaxQuantCols) {
+        const int nc = (total_cols - c0) < kMaxQuantCols ? (total_cols - c0) : kMaxQuantCols;
+        kernels::native_quantize_q8_1(x_f32 + (size_t) c0 * (size_t) cols, q8_dst + (size_t) c0 * row_q8_bytes, cols,
+                                      nc, stream);
+    }
     return q8_block32_gemm_grouped(w, scratch, out, rows, cols, n_tokens, n_groups, ld_dst, stream);
 }
 

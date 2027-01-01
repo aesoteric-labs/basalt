@@ -95,8 +95,10 @@ inline StqPrefillPath select_stq_prefill_path(int n_embd, int n_ff, float clamp_
         clamp_limit > 0.0f && clamp_limit <= 16.0f) {
         return StqPrefillPath::GroupedMmaHalfAcc;
     }
-    // Path A (row-scaled CUBLAS_COMPUTE_16F) works for any shape on sm_70+.
-    if (cc >= 70) return StqPrefillPath::CublasF16RowScaled;
+    // Path A (row-scaled CUBLAS_COMPUTE_16F) accumulates full K in FP16 without per-K=32 FP32 flush; keep cc < 80
+    // peers (e.g. sm_75) on exact CUBLAS_COMPUTE_32F so mixed-arch peer parity stays within FP32 bounds even for
+    // high-scale STQ weights, and use Path A only on sm_80+ shapes where Path B cannot run.
+    if (cc >= 80) return StqPrefillPath::CublasF16RowScaled;
     return StqPrefillPath::CublasF32;
 }
 

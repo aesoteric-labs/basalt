@@ -487,6 +487,38 @@ void test_dense_tc_paths(cudaStream_t st, int cc) {
             expect(emg.rms_rel < 3e-2, "wo_a MXFP8 grouped matches FP64");
         }
     }
+
+    // 3. Large-T single projection (wq_b-like K=1280, T=1024 > 320 chunked q8_1 quantization)
+    {
+        constexpr int R = 512, C = 1280, T = 1024;
+        const std::vector<float> wf_src = randn((size_t) R * C, 601, 0.04f);
+        const std::vector<uint8_t> wq = make_q8_0(wf_src, R, C);
+        const std::vector<float> wf = deq_q8_0(wq, R, C);
+        const std::vector<float> x = randn((size_t) T * C, 602, 1.0f);
+
+        DevBuf<uint8_t> dw(wq);
+        DevBuf<float> dx(x), dout_q8((size_t) T * R);
+        const size_t scr_bytes = 8ull << 20;
+        DevBuf<uint8_t> dscr(scr_bytes);
+        expect(dtc::try_dense_tc(dtc::ProjRole::WqB, 1, dw.p, dtc::kGgmlTypeQ8_0, dx.p, dout_q8.p, R, C, T,
+                                 /*reproducible=*/true, dscr.p, scr_bytes, st),
+               "try_dense_tc wq_b Q8 T=1024");
+        ck(cudaStreamSynchronize(st), "wq_b T=1024 sync");
+        const std::vector<float> got_q8 = dout_q8.down();
+        std::vector<double> ref;
+        std::vector<float> sub_q8;
+        for (int t : {0, 319, 320, 640, 1023}) {
+            for (int r = 0; r < 32; ++r) {
+                double s = 0.0;
+                for (int k = 0; k < C; ++k) s += (double) wf[(size_t) r * C + k] * (double) x[(size_t) t * C + k];
+                ref.push_back(s);
+                sub_q8.push_back(got_q8[(size_t) t * R + r]);
+            }
+        }
+        const Err elg = compare(sub_q8, ref);
+        std::printf("dense_tc wq_b Q8 chunked (%dx%d T=%d) vs FP64: rel RMS %.3e\n", R, C, T, elg.rms_rel);
+        expect(elg.rms_rel < 5e-3, "wq_b Q8 T=1024 chunked matches FP64");
+    }
 }
 
 }  // namespace
