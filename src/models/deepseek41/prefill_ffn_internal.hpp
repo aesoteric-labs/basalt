@@ -33,6 +33,7 @@
 #include "models/deepseek41/prefill_plan.hpp"
 #include "models/deepseek41/prefill_joined_plan.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
+#include "models/deepseek41/stq_prefill_plan.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/prefill_recency.hpp"
 
@@ -143,6 +144,25 @@ private:
                                                      hist_segs_.empty() ? nullptr : hist_segs_.data(),
                                                      (int) hist_segs_.size());
     }
+    // prefill_ffn_stq.cpp
+    struct StqActiveExp {
+        int e = 0;
+        int64_t pos = 0;
+        int64_t ne = 0;
+        uint64_t ebytes = 0;
+        kernels::NativeExpertLayout L{};
+        core::ExpertTier::Source src{};
+        const uint8_t* peer_blob = nullptr;
+        bool peer_on_main = false;
+        bool from_ram = true;
+    };
+    uint8_t* stq_ring_ptr(int slot_idx) const { return stq_ring_blobs_ + (size_t) slot_idx * slot_; }
+    // prefill_ffn_stq_ring.cpp
+    void reset_stq_ring(bool sync_streams);
+    void prefetch_stq_layer(int next_il, int keep_layer, int override_tokens = -1);
+    bool stage_stq_slot(int slot_idx, int tl, const ExpertLayer& el, const StqActiveExp& ae, std::string& err);
+    bool launch_stq_v8_batch(const StqActiveExp* exps, const uint64_t* blob_ptrs, int ng, int buf, size_t& plan_off,
+                             float limit, const float* x, cudaStream_t st, std::string& err);
     // prefill_ffn_stq.cpp
     bool routed_stq(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, cudaStream_t st,
                     std::string& err);
@@ -309,14 +329,16 @@ private:
     cudaStream_t dq_st_ = nullptr;
     uint16_t *dq_gu_[2][kStqDqBatch] = {}, *dq_dn_[2][kStqDqBatch] = {};
     int stq_dq_batch_ = 1;
-    size_t stq_stage_cap_ = 1;
+    uint8_t* stq_ring_blobs_ = nullptr;
+    std::vector<cudaEvent_t> stq_ring_ready_, stq_ring_free_;
+    prefillp::StqStageRing stq_ring_;
     cudaEvent_t dq_done_[2] = {nullptr, nullptr}, dq_free_[2] = {nullptr, nullptr};
     void* stq_fused_scr_ = nullptr;
     StqFusedPlan *stq_fused_plan_ = nullptr, *h_fused_plan_ = nullptr;
     uint32_t *stq_v8_plan_ = nullptr, *h_v8_plan_ = nullptr;
     size_t stq_v8_plan_words_ = 0;
     int64_t stq_v8_max_rows_ = 0;
-    uint64_t stq_stage_seq_ = 0, stq_dq_seq_ = 0;
+    uint64_t stq_file_seq_ = 0, stq_dq_seq_ = 0;
     std::vector<std::unique_ptr<StqPeerPrefill>> stq_peers_;   // one per second card (--gpu-mode peer); null where open failed
 };
 
