@@ -301,14 +301,17 @@ bool Session::init_card(int card, std::string& err) {
         const size_t o_hcws = res(hc_mixes_workspace_floats(B) * sizeof(float));
         const size_t o_rl = res((size_t) g_.n_expert * B * sizeof(float));
         const size_t o_rw = res((size_t) 8 * B * sizeof(float)), o_ids = res((size_t) 8 * B * sizeof(int32_t));
-        size_t o_blogits = 0, o_lp = 0, o_am = 0, o_amws = 0;
-        const size_t am_ws_b = argmax_workspace_bytes();
+        size_t o_blogits = 0, o_lp = 0, o_am = 0, o_amws = 0, o_bdrawn = 0, o_balpha = 0;
+        const int draw_rows = std::max(W, B);
+        const size_t am_ws_b = argmax_rows_workspace_bytes(draw_rows);
         if (card == head_) {   // the head and its draws stand on the card that runs the last layer
             o_blogits = res((size_t) g_.n_vocab * B * sizeof(float));
             o_lp = res((kernels::row_logprobs_scratch_floats(W, (int) g_.n_vocab) +
                         (size_t) W * (kernels::kLogprobStride + 1)) * sizeof(float));
-            o_am = res((size_t) std::max(W, B) * sizeof(int32_t));
+            o_am = res((size_t) draw_rows * sizeof(int32_t));
             o_amws = res(am_ws_b);
+            o_bdrawn = res((size_t) kMaxRows * sizeof(WindowRows::BatchDrawnRow));
+            o_balpha = res((size_t) kMaxRows * sizeof(float));
         }
         std::vector<size_t> o_ekv(en.layers.size()), o_eq8(en.layers.size());
         const size_t eq8_b = kernels::native_q8_1_bytes((int) cols, W);
@@ -316,10 +319,30 @@ bool Session::init_card(int card, std::string& err) {
             o_ekv[k] = res(5 * n * W * sizeof(float));
             o_eq8[k] = res(eq8_b);
         }
-        const size_t o_q8 =
-            res(std::max<size_t>(kernels::native_q8_1_bytes((int) std::max<size_t>(cols, n), B), 1 << 16));
         const int il_lo = m_.split_at(card);
-        const int nl_card = std::max(0, m_.split_end(card) - il_lo);
+        const int il_hi = m_.split_end(card);
+        const int nl_card = std::max(0, il_hi - il_lo);
+        w->engram_card_slot.assign(en.layers.size(), -1);
+        int n_card_engram = 0;
+        for (size_t k = 0; k < en.layers.size(); ++k)
+            if (en.layers[k] >= il_lo && en.layers[k] < il_hi) w->engram_card_slot[k] = n_card_engram++;
+        const int en_gpu_dq =
+            (n_card_engram > 0 && en.row_values == 256 && en.type == kEngramMxfp8 &&
+             en.row_bytes == engram_row_bytes(kEngramMxfp8, 256))
+                ? 1
+                : (n_card_engram > 0 && en.row_values == 256 && en.row_bytes == kernels::iq_row_bytes(en.type, 256) &&
+                   kernels::embed_type_supported(en.type))
+                      ? 2
+                      : 0;
+        const size_t tok_raw = (size_t) en.hash.n_cols() * en.row_bytes;
+        size_t o_bekv = 0, o_berow = 0, o_beraw = 0;
+        if (n_card_engram > 0 && cols > 0) {
+            o_bekv = res(5 * n * (size_t) draw_rows * sizeof(float));
+            o_berow = res(cols * (size_t) draw_rows * sizeof(float));
+            if (en_gpu_dq != 0) o_beraw = res(tok_raw * (size_t) draw_rows);
+        }
+        const size_t o_q8 =
+            res(std::max<size_t>(kernels::native_q8_1_bytes((int) std::max<size_t>(cols, n), draw_rows), 1 << 16));
         w->pred_il_lo = il_lo;
         w->pred_nl_card = nl_card;
         const bool want_pred = nl_card > 0 && g_.n_expert > 0;
@@ -335,7 +358,21 @@ bool Session::init_card(int card, std::string& err) {
         const size_t o_prcnt = res(16 * sizeof(uint32_t));
         uint8_t* slab = nullptr;
         bool ok = w->buf(slab, off + 256u);
-        if (ok && card == head_) ok = w->host(w->h_batch_pick, (size_t) std::max(W, B));
+        if (ok && card == head_) {
+            ok = w->host(w->h_batch_pick, (size_t) draw_rows) &&
+                 w->host(w->h_batch_drawn, (size_t) kMaxRows) &&
+                 w->host(w->h_batch_alpha, (size_t) kMaxRows);
+        }
+        if (ok && n_card_engram > 0 && cols > 0) {
+            const size_t stage_slots = (size_t) n_card_engram * WindowRows::kHandoffSlots;
+            if (en_gpu_dq != 0) {
+                ok = w->host(w->h_batch_eraw, stage_slots * (size_t) draw_rows * tok_raw);
+            } else {
+                const size_t nf = stage_slots * (size_t) draw_rows * cols;
+                ok = w->host(w->h_batch_erow, nf);
+                if (ok && w->h_batch_erow) std::memset(w->h_batch_erow, 0, nf * sizeof(float));
+            }
+        }
         if (ok && want_pred) {
             ok = w->host_mapped(w->h_pred_ids, w->d_pred_ids_host, (size_t) nl_card * (size_t) kDevPredMaxMisses) &&
                  w->host_mapped(w->h_pred_status, w->d_pred_status, (size_t) nl_card * (size_t) kDevStatusStride);
@@ -374,10 +411,19 @@ bool Session::init_card(int card, std::string& err) {
             w->lp_buf = (float*) (slab + o_lp);
             w->am_dev = (int32_t*) (slab + o_am);
             w->am_ws = slab + o_amws;
+            w->d_batch_drawn = (WindowRows::BatchDrawnRow*) (slab + o_bdrawn);
+            w->d_batch_alpha = (float*) (slab + o_balpha);
             if (cudaMemset(w->am_ws, 0, am_ws_b) != cudaSuccess) {
                 err = "out of device memory for the window rows";
                 return false;
             }
+        }
+        if (n_card_engram > 0 && cols > 0) {
+            w->batch_ekv = (float*) (slab + o_bekv);
+            w->batch_erow = (float*) (slab + o_berow);
+            if (en_gpu_dq != 0) w->batch_eraw = slab + o_beraw;
+            w->batch_engram_rows = draw_rows;
+            w->batch_engram_gpu_dequant = en_gpu_dq;
         }
         for (size_t k = 0; k < en.layers.size(); ++k) {
             w->ekv.push_back((float*) (slab + o_ekv[k]));

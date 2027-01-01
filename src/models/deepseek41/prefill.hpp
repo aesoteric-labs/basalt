@@ -92,13 +92,16 @@ public:
     virtual void clear_route_hist() {}
 };
 
-/// `ops` and `stream` (a cudaStream_t) outlive the result.
-std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps& ops, void* stream, int max_chunk, std::string& err);
+/// `ops` and `stream` (a cudaStream_t) outlive the result. Optional `attn_cap` (< `max_chunk`) enables
+/// joined-chunk MoE prefill: sequential attention sub-chunks reuse compact `AttnBatch` VRAM then join into one
+/// `max_chunk`-token MoE sweep.
+std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps& ops, void* stream, int max_chunk, std::string& err,
+                                      int attn_cap = 0);
 
 /// With gpu-mode split: layers are divided across `n_cards` (`2..kMaxSplitCards`) cards on `ops[0..n_cards-1]` and
 /// `stream[0..n_cards-1]` (cudaStream_t); chunk state and any replicated KV (e.g. L20 on 3-stage split) cross cuts
 /// through the object's staging. They outlive the result.
 std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps* const* ops, void* const* stream, int n_cards,
-                                      int max_chunk, std::string& err);
+                                      int max_chunk, std::string& err, int attn_cap = 0);
 
 }  // namespace basalt::models::deepseek41

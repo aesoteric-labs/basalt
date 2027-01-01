@@ -76,7 +76,7 @@ void dspark_parity_batch(std::mt19937& rng, std::normal_distribution<float>& nd,
         std::printf("%-22s %s\n", "batch block inputs", ok ? "bitwise" : "FAIL");
         if (!ok) ++failures;
 
-        // 2. dspark_compact_rows (S=8, 5 -> 3 rows/slot)
+        // 2. dspark_compact_rows (S=kDsparkMaxBatchSlots, 5 -> 3 rows/slot)
         constexpr int kDstRows = 3;
         Dev<float> dcomp((size_t) kS * kDstRows * kIn);
         dspark_compact_rows(dcur_b.p, kS, kT, kDstRows, kIn, dcomp.p, qs);
@@ -460,7 +460,7 @@ void dspark_parity_batch(std::mt19937& rng, std::normal_distribution<float>& nd,
             if (!sok) ++failures;
         }
 
-        // 6. Microbench: serial 8 x markov_bias vs 1 x markov_bias_batch (S=8)
+        // 6. Microbench: serial kS x markov_bias vs 1 x markov_bias_batch
         {
             constexpr int kMReps = 20;
             for (int r = 0; r < 3; ++r)

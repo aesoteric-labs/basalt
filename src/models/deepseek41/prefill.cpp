@@ -16,8 +16,8 @@ namespace basalt::models::deepseek41 {
 
 namespace prefill_detail {
 
-PrefillImpl::PrefillImpl(DsModel& m, LayerOps* const* ops, void* const* stream, int n_cards, int cap)
-    : m_(m), g_(m.geo()), cap_(cap) {
+PrefillImpl::PrefillImpl(DsModel& m, LayerOps* const* ops, void* const* stream, int n_cards, int cap, int attn_cap)
+    : m_(m), g_(m.geo()), cap_(cap), attn_cap_((attn_cap > 0 && attn_cap < cap) ? attn_cap : cap) {
     nc_ = std::clamp(n_cards, 1, kMaxSplitCards);
     for (int c = 0; c < nc_; ++c) {
         op_[c] = ops[c];
@@ -88,7 +88,7 @@ bool PrefillImpl::init(std::string& err) {
         cd.ffn = make_prefill_ffn(m_, *op_[c], cap_, err, nc_ > 1 ? c : 0);
         if (!cd.ffn) return false;
         if (!op_[c]->expert_tier(err)) return false;   // the FFN has it open by now
-        cd.batch_open = op_[c]->open_batch(cap_, err);
+        cd.batch_open = op_[c]->open_batch(cap_, err, attn_cap_ < cap_ ? attn_cap_ : 0);
         if (!cd.batch_open) return false;
         auto buf = [&](auto*& p, size_t count) {
             void* v = nullptr;
@@ -261,7 +261,7 @@ bool PrefillImpl::rebind(LayerOps* const* ops, void* const* stream, int n_cards,
             detach();
             return false;
         }
-        cd_[c].batch_open = op_[c]->open_batch(cap_, err);
+        cd_[c].batch_open = op_[c]->open_batch(cap_, err, attn_cap_ < cap_ ? attn_cap_ : 0);
         if (!cd_[c].batch_open) {
             detach();
             return false;
@@ -666,6 +666,9 @@ bool PrefillImpl::chunk(const int32_t* tokens_in, const float* embd, int T, int6
         cudaEventRecord(ev_.back(), st_[0]);
     }
     ticks_.resize((size_t) n_run);
+    std::array<int64_t, kMaxSplitCards> card_prep_pos;
+    card_prep_pos.fill(-1);
+    std::array<int, kMaxSplitCards> card_prep_n{};
     for (int il = 0; il < n_run; ++il) {
         if (stop && stop()) {
             chunk_stopped = true;
@@ -718,9 +721,36 @@ bool PrefillImpl::chunk(const int32_t* tokens_in, const float* embd, int T, int6
             rms_norm(cd.cur, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, cd.normed, st);
         }
         cudaEventRecord(ev_[(size_t) il * 3], st);
-        if (il == yl && cut > 0 && !op_[card]->compress_batch(il, pos0, cut, cd.normed, st, err)) return fail(err);
-        if (Tf > 0 && !op_[card]->attention_batch(il, pos0 + r1, Tf, tokens + r1, cd.normed + (size_t) r1 * n, cd.attn + (size_t) r1 * n, (int) n, st, err))
-            return fail(err);
+        if (il == yl && cut > 0) {
+            if (!op_[card]->compress_batch(il, pos0, cut, cd.normed, st, err)) return fail(err);
+            card_prep_pos[(size_t) card] = -1;
+            card_prep_n[(size_t) card] = 0;
+        }
+        if (Tf > 0) {
+            if (attn_cap_ < cap_ && Tf > attn_cap_) {
+                const int64_t seg_pos0 = pos0 + r1;
+                if (card_prep_pos[(size_t) card] != seg_pos0 || card_prep_n[(size_t) card] != Tf) {
+                    const LayerOps::BatchAttnSeg full_seg{seg_pos0, 0, Tf};
+                    if (!op_[card]->prepare_attn_batch_segments(&full_seg, 1, st, err)) return fail(err);
+                    card_prep_pos[(size_t) card] = seg_pos0;
+                    card_prep_n[(size_t) card] = Tf;
+                }
+                const std::vector<prefillp::JoinedSubChunk> subs = prefillp::plan_joined_moe_chunks(Tf, attn_cap_);
+                for (const prefillp::JoinedSubChunk& sub : subs) {
+                    const int row_off = r1 + sub.offset;
+                    if (!op_[card]->attention_batch_segment(il, *op_[card], pos0 + row_off, sub.offset, sub.tokens,
+                                                            cd.normed + (size_t) row_off * n,
+                                                            cd.attn + (size_t) row_off * n, st, err))
+                        return fail(err);
+                }
+            } else {
+                if (!op_[card]->attention_batch(il, pos0 + r1, Tf, tokens + r1, cd.normed + (size_t) r1 * n,
+                                                cd.attn + (size_t) r1 * n, (int) n, st, err))
+                    return fail(err);
+                card_prep_pos[(size_t) card] = pos0 + r1;
+                card_prep_n[(size_t) card] = Tf;
+            }
+        }
         cudaEventRecord(ev_[(size_t) il * 3 + 1], st);
         if (!replicate_kv_after(card, il, pos0, T, Tf)) return false;
         if (Tf > 0 && il < n_ffn) {
@@ -825,17 +855,18 @@ void PrefillImpl::hc_pre_first(const Card& cd, int T, size_t n, cudaStream_t st)
 
 }  // namespace prefill_detail
 
-std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps& ops, void* stream, int max_chunk, std::string& err) {
+std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps& ops, void* stream, int max_chunk, std::string& err,
+                                      int attn_cap) {
     LayerOps* op[1] = { &ops };
     void* st[1] = { stream };
-    auto p = std::make_unique<prefill_detail::PrefillImpl>(model, op, st, 1, max_chunk);
+    auto p = std::make_unique<prefill_detail::PrefillImpl>(model, op, st, 1, max_chunk, attn_cap);
     if (!p->init(err)) return nullptr;
     return p;
 }
 
 std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps* const* ops, void* const* stream, int n_cards,
-                                      int max_chunk, std::string& err) {
-    auto p = std::make_unique<prefill_detail::PrefillImpl>(model, ops, stream, n_cards, max_chunk);
+                                      int max_chunk, std::string& err, int attn_cap) {
+    auto p = std::make_unique<prefill_detail::PrefillImpl>(model, ops, stream, n_cards, max_chunk, attn_cap);
     if (!p->init(err)) return nullptr;
     return p;
 }

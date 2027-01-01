@@ -145,7 +145,7 @@ struct SharedPairWin {
 template<int N>
 __device__ __forceinline__ void band_pair_cpasync_narrow_static(
     const uint32_t* __restrict__ pair_tiles, const SharedPairWin& lw, int b0, int b1,
-    const uint2* __restrict__ xh, const float* __restrict__ x_inv, uint32_t inv_off0, uint32_t inv_off1,
+    const uint2* xh, const float* x_inv, uint32_t inv_off0, uint32_t inv_off1,
     uint32_t (*wsmem)[256], int lane, bool preloaded_stage0, float (&rh0)[4], float (&rh1)[4]) {
     constexpr int W = N >> 1;
     constexpr int NW = LaneWin<0, N>::NW;
@@ -164,7 +164,7 @@ __device__ __forceinline__ void band_pair_cpasync_narrow_static(
                 if (has_next) pair_issue_half_ef<(N > 32)>(wsmem[stage ^ 1], pair_tiles, N, 2 * b + half + 1, lane, pol);
                 uint2 h[4];
 #pragma unroll
-                for (int i = 0; i < 4; ++i) h[i] = __ldg(xh + 32 * b + 16 * half + 4 * i);
+                for (int i = 0; i < 4; ++i) h[i] = xh[32 * b + 16 * half + 4 * i];
                 if (has_next) cp_async_wait<1>();
                 else cp_async_wait<0>();
                 __syncwarp();
@@ -188,8 +188,8 @@ __device__ __forceinline__ void band_pair_cpasync_narrow_static(
                 __syncwarp();
                 stage ^= 1;
             }
-            const float s0 = __ldg(x_inv + (size_t) (inv_off0 + (uint32_t) b));
-            const float s1 = __ldg(x_inv + (size_t) (inv_off1 + (uint32_t) b));
+            const float s0 = x_inv[(size_t) (inv_off0 + (uint32_t) b)];
+            const float s1 = x_inv[(size_t) (inv_off1 + (uint32_t) b)];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 rh0[j] = fmaf(dh0[j], j & 1 ? s1 : s0, rh0[j]);
@@ -203,7 +203,7 @@ __device__ __forceinline__ void band_pair_cpasync_narrow_static(
 template<int KIND>
 __device__ __forceinline__ void band_pair_cpasync_narrow_dyn(
     const uint32_t* __restrict__ pair_tiles, int n, uint32_t mult, uint32_t mask0, uint32_t mask1,
-    const SharedPairWin& lw, int b0, int b1, const uint2* __restrict__ xh, const float* __restrict__ x_inv,
+    const SharedPairWin& lw, int b0, int b1, const uint2* xh, const float* x_inv,
     uint32_t inv_off0, uint32_t inv_off1, uint32_t (*wsmem)[256], int lane, bool preloaded_stage0,
     float (&rh0)[4], float (&rh1)[4]) {
     constexpr int NW = KIND == 1 ? 2 : 4;
@@ -227,7 +227,7 @@ __device__ __forceinline__ void band_pair_cpasync_narrow_dyn(
                 const uint32_t* cur = wsmem[stage];
 #pragma unroll 1
                 for (int i = 0; i < 4; ++i) {
-                    const uint2 hv = __ldg(xh + 32 * b + 16 * half + 4 * i);
+                    const uint2 hv = xh[32 * b + 16 * half + 4 * i];
                     const uint32_t* t0 = cur + i * n;
                     const uint32_t* t1 = t0 + W;
                     uint32_t w0[NW], a[4];
@@ -243,8 +243,8 @@ __device__ __forceinline__ void band_pair_cpasync_narrow_dyn(
                 __syncwarp();
                 stage ^= 1;
             }
-            const float s0 = __ldg(x_inv + (size_t) (inv_off0 + (uint32_t) b));
-            const float s1 = __ldg(x_inv + (size_t) (inv_off1 + (uint32_t) b));
+            const float s0 = x_inv[(size_t) (inv_off0 + (uint32_t) b)];
+            const float s1 = x_inv[(size_t) (inv_off1 + (uint32_t) b)];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 rh0[j] = fmaf(dh0[j], j & 1 ? s1 : s0, rh0[j]);
@@ -258,7 +258,7 @@ __device__ __forceinline__ void band_pair_cpasync_narrow_dyn(
 template<typename DynParamsFn>
 __device__ __forceinline__ void band_pair_cpasync_narrow_dispatch(
     const uint32_t* __restrict__ tiles, int n, DynParamsFn&& get_dyn_params, const SharedPairWin& lw, int b0, int b1,
-    const uint2* __restrict__ xh, const float* __restrict__ x_inv, uint32_t inv_off0, uint32_t inv_off1,
+    const uint2* xh, const float* x_inv, uint32_t inv_off0, uint32_t inv_off1,
     uint32_t (*wsmem)[256], int lane, bool preloaded_stage0, float (&rh0)[4], float (&rh1)[4]) {
 #define BASALT_BP_NS(N) case N: band_pair_cpasync_narrow_static<N>(tiles, lw, b0, b1, xh, x_inv, inv_off0, inv_off1, wsmem, lane, preloaded_stage0, rh0, rh1); break;
     switch (n) {
@@ -287,7 +287,7 @@ __device__ __forceinline__ void band_pair_cpasync_narrow_dispatch(
 template<int N, bool HOIST_HL = (LaneWin<0, N>::kind == 1)>
 __device__ __forceinline__ void band_pair_cpasync_wide_static_loop(
     const uint32_t* __restrict__ pair_tiles, const SharedPairWin& lw, int b0, int b1,
-    const uint2* __restrict__ xh, const uint2* __restrict__ xl, const float* __restrict__ x_inv, uint32_t inv_off0,
+    const uint2* xh, const uint2* xl, const float* x_inv, uint32_t inv_off0,
     uint32_t inv_off1, float* p0, float* p1, uint32_t (*wsmem)[256], int lane, bool preloaded_stage0,
     float (&rh0)[4], float (&rl0)[4]) {
     constexpr int W = N >> 1;
@@ -309,8 +309,8 @@ __device__ __forceinline__ void band_pair_cpasync_wide_static_loop(
                 uint2 h[4], l[4];
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
-                    h[i] = __ldg(xh + 32 * b + 16 * half + 4 * i);
-                    l[i] = __ldg(xl + 32 * b + 16 * half + 4 * i);
+                    h[i] = xh[32 * b + 16 * half + 4 * i];
+                    l[i] = xl[32 * b + 16 * half + 4 * i];
                 }
                 if (has_next) cp_async_wait<1>();
                 else cp_async_wait<0>();
@@ -341,8 +341,8 @@ __device__ __forceinline__ void band_pair_cpasync_wide_static_loop(
                 const uint32_t* cur = wsmem[stage];
 #pragma unroll 1
                 for (int i = 0; i < 4; ++i) {
-                    const uint2 hv = __ldg(xh + 32 * b + 16 * half + 4 * i);
-                    const uint2 lv = __ldg(xl + 32 * b + 16 * half + 4 * i);
+                    const uint2 hv = xh[32 * b + 16 * half + 4 * i];
+                    const uint2 lv = xl[32 * b + 16 * half + 4 * i];
                     const uint32_t* t0 = cur + i * N;
                     const uint32_t* t1 = t0 + W;
                     uint32_t w0[NW], st[8], a[4];
@@ -363,8 +363,8 @@ __device__ __forceinline__ void band_pair_cpasync_wide_static_loop(
             __syncwarp();
             stage ^= 1;
         }
-        const float s0 = __ldg(x_inv + (size_t) (inv_off0 + (uint32_t) b));
-        const float s1 = __ldg(x_inv + (size_t) (inv_off1 + (uint32_t) b));
+        const float s0 = x_inv[(size_t) (inv_off0 + (uint32_t) b)];
+        const float s1 = x_inv[(size_t) (inv_off1 + (uint32_t) b)];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const float sc = j & 1 ? s1 : s0;
@@ -380,8 +380,8 @@ __device__ __forceinline__ void band_pair_cpasync_wide_static_loop(
 template<int KIND>
 __device__ __forceinline__ void band_pair_cpasync_wide_dyn_loop(
     const uint32_t* __restrict__ pair_tiles, int n, uint32_t mult, uint32_t mask0, uint32_t mask1,
-    const SharedPairWin& lw, int b0, int b1, const uint2* __restrict__ xh, const uint2* __restrict__ xl,
-    const float* __restrict__ x_inv, uint32_t inv_off0, uint32_t inv_off1, float* p0, float* p1, uint32_t (*wsmem)[256],
+    const SharedPairWin& lw, int b0, int b1, const uint2* xh, const uint2* xl,
+    const float* x_inv, uint32_t inv_off0, uint32_t inv_off1, float* p0, float* p1, uint32_t (*wsmem)[256],
     int lane, bool preloaded_stage0, float (&rh0)[4], float (&rl0)[4]) {
     constexpr int NW = KIND == 1 ? 2 : 4;
     const int W = n >> 1;
@@ -404,8 +404,8 @@ __device__ __forceinline__ void band_pair_cpasync_wide_dyn_loop(
             const uint32_t* cur = wsmem[stage];
 #pragma unroll 1
             for (int i = 0; i < 4; ++i) {
-                const uint2 hv = __ldg(xh + 32 * b + 16 * half + 4 * i);
-                const uint2 lv = __ldg(xl + 32 * b + 16 * half + 4 * i);
+                const uint2 hv = xh[32 * b + 16 * half + 4 * i];
+                const uint2 lv = xl[32 * b + 16 * half + 4 * i];
                 const uint32_t* t0 = cur + i * n;
                 const uint32_t* t1 = t0 + W;
                 uint32_t w0[NW], a[4];
@@ -423,8 +423,8 @@ __device__ __forceinline__ void band_pair_cpasync_wide_dyn_loop(
             __syncwarp();
             stage ^= 1;
         }
-        const float s0 = __ldg(x_inv + (size_t) (inv_off0 + (uint32_t) b));
-        const float s1 = __ldg(x_inv + (size_t) (inv_off1 + (uint32_t) b));
+        const float s0 = x_inv[(size_t) (inv_off0 + (uint32_t) b)];
+        const float s1 = x_inv[(size_t) (inv_off1 + (uint32_t) b)];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const float sc = j & 1 ? s1 : s0;
@@ -447,8 +447,8 @@ __device__ __forceinline__ void band_pair_cpasync_wide(
     const int gid = lane >> 2, tig = lane & 3, nb = n_in / kHad;
     const int eb = gid, ec0 = 2 * tig, ec1 = ec0 + 1;
     const size_t xrow = (size_t) (row0 + min(eb, nc - 1)) * (size_t) n_in;
-    const uint2* __restrict__ xh = (const uint2*) (x.hi + xrow) + tig;
-    const uint2* __restrict__ xl = (const uint2*) (x.lo + xrow) + tig;
+    const uint2* xh = (const uint2*) (x.hi + xrow) + tig;
+    const uint2* xl = (const uint2*) (x.lo + xrow) + tig;
     const uint32_t inv_off0 = (uint32_t) (row0 + min(ec0, nc - 1)) * (uint32_t) nb;
     const uint32_t inv_off1 = (uint32_t) (row0 + min(ec1, nc - 1)) * (uint32_t) nb;
 
@@ -547,8 +547,8 @@ __device__ __forceinline__ void pair_bands_narrow_group(
         const size_t m_in = (size_t) m * (size_t) cap * (size_t) n_in;
         const size_t m_inv = (size_t) m * (size_t) cap * (size_t) nb;
         const size_t xrow = ((size_t) e + min(eb, nc - 1)) * (size_t) n_in;
-        const uint2* __restrict__ xh = (const uint2*) ((gid >= 4 ? x.lo : x.hi) + m_in + xrow) + tig;
-        const float* __restrict__ x_inv = x.inv + m_inv;
+        const uint2* xh = (const uint2*) ((gid >= 4 ? x.lo : x.hi) + m_in + xrow) + tig;
+        const float* x_inv = x.inv + m_inv;
         const uint32_t inv_off0 = (uint32_t) (e + min(ec0, nc - 1)) * (uint32_t) nb;
         const uint32_t inv_off1 = (uint32_t) (e + min(ec1, nc - 1)) * (uint32_t) nb;
         float rh0[4] = {0.f, 0.f, 0.f, 0.f};

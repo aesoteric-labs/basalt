@@ -324,7 +324,7 @@ public:
     }
     bool attention_batch(int il, int64_t pos0, int n_tokens, const int32_t*, const float* x, float* out, int,
                          void* stream, std::string& err) override;
-    bool open_batch(int max_tokens, std::string& err) override;
+    bool open_batch(int max_tokens, std::string& err, int attn_sub_cap = 0) override;
     void close_batch() override;
     bool batch_open(std::string& err) const;
     bool prepare_attn_batch_segments(const BatchAttnSeg* segs, int n_segs, void* stream, std::string& err) override;

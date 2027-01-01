@@ -105,14 +105,18 @@ void DsparkDrafter::Impl::run_body() {
 int DsparkDrafter::Impl::resolve_head_vocab(int requested_v, int ncols) const {
     const int V = main.geo().n_vocab;
     if (requested_v <= 0 || requested_v >= V) return V;
-    const bool use_q80p_vhead = head_is_q80p && vhead_ws && kernels::q80p_vhead_cert_supported(kN, V, ncols);
+    constexpr int kVheadChunk = 64;
+    static_assert(kVheadChunk <= kernels::kQ80pVheadMaxCols && kVheadChunk <= kernels::kQ6kVheadMaxCols &&
+                  kVheadChunk <= kernels::kQ80VheadMaxCols);
+    const int check_cols = std::min(ncols, kVheadChunk);
+    const bool use_q80p_vhead = head_is_q80p && vhead_ws && kernels::q80p_vhead_cert_supported(kN, V, check_cols);
     const void* vp = head_on_main ? main.vhead_proxy() : owned_vproxy;
     const bool use_ext_vhead =
         !use_q80p_vhead && vp && vhead_ws &&
-        ((head.type == 14 && kernels::q6k_vhead_supported(kN, V, ncols)) ||
-         (head.type == 8 && kernels::q80_vhead_supported(kN, V, ncols)));
+        ((head.type == 14 && kernels::q6k_vhead_supported(kN, V, check_cols)) ||
+         (head.type == 8 && kernels::q80_vhead_supported(kN, V, check_cols)));
     if (!dspark_head_supports_vocab_prefix(use_q80p_vhead, use_ext_vhead)) return V;
-    if (use_q80p_vhead && !kernels::q80p_vhead_cert_supported(kN, requested_v, ncols)) return V;
+    if (use_q80p_vhead && !kernels::q80p_vhead_cert_supported(kN, requested_v, check_cols)) return V;
     return requested_v;
 }
 
@@ -318,15 +322,18 @@ void DsparkDrafter::Impl::run_head_batch(int S, int n, bool draw_stochastic, int
     const size_t full_v = (size_t) main.geo().n_vocab;
     const size_t V = (size_t) std::clamp(head_v, 1, (int) full_v);
     const int total_n = S * n;
-    const bool use_q80p_vhead = head_is_q80p && vhead_ws && kernels::q80p_vhead_cert_supported(kN, (int) V, total_n);
+    constexpr int kVheadChunk = 64;
+    static_assert(kVheadChunk <= kernels::kQ80pVheadMaxCols && kVheadChunk <= kernels::kQ6kVheadMaxCols &&
+                  kVheadChunk <= kernels::kQ80VheadMaxCols);
+    const int check_cols = std::min(total_n, kVheadChunk);
+    const bool use_q80p_vhead = head_is_q80p && vhead_ws && kernels::q80p_vhead_cert_supported(kN, (int) V, check_cols);
     const void* vp = head_on_main ? main.vhead_proxy() : owned_vproxy;
     const bool use_q6k_vhead = V == full_v && !use_q80p_vhead && vp && vhead_ws && head.type == 14 &&
-                               kernels::q6k_vhead_supported(kN, (int) V, total_n);
+                               kernels::q6k_vhead_supported(kN, (int) V, check_cols);
     const bool use_q80_vhead = V == full_v && !use_q80p_vhead && !use_q6k_vhead && vp && vhead_ws && head.type == 8 &&
-                               kernels::q80_vhead_supported(kN, (int) V, total_n);
+                               kernels::q80_vhead_supported(kN, (int) V, check_cols);
     const bool use_cands =
         (use_q80p_vhead || use_q6k_vhead || use_q80_vhead) && cand_ids && cand_logits && cand_count && cand_col;
-    const kernels::VheadCandOut vc{cand_ids, cand_logits, cand_count, kDsparkCandCap};
     {
         const kernels::PdlScope pdl_h(true, true);
         const float* head_in = normed;
@@ -335,15 +342,26 @@ void DsparkDrafter::Impl::run_head_batch(int S, int n, bool draw_stochastic, int
             head_in = cur;
         }
         kernels::native_quantize_q8_1(head_in, xq, kN, total_n, st);
-        if (use_q80p_vhead) {
-            kernels::q80p_vhead_cert(head.p, xq, logits, kN, (int) V, total_n, vhead_ws, st, nullptr,
-                                     use_cands ? &vc : nullptr);
-        } else if (use_q6k_vhead) {
-            kernels::q6k_vhead(vp, head.p, xq, logits, kN, (int) V, total_n, vhead_ws, st, nullptr,
-                               use_cands ? &vc : nullptr);
-        } else if (use_q80_vhead) {
-            kernels::q80_vhead(vp, head.p, xq, logits, kN, (int) V, total_n, vhead_ws, st, nullptr,
-                               use_cands ? &vc : nullptr);
+        if (use_q80p_vhead || use_q6k_vhead || use_q80_vhead) {
+            const size_t xq_col_bytes = kernels::native_q8_1_bytes(kN, 1);
+            for (int c0 = 0; c0 < total_n; c0 += kVheadChunk) {
+                const int cn = std::min(kVheadChunk, total_n - c0);
+                const void* xq_c = static_cast<const uint8_t*>(xq) + (size_t) c0 * xq_col_bytes;
+                float* log_c = logits + (size_t) c0 * V;
+                const kernels::VheadCandOut vc_c{cand_ids + (size_t) c0 * kDsparkCandCap,
+                                                 cand_logits + (size_t) c0 * kDsparkCandCap,
+                                                 cand_count + c0, kDsparkCandCap};
+                if (use_q80p_vhead) {
+                    kernels::q80p_vhead_cert(head.p, xq_c, log_c, kN, (int) V, cn, vhead_ws, st, nullptr,
+                                             use_cands ? &vc_c : nullptr);
+                } else if (use_q6k_vhead) {
+                    kernels::q6k_vhead(vp, head.p, xq_c, log_c, kN, (int) V, cn, vhead_ws, st, nullptr,
+                                       use_cands ? &vc_c : nullptr);
+                } else {
+                    kernels::q80_vhead(vp, head.p, xq_c, log_c, kN, (int) V, cn, vhead_ws, st, nullptr,
+                                       use_cands ? &vc_c : nullptr);
+                }
+            }
         } else if (head_is_q80p) {
             kernels::q80p_mmvq(head.p, xq, logits, kN, (int) V, total_n, st);
         } else {

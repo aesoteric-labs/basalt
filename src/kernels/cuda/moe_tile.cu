@@ -139,7 +139,7 @@ void launch_tile(KT kt, KF kf, dim3 grid, dim3 block, size_t smem, cudaStream_t 
     if (pdl)
         launch_pdl(kt, grid, block, smem, s, args...);
     else {
-        (void) pdl_consume_plain();   // the plain launch takes one plain allowance, as launch_pdl's plain branch does
+        (void) pdl_consume_plain(pdl_grid_blocks(grid));   // the plain launch takes one plain allowance, as launch_pdl's plain branch does
         kf<<<grid, block, smem, s>>>(args...);
     }
 }

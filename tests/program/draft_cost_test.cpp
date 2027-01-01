@@ -432,6 +432,144 @@ int main() {
               "two-level calibrated_batch_joint: reset and null slot_cal entries match fresh global prior");
     }
 
+    // 11. True zero-draft (dl=0) selection under high miss cost / high drafter latency:
+    //     m == 0 pays zero draft_ms_, returns next_draft_cap == 0 across consecutive zero-draft rounds,
+    //     recovers immediately on concurrency drop or periodic refresh, and never traps fresh high-acc requests.
+    {
+        DraftCost dc;
+        dc.set_experts(384, 8);
+        dc.observe_draft(12.0);
+        // Calibrate C=16 with high miss cost (c=2.2, b=1.6) so 1-row/slot beats speculative drafting for moderate acc.
+        const Joint c16_mod(16, {0.42, 0.18, 0.08, 0.03, 0.01});
+        for (int rd = 0; rd < 60; ++rd) {
+            const Rows sh = dc.shares(c16_mod, 6, 64);
+            int R = 0;
+            for (int r : sh) R += r;
+            dc.observe(16, R, partial_vram_ms(16, R, 0.50, 12.0, 1.6, 2.2));
+        }
+        const Rows zero_sh = dc.shares(c16_mod, 6, 64);
+        check(zero_sh == Rows(16, 1),
+              "DraftCost dl=0: chooses 1 row/slot when m=0 without draft_ms beats speculative drafting");
+        check(dc.next_draft_cap(16, 0, 5) == 0,
+              "DraftCost dl=0: next_draft_cap returns 0 immediately after calibrated zero-draft round");
+        // Subsequent round has zero drafts offered (room == 0, slot_taken == -1): must stay at 0!
+        const Joint empty16(16);
+        const Rows empty_sh = dc.shares(empty16, 6, 64);
+        check(empty_sh == Rows(16, 1), "DraftCost dl=0: empty-draft round runs 1 row/slot");
+        check(dc.next_draft_cap(16, -1, 5) == 0,
+              "DraftCost dl=0: next_draft_cap stays 0 across consecutive zero-draft rounds (slot_taken == -1)");
+        // Concurrency drop immediately re-enables full drafting.
+        check(dc.next_draft_cap(8, -1, 5) == 5,
+              "DraftCost dl=0: concurrency drop (16 -> 8) immediately restores max_drafts");
+        // Periodic refresh restores max_drafts so zero-draft mode can recover if conditions improve.
+        int steps = 0;
+        while (dc.next_draft_cap(16, -1, 5) == 0 && steps < 300) {
+            (void) dc.shares(empty16, 6, 64);
+            dc.observe(16, 16, partial_vram_ms(16, 16, 0.50, 12.0, 1.6, 2.2));
+            ++steps;
+        }
+        check(steps < 260 && dc.next_draft_cap(16, -1, 5) == 5,
+              "DraftCost dl=0: periodic kRefreshEvery restores max_drafts for recovery probing");
+
+        // Verify m == 0 charging 0 draft_ms_ specifically flips marginal cases where draft_ms_ dominates.
+        DraftCost dc_lat;
+        dc_lat.set_experts(384, 8);
+        dc_lat.observe_draft(20.0);
+        for (int i = 0; i < 40; ++i) {
+            const int R = 16 + (i % 4) * 16;
+            // Flat low-miss GPU time (~25 ms + 0.5*R), but drafter itself costs 20 ms -> m=0 beats low-acc drafting.
+            dc_lat.observe(16, R, 25.0 + 0.5 * (double) R);
+        }
+        const Joint c16_low(16, {0.30, 0.09, 0.03, 0.01, 0.003});
+        check(dc_lat.shares(c16_low, 6, 64) == Rows(16, 1),
+              "DraftCost dl=0: m=0 pays 0 draft_ms_ and beats drafting when drafter latency outweighs gain");
+        // Same model with high acceptance still drafts (pos1..pos5 yield >2.5x tokens for <2x time).
+        const Joint c16_hi(16, {0.92, 0.85, 0.78, 0.72, 0.66});
+        const Rows hi_sh = dc_lat.shares(c16_hi, 6, 64);
+        int hi_rows = 0;
+        for (int r : hi_sh) hi_rows += r;
+        check(hi_rows > 16 && dc_lat.next_draft_cap(16, 1, 5) > 0,
+              "DraftCost dl=0: keeps drafting when high acceptance beats zero-draft baseline");
+        // Fresh batch after idle pause (empty drafts, room == 0) following high-acc calibration must NOT return 0.
+        (void) dc_lat.shares(empty16, 6, 64);
+        check(dc_lat.next_draft_cap(16, -1, 5) > 0,
+              "DraftCost dl=0: empty-draft round after high-acc calibration does not trap next_draft_cap at 0");
+    }
+
+    // 12. 6-bucket concurrency isolation ({1}, {2..3}, {4..5}, {6..8}, {9..15}, {16+}):
+    //     C=8, C=12, and C=16 maintain separate calibrated cost buckets without cross-contamination.
+    {
+        DraftCost dc;
+        dc.set_experts(384, 8);
+        dc.observe_draft(6.0);
+        const auto bucket_ms = [](int C, int R) {
+            const double slope = C <= 8 ? 0.4 : C <= 15 ? 1.2 : 2.5;
+            return 10.0 + slope * (double) R;
+        };
+        for (int C : {8, 12, 16}) {
+            const Joint j((size_t) C, {0.80, 0.64, 0.51, 0.41, 0.33});
+            for (int rd = 0; rd < 40; ++rd) {
+                const Rows sh = dc.shares(j, 6, 64);
+                int R = 0;
+                for (int r : sh) R += r;
+                dc.observe(C, R, bucket_ms(C, R));
+            }
+        }
+        const double p8 = dc.predict(8, 32), t8 = bucket_ms(8, 32);
+        const double p12 = dc.predict(12, 36), t12 = bucket_ms(12, 36);
+        const double p16 = dc.predict(16, 48), t16 = bucket_ms(16, 48);
+        std::printf("  6-bucket: C=8 %.1f/%.1f C=12 %.1f/%.1f C=16 %.1f/%.1f\n", p8, t8, p12, t12, p16, t16);
+        check(std::fabs(p8 - t8) / t8 < 0.12 && std::fabs(p12 - t12) / t12 < 0.12 &&
+                  std::fabs(p16 - t16) / t16 < 0.12,
+              "DraftCost 6-bucket: C=8, C=12 (9..15), and C=16 (16+) calibrate independently within 12%");
+    }
+
+    // 13. Per-bucket draft_ms isolation, fresh-batch reset after idle, and non-skippable drafter guard:
+    //     High-C drafter latency (18 ms at C=16) must not poison low-C (C=2, 3 ms) into zero-draft mode;
+    //     note_fresh_batch() resets zero-draft state for a new batch at the same C; set_can_skip_draft(false)
+    //     never returns next_draft_cap == 0.
+    {
+        DraftCost dc;
+        dc.set_experts(384, 8);
+        const Joint c2_med(2, {0.72, 0.50, 0.32, 0.18, 0.09});
+        const Joint c16_low(16, {0.35, 0.12, 0.04, 0.01, 0.003});
+        for (int rd = 0; rd < 40; ++rd) {
+            const Rows sh = dc.shares(c2_med, 6, 64);
+            int R = 0;
+            for (int r : sh) R += r;
+            dc.observe(2, R, 18.0 + 0.5 * (double) R);
+            dc.observe_draft(2, 3.0);
+        }
+        // High-C burst with 18 ms drafter latency drives C=16 to zero-draft.
+        for (int rd = 0; rd < 40; ++rd) {
+            const Rows sh = dc.shares(c16_low, 6, 64);
+            int R = 0;
+            for (int r : sh) R += r;
+            dc.observe(16, R, 30.0 + 1.8 * (double) R);
+            dc.observe_draft(16, 18.0);
+        }
+        const Rows sh16 = dc.shares(c16_low, 6, 64);
+        check(sh16 == Rows(16, 1) && dc.next_draft_cap(16, 0, 5) == 0,
+              "DraftCost per-bucket draft_ms: C=16 enters zero-draft under 18 ms drafter overhead");
+        // Returning to C=2 uses C=2's 3 ms draft_ms bucket, not C=16's 18 ms.
+        const Rows sh2 = dc.shares(c2_med, 6, 64);
+        int r2 = 0;
+        for (int r : sh2) r2 += r;
+        check(r2 > 2 && dc.draft_ms_for(2) < 4.0 && dc.draft_ms_for(16) > 15.0,
+              "DraftCost per-bucket draft_ms: C=2 keeps drafting using its own 3 ms drafter bucket");
+        // Fresh batch arriving at C=16 after idle resets zero-draft lock immediately.
+        (void) dc.shares(c16_low, 6, 64);
+        check(dc.next_draft_cap(16, 0, 5) == 0, "DraftCost fresh batch: C=16 is in zero-draft before idle");
+        dc.note_fresh_batch();
+        check(dc.next_draft_cap(16, -1, 5) > 0,
+              "DraftCost fresh batch: note_fresh_batch() restores drafting for a new batch at same C=16");
+        // Non-skippable drafter (e.g. MTP) never returns 0 from next_draft_cap.
+        dc.set_can_skip_draft(false);
+        (void) dc.shares(c16_low, 6, 64);
+        check(dc.next_draft_cap(16, 0, 5) >= 1 && dc.next_draft_cap(16, -1, 5) >= 1,
+              "DraftCost non-skippable drafter: set_can_skip_draft(false) never returns 0");
+    }
+
     std::printf("%s\n", g_fail ? "FAILED" : "draft_cost_test: ok");
     return g_fail ? 1 : 0;
 }

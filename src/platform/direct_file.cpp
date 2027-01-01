@@ -149,7 +149,8 @@ struct DirectFile::Impl {
     std::deque<Pending> queue;          // submitted, not yet issued
     size_t inflight = 0;                // reads whose completion packet has not been retrieved yet
     std::condition_variable cv;
-    bool stop = false;
+    bool stop = false, init_done = false, init_ok = false;
+    int init_errno = 0;
     std::vector<std::thread> pool;
 
     Req* take() {
@@ -483,7 +484,7 @@ struct UringLane {
     int ring_fd = -1;
     void *sq_ptr = nullptr, *cq_ptr = nullptr;
     size_t sq_ring_sz = 0, cq_ring_sz = 0, sqes_sz = 0;
-    bool single_mmap = false, files_registered = false, buffers_registered = false;
+    bool single_mmap = false, files_registered = false, buffers_registered = false, defer_taskrun = false;
     io_uring_sqe* sqes = nullptr;
     uint32_t *sq_head = nullptr, *sq_tail = nullptr, *sq_array = nullptr;
     uint32_t *cq_head = nullptr, *cq_tail = nullptr;
@@ -498,7 +499,8 @@ struct UringLane {
     std::condition_variable cv;
     std::vector<Pending> inbox_raw;
     std::list<std::vector<CoalescedOp>> inbox_batches;
-    bool stop = false;
+    bool stop = false, init_done = false, init_ok = false;
+    int init_errno = 0;
     std::atomic<bool> has_inbox{false}, stop_flag{false};
     std::thread thread;
 
@@ -506,9 +508,17 @@ struct UringLane {
 
     bool init(int file_fd, int& out_errno) {
         auto fail = [&](int e) -> bool { out_errno = e ? e : EINVAL; destroy(); return false; };
-        io_uring_params p;
-        std::memset(&p, 0, sizeof(p));
-        if ((ring_fd = sys_io_uring_setup(kUringDepth, &p)) < 0) { out_errno = errno; return false; }
+        io_uring_params p{};
+        defer_taskrun = false;
+#if defined(IORING_SETUP_SINGLE_ISSUER) && defined(IORING_SETUP_DEFER_TASKRUN)
+        p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
+        ring_fd = sys_io_uring_setup(kUringDepth, &p);
+        if (ring_fd >= 0) defer_taskrun = true;
+        else if (errno == EINVAL) { p = {}; ring_fd = sys_io_uring_setup(kUringDepth, &p); }
+#else
+        ring_fd = sys_io_uring_setup(kUringDepth, &p);
+#endif
+        if (ring_fd < 0) { out_errno = errno; return false; }
         (void) fcntl(ring_fd, F_SETFD, FD_CLOEXEC);
 
         sq_ring_sz = (size_t) p.sq_off.array + (size_t) p.sq_entries * sizeof(uint32_t);
@@ -562,9 +572,8 @@ struct UringLane {
         }
         if (sqes != nullptr) { ::munmap(sqes, sqes_sz); sqes = nullptr; }
         if (cq_ptr != nullptr && !single_mmap) ::munmap(cq_ptr, cq_ring_sz);
-        cq_ptr = nullptr;
         if (sq_ptr != nullptr) { ::munmap(sq_ptr, sq_ring_sz); sq_ptr = nullptr; }
-        single_mmap = false;
+        cq_ptr = nullptr; single_mmap = false;
         if (ring_fd >= 0) { ::close(ring_fd); ring_fd = -1; }
         std::free(staging_buf); staging_buf = nullptr; staging_bytes = 0;
         slots.clear(); free_slots.clear();
@@ -702,7 +711,8 @@ struct UringLane {
                         const uint32_t to_sub = local_sq_tail - __atomic_load_n(sq_head, __ATOMIC_ACQUIRE);
                         const uint32_t min_c = (need_wait && inflight > 0) ? 1u : 0u;
                         if (to_sub == 0 && min_c == 0) break;
-                        if (sys_io_uring_enter(ring_fd, to_sub, min_c, min_c > 0 ? IORING_ENTER_GETEVENTS : 0u) >= 0) break;
+                        const uint32_t enter_flags = (min_c > 0 || defer_taskrun) ? IORING_ENTER_GETEVENTS : 0u;
+                        if (sys_io_uring_enter(ring_fd, to_sub, min_c, enter_flags) >= 0) break;
                         const int e = errno;
                         if (e == EINTR) continue;
                         if ((e == EBUSY || e == EAGAIN) && !stop_flag.load(std::memory_order_acquire) &&
@@ -758,24 +768,32 @@ struct DirectFile::Impl {
 
     bool try_init_uring(int workers) {
         if (uring_disabled_by_env()) return false;
-        const int n = default_uring_lanes(workers);
-        int init_err = 0;
+        const int n = default_uring_lanes(workers), file_fd = fd;
+        const bool direct = no_buffering;
         try {
             lanes.reserve((size_t) n);
             for (int i = 0; i < n; ++i) {
                 auto lane = std::make_unique<UringLane>();
-                if (!lane->init(fd, init_err)) {
-                    lanes.clear();
+                UringLane* lp = lane.get();
+                // Create, drive, and destroy each ring strictly on its own worker thread (IORING_SETUP_SINGLE_ISSUER).
+                lp->thread = std::thread([this, lp, file_fd, direct] {
+                    int err = 0; bool ok = false;
+                    try { ok = lp->init(file_fd, err); } catch (...) { err = ENOMEM; lp->destroy(); }
+                    { std::lock_guard<std::mutex> lk(lp->mu); lp->init_ok = ok; lp->init_errno = err; lp->init_done = true; }
+                    lp->cv.notify_one();
+                    if (!ok) return;
+                    lp->run(direct, [this](const auto& b) { publish_done(b); });
+                    lp->destroy();
+                });
+                { std::unique_lock<std::mutex> lk(lp->mu); lp->cv.wait(lk, [&] { return lp->init_done; }); }
+                if (!lp->init_ok) {
+                    const int err = lp->init_errno;
+                    lp->thread.join(); stop_uring();
                     basalt::log::warn("basalt", "DirectFile: io_uring unavailable (%s), falling back to pread pool",
-                                      os_error_text((uint32_t) init_err).c_str());
+                                      os_error_text((uint32_t) err).c_str());
                     return false;
                 }
                 lanes.push_back(std::move(lane));
-            }
-            const bool direct = no_buffering;
-            for (auto& lane : lanes) {
-                UringLane* lp = lane.get();
-                lp->thread = std::thread([this, lp, direct] { lp->run(direct, [this](const auto& b) { publish_done(b); }); });
             }
         } catch (const std::exception& e) {
             stop_uring();
@@ -789,11 +807,7 @@ struct DirectFile::Impl {
     void stop_uring() {
         for (auto& lane : lanes) {
             lane->stop_flag.store(true, std::memory_order_release);
-            {
-                std::lock_guard<std::mutex> lk(lane->mu);
-                lane->stop = true; lane->inbox_raw.clear(); lane->inbox_batches.clear();
-                lane->has_inbox.store(false, std::memory_order_relaxed);
-            }
+            { std::lock_guard<std::mutex> lk(lane->mu); lane->stop = true; lane->inbox_raw.clear(); lane->inbox_batches.clear(); lane->has_inbox.store(false, std::memory_order_relaxed); }
             lane->cv.notify_one();
         }
         for (auto& lane : lanes) if (lane->thread.joinable()) lane->thread.join();
@@ -817,11 +831,7 @@ struct DirectFile::Impl {
         for (size_t i = 0; i < active; ++i) {
             if (shards[i].empty()) continue;
             UringLane& lane = *lanes[(start + i) % nl];
-            {
-                std::lock_guard<std::mutex> lk(lane.mu);
-                lane.inbox_batches.splice(lane.inbox_batches.end(), shards[i]);
-                lane.has_inbox.store(true, std::memory_order_release);
-            }
+            { std::lock_guard<std::mutex> lk(lane.mu); lane.inbox_batches.splice(lane.inbox_batches.end(), shards[i]); lane.has_inbox.store(true, std::memory_order_release); }
             lane.cv.notify_one();
         }
     }
@@ -832,18 +842,14 @@ struct DirectFile::Impl {
         for (;;) {
             cv_work.wait(lk, [&] { return stop || !queue.empty(); });
             if (stop && queue.empty()) return;
-            const Pending p = queue.front();
-            queue.pop_front();
+            const Pending p = queue.front(); queue.pop_front();
             lk.unlock();
             uint32_t total = 0, os_error = 0;
             bool ok = true;
             auto* dst = static_cast<uint8_t*>(p.buffer);
             while (total < p.length) {
                 const ssize_t got = pread(fd, dst + total, p.length - total, (off_t) (p.offset + total));
-                if (got < 0) {
-                    if (errno == EINTR) continue;
-                    ok = false; os_error = (uint32_t) errno; total = 0; break;
-                }
+                if (got < 0) { if (errno == EINTR) continue; ok = false; os_error = (uint32_t) errno; total = 0; break; }
                 if (got == 0) break;   // end of file
                 total += (uint32_t) got;
                 if (no_buffering && (total % DirectFile::alignment()) != 0) break;   // unaligned short O_DIRECT read is EOF
@@ -875,19 +881,14 @@ bool DirectFile::open(const std::string& path, std::string& err, int workers, bo
         impl_->no_buffering = true;
         impl_->fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
         if (impl_->fd < 0 && errno == EINVAL) {
-            // File systems without O_DIRECT (such as tmpfs, FUSE, or some ZFS/overlayfs mounts) return EINVAL: fall
-            // back to buffered reads and report bypasses_cache() == false.
-            impl_->no_buffering = false;
-            impl_->fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+            // File systems without O_DIRECT (tmpfs, FUSE, some ZFS/overlayfs mounts) return EINVAL: fall back to buffered.
+            impl_->no_buffering = false; impl_->fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
         }
     } else {
-        impl_->no_buffering = false;
-        impl_->fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        impl_->no_buffering = false; impl_->fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     }
     if (impl_->fd < 0) {
-        impl_->no_buffering = false;
-        err = "DirectFile: cannot open " + path + " (" + os_error_text((uint32_t) errno) + ")";
-        return false;
+        impl_->no_buffering = false; err = "DirectFile: cannot open " + path + " (" + os_error_text((uint32_t) errno) + ")"; return false;
     }
     return finish_open(path, err, workers);
 }
@@ -932,11 +933,7 @@ bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t
 #if defined(BASALT_HAS_IO_URING)
     if (impl_->using_uring) {
         UringLane& lane = *impl_->lanes[impl_->rr_lane.fetch_add(1, std::memory_order_relaxed) % impl_->lanes.size()];
-        {
-            std::lock_guard<std::mutex> lk(lane.mu);
-            lane.inbox_raw.push_back(Pending{offset, buffer, length, tag});
-            lane.has_inbox.store(true, std::memory_order_release);
-        }
+        { std::lock_guard<std::mutex> lk(lane.mu); lane.inbox_raw.push_back(Pending{offset, buffer, length, tag}); lane.has_inbox.store(true, std::memory_order_release); }
         lane.cv.notify_one();
         return true;
     }
@@ -965,9 +962,7 @@ bool DirectFile::submit_batch(const ReadRequest* reqs, size_t count, std::string
         const size_t prev = impl_->queue.size();
         try {
             for (size_t i = 0; i < count; ++i) impl_->queue.push_back(Pending{reqs[i].offset, reqs[i].buffer, reqs[i].length, reqs[i].tag});
-        } catch (const std::bad_alloc&) {
-            impl_->queue.resize(prev); err = "DirectFile: out of memory"; return false;
-        }
+        } catch (const std::bad_alloc&) { impl_->queue.resize(prev); err = "DirectFile: out of memory"; return false; }
     }
     if (count == 1) impl_->cv_work.notify_one(); else impl_->cv_work.notify_all();
     return true;

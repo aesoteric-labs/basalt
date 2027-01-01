@@ -38,7 +38,7 @@ __host__ __device__ constexpr int pair_sb(int type) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 template<int TYPE>
 __device__ __forceinline__ void pair_terms(float (&acc)[4], const uint8_t* rowA, const uint8_t* rowB, int wp, int hb,
-                                           int n, int g, int t, const uint8_t* __restrict__ x, int nb32, int nchunk,
+                                           int n, int g, int t, const uint8_t* x, int nb32, int nchunk,
                                            int ncols, const uint32_t* grid) {
     constexpr int CB = 2 * Fmt<TYPE>::SB;
     uint32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
@@ -56,14 +56,14 @@ __device__ __forceinline__ void pair_terms(float (&acc)[4], const uint8_t* rowA,
             xf.b0[k4] = xf.b1[k4] = 0;
             if (g < ncols) {
                 const uint8_t* xb = x + ((size_t) g * nb32 + k) * kQ81;
-                xf.b0[k4] = __ldg(reinterpret_cast<const unsigned int*>(xb + 4) + t);
-                xf.b1[k4] = __ldg(reinterpret_cast<const unsigned int*>(xb + 20) + t);
+                xf.b0[k4] = reinterpret_cast<const unsigned int*>(xb + 4)[t];
+                xf.b1[k4] = reinterpret_cast<const unsigned int*>(xb + 20)[t];
             }
 #pragma unroll
             for (int e = 0; e < 2; ++e) {
                 const int col = 2 * t + e;
-                xf.d8[k4][e] = col < ncols ? __low2float(__ldg(reinterpret_cast<const half2*>(
-                                                 x + ((size_t) col * nb32 + k) * kQ81)))
+                xf.d8[k4][e] = col < ncols ? __low2float(*reinterpret_cast<const half2*>(
+                                                 x + ((size_t) col * nb32 + k) * kQ81))
                                            : 0.0f;
             }
         }
@@ -73,7 +73,7 @@ __device__ __forceinline__ void pair_terms(float (&acc)[4], const uint8_t* rowA,
 }
 
 // the x fragments of chunk c (as pair_terms loads them)
-__device__ __forceinline__ void pair_xfrag(XFrag& xf, int c, int hb, int g, int t, const uint8_t* __restrict__ x,
+__device__ __forceinline__ void pair_xfrag(XFrag& xf, int c, int hb, int g, int t, const uint8_t* x,
                                            int nb32, int ncols) {
 #pragma unroll
     for (int k4 = 0; k4 < 4; ++k4) {
@@ -81,14 +81,14 @@ __device__ __forceinline__ void pair_xfrag(XFrag& xf, int c, int hb, int g, int 
         xf.b0[k4] = xf.b1[k4] = 0;
         if (g < ncols) {
             const uint8_t* xb = x + ((size_t) g * nb32 + k) * kQ81;
-            xf.b0[k4] = __ldg(reinterpret_cast<const unsigned int*>(xb + 4) + t);
-            xf.b1[k4] = __ldg(reinterpret_cast<const unsigned int*>(xb + 20) + t);
+            xf.b0[k4] = reinterpret_cast<const unsigned int*>(xb + 4)[t];
+            xf.b1[k4] = reinterpret_cast<const unsigned int*>(xb + 20)[t];
         }
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
             const int col = 2 * t + e;
-            xf.d8[k4][e] = col < ncols ? __low2float(__ldg(reinterpret_cast<const half2*>(
-                                             x + ((size_t) col * nb32 + k) * kQ81)))
+            xf.d8[k4][e] = col < ncols ? __low2float(*reinterpret_cast<const half2*>(
+                                             x + ((size_t) col * nb32 + k) * kQ81))
                                        : 0.0f;
         }
     }
@@ -121,7 +121,7 @@ __device__ __forceinline__ void pair_terms_xr(float (&acc)[4], const uint8_t* ro
 // tiles too (a build of their own, so the other formats' kernels stay as they were)
 template<bool XR, bool DB, bool LQ>
 __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* smem, PairMat m0, PairMat m1,
-                                                    const uint8_t* __restrict__ x, int n_in, int ncols) {
+                                                    const uint8_t* x, int n_in, int ncols) {
     uint64_t* bar = reinterpret_cast<uint64_t*>(smem);
     constexpr int RB = (DB ? 2 : 1) * 8 * 16 * kMaxCols * 4;
     float* red0 = reinterpret_cast<float*>(smem + 128);   // [buffer][warp][row][column]
@@ -252,7 +252,7 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
 #endif
 
 template<bool XR, bool DB, bool LQ>
-__global__ void __launch_bounds__(256) dense_tc_pair_kernel(PairMat m0, PairMat m1, const uint8_t* __restrict__ x,
+__global__ void __launch_bounds__(256) dense_tc_pair_kernel(PairMat m0, PairMat m1, const uint8_t* x,
                                                             int n_in, int ncols) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     extern __shared__ __align__(128) uint8_t smem[];

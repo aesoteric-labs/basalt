@@ -143,48 +143,49 @@ struct ArgmaxWs {
 // First largest value wins on ties (lowest index), as a sequential scan with a strict > does.
 __device__ __forceinline__ bool better(float v, int i, float bv, int bi) { return v > bv || (v == bv && i < bi); }
 
-// Each block scans a strided slice; the last block to finish reduces the block results.
-__global__ void k_argmax(const float* x, int n, int* out, ArgmaxWs* ws) {
-    kernels::pdl_wait();
-    kernels::pdl_launch_dependents();
+// Each block scans a strided slice of row `row`; the last block of `row` to finish reduces its block results.
+__device__ __forceinline__ void argmax_row_stage(const float* x, int n, int row, int bx, int gdim_x, int bdim_x, int tx,
+                                                 int* out, ArgmaxWs* ws) {
     __shared__ float sv[32];
     __shared__ int si[32];
     __shared__ bool last;
+    const float* rx = x + (size_t) row * (size_t) n;
+    ArgmaxWs* rws = ws + row;
     float bv = -INFINITY;
     int bi = 0x7fffffff;
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
-        if (better(x[i], i, bv, bi)) bv = x[i], bi = i;
+    for (int i = bx * bdim_x + tx; i < n; i += gdim_x * bdim_x)
+        if (better(rx[i], i, bv, bi)) bv = rx[i], bi = i;
     for (int o = 16; o; o >>= 1) {
         const float ov = __shfl_down_sync(0xffffffffu, bv, o);
         const int oi = __shfl_down_sync(0xffffffffu, bi, o);
         if (better(ov, oi, bv, bi)) bv = ov, bi = oi;
     }
-    if ((threadIdx.x & 31) == 0) sv[threadIdx.x >> 5] = bv, si[threadIdx.x >> 5] = bi;
+    if ((tx & 31) == 0) sv[tx >> 5] = bv, si[tx >> 5] = bi;
     __syncthreads();
-    if (threadIdx.x < 32) {
-        const int nw = blockDim.x >> 5;
-        bv = threadIdx.x < nw ? sv[threadIdx.x] : -INFINITY;
-        bi = threadIdx.x < nw ? si[threadIdx.x] : 0x7fffffff;
+    if (tx < 32) {
+        const int nw = bdim_x >> 5;
+        bv = tx < nw ? sv[tx] : -INFINITY;
+        bi = tx < nw ? si[tx] : 0x7fffffff;
         for (int o = 16; o; o >>= 1) {
             const float ov = __shfl_down_sync(0xffffffffu, bv, o);
             const int oi = __shfl_down_sync(0xffffffffu, bi, o);
             if (better(ov, oi, bv, bi)) bv = ov, bi = oi;
         }
-        if (threadIdx.x == 0) {
-            ws->val[blockIdx.x] = bv;
-            ws->idx[blockIdx.x] = bi;
+        if (tx == 0) {
+            rws->val[bx] = bv;
+            rws->idx[bx] = bi;
             __threadfence();
-            last = atomicInc(&ws->done, gridDim.x - 1) == gridDim.x - 1;
+            last = atomicInc(&rws->done, (unsigned) (gdim_x - 1)) == (unsigned) (gdim_x - 1);
         }
     }
     __syncthreads();
-    if (!last || threadIdx.x >= 32) return;
+    if (!last || tx >= 32) return;
     __threadfence();
     bv = -INFINITY;
     bi = 0x7fffffff;
-    for (int b = threadIdx.x; b < gridDim.x; b += 32) {
-        const float v = *(volatile float*) &ws->val[b];
-        const int i = *(volatile int*) &ws->idx[b];
+    for (int b = tx; b < gdim_x; b += 32) {
+        const float v = *(volatile float*) &rws->val[b];
+        const int i = *(volatile int*) &rws->idx[b];
         if (better(v, i, bv, bi)) bv = v, bi = i;
     }
     for (int o = 16; o; o >>= 1) {
@@ -192,15 +193,28 @@ __global__ void k_argmax(const float* x, int n, int* out, ArgmaxWs* ws) {
         const int oi = __shfl_down_sync(0xffffffffu, bi, o);
         if (better(ov, oi, bv, bi)) bv = ov, bi = oi;
     }
-    if (threadIdx.x == 0) *out = bi == 0x7fffffff ? 0 : bi;
+    if (tx == 0) out[row] = bi == 0x7fffffff ? 0 : bi;
+}
+
+__global__ void k_argmax(const float* x, int n, int* out, ArgmaxWs* ws) {
+    kernels::pdl_wait();
+    kernels::pdl_launch_dependents();
+    argmax_row_stage(x, n, (int) blockIdx.y, (int) blockIdx.x, (int) gridDim.x, (int) blockDim.x, (int) threadIdx.x,
+                     out, ws);
 }
 
 }  // namespace
 
 size_t argmax_workspace_bytes() { return sizeof(ArgmaxWs); }
 
+size_t argmax_rows_workspace_bytes(int max_rows) {
+    return (size_t) (max_rows > 0 ? max_rows : 1) * sizeof(ArgmaxWs);
+}
+
 void argmax_index(const float* x, int n, int32_t* out, void* ws, void* stream) {
-    kernels::launch_pdl(k_argmax, dim3(kArgmaxBlocks), dim3(256), 0, (cudaStream_t) stream, x, n, out, (ArgmaxWs*) ws);
+    if (n <= 0) return;
+    kernels::launch_pdl(k_argmax, dim3(kArgmaxBlocks, 1), dim3(256), 0, (cudaStream_t) stream, x, n, out,
+                        (ArgmaxWs*) ws);
 }
 
 void weighted_sum_window(const WindowRowPtrs& rows, const float* w, int n_tokens, int n_rows, int n, float* out,
@@ -210,7 +224,9 @@ void weighted_sum_window(const WindowRowPtrs& rows, const float* w, int n_tokens
 }
 
 void argmax_rows(const float* x, int n_rows, int n, int32_t* out, void* ws, void* stream) {
-    for (int r = 0; r < n_rows; ++r) argmax_index(x + (size_t) r * n, n, out + r, ws, stream);
+    if (n_rows <= 0 || n <= 0) return;
+    kernels::launch_pdl(k_argmax, dim3(kArgmaxBlocks, (unsigned) n_rows), dim3(256), 0, (cudaStream_t) stream, x, n,
+                        out, (ArgmaxWs*) ws);
 }
 
 void copy_words(const void* src, void* dst, int n_words, void* stream) {

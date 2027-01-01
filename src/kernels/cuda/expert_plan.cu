@@ -21,7 +21,7 @@ void check(const char* what) {
 // each pair then takes its place in its group after the pairs before it that chose the same expert (plan_entries). The
 // blob table (constant) is staged in shared memory before pdl_wait, the pairs' choices after it.
 constexpr int kPlanThreads = 256;
-__global__ void __launch_bounds__(kPlanThreads) moe_plan_kernel(const int32_t* __restrict__ ids, int n, int n_expert,
+__global__ void __launch_bounds__(kPlanThreads) moe_plan_kernel(const int32_t* ids, int n, int n_expert,
                                                                  const unsigned long long* __restrict__ blobs, unsigned long long* __restrict__ ptr,
                                                                  int32_t* __restrict__ start, int32_t* __restrict__ n_groups,
                                                                  int32_t* __restrict__ dst, int32_t* __restrict__ tok, int k,

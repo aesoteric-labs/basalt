@@ -277,40 +277,105 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
     return h_next_;
 }
 
-// Batched sampled draw for multi-slot windows: when every slot samples with top_k <= 64 and no per-slot penalties,
-// bias, allow_mask, or drawn drafts, launch one sample_rows_sorted over blogits_ (matching per-slot sample_tokens
-// bit-for-bit) and copy all picks back in one D2H transfer.
+// Batched draw for multi-slot windows:
+// - All-greedy windows run one 2D argmax_rows launch over blogits_ + one D2H pick copy.
+// - All-sampled windows (top_k <= 64, no per-slot penalties/bias/allow_mask, including speculative drawn drafts) pack
+//   any active drawn proposals into one contiguous H2D transfer, run one sample_rows_sorted launch (matching per-slot
+//   sample_tokens bit-for-bit), and copy all picks + drawn alphas back in one D2H transfer each.
 bool Session::batch_draw_together(const model::BatchView& v) {
     if (v.n < 2 || v.w.rows <= 0 || v.w.rows > kMaxRows || v.w.rows > m_.batch_rows()) return false;
     WindowRows* wr = rows_[(size_t) head_].get();
     if (!wr || !wr->h_batch_pick || !wr->blogits || !wr->am_dev) return false;
+    wr->batch_drawn_count = 0;
+    wr->batch_draw_greedy = false;
+    bool all_greedy = true, all_sampled = true;
     for (int i = 0; i < v.n; ++i) {
         const auto* s = static_cast<const Session*>(v.ss[i]);
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
-        if (v.head[i] != sg.rows || sg.row0 < 0 || sg.row0 + sg.rows > v.w.rows || !s->draw_kernel_ ||
-            s->history_len_ > 0 || s->draws_.bias_on())
-            return false;
-        kernels::SamplerParams rp = s->sampling_;
-        if (rp.n_drawn > 0) return false;
-        rp.draw_drafts = false;
-        if (!kernels::sampler_rows_batchable(rp)) return false;
-        for (int j = 0; j < sg.rows; ++j) {
-            rp.counter = s->sampling_.counter + (uint64_t) j;
-            wr->batch_row_p[sg.row0 + j] = rp;
-        }
+        if (v.head[i] != sg.rows || sg.row0 < 0 || sg.row0 + sg.rows > v.w.rows) return false;
+        all_greedy = all_greedy && !s->draw_kernel_;
+        all_sampled = all_sampled && s->draw_kernel_;
     }
+    if (all_greedy) {
+        if (!wr->am_ws) return false;
+        wr->batch_draw_greedy = true;
+        return true;
+    }
+    if (!all_sampled) return false;
+    int drawn_off = 0;
+    for (int i = 0; i < v.n; ++i) {
+        const auto* s = static_cast<const Session*>(v.ss[i]);
+        const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
+        if (s->history_len_ > 0 || s->draws_.bias_on() || !kernels::sampler_rows_batchable(s->sampling_)) return false;
+        const int nd = sg.rows > 1 ? s->sampling_.n_drawn : 0;
+        if (nd > 0) {
+            if (nd >= sg.rows || s->sampling_.q_n != kDsparkQMax || !s->h_drawn_ || !wr->h_batch_drawn ||
+                !wr->d_batch_drawn || !wr->h_batch_alpha || !wr->d_batch_alpha || drawn_off + nd > kMaxRows)
+                return false;
+        }
+        for (int j = 0; j < sg.rows; ++j) {
+            if (j < nd) {
+                const int d_idx = drawn_off + j;
+                WindowRows::BatchDrawnRow& dst = wr->h_batch_drawn[d_idx];
+                dst.id = s->h_drawn_->ids[j];
+                std::memcpy(dst.q_ids, s->h_drawn_->q_ids + (size_t) j * kDsparkQMax,
+                            (size_t) kDsparkQMax * sizeof(int32_t));
+                std::memcpy(dst.q_p, s->h_drawn_->q_p + (size_t) j * kDsparkQMax,
+                            (size_t) kDsparkQMax * sizeof(float));
+                float* d_alpha = s->sampling_.drawn_alpha ? (wr->d_batch_alpha + d_idx) : nullptr;
+                kernels::sampler_slice_drawn_row(wr->batch_row_p[sg.row0 + j], s->sampling_, j, sg.rows,
+                                                 &wr->d_batch_drawn[d_idx].id, wr->d_batch_drawn[d_idx].q_ids,
+                                                 wr->d_batch_drawn[d_idx].q_p, d_alpha);
+            } else {
+                kernels::sampler_slice_drawn_row(wr->batch_row_p[sg.row0 + j], s->sampling_, j, sg.rows, nullptr,
+                                                 nullptr, nullptr, nullptr);
+            }
+        }
+        drawn_off += nd;
+    }
+    wr->batch_drawn_count = drawn_off;
     return kernels::sample_rows_supported(wr->batch_row_p, v.w.rows, g_.n_vocab, v.stream);
 }
 
 bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) {
     ToCard hc(*this, head_);
     WindowRows& wr = *rows_[(size_t) head_];
+    batch_drawn_alpha_n_ = 0;
     for (int i = 0; i < v.n; ++i) static_cast<Session*>(v.ss[i])->batch_draw_logits_ = nullptr;
-    kernels::sample_rows_sorted(wr.blogits, v.w.rows, g_.n_vocab, nullptr, 0, wr.batch_row_p, wr.am_dev, v.stream);
+    if (wr.batch_draw_greedy) {
+        kernels::PdlScope pdl(!pdl_force_off_, /*first_plain=*/true);
+        argmax_rows(wr.blogits, v.w.rows, g_.n_vocab, wr.am_dev, wr.am_ws, v.stream);
+    } else {
+        if (wr.batch_drawn_count > 0 &&
+            cudaMemcpyAsync(wr.d_batch_drawn, wr.h_batch_drawn,
+                            (size_t) wr.batch_drawn_count * sizeof(WindowRows::BatchDrawnRow), cudaMemcpyHostToDevice,
+                            (cudaStream_t) v.stream) != cudaSuccess) {
+            err = "the batch drawn drafts upload failed";
+            return false;
+        }
+        kernels::sample_rows_sorted(wr.blogits, v.w.rows, g_.n_vocab, nullptr, 0, wr.batch_row_p, wr.am_dev, v.stream);
+    }
     if (cudaMemcpyAsync(wr.h_batch_pick, wr.am_dev, (size_t) v.w.rows * sizeof(int32_t), cudaMemcpyDeviceToHost,
                         (cudaStream_t) v.stream) != cudaSuccess) {
         err = "the batch picks' copy failed";
         return false;
+    }
+    if (!wr.batch_draw_greedy && wr.batch_drawn_count > 0) {
+        int alpha_off = 0;
+        for (int i = 0; i < v.n; ++i) {
+            auto* s = static_cast<Session*>(v.ss[i]);
+            const int nd = v.w.segs[(size_t) i].rows > 1 ? s->sampling_.n_drawn : 0;
+            if (nd > 0 && s->sampling_.drawn_alpha != nullptr)
+                batch_drawn_alpha_[batch_drawn_alpha_n_++] = {s, alpha_off, nd};
+            alpha_off += nd;
+        }
+        if (batch_drawn_alpha_n_ > 0 &&
+            cudaMemcpyAsync(wr.h_batch_alpha, wr.d_batch_alpha, (size_t) wr.batch_drawn_count * sizeof(float),
+                            cudaMemcpyDeviceToHost, (cudaStream_t) v.stream) != cudaSuccess) {
+            batch_drawn_alpha_n_ = 0;
+            err = "the batch drawn alpha copy failed";
+            return false;
+        }
     }
     for (int i = 0; i < v.n; ++i) picks[i] = wr.h_batch_pick + v.w.segs[(size_t) i].row0;
     return true;
@@ -355,6 +420,15 @@ bool Session::batch_end(std::optional<cudaError_t> synced) {
         if (any_fallback && core::window_sync::host_sync(stream_) != cudaSuccess) ok = false;
     }
     batch_vhead_topp_sessions_.clear();
+    if (ok && batch_drawn_alpha_n_ > 0 && rows_[(size_t) head_] && rows_[(size_t) head_]->h_batch_alpha) {
+        const float* src = rows_[(size_t) head_]->h_batch_alpha;
+        for (int i = 0; i < batch_drawn_alpha_n_; ++i) {
+            const BatchDrawnAlphaSpan& sp = batch_drawn_alpha_[i];
+            std::copy(src + sp.off, src + sp.off + sp.n, sp.s->h_drawn_->alpha);
+            sp.s->last_alpha_n_ = sp.n;
+        }
+    }
+    batch_drawn_alpha_n_ = 0;
     // Harvest only head_: non-head stages (0..head_-1) already harvest inside end_window() after hand_off_out()'s
     // host_sync(), and in SplitPipe earlier stages may already be executing the next microbatch concurrently.
     if (ok && op_[(size_t) head_]) op_[(size_t) head_]->harvest_dev_moe_hits();
@@ -414,7 +488,6 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
     const auto seg = [&](int i) { return static_cast<Session*>(v.ss[i]); };
     const auto row0 = [&](int i) { return (size_t) v.w.segs[(size_t) i].row0; };
     const auto rows = [&](int i) { return v.w.segs[(size_t) i].rows; };
-    const EngramInfo& en = m_.pack().engram;
     HcArgs hca;
     hca.n_embd = (int) n;
     hca.rms_eps = 1e-20f;
@@ -463,24 +536,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
         card_cap_ms0 = cur_bg->capture_ms_total;
     };
     const CaptureFlushGuard cap_guard{flush_card_capture};
-    const auto run_engram_layer = [&](int il, int c) -> bool {
-        for (size_t k = 0; k < en.layers.size(); ++k) {
-            if (en.layers[k] != il) continue;
-            const DevTensor* gw = m_.tensor(il, "engram_gate.weight");
-            if (!gw) return fail("layer " + std::to_string(il) + " has no Engram tensors");
-            EngramArgs ea;
-            ea.n_embd = (int) n;
-            for (int i = 0; i < v.n; ++i) {
-                Session* s = seg(i);
-                if (!s->engram_rows_of(k, rows(i), err)) return fail(err);
-                if (!s->engram_project_of(il, rows(i), st, s->erow_d_on(k, c), s->eq8_on(k, c), s->ekv_on(k, c)))
-                    return fail("layer " + std::to_string(il) + " has no Engram tensors");
-                engram_apply(s->ekv_on(k, c), (const float*) gw->ptr, nullptr, rows(i), ea, x_ + row0(i) * kHcMult * n,
-                             st);
-            }
-        }
-        return true;
-    };
+    const auto run_engram_layer = [&](int il, int c) -> bool { return run_batch_engram_layer(il, c, v, st); };
     const auto run_drafter_stage_tail = [&](int c) -> bool {
         Session* s = seg(v.n - 1);
         const bool crossed = allow_cross_stage && split_ && c != drafter_card_;
