@@ -485,6 +485,31 @@ bool ExpertTier::ensure_dev_ptab() {
     ptab_pub_.assign(n, 0ull);
     layer_all_main_.assign((size_t) n_layers_, 0);
     ptab_ev_recorded_ = false;
+    ptab_patch_ring_.reset_all();
+    ptab_patch_scratch_.resize(kPtabPatchCap);
+    // Optional mapped-memory patch ring: avoids blocking the compute stream behind copy_stream_ on the PCIe copy engine.
+    // Falls back cleanly to cudaMemcpyAsync if mapped pinned allocation is unavailable on the current device.
+    const size_t ring_bytes = (size_t) kPtabPatchSlots * (size_t) kPtabPatchCap * sizeof(PtabPatchEntry);
+    bool patch_ok =
+        cudaHostAlloc((void**) &ptab_patch_host_, ring_bytes, cudaHostAllocPortable | cudaHostAllocMapped) ==
+            cudaSuccess &&
+        cudaHostGetDevicePointer((void**) &ptab_patch_dev_, ptab_patch_host_, 0) == cudaSuccess;
+    for (int s = 0; patch_ok && s < kPtabPatchSlots; ++s)
+        patch_ok = cudaEventCreateWithFlags(&ptab_patch_ev_[s], cudaEventDisableTiming) == cudaSuccess;
+    if (!patch_ok) {
+        (void) cudaGetLastError();
+        for (int s = 0; s < kPtabPatchSlots; ++s) {
+            if (ptab_patch_ev_[s]) {
+                cudaEventDestroy(ptab_patch_ev_[s]);
+                ptab_patch_ev_[s] = nullptr;
+            }
+        }
+        if (ptab_patch_host_) {
+            cudaFreeHost(ptab_patch_host_);
+            ptab_patch_host_ = nullptr;
+        }
+        ptab_patch_dev_ = nullptr;
+    }
     return true;
 }
 
@@ -514,52 +539,83 @@ void ExpertTier::reap_and_publish_dev_ptab(cudaStream_t stream) {
         pending_.resize(keep);
     }
     const size_t ne = (size_t) n_expert_;
+    const size_t n_total = (size_t) n_layers_ * ne;
     const auto live_ptr = [&](int layer, int e) -> uint64_t {
         if (tier_failed_) return 0ull;
         const int32_t s = res_[(size_t) layer * ne + (size_t) e];
         return s >= 0 ? (uint64_t) (uintptr_t) slot_ptr(s) : 0ull;
     };
-    bool any_changed = false;
-    for (int l = 0; l < n_layers_ && !any_changed; ++l) {
-        const uint64_t* pub = ptab_pub_.data() + (size_t) l * ne;
-        for (int e = 0; e < n_expert_; ++e) {
-            if (live_ptr(l, e) != pub[e]) { any_changed = true; break; }
-        }
-    }
-    if (any_changed) {
-        if (ptab_ev_recorded_) {
-            (void) cudaEventSynchronize(ptab_ev_);
-            ptab_ev_recorded_ = false;
-        }
-        for (int l = 0; l < n_layers_;) {
-            const auto fill_if_changed = [&](int layer) {
-                bool c = false;
-                uint64_t* pin = ptab_pin_ + (size_t) layer * ne;
-                uint64_t* pub = ptab_pub_.data() + (size_t) layer * ne;
-                for (int e = 0; e < n_expert_; ++e) {
-                    const uint64_t v = live_ptr(layer, e);
-                    c |= (v != pub[e]);
-                    pin[e] = pub[e] = v;
-                }
-                return c;
-            };
-            if (!fill_if_changed(l)) { ++l; continue; }
-            int hi = l + 1;
-            while (hi < n_layers_ && fill_if_changed(hi)) ++hi;
-            const cudaError_t ce = cudaMemcpyAsync(dev_ptab_ + (size_t) l * ne, ptab_pin_ + (size_t) l * ne,
-                                                   (size_t) (hi - l) * ne * sizeof(uint64_t), cudaMemcpyHostToDevice, stream);
+    const auto reset_dev_ptab_after_err = [&]() {
+        (void) cudaStreamSynchronize(stream);
+        (void) cudaMemset(dev_ptab_, 0, n_total * sizeof(uint64_t));
+        std::fill(ptab_pub_.begin(), ptab_pub_.end(), 0ull);
+        std::fill(layer_all_main_.begin(), layer_all_main_.end(), (uint8_t) 0);
+        ptab_ev_recorded_ = false;
+        ptab_patch_ring_.reset_all();
+    };
+    const PtabDirtyScan scan = scan_ptab_dirty(
+        n_total, [&](size_t idx) { return live_ptr((int) (idx / ne), (int) (idx % ne)); }, ptab_pub_.data(),
+        ptab_patch_scratch_.data(), kPtabPatchCap);
+    if (scan.count > 0 || scan.overflow) {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        const bool capturing =
+            cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone;
+        if (!scan.overflow && ptab_patch_host_ != nullptr && ptab_patch_dev_ != nullptr && !capturing) {
+            bool needs_query = false;
+            const int slot = ptab_patch_ring_.acquire_slot(needs_query);
+            if (needs_query) {
+                const cudaError_t q = cudaEventQuery(ptab_patch_ev_[slot]);
+                if (q == cudaErrorNotReady) (void) cudaEventSynchronize(ptab_patch_ev_[slot]);
+                else if (q != cudaSuccess) (void) cudaGetLastError();
+                ptab_patch_ring_.mark_released(slot);
+            }
+            PtabPatchEntry* dst_host = ptab_patch_host_ + (size_t) slot * (size_t) kPtabPatchCap;
+            const PtabPatchEntry* dst_dev = ptab_patch_dev_ + (size_t) slot * (size_t) kPtabPatchCap;
+            std::memcpy(dst_host, ptab_patch_scratch_.data(), (size_t) scan.count * sizeof(PtabPatchEntry));
+            std::atomic_thread_fence(std::memory_order_release);
+            const cudaError_t ce =
+                static_cast<cudaError_t>(launch_ptab_patch(dev_ptab_, dst_dev, scan.count, (void*) stream));
             if (ce != cudaSuccess) {
-                basalt::log::error(s_.area.c_str(), "tier ptab publish layer %d..%d: %s", l, hi - 1, cudaGetErrorString(ce));
-                // Drain earlier dirty-run copies reading ptab_pin_ and zero dev_ptab_ so device & host snapshots agree.
-                (void) cudaStreamSynchronize(stream);
-                (void) cudaMemset(dev_ptab_, 0, (size_t) n_layers_ * ne * sizeof(uint64_t));
-                std::fill(ptab_pub_.begin(), ptab_pub_.end(), 0ull);
-                std::fill(layer_all_main_.begin(), layer_all_main_.end(), (uint8_t) 0);
+                basalt::log::error(s_.area.c_str(), "tier ptab patch (%u entries): %s", scan.count,
+                                   cudaGetErrorString(ce));
+                reset_dev_ptab_after_err();
                 return;
             }
-            l = hi + 1;
+            apply_ptab_dirty(ptab_pub_.data(), ptab_patch_scratch_.data(), scan.count);
+            ptab_patch_ring_.commit_slot(slot, cudaEventRecord(ptab_patch_ev_[slot], stream) == cudaSuccess);
+        } else {
+            if (!capturing && ptab_ev_recorded_) {
+                (void) cudaEventSynchronize(ptab_ev_);
+                ptab_ev_recorded_ = false;
+            }
+            for (int l = 0; l < n_layers_;) {
+                const auto fill_if_changed = [&](int layer) {
+                    bool c = false;
+                    uint64_t* pin = ptab_pin_ + (size_t) layer * ne;
+                    uint64_t* pub = ptab_pub_.data() + (size_t) layer * ne;
+                    for (int e = 0; e < n_expert_; ++e) {
+                        const uint64_t v = live_ptr(layer, e);
+                        c |= (v != pub[e]);
+                        pin[e] = pub[e] = v;
+                    }
+                    return c;
+                };
+                if (!fill_if_changed(l)) { ++l; continue; }
+                int hi = l + 1;
+                while (hi < n_layers_ && fill_if_changed(hi)) ++hi;
+                const cudaError_t ce = cudaMemcpyAsync(dev_ptab_ + (size_t) l * ne, ptab_pin_ + (size_t) l * ne,
+                                                       (size_t) (hi - l) * ne * sizeof(uint64_t),
+                                                       cudaMemcpyHostToDevice, stream);
+                if (ce != cudaSuccess) {
+                    basalt::log::error(s_.area.c_str(), "tier ptab publish layer %d..%d: %s", l, hi - 1,
+                                       cudaGetErrorString(ce));
+                    reset_dev_ptab_after_err();
+                    return;
+                }
+                l = hi + 1;
+            }
+            if (!capturing) ptab_ev_recorded_ = (cudaEventRecord(ptab_ev_, stream) == cudaSuccess);
         }
-        ptab_ev_recorded_ = (cudaEventRecord(ptab_ev_, stream) == cudaSuccess);
     }
     // Recompute per-layer all-on-main mask from the exact published snapshot.
     const bool bulk_clean = !tier_failed_ && bulk_pending_.empty() && d2d_pending_.empty() && !ext_zero_pending_;

@@ -303,6 +303,7 @@ void PrefillFfnImpl::chunk_layers(const std::vector<int>& tokens) {
     }
     run_layers_ = (int) tokens.size();
     layer_tokens_ = tokens;
+    hist_segs_.clear();
 }
 
 void PrefillFfnImpl::cancel_peer_prepared() {
@@ -389,6 +390,7 @@ void PrefillFfnImpl::detach() {
     layer_tokens_.clear();
     on_peer_.clear();
     route_hist_.clear();
+    hist_segs_.clear();
 }
 
 bool PrefillFfnImpl::rebind(LayerOps& ops, std::string& err) {
@@ -491,12 +493,28 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         }
         by[(size_t) h_ids_[e]].push_back(e);
     }
-    record_route_hist(il, by);
+    record_route_hist(il, T, by);
     std::vector<int> used;
     for (int e = 0; e < g_.n_expert; ++e)
         if (!by[(size_t) e].empty()) used.push_back(e);
     Share share;
     if (tier_ && !plan_share(il, T, x, w, by, used, share, map_h, stream, err)) return false;
+    std::vector<uint8_t> exp_tiers((size_t) g_.n_expert,
+                                   static_cast<uint8_t>(prefillp::ExpertReadinessTier::File));
+    if (used.size() > 1 && !m_.tiers().reproducible) {
+        const int tl = il - tier_lo_;
+        if (tier_) {
+            for (int e : used) {
+                const core::ExpertTier::Source src = tier_->locate(tl, e);
+                exp_tiers[(size_t) e] = static_cast<uint8_t>(
+                    prefillp::expert_readiness_tier(src.dev != nullptr, src.pinned != nullptr, src.peer != nullptr));
+            }
+        }
+        prefillp::sort_prefill_experts_by_readiness(
+            used,
+            [&](int e) { return static_cast<prefillp::ExpertReadinessTier>(exp_tiers[(size_t) e]); },
+            [&](int e) { return (int64_t) by[(size_t) e].size(); });
+    }
 
     const bool zero_copy = mmq::read_past_bytes(el.gu_type, g_.n_embd) == 0 &&
                            mmq::read_past_bytes(el.d_type, g_.n_ff_exp) == 0;
@@ -505,12 +523,17 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     // the main card's rows first, in launch order; the second card's and the CPU's blocks after them
     int64_t pos = 0;
     size_t bnd_off = 0;
+    constexpr uint8_t kVramTier = static_cast<uint8_t>(prefillp::ExpertReadinessTier::Vram);
     for (size_t b0 = 0; b0 < used.size();) {
-        // experts of this launch: up to kStageExperts, up to max_rows_ rows
+        // experts of this launch: up to kStageExperts, up to max_rows_ rows; keep VRAM-resident experts in their own
+        // leading launch(es) so they start computing without waiting on RAM/file H2D staging
         int nb = 0;
         int64_t rows = 0, max_rows = 0;
+        const bool vram_batch = exp_tiers[(size_t) used[b0]] == kVramTier;
         while (b0 + (size_t) nb < used.size() && nb < kStageExperts) {
-            const int64_t c = (int64_t) by[(size_t) used[b0 + (size_t) nb]].size();
+            const int cand = used[b0 + (size_t) nb];
+            if (nb > 0 && vram_batch && exp_tiers[(size_t) cand] != kVramTier) break;
+            const int64_t c = (int64_t) by[(size_t) cand].size();
             if (nb > 0 && rows + c > max_rows_) break;
             rows += c;
             max_rows = std::max(max_rows, c);

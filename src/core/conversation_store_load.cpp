@@ -323,7 +323,7 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         root.imgs = imgs_below(imgs, checks[(size_t) cut.root]);
     }
     std::vector<Part> parts;
-    auto state_field = [](ConversationCheckpoint& c, uint32_t kind) -> CheckpointBytes& {
+    auto state_field = [](ConversationCheckpoint& c, uint32_t kind) -> SharedCheckpointBytes& {
         switch (kind) {
             case kGdn: return c.state_a;
             case kPle: return c.state_b;
@@ -339,10 +339,11 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
             const uint8_t bit = (uint8_t) (1u << (s.kind - kGdn));
             if (seen & bit) return false;
             seen |= bit;
-            CheckpointBytes& d = state_field(c, s.kind);
+            SharedCheckpointBytes& d = state_field(c, s.kind);
             d.resize(s.bytes);
-            parts.push_back({file, &s, s.bytes, [&d](uint64_t o, const uint8_t* p, uint64_t n) {
-                                 std::memcpy(d.data() + o, p, n);
+            uint8_t* dst = d.mutable_data();
+            parts.push_back({file, &s, s.bytes, [dst](uint64_t o, const uint8_t* p, uint64_t n) {
+                                 std::memcpy(dst + o, p, n);
                                  return true;
                              }});
         }

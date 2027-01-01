@@ -462,13 +462,14 @@ bool SessionRuntime::checkpoint_at(int64_t to, ConvCheckpoint::Source source, co
 }
 
 /// The running state as it is now, into `to`: when this returns it has landed.
-basalt::model::Result SessionRuntime::save_running_now(basalt::core::CheckpointBytes& to, int64_t pos) {
+basalt::model::Result SessionRuntime::save_running_now(basalt::core::SharedCheckpointBytes& to, int64_t pos) {
     basalt::core::RunningState rs;
     if (const basalt::model::Result r = session().running_state(pos, true, rs); !r.ok()) return r;
     to.resize(rs.bytes());
-    std::memcpy(to.data(), rs.head.data(), rs.head.size());
+    uint8_t* dst = to.mutable_data();
+    std::memcpy(dst, rs.head.data(), rs.head.size());
     std::string e;
-    if (!basalt::core::running_copy_out(rs, to.data(), e)) return {basalt::model::Status::Error, e};
+    if (!basalt::core::running_copy_out(rs, dst, e)) return {basalt::model::Status::Error, e};
     return {};
 }
 

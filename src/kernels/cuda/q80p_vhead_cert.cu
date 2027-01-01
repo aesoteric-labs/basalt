@@ -359,8 +359,8 @@ q80p_tc_screen_wide_kernel(const uint8_t* __restrict__ w, const Q81Block* x, flo
                 uint32_t b0 = 0u, b1 = 0u;
                 if (valid_g) {
                     const int* q = reinterpret_cast<const int*>(xg[jj].qs);
-                    b0 = (uint32_t) __ldg(q + t);
-                    b1 = (uint32_t) __ldg(q + 4 + t);
+                    b0 = (uint32_t) q[t];
+                    b1 = (uint32_t) q[4 + t];
                 }
                 int c[4];
                 mma_s8(c, a, b0, b1);
@@ -455,8 +455,8 @@ __device__ __forceinline__ float q80p_row_one(const uint8_t* __restrict__ row, c
 // `(row, exact_logit)` pairs into `VheadCandOut`.
 template <int NB>
 __global__ void __launch_bounds__(VRESCORE, 1)
-q80p_cert_rescore_kernel(const uint8_t* __restrict__ w, const Q81Block* __restrict__ x, float* __restrict__ y,
-                         int n_out, int ncols, VScratch* __restrict__ vs, const int* __restrict__ col_from,
+q80p_cert_rescore_kernel(const uint8_t* __restrict__ w, const Q81Block* x, float* __restrict__ y,
+                         int n_out, int ncols, VScratch* vs, const int* col_from,
                          int32_t* __restrict__ cand_ids, float* __restrict__ cand_logits,
                          uint32_t* __restrict__ cand_count, int cand_cap) {
     constexpr size_t RB = q80p::row_bytes(NB);
@@ -480,9 +480,9 @@ q80p_cert_rescore_kernel(const uint8_t* __restrict__ w, const Q81Block* __restri
             const int blk_local = i >> 2, pos = i & 3;
             const Q81Block* blk = x + (size_t) c0 * NB + blk_local;
             const int* q8 = reinterpret_cast<const int*>(blk->qs) + 2 * pos;
-            xq[i] = make_int2(__ldg(q8), __ldg(q8 + 1));
+            xq[i] = make_int2(q8[0], q8[1]);
             if (pos == 0) {
-                const unsigned dsb = __ldg(reinterpret_cast<const unsigned*>(&blk->ds));
+                const unsigned dsb = *reinterpret_cast<const unsigned*>(&blk->ds);
                 xd[blk_local] = __low2float(*reinterpret_cast<const half2*>(&dsb));
             }
         }

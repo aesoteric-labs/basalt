@@ -17,6 +17,18 @@ constexpr int kDsparkMaxCachedBatchSizes = 4;
 /// Maximum number of distinct main-model batch (R, lossy) buckets kept instantiated per card.
 constexpr int kBatchMaxCachedBuckets = 16;
 
+/// Quantizes a batch decode row count `rows` down to at most `kBatchMaxCachedBuckets` (16) canonical graph
+/// widths across 1..64 so variable draft counts never thrash the per-card CUDA graph LRU cache:
+///   - 1..6:   exact (1, 2, 3, 4, 5, 6) — zero trimming on solo windows
+///   - 7..23:  step 4 (6 for 7, then 8, 12, 16, 20) — preserves 12, 16, 20 exactly
+///   - 24+:    step 8 (24, 32, 40, 48, 56, 64, ...) — preserves 24, 32, 40, 48, 56, 64 exactly
+constexpr int batch_window_rows_class(int rows) {
+    if (rows <= 6) return rows;
+    if (rows < 8) return 6;
+    if (rows < 24) return (rows / 4) * 4;
+    return (rows / 8) * 8;
+}
+
 /// Packs a batch decode row count `rows` (>= 1) and lossy-routing flag into a positive LRU key.
 constexpr int batch_graph_key(int rows, bool lossy) { return rows * 2 + (lossy ? 1 : 0); }
 

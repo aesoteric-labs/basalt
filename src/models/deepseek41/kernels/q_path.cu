@@ -133,7 +133,7 @@ q_norm_kv_window_batch_dev_kernel(float* qr, const float* q_norm, kernels::Q81Fm
 size_t q_path_scratch_bytes(int n_tokens) { return kernels::native_q8_1_bytes(kAttnQRank, n_tokens); }
 
 void q_norm_q8_1(float* qr, const float* q_norm, float rms_eps, int n_tokens, void* qr_q8_1, void* stream) {
-    if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("q_norm_q8_1: n_tokens");
+    if (n_tokens < 1 || n_tokens > kAttnBatchDevMaxRows) throw std::invalid_argument("q_norm_q8_1: n_tokens");
     kernels::launch_pdl(rms_norm_rows_kernel, dim3(n_tokens), dim3(256), 0, (cudaStream_t) stream, qr, q_norm,
                         kAttnQRank, rms_eps, static_cast<kernels::Q81Fm*>(qr_q8_1));
 }
@@ -142,7 +142,7 @@ void q_norm_q8_1_kv_window_batch_dev(float* qr, const float* q_norm, void* qr_q8
                                      const float* kv_norm, const int32_t* pos, const float* freq,
                                      void* const* layer_rings, const uint8_t* row_seg, bool kv_packed, float rms_eps,
                                      int n_tokens, void* stream) {
-    if (n_tokens < 1 || n_tokens > kAttnMaxRows)
+    if (n_tokens < 1 || n_tokens > kAttnBatchDevMaxRows)
         throw std::invalid_argument("q_norm_q8_1_kv_window_batch_dev: n_tokens");
     if (!layer_rings || !row_seg)
         throw std::invalid_argument("q_norm_q8_1_kv_window_batch_dev: null device table");
@@ -152,19 +152,19 @@ void q_norm_q8_1_kv_window_batch_dev(float* qr, const float* q_norm, void* qr_q8
 }
 
 void q_latent(const void* x_q8_1, const QPathWeights& w, int n_tokens, float* qr, void* qr_q8_1, void* stream) {
-    if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("q_latent: n_tokens");
+    if (n_tokens < 1 || n_tokens > kAttnBatchDevMaxRows) throw std::invalid_argument("q_latent: n_tokens");
     ds41_dense_proj(w.wq_a_type, w.wq_a, x_q8_1, qr, kAttnEmbd, kAttnQRank, n_tokens, stream);
     q_norm_q8_1(qr, w.q_norm, w.rms_eps, n_tokens, qr_q8_1, stream);
 }
 
 void q_heads_proj(const QPathWeights& w, int n_tokens, const void* qr_q8_1, float* q, void* stream) {
-    if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("q_heads_proj: n_tokens");
+    if (n_tokens < 1 || n_tokens > kAttnBatchDevMaxRows) throw std::invalid_argument("q_heads_proj: n_tokens");
     ds41_dense_proj(w.wq_b_type, w.wq_b, qr_q8_1, q, kAttnQRank, kAttnHeads * kAttnHeadDim, n_tokens, stream);
 }
 
 void q_heads(const QPathWeights& w, int n_tokens, const int32_t* pos, const RopeTable& rope, const void* qr_q8_1,
              float* q, void* stream) {
-    if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("q_heads: n_tokens");
+    if (n_tokens < 1 || n_tokens > kAttnBatchDevMaxRows) throw std::invalid_argument("q_heads: n_tokens");
     q_heads_proj(w, n_tokens, qr_q8_1, q, stream);
     rope_rows(q, n_tokens * kAttnHeads, kAttnHeadDim, kAttnHeads, pos, rope, false, stream);
 }

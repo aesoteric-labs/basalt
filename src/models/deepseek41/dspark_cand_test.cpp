@@ -1,7 +1,10 @@
 // src/models/deepseek41/dspark_cand_test.cpp - CPU unit tests for candidate-scoped DSpark Markov indexing,
 // order-independent top-k / argmax equivalence, overflow fallback guards, P2P feature-tap coalescing,
 // DSpark slab layout/overlay, dynamic GPU expert LRU policy, and VRAM budget accounting.
+#include "basalt/models/deepseek41/attn.hpp"
+#include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_cand_policy.hpp"
+#include "models/deepseek41/dspark_kernels.hpp"
 #include "models/deepseek41/dspark_policy.hpp"
 
 #include <algorithm>
@@ -637,6 +640,22 @@ void test_vocab_prefix_2_of_32() {
     CHECK(tr.head_vocab(kV, kMask) == kDsparkVocabPrefix);
 }
 
+void test_dspark_batch_slot_bounds() {
+    CHECK(kDsparkMaxBatchSlots == 16);
+    CHECK(kDsparkMaxBatchSlots <= 32);
+    // All S * kDsparkBlock rows at full batch width must fit device-pointer attention projections & MQA.
+    const int max_rows = kDsparkMaxBatchSlots * kDsparkBlock;
+    CHECK(max_rows == 80);
+    CHECK(max_rows <= kAttnBatchDevMaxRows);
+    // Shared memory table p[kDsparkMaxBatchSlots][256] in k_markov_bias_batch / fallback stays well under 48 KiB.
+    const size_t markov_smem = (size_t) kDsparkMaxBatchSlots * (size_t) kRank * sizeof(float);
+    CHECK(markov_smem == 16384u);
+    CHECK(markov_smem <= 48u * 1024u);
+    // Single pass covers C=1..16; C=17..32 splits into at most 2 passes.
+    CHECK((16 + kDsparkMaxBatchSlots - 1) / kDsparkMaxBatchSlots == 1);
+    CHECK((32 + kDsparkMaxBatchSlots - 1) / kDsparkMaxBatchSlots == 2);
+}
+
 }  // namespace
 
 int main() {
@@ -647,6 +666,7 @@ int main() {
     test_expert_lru_hit_miss_eviction_promotion();
     test_auto_cache_and_vram_accounting();
     test_vocab_prefix_2_of_32();
+    test_dspark_batch_slot_bounds();
     if (g_fail) return 1;
     std::printf("ds41_dspark_cand_test: ok\n");
     return 0;

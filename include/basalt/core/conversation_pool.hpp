@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <utility>
@@ -234,5 +235,102 @@ private:
     }
 };
 using CheckpointBytes = std::vector<uint8_t, PooledAlloc<uint8_t>>;
+
+/// Copy-on-write handle over immutable pooled checkpoint bytes (`CheckpointBytes`).
+/// Copying is an O(1) `std::shared_ptr<const CheckpointBytes>` refcount bump (zero `memcpy`), so checkpoint fan-out
+/// across admitted slots and parked conversations never duplicates multi-MiB payloads. Read accessors (`data()`,
+/// `begin()`, `end()`) are strictly `const` and never detach; mutating accessors (`mutable_data()`, `resize()`,
+/// `assign()`, `mutable_bytes()`) detach into a private copy only when shared (`use_count() > 1`).
+class SharedCheckpointBytes {
+public:
+    using value_type = uint8_t;
+    using allocator_type = CheckpointBytes::allocator_type;
+
+    SharedCheckpointBytes() = default;
+    SharedCheckpointBytes(const SharedCheckpointBytes&) = default;
+    SharedCheckpointBytes(SharedCheckpointBytes&&) noexcept = default;
+    SharedCheckpointBytes& operator=(const SharedCheckpointBytes&) = default;
+    SharedCheckpointBytes& operator=(SharedCheckpointBytes&&) noexcept = default;
+
+    explicit SharedCheckpointBytes(size_t count, uint8_t value = 0) {
+        if (count > 0) buf_ = std::make_shared<CheckpointBytes>(count, value);
+    }
+    explicit SharedCheckpointBytes(CheckpointBytes&& bytes) {
+        if (!bytes.empty()) buf_ = std::make_shared<CheckpointBytes>(std::move(bytes));
+    }
+    explicit SharedCheckpointBytes(std::shared_ptr<const CheckpointBytes> p) noexcept
+        : buf_(p && !p->empty() ? std::move(p) : nullptr) {}
+
+    void reset(CheckpointBytes&& bytes) {
+        if (bytes.empty()) buf_.reset();
+        else buf_ = std::make_shared<CheckpointBytes>(std::move(bytes));
+    }
+
+    const uint8_t* data() const noexcept { return buf_ ? buf_->data() : nullptr; }
+    const uint8_t* cdata() const noexcept { return data(); }
+    uint8_t* mutable_data() { return buf_ ? detach().data() : nullptr; }
+
+    size_t size() const noexcept { return buf_ ? buf_->size() : 0; }
+    size_t capacity() const noexcept { return buf_ ? buf_->capacity() : 0; }
+    bool empty() const noexcept { return !buf_ || buf_->empty(); }
+
+    const uint8_t* begin() const noexcept { return data(); }
+    const uint8_t* end() const noexcept { return data() + size(); }
+
+    uint8_t operator[](size_t i) const noexcept { return (*buf_)[i]; }
+
+    void resize(size_t n) {
+        if (n == 0) { buf_.reset(); return; }
+        detach().resize(n);
+    }
+    void resize(size_t n, uint8_t v) {
+        if (n == 0) { buf_.reset(); return; }
+        detach().resize(n, v);
+    }
+    void assign(size_t n, uint8_t v) {
+        if (n == 0) { buf_.reset(); return; }
+        detach().assign(n, v);
+    }
+    template <class It>
+    void assign(It first, It last) {
+        CheckpointBytes tmp(first, last);
+        reset(std::move(tmp));
+    }
+    void clear() noexcept { buf_.reset(); }
+    void push_back(uint8_t v) { detach().push_back(v); }
+    void pop_back() {
+        if (!buf_ || buf_->empty()) return;
+        CheckpointBytes& b = detach();
+        b.pop_back();
+        if (b.empty()) buf_.reset();
+    }
+
+    CheckpointBytes& mutable_bytes() { return detach(); }
+    const std::shared_ptr<const CheckpointBytes>& shared() const noexcept { return buf_; }
+    const CheckpointBytes* payload_id() const noexcept { return buf_ ? buf_.get() : nullptr; }
+    long use_count() const noexcept { return buf_.use_count(); }
+
+    bool operator==(const SharedCheckpointBytes& o) const noexcept {
+        if (buf_ == o.buf_) return true;
+        if (size() != o.size()) return false;
+        return size() == 0 || std::memcmp(data(), o.data(), size()) == 0;
+    }
+    bool operator!=(const SharedCheckpointBytes& o) const noexcept { return !(*this == o); }
+
+private:
+    CheckpointBytes& detach() {
+        if (!buf_) {
+            auto fresh = std::make_shared<CheckpointBytes>();
+            buf_ = fresh;
+            return *fresh;
+        }
+        if (buf_.use_count() == 1) return *std::const_pointer_cast<CheckpointBytes>(buf_);
+        auto copy = std::make_shared<CheckpointBytes>(*buf_);
+        buf_ = copy;
+        return *copy;
+    }
+
+    std::shared_ptr<const CheckpointBytes> buf_;
+};
 
 } // namespace basalt::core
