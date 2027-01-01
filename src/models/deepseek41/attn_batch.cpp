@@ -12,6 +12,7 @@
 #include "basalt/models/deepseek41/prefill_attn.hpp"
 #include "basalt/models/deepseek41/prefill_index.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "models/deepseek41/attn_batch_plan.hpp"
 #include "models/deepseek41/attn_dense.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
@@ -40,7 +41,7 @@ constexpr size_t kShortIndexBudget = 48u << 20;   // compact indexer workspace f
 
 // Device bytes of the buffers that do not grow with the chunk, in the order init allocates them.
 struct Sizes {
-    size_t xq, kvraw, qr, q, attn, oa, ident, stage, mws, cws, iws, fixed;
+    size_t xq, kvraw, qr, q, attn, oa, ident, stage, cws, iws, fixed, wob_bounds;
 };
 Sizes sizes(CacheFormat f, int sub, size_t index_budget) {
     namespace mmq = basalt::prefill::mmq;
@@ -54,16 +55,17 @@ Sizes sizes(CacheFormat f, int sub, size_t index_budget) {
     z.qr = S * kAttnQRank * 4;
     z.q = z.attn = S * kAttnHeads * kAttnHeadDim * 4;
     z.oa = S * kAttnGroups * kAttnOutRank * 4;
-    z.ident = S * 4;
+    z.ident = 0;
     z.stage = stage_slots * win_row_bytes(f);
-    z.mws = 256;
     z.cws = compress_batch_workspace_bytes(sub);
     z.iws = index_budget;
     z.fixed = (size_t) (kAttnGroups * S + 16) * 4;   // each of the two sub-chunk sizes' index arrays
+    z.wob_bounds = (size_t) kFixedTailSlots * 2 * sizeof(int32_t);
     return z;
 }
-// per token of the chunk: positions, window bounds, both visible-row limits, top-k ids and count, candidates and count
-constexpr size_t kTokenBytes = 4 * (5 + kTopK + 1 + kMaxCandBlocks + 1);
+// per token of the chunk: positions, window bounds, both visible-row limits, identity index, top-k ids and count,
+// candidates and count
+constexpr size_t kTokenBytes = 4 * (6 + kTopK + 1 + kMaxCandBlocks + 1);
 
 class Impl final : public AttnBatch {
 public:
@@ -72,7 +74,7 @@ public:
           sub_(std::clamp(attn_sub_cap > 0 ? std::min(cap, attn_sub_cap) : cap, 1, kSub)),
           stage_slots_(sub_ + kWindow),
           index_budget_((attn_sub_cap > 0 ? std::min(cap, attn_sub_cap) : cap) <= kShortSub ? kShortIndexBudget : kIndexBudget),
-          max_pos_(max_pos) {
+          max_pos_(max_pos), compact_sub_(attn_sub_cap > 0 && attn_sub_cap < cap) {
         if (c.device >= 0) {
             dev_ = c.device;
         } else {
@@ -91,25 +93,37 @@ public:
             if (fixed_stage_live_) cudaEventSynchronize(fixed_copied_);
             cudaEventDestroy(fixed_copied_);
         }
+        if (wob_copied_) {
+            if (wob_stage_live_) cudaEventSynchronize(wob_copied_);
+            cudaEventDestroy(wob_copied_);
+        }
         if (h_pos_) cudaFreeHost(h_pos_);
         if (fixed_stage_) cudaFreeHost(fixed_stage_);
+        if (wob_stage_) cudaFreeHost(wob_stage_);
         for (void* p : allocs_) cudaFree(p);
     }
 
     bool init(std::string& err) {
         namespace mmq = basalt::prefill::mmq;
-        const size_t C = (size_t) cap_, S = (size_t) sub_;
+        const size_t C = (size_t) cap_;
         const Sizes z = sizes(c_.format, sub_, index_budget_);
-        bool ok = alloc(&xq_, z.xq) && alloc(&kvraw_, z.kvraw) && alloc(&qr_, z.qr) && alloc(&q_, z.q) &&
-                  alloc(&attn_, z.attn) && alloc(&oa_, z.oa) && alloc(&ident_, z.ident) && alloc(&stage_, z.stage) &&
-                  alloc(&mws_, z.mws) && alloc(&cws_, z.cws) && alloc(&iws_, z.iws) &&
+        qa_buf_bytes_ = z.q + z.attn;
+        bool ok = alloc(&xq_, z.xq) && alloc(&kvraw_, z.kvraw) && alloc(&qr_, z.qr) && alloc(&qa_buf_, qa_buf_bytes_) &&
+                  alloc(&oa_, z.oa) && alloc(&ident_, C * 4) && alloc(&stage_, z.stage) &&
+                  alloc(&cws_, z.cws) && alloc(&iws_, z.iws) &&
                   alloc(&d_pos_buf_, 5 * C * 4) && alloc(&ids_, C * kTopK * 4) && alloc(&idn_, C * 4) &&
                   alloc(&cand_, C * kMaxCandBlocks * 4) && alloc(&cand_n_, C * 4) &&
+                  alloc(&wob_bounds_dev_, z.wob_bounds) &&
                   cudaHostAlloc((void**) &h_pos_, 5 * C * 4, cudaHostAllocPortable) == cudaSuccess &&
                   cudaEventCreateWithFlags(&pos_copied_, cudaEventDisableTiming) == cudaSuccess &&
                   cudaHostAlloc((void**) &fixed_stage_, z.fixed, cudaHostAllocPortable) == cudaSuccess &&
-                  cudaEventCreateWithFlags(&fixed_copied_, cudaEventDisableTiming) == cudaSuccess;
+                  cudaEventCreateWithFlags(&fixed_copied_, cudaEventDisableTiming) == cudaSuccess &&
+                  cudaHostAlloc((void**) &wob_stage_, (size_t) kFixedTailSlots * 2 * sizeof(int32_t),
+                                cudaHostAllocPortable) == cudaSuccess &&
+                  cudaEventCreateWithFlags(&wob_copied_, cudaEventDisableTiming) == cudaSuccess;
         if (ok) {
+            q_ = qa_buf_;
+            attn_ = qa_buf_ + (size_t) sub_ * kAttnHeads * kAttnHeadDim;
             d_pos_ = d_pos_buf_;
             d_start_ = d_pos_ + C;
             d_n_ = d_start_ + C;
@@ -123,9 +137,17 @@ public:
             f.dev = nullptr;
             ok = ok && alloc(&f.dev, z.fixed);
         }
+        for (int i = 0; i < kFixedTailSlots; ++i) wob_slot_rows_[i] = -1;
         if (ok) {
-            mmq::iota(ident_, (int64_t) S, nullptr);
+            mmq::iota(ident_, (int64_t) C, nullptr);
             cudaDeviceSynchronize();
+            // Compute how many deferred wo_b rows fit inside the dead contiguous [q_, attn_] q8 buffer and idle iws_.
+            int xc = cap_;
+            while (xc > sub_ && mmq::q8_bytes((int64_t) xc, kAttnGroups * kAttnOutRank) > qa_buf_bytes_) {
+                xc = std::max(sub_, xc - sub_);
+            }
+            xq_wob_cap_ = mmq::q8_bytes((int64_t) xc, kAttnGroups * kAttnOutRank) <= qa_buf_bytes_ ? xc : sub_;
+            iws_wob_cap_ = (int) (index_budget_ / prefillp::kWoBRowBytes);
         }
         if (!ok) err = "out of device memory for the batched attention";
         return ok;
@@ -229,6 +251,10 @@ public:
             cudaEventSynchronize(fixed_copied_);
             fixed_stage_live_ = false;
         }
+        if (wob_stage_live_) {
+            cudaEventSynchronize(wob_copied_);
+            wob_stage_live_ = false;
+        }
         c_ = {};
         chunk_pos0_ = -1;
         chunk_n_ = 0;
@@ -317,8 +343,37 @@ private:
         bounds_ = slot->dev + (size_t) kAttnGroups * S;
     }
 
+    // Cached 2-int32 bounds [0, B] for deferred full-chunk wo_b projections with B > sub_.
+    const int32_t* select_wob_bounds(int B, void* stream) {
+        cudaStream_t st = (cudaStream_t) stream;
+        for (int i = 0; i < kFixedTailSlots; ++i) {
+            if (wob_slot_rows_[i] == B) return wob_bounds_dev_ + (size_t) i * 2;
+        }
+        int slot = -1;
+        for (int i = 0; i < kFixedTailSlots; ++i) {
+            if (wob_slot_rows_[i] < 0) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot < 0) {
+            cudaStreamSynchronize(st);
+            slot = wob_rr_;
+            wob_rr_ = (wob_rr_ + 1) % kFixedTailSlots;
+        }
+        int32_t* h = wob_stage_ + (size_t) slot * 2;
+        h[0] = 0;
+        h[1] = B;
+        cudaMemcpyAsync(wob_bounds_dev_ + (size_t) slot * 2, h, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+        cudaEventRecord(wob_copied_, st);
+        wob_stage_live_ = true;
+        wob_slot_rows_[slot] = B;
+        return wob_bounds_dev_ + (size_t) slot * 2;
+    }
+
     // y[S][rows] = x . W^T for one dense matrix (x already quantized for its type)
-    void gemm(const DevTensor* w, int rows, int cols, const void* xq, int S, float* dst, void* stream) {
+    void gemm_with_bounds(const DevTensor* w, int rows, int cols, const void* xq, const int32_t* bd, int S,
+                          float* dst, void* stream) {
         namespace mmq = basalt::prefill::mmq;
         mmq::Product p;
         p.w = w->ptr;
@@ -328,7 +383,7 @@ private:
         p.expert_bytes = mmq::matrix_bytes(w->type, rows, cols);
         p.n = 1;
         p.xq = xq;
-        p.bounds = bounds_;
+        p.bounds = bd;
         p.ids = ident_;
         p.total_rows = S;
         p.max_rows = S;
@@ -337,15 +392,87 @@ private:
         ctx_.run(p, stream);
     }
 
+    void gemm(const DevTensor* w, int rows, int cols, const void* xq, int S, float* dst, void* stream) {
+        gemm_with_bounds(w, rows, cols, xq, bounds_, S, dst, stream);
+    }
+
+    // Final-layer KV-write-only fast path (out == nullptr): projects wkv and populates the window ring for the
+    // trailing min(T, kWindowSlots) rows, eliding wq_a, wq_b, RoPE, sparse MQA, wo_a, and wo_b completely.
+    bool kv_write_only(const AttnCaches& caches, int il, int row0, int T, const float* x, void* stream,
+                       std::string& err) {
+        namespace mmq = basalt::prefill::mmq;
+        const int ratio = g_.compress_ratio[(size_t) il];
+        if (ratio != 0 && (kv_source(il) == il || index_source(il) == il)) {
+            err = "deepseek41: kv_write_only requires a non-cache-owning, non-indexer layer";
+            return false;
+        }
+        const DevTensor *wkv = m_.tensor(il, "attn_kv.weight"), *kvn = m_.tensor(il, "attn_kv_a_norm.weight");
+        if (!wkv || !kvn) {
+            err = "deepseek41: layer " + std::to_string(il) + " lacks attention tensors";
+            return false;
+        }
+        const int tail = std::min(T, kWindowSlots);
+        const int s_off = T - tail;
+        select_fixed(tail, stream);
+        mmq::quantize(x + (size_t) s_off * kAttnEmbd, nullptr, xq_, wkv->type, kAttnEmbd, kAttnEmbd, tail, stream);
+        gemm(wkv, kLatent, kAttnEmbd, xq_, tail, kvraw_, stream);
+        const int kind = ratio ? 1 : 0;
+        uint8_t* ring = (*caches.ring)[(size_t) il];
+        kv_window_stage(kvraw_, (const float*) kvn->ptr, d_pos_ + row0 + s_off, tail, g_.rms_eps, caches.freq[kind],
+                        (uint8_t*) stage_, stage_slots_, ring, /*ring_from=*/0, caches.format, stream);
+        return true;
+    }
+
+    // Lazily allocates optional oa_defer_ on the first multi-slab call (after PrefillImpl::open() has already
+    // allocated its chunk activation buffers) so cudaMemGetInfo reflects true post-open VRAM headroom.
+    void maybe_alloc_oa_defer() {
+        if (oa_defer_tried_ || compact_sub_ || cap_ <= sub_ || xq_wob_cap_ <= sub_) return;
+        oa_defer_tried_ = true;
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return;
+        const int want = prefillp::plan_wob_defer_alloc_rows(cap_, sub_, xq_wob_cap_, free_b);
+        if (want <= sub_) return;
+        void* p = nullptr;
+        if (cudaMalloc(&p, (size_t) want * prefillp::kWoBRowBytes) == cudaSuccess) {
+            oa_defer_ = static_cast<float*>(p);
+            oa_defer_cap_ = want;
+            allocs_.push_back(p);
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+
     bool run_with_caches(const AttnCaches& caches, int il, int64_t pos0, int row0, int T, const float* x, float* out,
                          void* stream, std::string& err) {
-        for (int s0 = 0; s0 < T; s0 += sub_) {
-            const int S = std::min(sub_, T - s0);
-            const float* xs = x + (size_t) s0 * kAttnEmbd;
-            select_fixed(S, stream);
-            if (!dense_in(caches, il, row0 + s0, S, xs, stream, err)) return false;
-            if (!sub(caches, il, pos0, row0, s0, S, xs, stream, err)) return false;
-            if (!dense_out(il, S, out + (size_t) s0 * kAttnEmbd, stream, err)) return false;
+        if (!out) return kv_write_only(caches, il, row0, T, x, stream, err);
+        if (T > sub_) maybe_alloc_oa_defer();
+        const bool uses_indexer = g_.compress_ratio[(size_t) il] != 0 && index_source(il) == il;
+        const prefillp::WoBDeferPlan plan =
+            prefillp::plan_wob_defer(T, sub_, uses_indexer, oa_defer_cap_, iws_wob_cap_, xq_wob_cap_);
+        if (plan.scratch == prefillp::WoBScratch::PerSlab) {
+            for (int s0 = 0; s0 < T; s0 += sub_) {
+                const int S = std::min(sub_, T - s0);
+                const float* xs = x + (size_t) s0 * kAttnEmbd;
+                select_fixed(S, stream);
+                if (!dense_in(caches, il, row0 + s0, S, xs, stream, err)) return false;
+                if (!sub(caches, il, pos0, row0, s0, S, xs, stream, err)) return false;
+                if (!dense_out_a(il, S, oa_, stream, err)) return false;
+                if (!dense_out_b(il, S, oa_, out + (size_t) s0 * kAttnEmbd, stream, err)) return false;
+            }
+            return true;
+        }
+        float* oa_base = plan.scratch == prefillp::WoBScratch::Dedicated ? oa_defer_ : static_cast<float*>(iws_);
+        for (int b0 = 0; b0 < T; b0 += plan.batch_rows) {
+            const int B = std::min(plan.batch_rows, T - b0);
+            for (int s0 = 0; s0 < B; s0 += sub_) {
+                const int S = std::min(sub_, B - s0);
+                const float* xs = x + (size_t) (b0 + s0) * kAttnEmbd;
+                select_fixed(S, stream);
+                if (!dense_in(caches, il, row0 + b0 + s0, S, xs, stream, err)) return false;
+                if (!sub(caches, il, pos0, row0, b0 + s0, S, xs, stream, err)) return false;
+                if (!dense_out_a(il, S, oa_base + (size_t) s0 * kAttnGroups * kAttnOutRank, stream, err)) return false;
+            }
+            if (!dense_out_b(il, B, oa_base, out + (size_t) b0 * kAttnEmbd, stream, err)) return false;
         }
         return true;
     }
@@ -371,10 +498,10 @@ private:
         return true;
     }
 
-    bool dense_out(int il, int S, float* out, void* stream, std::string& err) {
+    bool dense_out_a(int il, int S, float* oa_dst, void* stream, std::string& err) {
         namespace mmq = basalt::prefill::mmq;
-        const DevTensor *oa = m_.tensor(il, "attn_output_a.weight"), *ob = m_.tensor(il, "attn_output_b.weight");
-        if (!oa || !ob) {
+        const DevTensor* oa = m_.tensor(il, "attn_output_a.weight");
+        if (!oa) {
             err = "deepseek41: layer " + std::to_string(il) + " lacks attention tensors";
             return false;
         }
@@ -392,12 +519,26 @@ private:
         p.ids = wo_ids_;
         p.total_rows = (int64_t) kAttnGroups * S;
         p.max_rows = S;
-        p.dst = oa_;
+        p.dst = oa_dst;
         p.ld_dst = kAttnOutRank;
         ctx_.run(p, stream);
-        mmq::quantize(oa_, nullptr, xq_, ob->type, kAttnGroups * kAttnOutRank, kAttnGroups * kAttnOutRank, S, stream);
-        gemm(ob, kAttnEmbd, kAttnGroups * kAttnOutRank, xq_, S, out, stream);
-        m_.apply_proj_edit(il, ProjEditSite::AttnWoB, out, S, stream);
+        return true;
+    }
+
+    bool dense_out_b(int il, int B, const float* oa_src, float* out, void* stream, std::string& err) {
+        namespace mmq = basalt::prefill::mmq;
+        const DevTensor* ob = m_.tensor(il, "attn_output_b.weight");
+        if (!ob) {
+            err = "deepseek41: layer " + std::to_string(il) + " lacks attention tensors";
+            return false;
+        }
+        // For B > sub_, [q_, attn_] (qa_buf_) is dead and holds up to 16384 quantized wo_b rows with zero extra VRAM.
+        void* xq_b = (B <= sub_) ? xq_ : static_cast<void*>(qa_buf_);
+        const int32_t* bd = (B <= sub_) ? bounds_ : select_wob_bounds(B, stream);
+        mmq::quantize(oa_src, nullptr, xq_b, ob->type, kAttnGroups * kAttnOutRank, kAttnGroups * kAttnOutRank, B,
+                      stream);
+        gemm_with_bounds(ob, kAttnEmbd, kAttnGroups * kAttnOutRank, xq_b, bd, B, out, stream);
+        m_.apply_proj_edit(il, ProjEditSite::AttnWoB, out, B, stream);
         return true;
     }
 
@@ -447,7 +588,7 @@ private:
         const int boff = row0 + s0;
         const int32_t *d_pos = d_pos_ + boff, *d_start = d_start_ + boff, *d_n = d_n_ + boff;
         const int32_t* d_lim = ratio ? d_lim_[ratio == 2 ? 1 : 0] + boff : nullptr;
-        const int64_t p0 = pos0 + s0, pos_last = p0 + S - 1;
+        const int64_t p0 = pos0 + s0;
         uint8_t* ring = (*caches.ring)[(size_t) il];
 
         const int64_t lo = std::max<int64_t>(0, p0 - (kWindow - 1));
@@ -467,18 +608,20 @@ private:
                     err = "deepseek41: layer " + std::to_string(il) + " lacks indexer tensors";
                     return false;
                 }
-                // tokens per indexer call: the score buffers of a call (rows x tokens) stay inside index_budget_
-                const size_t rows = (size_t) ((p0 + S) / ratio) + 1;
-                const int index_tokens = (int) std::max<size_t>(1, std::min<size_t>((size_t) sub_, (index_budget_ - 4096) /
-                    ((kIdxHeads * kIdxDim + kIdxHeads) * 4 + rows * 9)));
+                // tokens per indexer call: accounts for compact stride-8 shortlist layout at long contexts
+                const int n_comp_slab = std::max<int>(1, (int) ((p0 + S) / ratio));
+                const IndexMode imode = index_mode(il);
+                const bool use_shortlist = idx_shortlist_eligible(imode, caches.format, n_comp_slab, /*block_size=*/8);
+                const int index_tokens =
+                    indexer_batch_max_tokens(imode, caches.format, n_comp_slab, /*block_size=*/8, index_budget_, sub_);
                 for (int g0 = 0; g0 < S; g0 += index_tokens) {
                     const int n = std::min(index_tokens, S - g0);
                     IndexerArgs ia;
-                    ia.mode = index_mode(il);
+                    ia.mode = imode;
                     ia.ratio = ratio;
                     ia.format = caches.format;
                     ia.n_embd = kAttnEmbd;
-                    ia.n_comp = std::max<int>(1, (int) ((p0 + g0 + n) / ratio));
+                    ia.n_comp = use_shortlist ? n_comp_slab : std::max<int>(1, (int) ((p0 + g0 + n) / ratio));
                     ia.w_q = (const uint16_t*) iqb->ptr;
                     ia.w_proj = (const uint16_t*) ipj->ptr;
                     ia.rope_freq = caches.freq[1];
@@ -493,7 +636,6 @@ private:
             }
             sel = kTopK;
         }
-        (void) pos_last;
 
         for (int l0 = 0; l0 < S; l0 += sub_) {
             MqaArgs a;
@@ -515,7 +657,7 @@ private:
             a.pos = d_pos + l0;
             a.rope = caches.rope[kind];
             a.out = attn_ + (size_t) l0 * kAttnHeads * kAttnHeadDim;
-            sparse_mqa_tc(a, mws_, stream);
+            sparse_mqa_tc(a, nullptr, stream);
         }
         return true;
     }
@@ -537,6 +679,7 @@ private:
     int cap_, sub_, stage_slots_;
     size_t index_budget_;
     int max_pos_;
+    bool compact_sub_ = false;
     int64_t chunk_pos0_ = -1;
     int chunk_n_ = 0;
     Fixed fixed_full_;
@@ -545,10 +688,22 @@ private:
     int32_t* fixed_stage_ = nullptr;
     cudaEvent_t fixed_copied_ = nullptr;
     bool fixed_stage_live_ = false;
+    int32_t* wob_bounds_dev_ = nullptr;
+    int32_t* wob_stage_ = nullptr;
+    cudaEvent_t wob_copied_ = nullptr;
+    bool wob_stage_live_ = false;
+    int wob_slot_rows_[kFixedTailSlots] = {};
+    int wob_rr_ = 0;
+    size_t qa_buf_bytes_ = 0;
+    int xq_wob_cap_ = 0;
+    int iws_wob_cap_ = 0;
+    int oa_defer_cap_ = 0;
+    bool oa_defer_tried_ = false;
     void* stage_ = nullptr;
     std::vector<void*> allocs_;
     void *xq_ = nullptr, *cws_ = nullptr, *iws_ = nullptr;
-    float *kvraw_ = nullptr, *qr_ = nullptr, *q_ = nullptr, *attn_ = nullptr, *oa_ = nullptr, *mws_ = nullptr;
+    float *kvraw_ = nullptr, *qr_ = nullptr, *qa_buf_ = nullptr, *q_ = nullptr, *attn_ = nullptr, *oa_ = nullptr,
+          *oa_defer_ = nullptr;
     int32_t *d_pos_buf_ = nullptr, *h_pos_ = nullptr;
     cudaEvent_t pos_copied_ = nullptr;
     bool pos_live_ = false;
@@ -563,7 +718,7 @@ uint64_t attn_batch_fixed_bytes(CacheFormat format, int max_tokens) {
     const int sub = std::clamp(max_tokens, 1, kSub);
     const size_t ibudget = max_tokens <= kShortSub ? kShortIndexBudget : kIndexBudget;
     const Sizes z = sizes(format, sub, ibudget);
-    return z.xq + z.kvraw + z.qr + z.q + z.attn + z.oa + z.ident + z.stage + z.mws + z.cws + z.iws +
+    return z.xq + z.kvraw + z.qr + z.q + z.attn + z.oa + z.ident + z.stage + z.cws + z.iws + z.wob_bounds +
            (1 + kFixedTailSlots) * z.fixed;
 }
 

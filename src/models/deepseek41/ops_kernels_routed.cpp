@@ -108,12 +108,53 @@ bool KernelOps::routed_shared_window_impl(int il, int T, const float* w, float* 
     int n_fetched = tier_->fetch_rows(tl, lk, start, /*pipeline_waves=*/true, /*multi_chunk=*/true, /*progressive=*/true);
     // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
     // experts it fetched over its own link are planned beside the ones it holds
+    int32_t first_peer_row[kMaxRows];
+    bool peer_reduce = false;
     core::JoinWord jw;
     PeerFinish peer_join;
     if (peer) {
         int32_t kind[kLookupK] = {};
-        for (int r = 0; r < T * K; ++r) kind[r] = !lk.peer[uidx[r]] ? 0 : lk.fetched[uidx[r]] ? 3 : 2;
-        if (!peer->raise(tl, layer_ids, kind, err)) return false;
+        int peer_entries = 0, peer_active_toks = 0;
+        for (int t = 0; t < T; ++t) {
+            first_peer_row[t] = -1;
+            for (int j = 0; j < K; ++j) {
+                const int r = t * K + j;
+                const int32_t kd = !lk.peer[uidx[r]] ? 0 : lk.fetched[uidx[r]] ? 3 : 2;
+                kind[r] = kd;
+                if (kd != 0) {
+                    if (first_peer_row[t] < 0) {
+                        first_peer_row[t] = r;
+                        ++peer_active_toks;
+                    }
+                    ++peer_entries;
+                }
+            }
+        }
+        const float* layer_w = nullptr;
+        if (peer_entries > peer_active_toks) {
+            if (!dev_hits_done) {
+                layer_w = h_w_;
+            } else if (w != nullptr) {
+                // Lazy D2H of router weights only on miss layers where on-peer weighted reduction saves return rows;
+                // avoids staging weights inside the whole-stage graph on all-hit or non-reduced layers.
+                float* w_dst = (handoff && handoff->w_src) ? const_cast<float*>(handoff->w_src) : h_w_;
+                cudaStream_t copy_st = handoff ? (cudaStream_t) handoff->miss_stream : (sc_ ? sc_->miss_st : nullptr);
+                if (w_dst != nullptr && copy_st != nullptr) {
+                    core::OnDevice here(dev_);
+                    if (cudaMemcpyAsync(w_dst, w, (size_t) (T * K) * sizeof(float), cudaMemcpyDeviceToHost, copy_st) ==
+                            cudaSuccess &&
+                        cudaStreamSynchronize(copy_st) == cudaSuccess) {
+                        layer_w = w_dst;
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                }
+            }
+        }
+        peer_reduce = (layer_w != nullptr && peer_entries > peer_active_toks);
+        if (!peer->raise(tl, layer_ids, kind, err, peer_reduce ? layer_w : nullptr,
+                         peer_reduce ? first_peer_row : nullptr))
+            return false;
         peer_join.peer = peer;
     }
     // then the CPU's share: it takes longest, and the pool's workers run it while the main card's share launches;
@@ -406,9 +447,19 @@ bool KernelOps::routed_shared_window_impl(int il, int T, const float* w, float* 
     // launch and the next layer's are off the path from the last rows to the sum
     const bool peer_p2p = peer && peer->has_p2p_out();
     WindowRowPtrs rp{};
-    for (int r = 0; r < T * K; ++r)
+    for (int r = 0; r < T * K; ++r) {
+        if (peer_reduce && lk.peer[uidx[r]]) {
+            if (r == first_peer_row[r / K]) {
+                rp.p[r] = peer_p2p ? ex_rows_ + (size_t) r * n : d_rows_ + (size_t) r * n;
+                rp.unit_w_mask[r >> 6] |= (1ull << (r & 63));
+            } else {
+                rp.p[r] = nullptr;
+            }
+            continue;
+        }
         rp.p[r] = (lk.dev[uidx[r]] || (peer_p2p && lk.peer[uidx[r]])) ? ex_rows_ + (size_t) r * n
                   : lk.dropped[uidx[r]] ? tier_->zero_row() : d_rows_ + (size_t) r * n;
+    }
     if (cpu || reading || on_peer) {
         jw.word = h_join_;
         jw.value = ++sc_->join_seq;
@@ -515,12 +566,25 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     const int n_fetched = tier_->fetch(tl, lk, nullptr, nullptr, /*progressive=*/true);
     // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
     // experts it fetched over its own link are planned beside the ones it holds
+    int32_t first_peer_k = -1;
+    bool peer_reduce = false;
     core::JoinWord jw;
     PeerFinish peer_join;
     if (peer) {
         int32_t kind[kLookupK] = {};
-        for (int k = 0; k < K; ++k) kind[k] = !lk.peer[k] ? 0 : lk.fetched[k] ? 3 : 2;
-        if (!peer->raise(tl, lk.experts, kind, err)) return false;
+        int peer_entries = 0;
+        for (int k = 0; k < K; ++k) {
+            const int32_t kd = !lk.peer[k] ? 0 : lk.fetched[k] ? 3 : 2;
+            kind[k] = kd;
+            if (kd != 0) {
+                if (first_peer_k < 0) first_peer_k = k;
+                ++peer_entries;
+            }
+        }
+        peer_reduce = (!tier_->peers().empty() && h_w_ != nullptr && peer_entries > 1);
+        if (!peer->raise(tl, lk.experts, kind, err, peer_reduce ? h_w_ : nullptr,
+                         peer_reduce ? &first_peer_k : nullptr))
+            return false;
         peer_join.peer = peer;
     }
     // then the CPU's share: it takes longest, and the pool's workers run it while the main card's share launches;
@@ -760,9 +824,19 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     // launch and the next layer's are off the path from the last rows to the sum
     const bool peer_p2p = peer && peer->has_p2p_out();
     RowPtrs rp{};
-    for (int k = 0; k < K; ++k)
+    for (int k = 0; k < K; ++k) {
+        if (peer_reduce && lk.peer[k]) {
+            if (k == first_peer_k) {
+                rp.p[k] = peer_p2p ? ex_rows_ + (size_t) k * g_.n_embd : d_rows_ + (size_t) k * g_.n_embd;
+                rp.unit_w_mask |= (uint8_t) (1u << k);
+            } else {
+                rp.p[k] = nullptr;
+            }
+            continue;
+        }
         rp.p[k] = (lk.dev[k] || (peer_p2p && lk.peer[k])) ? ex_rows_ + (size_t) k * g_.n_embd
                   : lk.dropped[k] ? tier_->zero_row() : d_rows_ + (size_t) k * g_.n_embd;
+    }
     if (cpu || reading || on_peer) {
         jw.word = h_join_;
         jw.value = ++sc_->join_seq;

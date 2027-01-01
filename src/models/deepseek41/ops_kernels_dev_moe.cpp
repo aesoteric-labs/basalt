@@ -34,6 +34,8 @@ void KernelOps::ensure_stage_doorbell() {
         cudaStreamCreateWithPriority(&c.miss_st, cudaStreamNonBlocking, greatest) == cudaSuccess &&
         c.host((void**) &c.h_ids_stage, ids_bytes, kMapped) &&
         cudaHostGetDevicePointer((void**) &c.d_ids_stage, c.h_ids_stage, 0) == cudaSuccess &&
+        c.host((void**) &c.h_w_stage, ids_bytes, kMapped) &&
+        cudaHostGetDevicePointer((void**) &c.d_w_stage, c.h_w_stage, 0) == cudaSuccess &&
         c.host((void**) &c.h_miss_ready, db_bytes, kMapped) &&
         cudaHostGetDevicePointer((void**) &c.d_miss_ready, c.h_miss_ready, 0) == cudaSuccess &&
         c.host((void**) &c.h_miss_abort, 64, kMapped) &&
@@ -50,6 +52,7 @@ void KernelOps::ensure_stage_doorbell() {
         return;
     }
     std::memset(c.h_ids_stage, 0, ids_bytes);
+    std::memset(c.h_w_stage, 0, ids_bytes);
     std::memset(c.h_miss_ready, 0, db_bytes);
     std::memset(c.h_miss_abort, 0, 64);
     // Eagerly load every kernel reachable from miss_st while the GPU is idle: under CUDA_MODULE_LOADING=LAZY,
@@ -567,6 +570,8 @@ bool KernelOps::serve_dev_moe_stage(int il_lo, int il_hi, int T, const float* w,
         const size_t db_off = (size_t) li * (size_t) kDevDoorbellStride;
         StageMissHandoff handoff;
         handoff.ids_src = layer_ids;
+        handoff.w_src = (!tier_->peers().empty() && sc_->h_w_stage) ? (sc_->h_w_stage + (size_t) li * (size_t) kLookupK)
+                                                                    : nullptr;
         handoff.main_stream = st;
         handoff.miss_stream = sc_->miss_st;
         handoff.h_ready = sc_->h_miss_ready + db_off;

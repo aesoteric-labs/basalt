@@ -73,7 +73,9 @@ bool PrefillImpl::replicate_kv_after_batch(int src, int il, const BatchSegment* 
                         std::to_string(dst));
         for (int i = 0; i < n_segs; ++i) {
             std::string e;
-            if (!segs[i].ops[dst]->ensure_positions(segs[i].pos0 + segs[i].n_tokens, e)) return fail(e);
+            if (!segs[i].ops[dst]->ensure_positions(segs[i].pos0 + segs[i].n_tokens, e) ||
+                !segs[i].ops[dst]->ensure_writable(segs[i].pos0, segs[i].pos0 + segs[i].n_tokens, st_[dst], e))
+                return fail(e);
             if (!segs[i].ops[dst]->comp_kv_ptr(il) || !segs[i].ops[dst]->comp_ik_ptr(il))
                 return fail("deepseek41: missing replicated L" + std::to_string(il) + " KV buffers on card " +
                             std::to_string(dst));
@@ -110,20 +112,27 @@ bool PrefillImpl::replicate_kv_after_batch(int src, int il, const BatchSegment* 
                 return fail("out of pinned memory for L20 batch KV replication");
             if (!host_staged) {
                 core::OnDevice here(dev_[src]);
+                std::vector<core::D2hFenceSpan> fence_spans;
+                fence_spans.reserve((size_t) n_segs * 2 + 2);
                 for (int i = 0; i < n_segs; ++i) {
                     const size_t kv_off = (size_t) segs[i].pos0 * lat_b;
                     const size_t kv_bytes = (size_t) segs[i].n_tokens * lat_b;
                     const size_t ik_off = (size_t) segs[i].pos0 * idx_b;
                     const size_t ik_bytes = (size_t) segs[i].n_tokens * idx_b;
-                    DS_CUDA(cudaMemcpyAsync(rep_host_.h_kv + (size_t) row0[i] * lat_b,
-                                            segs[i].ops[src]->comp_kv_ptr(il) + kv_off, kv_bytes, cudaMemcpyDeviceToHost,
-                                            st_[src]));
-                    DS_CUDA(cudaMemcpyAsync(rep_host_.h_ik + (size_t) row0[i] * idx_b,
-                                            segs[i].ops[src]->comp_ik_ptr(il) + ik_off, ik_bytes, cudaMemcpyDeviceToHost,
-                                            st_[src]));
+                    uint8_t* const h_kv_dst = rep_host_.h_kv + (size_t) row0[i] * lat_b;
+                    uint8_t* const h_ik_dst = rep_host_.h_ik + (size_t) row0[i] * idx_b;
+                    DS_CUDA(cudaMemcpyAsync(h_kv_dst, segs[i].ops[src]->comp_kv_ptr(il) + kv_off, kv_bytes,
+                                            cudaMemcpyDeviceToHost, st_[src]));
+                    DS_CUDA(cudaMemcpyAsync(h_ik_dst, segs[i].ops[src]->comp_ik_ptr(il) + ik_off, ik_bytes,
+                                            cudaMemcpyDeviceToHost, st_[src]));
+                    fence_spans.push_back({h_kv_dst, kv_bytes});
+                    fence_spans.push_back({h_ik_dst, ik_bytes});
                 }
                 DS_CUDA(cudaMemcpyAsync(rep_host_.h_cand, src_cand, cand_bytes, cudaMemcpyDeviceToHost, st_[src]));
                 DS_CUDA(cudaMemcpyAsync(rep_host_.h_cand_n, src_cand_n, cand_n_bytes, cudaMemcpyDeviceToHost, st_[src]));
+                fence_spans.push_back({rep_host_.h_cand, cand_bytes});
+                fence_spans.push_back({rep_host_.h_cand_n, cand_n_bytes});
+                DS_CUDA(core::flush_d2h_tails_batch(fence_spans.data(), fence_spans.size(), st_[src]));
                 DS_CUDA(cudaStreamSynchronize(st_[src]));
                 host_staged = true;
             }
@@ -466,9 +475,9 @@ bool PrefillImpl::chunk_batch(const BatchSegment* segs, const int* row0, int n_s
             if (ak <= 0) continue;
             const int sk = attn_skip[(size_t) i];
             const int r_off = row0[i] + sk;
+            float* attn_out = (final_kv_only && il == n_run - 1) ? nullptr : (cd.attn + (size_t) r_off * n);
             if (!op_[card]->attention_batch_segment(il, *segs[i].ops[card], segs[i].pos0 + sk, r_off, ak,
-                                                    cd.normed + (size_t) r_off * n, cd.attn + (size_t) r_off * n, st,
-                                                    err))
+                                                    cd.normed + (size_t) r_off * n, attn_out, st, err))
                 return fail(err);
         }
         cudaEventRecord(ev_[(size_t) il * 3 + 1], st);

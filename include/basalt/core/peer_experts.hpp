@@ -88,11 +88,20 @@ public:
     /// waited for (finish, close).
     bool arm(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,
              std::string& err);
+    /// Same as `arm`, taking pinned mapped pre-quantized Q8_1 activation rows `x_q8` (`n_tok` rows of `n_embd / 32`
+    /// blocks, 36 B/block) for non-tile, non-STQ layers: transfers only `M_active` compacted Q8_1 rows over PCIe.
+    bool arm_q8(const kernels::NativeExpertLayout& L, const void* x_q8, int64_t n_tok, int64_t k, int64_t grid_groups,
+                std::string& err);
     bool preload_kernels(std::string& err);  // load launch() kernels on this device while no window runs
     /// Eagerly loads peer CUDA kernel modules for an explicit set of layouts (for models that do not populate the
     /// global expert_layout() singleton), plus wait_word and scatter_rows_f32, avoiding lazy module loads during SplitPipe.
     bool preload_layouts(const std::vector<kernels::NativeExpertLayout>& layouts, std::string& err);
-    bool raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err);
+    /// Publishes the layer's plan and wakes the armed share. When `weights` (length `n_tok * k`, host memory) is
+    /// non-null, performs on-peer weighted top-K reduction across all peer entries (resident and fetched) per active
+    /// token in exact FP32 ascending-k order and writes `M_active` reduced rows to `dst[reduce_dst ? reduce_dst[t] : t]`
+    /// instead of scattering individual expert rows.
+    bool raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err, const float* weights = nullptr,
+               const int32_t* reduce_dst = nullptr);
     /// open_plain: `n` scratch slots of `bytes` each, for experts the card computes for one share without holding them.
     bool open_scratch(int n, uint64_t bytes, std::string& err);
     /// Scratch slots still free for the armed share (all of them again once the next one is armed).
@@ -172,12 +181,16 @@ public:
 
     /// Starts the peer's share of one layer: the entries i with kind[i] == 2 (x: n_tok rows of n_embd floats).
     /// multi-GPU: with `out` (pinned, portable host rows) the peer writes its rows straight into
-    /// out[entry] with a scatter kernel (no D2H copy + host memcpy in finish).
+    /// out[entry] with a scatter kernel (no D2H copy + host memcpy in finish). With `weights` (n_tok * k floats),
+    /// reduces peer entries per active token on the peer GPU in FP32 and writes M_active rows to
+    /// `out[reduce_dst ? reduce_dst[t] : t]`.
     bool launch(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k, const int32_t* kind,
-                std::string& err, float* out = nullptr);
+                std::string& err, float* out = nullptr, const float* weights = nullptr,
+                const int32_t* reduce_dst = nullptr);
     /// `launch` for a model that states its own layout: the entries i with kind[i] == 2 of `layer`, whose blobs the layout describes.
     bool launch_layout(int64_t layer, const kernels::NativeExpertLayout& L, const float* x, const int32_t* ids, int64_t n_tok,
-                       int64_t k, const int32_t* kind, std::string& err, float* out);
+                       int64_t k, const int32_t* kind, std::string& err, float* out, const float* weights = nullptr,
+                       const int32_t* reduce_dst = nullptr);
     /// Waits for the launched share and writes its rows into `out` (row i = entry i, n_embd floats).
     bool finish(float* out, std::string& err);
 
@@ -265,12 +278,13 @@ private:
     std::vector<cudaEvent_t> marks_;                  ///< open_plain: mark_in's marks, reused in turn
     int64_t marks_made_ = 0;
     float* h_x_ = nullptr;   float* d_x_ = nullptr;   // n_tok x n_embd
+    uint8_t* h_q8_ = nullptr;                         // host-pinned compact Q8_1 staging for launch_layout
     float* h_out_ = nullptr; float* d_out_ = nullptr; // compact rows
-    void* h_meta_ = nullptr; void* d_meta_ = nullptr; // groups: ptr | start | dst | tok | count
+    void* h_meta_ = nullptr; void* d_meta_ = nullptr; // groups: ptr | start | dst | tok | count | compaction | reduce
     uint8_t* d_q8_ = nullptr;                         ///< activation rows: q8_1 blocks, or the tiles' f16 / bf16 rows
     void* d_scratch_ = nullptr;
     size_t d_scratch_bytes_ = 0;
-    std::vector<int32_t> row_of_;                     ///< compact row -> original entry
+    std::vector<int32_t> row_of_;                     ///< compact row -> original entry (or reduced output row)
     int64_t launched_rows_ = 0;
     bool launched_direct_ = false;
     int64_t n_embd_ = 0;                              ///< activation width of the launched shares
@@ -281,14 +295,19 @@ private:
     void* meta_map_ = nullptr;                        ///< open_plain: the plan staging as this card addresses it
     const float* x_host_ = nullptr;                   ///< open_plain: the last activations armed, and as this card
     const float* x_map_ = nullptr;                    ///< addresses them
+    const void* x_q8_host_ = nullptr;                 ///< open_plain: last pre-quantized Q8_1 activations armed
+    const void* x_q8_map_ = nullptr;                  ///< ... as this card addresses them
     uint32_t* go_ = nullptr;                          ///< open_plain: the word an armed share waits for (mapped)
     uint32_t* go_map_ = nullptr;                      ///< ... as this card addresses it
     uint32_t go_seq_ = 0;                             ///< the value the last share was armed with
     bool armed_ = false;                              ///< a share waits for its plan
     bool armed_stq_ = false;                          ///< the armed share runs the STQ/EXL3 v8 float-activation path
+    bool armed_reduce_ = false;                       ///< last raise() enabled on-peer weighted top-K reduction
     int64_t armed_layer_ = 0;                         ///< the layer passed to the last raise (for run_fetched)
     bool queued_ = false;                             ///< a share was armed since the stream was last seen idle
     int64_t armed_tok_ = 0, armed_k_ = 0;
+    int armed_active_tok_ = 0;                        ///< active tokens in last plan (for launch_layout / run_fetched)
+    int fetched_reduce_toks_ = 0;                     ///< reduced output tokens emitted by run_fetched in reduce mode
     kernels::NativeExpertLayout armed_L_{};           ///< the armed share's kernels, which its fetched entries run too
     std::vector<int32_t> plan_experts_;               ///< [group] expert id for h_meta_
     std::vector<int32_t> fplan_experts_;              ///< [group] expert id for h_fplan_
@@ -306,7 +325,7 @@ private:
     bool ensure_stq_scratch(std::string& err);
     bool launch_stq_v8(int64_t layer, void* h_meta, const void* meta_map, void* d_meta,
                        const std::vector<int32_t>& experts, int groups, int rows, cudaStream_t s, std::string& err,
-                       float* out_override = nullptr);
+                       float* out_override = nullptr, bool emit_scatter = true, int reduce_toks = 0);
     uint8_t* scratch_base_ = nullptr;                 ///< open_scratch: the scratch buffer, flat-packed in 256B-aligned bytes
     uint64_t scratch_bytes_ = 0;                      ///< the largest blob the buffer was opened for (the old stride)
     uint64_t scratch_total_bytes_ = 0;                ///< the whole buffer's bytes (stride * n)
@@ -320,15 +339,14 @@ private:
     void* fplan_map_ = nullptr;                       ///< addresses it, and on the card
     void* d_fplan_ = nullptr;
     int fetched_groups_ = 0, fetched_rows_ = 0;       ///< what the last raise planned in scratch slots, not yet queued
-    /// The entries of `kind` 3 into h_fplan_: each fetched expert's slot and the entries that use it.
-    bool plan_fetched(const int32_t* ids, int64_t n, const int32_t* kind, std::string& err);
     /// The layouts whose kernels have run on this card: the first share of a layout runs them with an empty plan first
     std::vector<kernels::NativeExpertLayout> loaded_;
     /// Spins until the stream has run what was queued.
     bool idle(std::string& err);
-    /// The plan of a share in h_meta_ (and row_of_): its groups and entries, or false when an entry is not resident.
-    bool plan(int64_t layer, const int32_t* ids, int64_t n_tok, int64_t k, const int32_t* kind, int& groups, int& rows,
-              std::string& err);
+    /// Plans resident (kind == 2) and fetched (kind == 3) peer groups, active-token compaction, and optional weighted
+    /// top-K reduction into h_meta_ (and h_fplan_ when fetched entries exist).
+    bool plan(int64_t layer, const int32_t* ids, int64_t n_tok, int64_t k, const int32_t* kind, const float* weights,
+              const int32_t* reduce_dst, int& groups, int& rows, int& active_tok, std::string& err);
 };
 
 }  // namespace basalt::core

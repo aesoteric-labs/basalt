@@ -37,9 +37,11 @@ void stage_rows_q8_1(const float* x, float* dst_host, void* dst_q8_1, int n_toke
 /// Replicates each token row src[t][0..n_embd) into all kHcMult streams dst[t][s][0..n_embd) (n_embd a multiple of 4).
 void broadcast_streams(const float* src, float* dst, int n_tokens, int n_embd, void* stream);
 
-/// One row pointer per routed expert; a pointer may be device memory or mapped host memory.
+/// One row pointer per routed expert; a pointer may be device memory, mapped host memory, or null (skipped).
+/// Bit k in `unit_w_mask` marks an already-weighted pre-reduced row (multiplied by 1.0f instead of w[k]).
 struct RowPtrs {
-    const float* p[8];
+    const float* p[8] = {};
+    uint8_t unit_w_mask = 0;
 };
 
 /// out[i] = sum_k w[k] * r.p[k][i] for k < n_rows (the same order of summation as weighted_sum_rows).
@@ -48,9 +50,11 @@ void weighted_sum_row_ptrs(const RowPtrs& rows, const float* w, int n_rows, int 
                            const float* add = nullptr);
 
 /// Row pointers of a window: token t's k-th routed expert is p[t * n_rows + k] (a window of up to kWindowRowPtrs entries).
+/// A null entry is skipped; bit r in `unit_w_mask` marks an already-weighted pre-reduced row (weight 1.0f).
 constexpr int kWindowRowPtrs = 512;
 struct WindowRowPtrs {
-    const float* p[kWindowRowPtrs];
+    const float* p[kWindowRowPtrs] = {};
+    uint64_t unit_w_mask[kWindowRowPtrs / 64] = {};
 };
 
 /// out[t][i] = sum_k w[t * n_rows + k] * r.p[t * n_rows + k][i] (+ add[t][i]), for t < n_tokens; each token sums in the

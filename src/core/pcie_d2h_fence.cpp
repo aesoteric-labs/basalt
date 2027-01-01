@@ -10,7 +10,9 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <mutex>
 #include <sstream>
@@ -116,6 +118,7 @@ cudaError_t pinned_host_fence_word(void*& out) {
         (void) cudaGetLastError();
         return e != cudaSuccess ? e : cudaErrorMemoryAllocation;
     }
+    std::memset(p, 0, kPcieD2hFenceBytes);
     g_host_fence.store(p, std::memory_order_release);
     out = p;
     return cudaSuccess;
@@ -236,6 +239,60 @@ cudaError_t flush_d2h_tail(const void* pinned_host_buf, size_t bytes, cudaStream
     const void* src = pinned_host_buf;
     size_t n = std::min<size_t>(bytes, kPcieD2hFenceBytes);
     if (!is_pinned_host_ptr(pinned_host_buf)) {
+        void* host_word = nullptr;
+        const cudaError_t he = pinned_host_fence_word(host_word);
+        if (he != cudaSuccess) return is_no_device_error(he) ? cudaSuccess : he;
+        src = host_word;
+        n = kPcieD2hFenceBytes;
+    }
+    return cudaMemcpyAsync(scratch, src, n, cudaMemcpyHostToDevice, stream);
+}
+
+cudaError_t flush_d2h_tails_batch(const D2hFenceSpan* spans, size_t count, cudaStream_t stream) {
+    if (!pcie_d2h_fence_enabled() || spans == nullptr || count == 0) return cudaSuccess;
+
+    size_t last_valid = count;
+    for (size_t i = count; i > 0; --i) {
+        if (spans[i - 1].host_buf != nullptr && spans[i - 1].bytes > 0) {
+            last_valid = i - 1;
+            break;
+        }
+    }
+    if (last_valid == count) return cudaSuccess;
+
+    // Never emit cudaMemcpyAsync while capturing a CUDA graph (whole-stage graphs forbid CE H2D/D2H nodes).
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    const cudaError_t cap_err = cudaStreamIsCapturing(stream, &cap);
+    if (cap_err != cudaSuccess) {
+        (void) cudaGetLastError();
+        return is_no_device_error(cap_err) ? cudaSuccess : cap_err;
+    }
+    if (cap != cudaStreamCaptureStatusNone) return cudaSuccess;
+
+    int dev = -1;
+    const cudaError_t dev_err = cudaGetDevice(&dev);
+    if (dev_err != cudaSuccess || dev < 0) {
+        (void) cudaGetLastError();
+        return is_no_device_error(dev_err) ? cudaSuccess : (dev_err != cudaSuccess ? dev_err : cudaErrorInvalidDevice);
+    }
+    void* scratch = nullptr;
+    const cudaError_t se = scratch_for_current_device(dev, scratch);
+    if (se != cudaSuccess) return is_no_device_error(se) ? cudaSuccess : se;
+
+    // Coalesce the entire D2H batch into one non-posted H2D read from the tail bytes of the last pinned span
+    // (avoiding a blocking host-synchronizing H2D if a span fell back to pageable memory).
+    const void* src = nullptr;
+    size_t n = 0;
+    for (size_t i = last_valid + 1; i > 0; --i) {
+        const D2hFenceSpan& s = spans[i - 1];
+        if (s.host_buf == nullptr || s.bytes == 0) continue;
+        if (is_pinned_host_ptr(s.host_buf)) {
+            n = std::min<size_t>(s.bytes, kPcieD2hFenceBytes);
+            src = static_cast<const uint8_t*>(s.host_buf) + (s.bytes - n);
+            break;
+        }
+    }
+    if (src == nullptr) {
         void* host_word = nullptr;
         const cudaError_t he = pinned_host_fence_word(host_word);
         if (he != cudaSuccess) return is_no_device_error(he) ? cudaSuccess : he;

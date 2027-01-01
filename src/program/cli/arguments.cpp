@@ -58,6 +58,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::diag_serial_prompt: o.diag_serial_prompt = true; break;
     case Flag::diag_logits: o.diag_logits = text; break;
     case Flag::diag_batch_check: o.diag_batch_check = true; break;
+    case Flag::green_ctx: basalt::core::diagnostics().green_ctx = true; break;
     case Flag::diag_gpu_check: o.diag_gpu_check = true; break;
     case Flag::diag_gpu_same: o.diag_gpu_same = true; break;
     case Flag::diag_gpu_trace: o.diag_gpu_trace = text; break;

@@ -155,11 +155,13 @@ private:
         bool from_ram = true;
     };
     uint8_t* stq_ring_ptr(int slot_idx) const { return stq_ring_blobs_ + (size_t) slot_idx * slot_; }
+    // prefill_ffn_stq_ring.cpp
     void reset_stq_ring(bool sync_streams);
     void prefetch_stq_layer(int next_il, int keep_layer, int override_tokens = -1);
     bool stage_stq_slot(int slot_idx, int tl, const ExpertLayer& el, const StqActiveExp& ae, std::string& err);
     bool launch_stq_v8_batch(const StqActiveExp* exps, const uint64_t* blob_ptrs, int ng, int buf, size_t& plan_off,
                              float limit, const float* x, cudaStream_t st, std::string& err);
+    // prefill_ffn_stq.cpp
     bool routed_stq(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, cudaStream_t st,
                     std::string& err);
 
@@ -201,8 +203,9 @@ private:
         void disarm() { armed = false; }
     };
     // prefill_ffn_ahead.cpp
+    StqPeerPrefill* stq_ext_peer_for(int tl) const;
+    const prefill::ShareRates* stq_ext_rates_for(int tl) const;
     StqPeerPrefill* stq_peer_for(int tl) const;
-    const prefill::ShareRates* stq_share_rates_for(int tl) const;
     prefill::PeerShare* active_share(int tl) const;
 
     bool has_share() const { return (tier_ && tier_->peer_share()) || split_share_ != nullptr; }

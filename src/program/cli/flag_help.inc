@@ -221,6 +221,7 @@
 "                       one at a time repeat their text and expert placement (benchmarks)\n"
 "  --force-zero-doorbell  TEST: every decode window on the zero-doorbell graph; the routed\n"
 "                       experts not in VRAM drop out, so the output is wrong (serve path)\n"
+"  --green-ctx          experimental: partition GPU SMs into two disjoint CUDA Green Contexts (decode + background)\n"
 "  --ppl-base FILE      llama.cpp KL-divergence base for ppl= requests (wikitext KLD gate)\n"
 "  --ppl-out FILE       where ppl= and score= requests write their per-row lines\n"
 "  --gpu-stages         capture the layer as three graphs (mixer / ffn+router / post)\n"

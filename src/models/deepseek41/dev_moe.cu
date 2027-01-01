@@ -29,8 +29,12 @@ __device__ __forceinline__ void ds41_dev_moe_plan_stage(int tid, const int32_t* 
     __shared__ uint16_t s_rank[kDevMoeMaxEntries];
     __shared__ int32_t s_cnt[kDevMoeMaxExperts];
     __shared__ int32_t s_first[kDevMoeMaxExperts];
-    __shared__ int32_t s_grp[kDevMoeMaxExperts];
     __shared__ int32_t s_ent[kDevMoeMaxExperts];
+    __shared__ int32_t s_ord_eid[kDevMoeMaxEntries];
+    __shared__ int32_t s_sorted_eid[kDevMoeMaxEntries];
+    __shared__ uint16_t s_bin_rank[kDevMoeMaxEntries];
+    __shared__ int32_t s_bin_cnt[kDevMoeSortBins];
+    __shared__ int32_t s_bin_off[kDevMoeSortBins];
     __shared__ int32_t s_wg[16];
     __shared__ int32_t s_we[16];
     __shared__ int32_t s_n_groups;
@@ -41,6 +45,7 @@ __device__ __forceinline__ void ds41_dev_moe_plan_stage(int tid, const int32_t* 
 
     s_cnt[tid] = 0;
     s_first[tid] = -1;
+    if (tid < kDevMoeSortBins) s_bin_cnt[tid] = 0;
     if (tid == 0) {
         s_n_groups = 0;
         s_n_hits = 0;
@@ -91,7 +96,7 @@ __device__ __forceinline__ void ds41_dev_moe_plan_stage(int tid, const int32_t* 
     }
     __syncthreads();
 
-    // Exclusive prefix scan over entries at each expert's first hit entry -> group index and entry offset.
+    // Compact unique active experts in ascending first-occurrence order.
     const int lane = tid & 31;
     const int warp = tid >> 5;
     int x_first = -1;
@@ -126,7 +131,6 @@ __device__ __forceinline__ void ds41_dev_moe_plan_stage(int tid, const int32_t* 
         int g = lane < 16 ? s_wg[lane] : 0;
         int e = lane < 16 ? s_we[lane] : 0;
         const int g_in = g;
-        const int e_in = e;
 #pragma unroll
         for (int o = 1; o < 16; o <<= 1) {
             const int vg = __shfl_up_sync(0xffffffffu, g, o);
@@ -136,10 +140,7 @@ __device__ __forceinline__ void ds41_dev_moe_plan_stage(int tid, const int32_t* 
                 e += ve;
             }
         }
-        if (lane < 16) {
-            s_wg[lane] = g - g_in;
-            s_we[lane] = e - e_in;
-        }
+        if (lane < 16) s_wg[lane] = g - g_in;
         if (lane == 15) {
             s_n_groups = g;
             s_n_hits = e;
@@ -148,17 +149,81 @@ __device__ __forceinline__ void ds41_dev_moe_plan_stage(int tid, const int32_t* 
     __syncthreads();
 
     if (x_first >= 0) {
-        s_grp[x_first] = s_wg[warp] + ig - ig0;
-        s_ent[x_first] = s_we[warp] + ie - ie0;
+        s_ord_eid[s_wg[warp] + ig - ig0] = x_first;
         atomicMax(&s_max_rows, ie0);
     }
     __syncthreads();
 
-    if (tid < n_expert && s_cnt[tid] > 0) {
-        const int g = s_grp[tid];
-        plan->grp_ptr[g] = (unsigned long long) ptab[tid];
-        plan->grp_start[g] = s_ent[tid];
+    // Stable 32-bin counting sort descending by row count (warp 0, 5-bit ballot + single-warp prefix scan) so
+    // heavy straggler experts always occupy the lowest group indices and launch first in the wave.
+    if (tid < 32) {
+        const int ng = s_n_groups;
+        for (int c = 0; c < ng; c += 32) {
+            const int g0 = c + tid;
+            const bool active = g0 < ng;
+            const int b = active ? dev_moe_count_sort_bin(s_cnt[s_ord_eid[g0]]) : -1;
+            unsigned same = __ballot_sync(0xffffffffu, active);
+#pragma unroll
+            for (int bit = 0; bit < 5; ++bit) {
+                const unsigned set = __ballot_sync(0xffffffffu, active && (((b >> bit) & 1) != 0));
+                same &= ((b >> bit) & 1) ? set : ~set;
+            }
+            if (active) {
+                const int base = s_bin_cnt[b];
+                s_bin_rank[g0] = (uint16_t) (base + __popc(same & ((1u << tid) - 1u)));
+                __syncwarp(same);
+                if (tid == __ffs(same) - 1) s_bin_cnt[b] = base + __popc(same);
+            }
+            __syncwarp();
+        }
+        int bc = s_bin_cnt[tid];
+        const int bc0 = bc;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int v = __shfl_up_sync(0xffffffffu, bc, o);
+            if (tid >= o) bc += v;
+        }
+        s_bin_off[tid] = bc - bc0;
     }
+    __syncthreads();
+
+    if (tid < s_n_groups) {
+        const int eid = s_ord_eid[tid];
+        const int b = dev_moe_count_sort_bin(s_cnt[eid]);
+        s_sorted_eid[s_bin_off[b] + (int) s_bin_rank[tid]] = eid;
+    }
+    __syncthreads();
+
+    // Exclusive prefix scan of sorted group counts -> grp_start and per-expert entry base.
+    int se = (tid < s_n_groups) ? s_cnt[s_sorted_eid[tid]] : 0;
+    const int se0 = se;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int v = __shfl_up_sync(0xffffffffu, se, o);
+        if (lane >= o) se += v;
+    }
+    if (lane == 31) s_we[warp] = se;
+    __syncthreads();
+    if (warp == 0) {
+        int e = lane < 16 ? s_we[lane] : 0;
+        const int e_in = e;
+#pragma unroll
+        for (int o = 1; o < 16; o <<= 1) {
+            const int v = __shfl_up_sync(0xffffffffu, e, o);
+            if (lane >= o) e += v;
+        }
+        if (lane < 16) s_we[lane] = e - e_in;
+    }
+    __syncthreads();
+
+    if (tid < s_n_groups) {
+        const int eid = s_sorted_eid[tid];
+        const int eoff = s_we[warp] + se - se0;
+        s_ent[eid] = eoff;
+        plan->grp_ptr[tid] = (unsigned long long) ptab[eid];
+        plan->grp_start[tid] = eoff;
+    }
+    __syncthreads();
     if (tid < n_entries && s_hit[tid] != 0) {
         const int at = s_ent[s_ids[tid]] + (int) s_rank[tid];
         plan->ent_dst[at] = tid;

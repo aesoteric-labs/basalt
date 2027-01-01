@@ -31,6 +31,8 @@ from serve.engine.errors import (EngineDied, EngineStartError, EngineStuck, GpuB
 from serve.live import LiveRequests
 from serve.parking import ModelCache
 from serve.prometheus import Peaks, note_peaks
+from serve.router_pool import (ChainedPrefixIndex, POOL_PREFIX_LIMIT, POOL_PREFIX_MAX_CHARS, ReplicaSpeedTracker,
+                               chained_block_hashes, healthy_pool_replicas, prefix_length)
 from serve.router_status import RouterStatus
 from serve.service_core import Outcome
 from serve.service_sleep import available_ram_mib
@@ -43,24 +45,6 @@ GUARD_BEAT_S = 2.0          # how often the RAM floor is checked while models ar
 
 
 POOL_SESSION_LIMIT = 1024
-POOL_PREFIX_LIMIT = 16
-POOL_PREFIX_CHARS = 4096
-
-
-def prefix_length(prompt: str, previous: str) -> int:
-    """Find the shared prefix, ignoring short incidental matches."""
-    if prompt == previous:
-        return len(prompt)
-    low, high = 32, min(len(prompt), len(previous))
-    if high < low or not previous.startswith(prompt[:low]):
-        return 0
-    while low < high:
-        middle = (low + high + 1) // 2
-        if previous.startswith(prompt[:middle]):
-            low = middle
-        else:
-            high = middle - 1
-    return low
 
 
 def gib(mib: int) -> str:
@@ -69,12 +53,16 @@ def gib(mib: int) -> str:
 
 class Turn:
     """A request's place: waiting in the queue, then granted until it leaves. A preload holds nothing once granted."""
-    __slots__ = ("svc", "state", "error", "holds", "at", "replica", "generation", "session", "prefix")
+    __slots__ = ("svc", "state", "error", "holds", "at", "replica", "generation", "session", "prefix",
+                 "prefix_hashes", "_last0")
 
-    def __init__(self, svc, holds: bool = True, *, generation: bool = False, session: bytes | None = None, prefix: str = ""):
+    def __init__(self, svc, holds: bool = True, *, generation: bool = False, session: bytes | None = None,
+                 prefix: str = "", prefix_hashes: tuple[bytes, ...] = ()):
         self.svc, self.holds, self.state, self.error, self.at = svc, holds, WAITING, None, time.time()
         self.replica, self.generation, self.session = svc, generation, session
-        self.prefix = prefix[:POOL_PREFIX_CHARS]
+        self.prefix = prefix[:POOL_PREFIX_MAX_CHARS]
+        self.prefix_hashes = prefix_hashes
+        self._last0 = None
 
 
 def load_failure(name: str, e: Exception) -> Exception:
@@ -105,7 +93,8 @@ class Router(RouterStatus):
         self.primary = {r: s for s, replicas in self.pools.items() for r in replicas}
         self.in_flight = collections.Counter()
         self.pool_sessions = collections.defaultdict(collections.OrderedDict)
-        self.pool_prefixes = collections.defaultdict(lambda: collections.deque(maxlen=POOL_PREFIX_LIMIT))
+        self.prefix_index = ChainedPrefixIndex()
+        self.speed_tracker = ReplicaSpeedTracker()
         self.cache = ModelCache(cache_mib) if cache_mib else None
         self.ram_floor_mib = ram_floor_mib
         self.park_lock = threading.RLock()              # the cache's books and the engines it ends
@@ -310,7 +299,10 @@ class Router(RouterStatus):
         """Take a turn for a model. Select the generation replica when the turn is granted."""
         key = hashlib.blake2b(session.encode("utf-8", "surrogatepass"), digest_size=16).digest() if (
             session and svc in self.pools) else None
-        turn = Turn(svc, generation=generation, session=key, prefix=prefix)
+        trimmed = prefix[:POOL_PREFIX_MAX_CHARS] if prefix else ""
+        # Precompute chained 64-token hashes outside self.cv so prefix hashing never blocks concurrent turns.
+        hashes = chained_block_hashes(trimmed) if (trimmed and generation and svc in self.pools) else ()
+        turn = Turn(svc, generation=generation, session=key, prefix=trimmed, prefix_hashes=hashes)
         with self.cv:
             if self.stopping:
                 turn.state, turn.error = FAILED, EngineDied("the server is stopping")
@@ -376,10 +368,37 @@ class Router(RouterStatus):
                 self.busy[turn.svc] -= 1
                 if turn.generation and turn.svc in self.pools:
                     self.in_flight[turn.replica] -= 1
+                    self._record_replica_speed_locked(turn)
             elif turn.state == WAITING:
                 self.queue.remove(turn)
             turn.state = LEFT
             self.cv.notify_all()
+
+    def _record_replica_speed_locked(self, turn: Turn) -> None:
+        last = getattr(getattr(turn.replica, "engine", None), "last", None)
+        if not isinstance(last, dict) or last is turn._last0:
+            return
+        gen = last.get("generated") or 0
+        ms = last.get("decode_ms") or 0.0
+        if gen > 0 and ms > 0.0:
+            self.speed_tracker.record(turn.replica, 1000.0 * float(gen) / float(ms))
+
+    def note_replica_speed(self, replica, tok_s: float) -> float | None:
+        """Record an explicit tok/s observation for heterogeneous pool speed-aware routing."""
+        with self.cv:
+            return self.speed_tracker.record(replica, tok_s)
+
+    def unclaim_replica(self, replica, prefix: str | None = None) -> int:
+        """Drop stale prefix ownership (and cached session affinity when clearing all) for `replica`."""
+        with self.cv:
+            removed = self.prefix_index.unclaim(replica, prefix)
+            if prefix is None:
+                primary = self.primary.get(replica, replica)
+                sessions = self.pool_sessions.get(primary)
+                if sessions:
+                    for key in [k for k, v in sessions.items() if v is replica]:
+                        sessions.pop(key, None)
+            return removed
 
     def stop(self) -> None:
         """Shutdown: the waiting requests get an error and no swap starts."""
@@ -546,10 +565,24 @@ class Router(RouterStatus):
             return "unloaded" if "unloaded" in results else "not loaded"
         finally:
             with self.cv:
+                for r in replicas:
+                    if not r.loaded():
+                        self.prefix_index.unclaim(r)
                 if idle_for is None and all(not r.loaded() for r in replicas):
                     self.active.pop(primary, None)
+                    self._release_pool_arena(self.pools[primary])
                 self._unloading = None
                 self.cv.notify_all()
+
+    @staticmethod
+    def _release_pool_arena(replicas) -> None:
+        """Truncate shared expert-arena memfd once every pool replica has exited so tmpfs RAM is freed."""
+        seen = set()
+        for r in replicas:
+            memfd = getattr(getattr(r, "engine", None), "_shared_arena_memfd", None)
+            if memfd is not None and id(memfd) not in seen:
+                seen.add(id(memfd))
+                memfd.release_pages()
 
     def vram(self, reserve_mib):
         """POST /v1/vram: the reserve is the machine's, so every loaded model applies it, and a model loaded later too.
@@ -600,6 +633,8 @@ class Router(RouterStatus):
                     rows.append({"model": r.model, "status": "error", "error": str(e)})
                     continue
                 rows.append({"model": r.model, "status": "ok", **got})
+                with self.cv:
+                    self.prefix_index.unclaim(r)
                 for k in totals:
                     totals[k] += int(got.get(k) or 0)
         return {"status": "ok", **totals, "models": rows}
@@ -643,38 +678,45 @@ class Router(RouterStatus):
     def _grant(self, turn: Turn) -> None:
         replicas = self.pools.get(turn.svc)
         if replicas and turn.generation:
-            # The least loaded replica by how full it is (requests over its slots), so a card with fewer slots
-            # ("max-running": "16,8") gets its share and not half; ties go to the one with more slots. With equal
-            # slots this orders exactly as the raw request count did.
-            least = min(replicas, key=lambda r: (self.in_flight[r] / self._replica_slots(r), -self._replica_slots(r)))
+            live, dead = healthy_pool_replicas(replicas)
+            for d in dead:
+                self.prefix_index.unclaim(d)
+            live_set = set(live)
+            least = min(live, key=lambda r: self.speed_tracker.load_key(
+                r, self.in_flight[r], self._replica_slots(r), live))
             preferred = None
             if turn.session:
                 sessions = self.pool_sessions[turn.svc]
-                preferred = sessions.get(turn.session)
+                cand = sessions.get(turn.session)
+                if cand in live_set:
+                    preferred = cand
             elif turn.prefix:
-                def affinity(replica):
-                    length = max((prefix_length(turn.prefix, p) for p in self.pool_prefixes[replica]), default=0)
-                    busy = self.in_flight[replica]
-                    return (-busy, length) if self.pool_spread else (length, -busy)
+                scores = self.prefix_index.replicas_for_prefix(turn.prefix, live, hashes=turn.prefix_hashes)
 
-                best, candidate = max(((affinity(r), r) for r in replicas), key=lambda item: item[0])
+                def affinity(replica):
+                    score = scores[replica]
+                    busy = self.in_flight[replica]
+                    load = self.speed_tracker.load_key(replica, busy, self._replica_slots(replica), live)
+                    if self.pool_spread:
+                        return (-load[0], score, -load[1])
+                    return (score, -load[0], -load[1])
+
+                best, candidate = max(((affinity(r), r) for r in live), key=lambda item: item[0])
                 if self.pool_spread:
                     least = candidate
-                elif best[0]:
+                elif best[0] > (0, 0):
                     preferred = candidate
             turn.replica = least
             if preferred is not None and self._affinity_takes(preferred, least):
                 turn.replica = preferred
+            turn._last0 = getattr(getattr(turn.replica, "engine", None), "last", None)
             if turn.session:
                 sessions[turn.session] = turn.replica
                 sessions.move_to_end(turn.session)
                 if len(sessions) > POOL_SESSION_LIMIT:
                     sessions.popitem(last=False)
             elif turn.prefix:
-                recent = self.pool_prefixes[turn.replica]
-                if turn.prefix in recent:
-                    recent.remove(turn.prefix)
-                recent.append(turn.prefix)
+                self.prefix_index.claim(turn.replica, turn.prefix, hashes=turn.prefix_hashes)
             self.in_flight[turn.replica] += 1
         turn.state = GRANTED
         self.running += bool(turn.holds)
@@ -775,6 +817,10 @@ class Router(RouterStatus):
                 with self.cv:
                     for v in victims:
                         self.active.pop(v, None)
+                        if self.cache is None and v in self.pools:
+                            for r in self.pools[v]:
+                                self.prefix_index.unclaim(r)
+                            self._release_pool_arena(self.pools[v])
                     self.swap["phase"] = "loading"
             for replica in replicas:
                 replica.load()

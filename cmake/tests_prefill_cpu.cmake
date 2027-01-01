@@ -355,6 +355,11 @@ if(BUILD_TESTING)
   add_executable(pool_native_test tests/kernels/cpu/pool_native_test.cpp)
   target_link_libraries(pool_native_test PRIVATE kernels_cpu platform)
   basalt_cpu_test(NAME pool_native_test COMMAND pool_native_test)
+  # LPT job sorting, L3-group normalization/round-robin core order, and grouped sync/async pool execution
+  add_executable(pool_schedule_test tests/kernels/cpu/pool_schedule_test.cpp)
+  target_link_libraries(pool_schedule_test PRIVATE kernels_cpu platform)
+  basalt_cpu_test(NAME pool_schedule_test COMMAND pool_schedule_test)
+  set_tests_properties(pool_schedule_test PROPERTIES TIMEOUT 60)
   # Inkling 2's GSQ-RCO expert types (IQ gate/up over Q2_0 / IQ4_NL down, softcapped SwiGLU) on the pool against a double
   # reference of the dequantized blob, and batch independence
   add_executable(inkling2_native_expert_cpu_parity tests/models/inkling2/native_expert_cpu_parity.cpp)
