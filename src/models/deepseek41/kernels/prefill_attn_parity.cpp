@@ -116,9 +116,8 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
     const auto ref = reference(c, q, win, comp, sel, limit, wstart, sinks, pos, rope);
 
     Dev<uint8_t> wdev(wrows), cdev(crows);
-    const size_t ws_floats = std::max(sparse_mqa_workspace_floats(std::min(c.T, kAttnMaxTokens), c.n_sel),
-                                      (sparse_mqa_tc_union_bytes(c.T, c.n_sel) + sizeof(float) - 1) / sizeof(float));
-    Dev<float> dq(q), dsink(sinks), dout((size_t) c.T * 64 * 512), dws(ws_floats);
+    Dev<float> dq(q), dsink(sinks), dout((size_t) c.T * 64 * 512),
+        dws(sparse_mqa_workspace_floats(std::min(c.T, kAttnMaxTokens), c.n_sel));
     Dev<int32_t> dsel(sel), dlim(limit), dws0(wstart), dwn(wn), dpos(pos);
 
     MqaArgs a;
@@ -148,19 +147,9 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
     dstest::check(cudaStreamSynchronize(s), "scalar");
     const auto es = dstest::compare(got, dscalar.down(), 1e-2);
 
-    // token t alone must give the same bits as inside the batch (single-token path; G=8 multi-query path
-    // checks tight FP16-MMA tolerance across both the first group and the partial tail group)
+    // token t alone must give the same bits as inside the batch
     bool same = true;
-    const bool check_bits = (c.T < 64 || c.n_sel == 0);
-    std::vector<int> check_ids;
-    if (check_bits) {
-        for (int t = 0; t < c.T; ++t) check_ids.push_back(t);
-    } else {
-        for (int t = 0; t < std::min(c.T, 8); ++t) check_ids.push_back(t);
-        for (int t = std::max(8, c.T - 8); t < c.T; ++t) check_ids.push_back(t);
-    }
-    for (int t : check_ids) {
-        if (!same) break;
+    for (int t = 0; t < c.T && same; ++t) {
         MqaArgs b = a;
         b.n_tokens = 1; b.q = dq.p + (size_t) t * 64 * 512; b.win_start = dws0.p + t; b.win_n = dwn.p + t;
         b.sel = c.n_sel ? dsel.p + (size_t) t * c.n_sel : nullptr; b.comp_limit = dlim.p + t; b.pos = dpos.p + t;
@@ -169,13 +158,7 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
         sparse_mqa_tc(b, dws.p, s);
         dstest::check(cudaStreamSynchronize(s), "run1");
         const auto v = o1.down();
-        if (check_bits) {
-            same = std::memcmp(v.data(), got.data() + (size_t) t * 64 * 512, v.size() * sizeof(float)) == 0;
-        } else {
-            const std::vector<float> slice(got.begin() + (size_t) t * 64 * 512,
-                                           got.begin() + (size_t) (t + 1) * 64 * 512);
-            same = dstest::compare(slice, v, 1e-2).rms_rel < 2e-3;
-        }
+        same = std::memcmp(v.data(), got.data() + (size_t) t * 64 * 512, v.size() * sizeof(float)) == 0;
     }
     if (bench) {
         const double us = dstest::bench_us([&] { sparse_mqa_tc(a, dws.p, nullptr); });
@@ -204,10 +187,8 @@ int main() {
         {"short sel T2", {2, 200, 128, 300, false, {128, 20}}},
         {"window only T4", {4, 0, 128, 10, false, {128, 5, 77, 1}}},
         {"nothing visible T2", {2, 64, 128, 100, true, {0, 3}}},
-        {"mq8 coalesced T64", {64, 512, 256, 3000, true, std::vector<int>(64, 128), false, true}},
-        {"mq8 coalesced tail T70", {70, 512, 256, 3000, true, std::vector<int>(70, 128), false, true}},
-        {"mq8 random-win T64", {64, 512, 256, 3000, true, std::vector<int>(64, 128), false, false}},
-        {"mq8 coalesced fp16 T70", {70, 512, 256, 3000, true, std::vector<int>(70, 96), true, true}},
+        {"causal batch T16", {16, 512, 256, 3000, true, std::vector<int>(16, 128), false, true}},
+        {"causal fp16 T16", {16, 512, 256, 3000, true, std::vector<int>(16, 96), true, true}},
     };
     for (auto& r : rows) {
         const auto res = run(r.c, 100 + (uint32_t) (&r - &rows[0]), false, r.name);

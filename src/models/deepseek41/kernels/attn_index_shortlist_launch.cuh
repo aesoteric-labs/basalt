@@ -27,13 +27,15 @@
 namespace basalt::models::deepseek41 {
 namespace {
 
-// Multi-block select_top tiled into waves of `sel_cap` tokens so prefill calls with n > kSelOneBlock
-// reuse the free tail of the indexer workspace without inflating VRAM.
+// Multi-block select_top tiled into waves of `sel_cap` tokens so small-batch / long-context prefill calls
+// (n > kSelOneBlock and n_tok < device_sms()) fan out across idle SMs without penalizing large batches that
+// already saturate all SMs with single-kernel zero-SelState-DRAM topk_kernel.
 void select_top_batched(const float* scores, int n, int K, int32_t* out, int out_ld, int32_t* out_n,
                         const int32_t* pos, int ratio, int block_size, void* sel_ws, size_t sel_ws_bytes, int n_tok,
                         cudaStream_t s) {
     const size_t stride = align256_sz(sizeof(SelState));
-    if (n <= kSelOneBlock || sel_ws == nullptr || sel_ws_bytes < stride) {
+    const int sms = device_sms();
+    if (n <= kSelOneBlock || n_tok >= sms || sel_ws == nullptr || sel_ws_bytes < stride) {
         topk_kernel<<<n_tok, kTopkThreads, 0, s>>>(scores, n, K, out, out_ld, out_n, pos, ratio, block_size);
         return;
     }
@@ -45,7 +47,6 @@ void select_top_batched(const float* scores, int n, int K, int32_t* out, int out
     }
     SelState* st = reinterpret_cast<SelState*>(aligned);
     const int sel_cap = std::max(1, (int) ((sel_ws_bytes - pad) / stride));
-    const int sms = device_sms();
     const int n4 = (n + 3) >> 2;
     for (int t0 = 0; t0 < n_tok; t0 += sel_cap) {
         const int step = std::min(sel_cap, n_tok - t0);

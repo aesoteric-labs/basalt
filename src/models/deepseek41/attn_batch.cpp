@@ -50,8 +50,7 @@ Sizes sizes(CacheFormat f, int sub, size_t index_budget) {
     Sizes z;
     z.xq = std::max({mmq::q8_bytes((int64_t) S, kAttnEmbd), mmq::q8_bytes((int64_t) S, kAttnQRank),
                      mmq::q8_bytes((int64_t) S * kAttnGroups, kAttnGroupIn),
-                     mmq::q8_bytes((int64_t) S, kAttnGroups * kAttnOutRank),
-                     sparse_mqa_tc_union_bytes(sub, kTopK), (size_t) 1 << 16});
+                     mmq::q8_bytes((int64_t) S, kAttnGroups * kAttnOutRank), (size_t) 1 << 16});
     z.kvraw = S * kLatent * 4;
     z.qr = S * kAttnQRank * 4;
     z.q = z.attn = S * kAttnHeads * kAttnHeadDim * 4;
@@ -75,7 +74,7 @@ public:
           sub_(std::clamp(attn_sub_cap > 0 ? std::min(cap, attn_sub_cap) : cap, 1, kSub)),
           stage_slots_(sub_ + kWindow),
           index_budget_((attn_sub_cap > 0 ? std::min(cap, attn_sub_cap) : cap) <= kShortSub ? kShortIndexBudget : kIndexBudget),
-          max_pos_(max_pos) {
+          max_pos_(max_pos), compact_sub_(attn_sub_cap > 0 && attn_sub_cap < cap) {
         if (c.device >= 0) {
             dev_ = c.device;
         } else {
@@ -427,7 +426,7 @@ private:
     // Lazily allocates optional oa_defer_ on the first multi-slab call (after PrefillImpl::open() has already
     // allocated its chunk activation buffers) so cudaMemGetInfo reflects true post-open VRAM headroom.
     void maybe_alloc_oa_defer() {
-        if (oa_defer_tried_ || cap_ <= sub_ || xq_wob_cap_ <= sub_) return;
+        if (oa_defer_tried_ || compact_sub_ || cap_ <= sub_ || xq_wob_cap_ <= sub_) return;
         oa_defer_tried_ = true;
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return;
@@ -658,8 +657,7 @@ private:
             a.pos = d_pos + l0;
             a.rope = caches.rope[kind];
             a.out = attn_ + (size_t) l0 * kAttnHeads * kAttnHeadDim;
-            // xq_ is dead across sub() and sized >= sparse_mqa_tc_union_bytes(sub_, kTopK).
-            sparse_mqa_tc(a, static_cast<float*>(xq_), stream);
+            sparse_mqa_tc(a, nullptr, stream);
         }
         return true;
     }
@@ -681,6 +679,7 @@ private:
     int cap_, sub_, stage_slots_;
     size_t index_budget_;
     int max_pos_;
+    bool compact_sub_ = false;
     int64_t chunk_pos0_ = -1;
     int chunk_n_ = 0;
     Fixed fixed_full_;
