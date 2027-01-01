@@ -48,19 +48,28 @@ struct PrefillSplitShares {
         return false;
     }
 
+    static bool is_ext_peer_dev(int target_dev, LayerOps* op_c) {
+        if (!op_c) return false;
+        std::string te;
+        const core::ExpertTier* t = op_c->expert_tier(te);
+        if (!t) return false;
+        for (const auto& peer : t->peers())
+            if (peer && peer->device() == target_dev) return true;
+        return false;
+    }
+
     bool stq_partner_open(int p, int nc, const int dev[kMaxSplitCards],
-                          const bool peer_mat[kMaxSplitCards][kMaxSplitCards]) const {
+                          const bool peer_mat[kMaxSplitCards][kMaxSplitCards],
+                          LayerOps* const op[kMaxSplitCards] = nullptr) const {
         for (int c = 0; c < nc; ++c)
-            if (stq[(size_t) c] && pick_partner(c, nc, dev, peer_mat) == p) return true;
+            if (stq[(size_t) c] && pick_partner(c, nc, dev, peer_mat, op ? op[c] : nullptr) == p) return true;
         return false;
     }
 
     bool stq_all_ready(int nc, int want_t, const int dev[kMaxSplitCards],
                        const bool peer_mat[kMaxSplitCards][kMaxSplitCards], LayerOps* const op[kMaxSplitCards]) const {
         for (int c = 0; c < nc; ++c) {
-            if (pick_partner(c, nc, dev, peer_mat) < 0) continue;
-            std::string te;
-            if (const core::ExpertTier* t = op[c] ? op[c]->expert_tier(te) : nullptr; t && t->peer()) continue;
+            if (pick_partner(c, nc, dev, peer_mat, op ? op[c] : nullptr) < 0) continue;
             if (!stq[(size_t) c] || stq[(size_t) c]->max_tokens() < want_t) return false;
         }
         return true;
@@ -77,15 +86,17 @@ struct PrefillSplitShares {
         }
     }
 
-    /// Picks the best idle partner card `p != c` (preferring a P2P neighbor, else the next card with a distinct device).
-    static int pick_partner(int c, int nc, const int dev[kMaxSplitCards], const bool peer_mat[kMaxSplitCards][kMaxSplitCards]) {
+    /// Picks the best idle partner card `p != c` (preferring a P2P neighbor, else the next card with a distinct
+    /// compute device that is not already an external peer device of card `c`).
+    static int pick_partner(int c, int nc, const int dev[kMaxSplitCards],
+                            const bool peer_mat[kMaxSplitCards][kMaxSplitCards], LayerOps* op_c = nullptr) {
         for (int step = 1; step < nc; ++step) {
             const int p = (c + step) % nc;
-            if (dev[p] != dev[c] && peer_mat[c][p]) return p;
+            if (dev[p] != dev[c] && peer_mat[c][p] && !is_ext_peer_dev(dev[p], op_c)) return p;
         }
         for (int step = 1; step < nc; ++step) {
             const int p = (c + step) % nc;
-            if (dev[p] != dev[c]) return p;
+            if (dev[p] != dev[c] && !is_ext_peer_dev(dev[p], op_c)) return p;
         }
         return -1;
     }
@@ -132,7 +143,7 @@ struct PrefillSplitShares {
             dr[c] = core::device_rates(dev[c]);
             std::string te;
             if (const core::ExpertTier* t = op[c] ? op[c]->expert_tier(te) : nullptr) floor_c[c] = t->free_floor();
-            partner[c] = pick_partner(c, nc, dev, peer_mat);
+            partner[c] = pick_partner(c, nc, dev, peer_mat, op[c]);
         }
         for (int c = 0; c < nc; ++c) {
             const int p = partner[c];
@@ -149,8 +160,6 @@ struct PrefillSplitShares {
             for (int c = 0; c < nc; ++c) {
                 const int p = partner[c];
                 if (p < 0 || max_stq_blob[c] == 0) continue;
-                std::string te;
-                if (const core::ExpertTier* t = op[c] ? op[c]->expert_tier(te) : nullptr; t && t->peer()) continue;
                 StqPeerPrefill::Dims d;
                 d.main_device = dev[c];
                 d.peer_device = dev[p];

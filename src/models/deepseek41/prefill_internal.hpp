@@ -79,7 +79,7 @@ public:
         return split_shares_.stq_need_reopen(nc_, std::min(cap_, total_tokens));
     }
     bool split_stq_partner_open(int card) const override {
-        return split_shares_.stq_partner_open(card, nc_, dev_, peer_mat_);
+        return split_shares_.stq_partner_open(card, nc_, dev_, peer_mat_, op_);
     }
     const std::vector<float>& route_hist(int card = 0) const override {
         static const std::vector<float> empty;
