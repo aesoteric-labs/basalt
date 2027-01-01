@@ -63,6 +63,7 @@ k_markov_bias_fallback_batch(const uint16_t* __restrict__ w2, const float* __res
                              const float* __restrict__ logits, int n_vocab, int n_slots, int slot_logit_rows,
                              int step_i, const uint32_t* __restrict__ cand_count, int cand_cap,
                              float* __restrict__ col_batch) {
+    static_assert(kDsparkMaxBatchSlots <= 32, "overflow mask is 32-bit");
     unsigned mask = 0u;
     for (int s = 0; s < n_slots; ++s) {
         if (cand_overflowed_dev(cand_count[(size_t) s * slot_logit_rows + step_i], cand_cap)) mask |= (1u << s);

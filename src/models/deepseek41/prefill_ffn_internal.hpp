@@ -29,8 +29,10 @@
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
+#include "models/deepseek41/prefill_joined_plan.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/prefill_recency.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -118,23 +120,26 @@ public:
     void set_split_share(prefill::PeerShare* share, const prefill::ShareRates& rates) override;
     void set_split_stq(StqPeerPrefill* peer, const prefill::ShareRates& rates) override;
     bool dense_rows(const void* w, int type, int rows, int cols, const float* x, int T, float* out, void* stream) override;
+    void set_hist_segments(const int* lens, int n) override {
+        if (lens && n > 1) hist_segs_.assign(lens, lens + n);
+        else hist_segs_.clear();
+    }
     const std::vector<float>& route_hist() const override { return route_hist_; }
     void abort_chunk() override;
     void clear_route_hist() override { route_hist_.clear(); }
     void detach() override;
     bool rebind(LayerOps& ops, std::string& err) override;
 private:
-    void record_route_hist(int il, const std::vector<std::vector<int32_t>>& by) {
+    void record_route_hist(int il, int T, const std::vector<std::vector<int32_t>>& by) {
         const int tl = il - tier_lo_;
         const int NE = g_.n_expert;
-        if (tl < 0 || tl >= tier_n_ || NE <= 0) return;
+        if (tl < 0 || tl >= tier_n_ || NE <= 0 || T <= 0) return;
         const size_t total = (size_t) tier_n_ * (size_t) NE;
         if (route_hist_.size() != total) route_hist_.assign(total, 0.0f);
-        if (il == tier_lo_) {
-            for (float& v : route_hist_) v *= 0.7f;
-        }
         float* const row = route_hist_.data() + (size_t) tl * (size_t) NE;
-        for (int e = 0; e < NE; ++e) row[(size_t) e] += (float) by[(size_t) e].size();
+        core::policy::accumulate_pe128_hist_segments(row, NE, T, g_.n_used, by,
+                                                     hist_segs_.empty() ? nullptr : hist_segs_.data(),
+                                                     (int) hist_segs_.size());
     }
     // prefill_ffn_stq.cpp
     bool routed_stq(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, cudaStream_t st,
@@ -279,6 +284,7 @@ private:
     const int tier_lo_;   // the global layer its tier's layer 0 covers: a tier call's index is il - tier_lo_
     const int tier_n_;    // number of layers in this card's tier
     std::vector<float> route_hist_;   // [tier_n_ * n_expert] recency-decayed routing counts from prefill chunks
+    std::vector<int> hist_segs_;      // optional packed segment lengths for multi-prompt coalesced batches
     int64_t max_rows_ = 0;               // (token, slot) rows one launch handles
     size_t slot_ = 0;
     std::vector<void*> dev_, pinned_;

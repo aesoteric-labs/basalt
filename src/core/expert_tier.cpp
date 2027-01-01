@@ -65,8 +65,10 @@ ExpertTier::~ExpertTier() {
         for (cudaEvent_t e : events_) cudaEventDestroy(e);
         for (cudaEvent_t e : out_events_) cudaEventDestroy(e);
         if (fetch_ev_) cudaEventDestroy(fetch_ev_);
-        if (fetch_wave1_ev_) cudaEventDestroy(fetch_wave1_ev_);
-        if (fetch_gu_ev_) cudaEventDestroy(fetch_gu_ev_);
+        for (int w = 0; w < kMaxFetchWaves; ++w) {
+            if (fetch_wave_ev_[w]) cudaEventDestroy(fetch_wave_ev_[w]);
+            if (fetch_wave_gu_ev_[w]) cudaEventDestroy(fetch_wave_gu_ev_[w]);
+        }
         for (cudaEvent_t e : prefetch_ev_)
             if (e) cudaEventDestroy(e);
         if (fetch_t0_) cudaEventDestroy(fetch_t0_);
@@ -82,6 +84,13 @@ ExpertTier::~ExpertTier() {
         }
         cudaFree(held_dev_);
         cudaFreeHost(held_pin_);
+        for (int s = 0; s < kPtabPatchSlots; ++s) {
+            if (ptab_patch_ev_[s]) {
+                if (ptab_patch_ring_.recorded[s]) cudaEventSynchronize(ptab_patch_ev_[s]);
+                cudaEventDestroy(ptab_patch_ev_[s]);
+            }
+        }
+        cudaFreeHost(ptab_patch_host_);
         if (ptab_ev_) {
             if (ptab_ev_recorded_) cudaEventSynchronize(ptab_ev_);
             cudaEventDestroy(ptab_ev_);
@@ -555,9 +564,13 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     busy_.assign((size_t) base_slots(), 0);
     int lo_prio = 0, hi_prio = 0;
     cudaDeviceGetStreamPriorityRange(&lo_prio, &hi_prio);
-    if (cudaEventCreateWithFlags(&fetch_ev_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&fetch_wave1_ev_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&fetch_gu_ev_, cudaEventDisableTiming) != cudaSuccess ||
+    bool wave_ev_ok = true;
+    for (int w = 0; w < kMaxFetchWaves && wave_ev_ok; ++w) {
+        wave_ev_ok = cudaEventCreateWithFlags(&fetch_wave_ev_[w], cudaEventDisableTiming) == cudaSuccess &&
+                     cudaEventCreateWithFlags(&fetch_wave_gu_ev_[w], cudaEventDisableTiming) == cudaSuccess;
+    }
+    if (!wave_ev_ok ||
+        cudaEventCreateWithFlags(&fetch_ev_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&prefetch_ev_[0], cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&prefetch_ev_[1], cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&fetch_t0_, cudaEventDefault) != cudaSuccess ||

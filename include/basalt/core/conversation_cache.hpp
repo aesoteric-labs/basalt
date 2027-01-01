@@ -55,8 +55,8 @@ struct ConversationCheckpoint {
     Source source = kTurnEnd;
     std::vector<int32_t> ids;
     std::vector<ConversationImageKey> imgs;
-    /// The model's running state, its parts as the model names them.
-    CheckpointBytes state_a, state_b, state_c, state_d, state_e;
+    /// The model's running state, its parts as the model names them (copy-on-write shared payloads).
+    SharedCheckpointBytes state_a, state_b, state_c, state_d, state_e;
     uint64_t used = 0; // upstream root-pinned/LRU checkpoint retention
     /// The turn end where the chain's latest run of exact continuations began (a request that resumed from a
     /// checkpoint, or read from the start): a template that keeps a turn's reasoning while tool calls go on and drops
@@ -69,11 +69,27 @@ struct ConversationCheckpoint {
     // Whole-session parking is currently single-GPU and rejects these parts.
     std::vector<ConversationCheckpoint> stage_parts;
 
-    size_t bytes() const {
+    template <class Fn>
+    void visit_payloads(Fn&& fn) const {
+        for (const SharedCheckpointBytes* s : {&state_a, &state_b, &state_c, &state_d, &state_e})
+            if (const CheckpointBytes* p = s->payload_id()) fn(p);
+        for (const auto& part : stage_parts) part.visit_payloads(fn);
+    }
+
+    size_t exclusive_bytes() const {
         size_t n = ids.capacity() * sizeof(int32_t) + imgs.capacity() * sizeof(ConversationImageKey) +
-               state_a.capacity() + state_b.capacity() + state_c.capacity() + state_d.capacity() + state_e.capacity() +
-               (scope.empty() ? size_t(0) : scope.capacity()) + stage_parts.capacity() * sizeof(ConversationCheckpoint);
-        for (const auto& part : stage_parts) n += part.bytes();
+                   (scope.empty() ? size_t(0) : scope.capacity()) +
+                   stage_parts.capacity() * sizeof(ConversationCheckpoint);
+        for (const auto& part : stage_parts) n += part.exclusive_bytes();
+        return n;
+    }
+
+    size_t bytes() const {
+        size_t n = exclusive_bytes();
+        std::set<const CheckpointBytes*> seen;
+        visit_payloads([&](const CheckpointBytes* p) {
+            if (seen.insert(p).second) n += p->capacity();
+        });
         return n;
     }
 };
@@ -206,12 +222,28 @@ struct SavedConversation {
     // with a layer split, the later stages' own images, one per stage, in stage order
     std::vector<SavedConversation> stage_images;
 
-    size_t bytes() const {
-        size_t n = live.bytes() + checkpoints.capacity() * sizeof(ConversationCheckpoint) +
+    template <class Fn>
+    void visit_payloads(Fn&& fn) const {
+        live.visit_payloads(fn);
+        for (const auto& c : checkpoints) c.visit_payloads(fn);
+        for (const auto& s : stage_images) s.visit_payloads(fn);
+    }
+
+    size_t exclusive_bytes() const {
+        size_t n = live.exclusive_bytes() + checkpoints.capacity() * sizeof(ConversationCheckpoint) +
                    kv.capacity() * sizeof(ConversationKv) + (scope.empty() ? size_t(0) : scope.capacity());
-        for (const auto& s : stage_images) n += s.bytes();
-        for (const auto& c : checkpoints) n += c.bytes();
+        for (const auto& s : stage_images) n += s.exclusive_bytes();
+        for (const auto& c : checkpoints) n += c.exclusive_bytes();
         for (const auto& k : kv) n += k.bytes();
+        return n;
+    }
+
+    size_t bytes() const {
+        size_t n = exclusive_bytes();
+        std::set<const CheckpointBytes*> seen;
+        visit_payloads([&](const CheckpointBytes* p) {
+            if (seen.insert(p).second) n += p->capacity();
+        });
         return n;
     }
 };
@@ -577,11 +609,16 @@ public:
         // rather than inserted over it, so the budget stays a true bound (both reviewers' cases).
         while (slot_count_ >= limit && evict_oldest(true, recycle_limit)) {}
         // Retained K/V is optional active storage: dropped FIRST, before any parked conversation (the RAM-shed
-        // contract). Eviction then runs on accounted_bytes() - the same currency admission uses - so a slot whose
-        // K/V was accounted at admission is counted when making room for this park.
-        const size_t room = enabled() ? budget_ - n - prefault_bytes() : 0;
-        if (enabled() && accounted_bytes() > room) reuse_ = {};
-        while (enabled() && accounted_bytes() > room) {
+        // contract). Eviction then runs on accounted_bytes() - the same currency admission uses - accounting for
+        // shared checkpoint payloads already resident in the cache.
+        const size_t pf = enabled() ? prefault_bytes() : 0;
+        const size_t avail = enabled() && pf <= budget_ ? budget_ - pf : 0;
+        auto fits_slot = [&]() {
+            const size_t inc = incremental_bytes(image);
+            return inc <= avail && accounted_bytes() <= avail - inc;
+        };
+        if (enabled() && !fits_slot()) reuse_ = {};
+        while (enabled() && !fits_slot()) {
             if (evict_oldest(false, recycle_limit)) continue;
             if (evict_oldest(true, recycle_limit)) continue;
             break;
@@ -591,9 +628,7 @@ public:
         if (image.last_used_ns == 0) image.last_used_ns = now;
         if (image.live.last_used_ns == 0) image.live.last_used_ns = image.last_used_ns;
         entries_.push_back(std::move(image));
-        bytes_ += n;
-        slot_bytes_ += n;
-        ++slot_count_;
+        account_insert(entries_.back());
         lock_image(entries_.back(), true);
     }
 
@@ -681,6 +716,8 @@ public:
             for (auto& e : entries_) spilled_.push_back(std::move(e));
         entries_.clear();
         segment_pool_.clear();
+        payload_refs_.clear();
+        slot_payload_refs_.clear();
         bytes_ = 0;
         slot_bytes_ = 0;
         slot_count_ = 0;
@@ -694,14 +731,26 @@ public:
         const size_t n = image.bytes();
         if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, 0, false, image.scope);
-        if (!make_room(n, held)) return false;
+        const size_t warm = prefault_bytes();
+        if (warm > budget_ - held || n > budget_ - held - warm) return false;
+        const size_t avail = budget_ - held - warm;
+        auto fits_put = [&]() {
+            const size_t inc = incremental_bytes(image);
+            return inc <= avail && accounted_bytes() <= avail - inc;
+        };
+        if (!fits_put()) reuse_ = {};
+        while (entries_.size() - slot_count_ >= slots_ || !fits_put()) {
+            if (evict_oldest(false)) continue;
+            if (evict_oldest(true)) continue;
+            break;
+        }
         image.from_slot = false;
         const uint64_t now = conversation_monotonic_ns();
         image.parked_at = image.last_hit = now;   // a re-park after take() keeps `hits`
         if (image.last_used_ns == 0) image.last_used_ns = now;
         if (image.live.last_used_ns == 0) image.live.last_used_ns = image.last_used_ns;
         entries_.push_back(std::move(image));
-        bytes_ += n;
+        account_insert(entries_.back());
         lock_image(entries_.back(), true);
         return true;
     }
@@ -756,13 +805,53 @@ private:
             locked_ranges_.erase(it);
         });
     }
+    // Unique shared checkpoint payload accounting: a payload shared across multiple parked entries is counted once.
+    size_t incremental_bytes(const SavedConversation& e) const {
+        size_t add = e.exclusive_bytes();
+        std::set<const CheckpointBytes*> seen;
+        e.visit_payloads([&](const CheckpointBytes* p) {
+            if (seen.insert(p).second && payload_refs_.find(p) == payload_refs_.end()) add += p->capacity();
+        });
+        return add;
+    }
+    void account_insert(const SavedConversation& e) {
+        const size_t ex = e.exclusive_bytes();
+        bytes_ += ex;
+        if (e.from_slot) {
+            slot_bytes_ += ex;
+            ++slot_count_;
+        }
+        std::set<const CheckpointBytes*> seen;
+        e.visit_payloads([&](const CheckpointBytes* p) {
+            if (!seen.insert(p).second) return;
+            if (++payload_refs_[p] == 1) bytes_ += p->capacity();
+            if (e.from_slot && ++slot_payload_refs_[p] == 1) slot_bytes_ += p->capacity();
+        });
+    }
     // the bookkeeping of an entry that has left `entries_`: its lock goes with it, whether the image goes back to a
     // session (take), to the tier below (a spill) or to the allocator (an eviction)
     void forget(const SavedConversation& e) {
         lock_image(e, false);
-        const size_t n = e.bytes();
-        bytes_ -= n;
-        if (e.from_slot) { slot_bytes_ -= n; --slot_count_; }
+        const size_t ex = e.exclusive_bytes();
+        bytes_ -= ex;
+        if (e.from_slot) {
+            slot_bytes_ -= ex;
+            --slot_count_;
+        }
+        std::set<const CheckpointBytes*> seen;
+        e.visit_payloads([&](const CheckpointBytes* p) {
+            if (!seen.insert(p).second) return;
+            if (auto it = payload_refs_.find(p); it != payload_refs_.end() && --it->second == 0) {
+                bytes_ -= p->capacity();
+                payload_refs_.erase(it);
+            }
+            if (e.from_slot) {
+                if (auto it = slot_payload_refs_.find(p); it != slot_payload_refs_.end() && --it->second == 0) {
+                    slot_bytes_ -= p->capacity();
+                    slot_payload_refs_.erase(it);
+                }
+            }
+        });
     }
     // the entry that leaves first: under Lru the oldest of one kind (an idle slot's or a budgeted one); under the
     // value policy the lowest score instead -- expected prefill tokens saved per MiB of RAM kept, (1 + hits) over
@@ -803,6 +892,7 @@ private:
     }
     size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0;
     size_t slot_bytes_ = 0, slot_count_ = 0;
+    std::map<const CheckpointBytes*, size_t> payload_refs_, slot_payload_refs_;
     const HostRangeLock* range_lock_ = nullptr;   // parks K/V out of the OS's reach while it stays parked
     std::function<size_t()> cap_of_;              // the most bytes held locked at once, read at each park
     size_t locked_ = 0;

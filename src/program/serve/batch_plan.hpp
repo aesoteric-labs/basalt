@@ -415,9 +415,9 @@ inline bool should_use_draft_cost(bool reproducible, int max_window, bool split_
 /// U(x) = E (1 - (1 - k / E)^x) is the expected unique experts routed by `x` effective independent rows (E experts, k
 /// a row) and `rho` in (0, 1] models same-slot temporal expert locality across the `d` draft rows. (a, b, c) are fitted
 /// by exact active-set non-negative least squares using unbiased deterministic feature/prediction IRLS scaling with
-/// scale-invariant ridge, profiled over candidate `rho` values. Concurrency buckets ({1}, {2..3}, {4..5}, {6+}) fit
-/// their own (a, b, c) once anchored so low-concurrency rounds never under-price high-concurrency miss costs, falling
-/// back to the global multi-concurrency fit before a bucket calibrates. Until the fit holds across distinct widths,
+/// scale-invariant ridge, profiled over candidate `rho` values. Concurrency buckets ({1}, {2..3}, {4..5}, {6..8},
+/// {9..15}, {16+}) fit their own (a, b, c) once anchored so low-concurrency rounds never under-price high-concurrency
+/// miss costs, falling back to the global multi-concurrency fit before a bucket calibrates. Until the fit holds across distinct widths,
 /// rounds take full windows with paired structured probes at 0, 1/3, and 2/3 of available draft room; once calibrated,
 /// bounded periodic width refreshes prevent narrow-band selection-bias drift.
 /// Adapted from NInfer (Apache-2.0), src/models/common/speculative/cost_model.cpp and controller.cpp.
@@ -427,6 +427,8 @@ public:
         e_ = n_expert;
         k_ = k;
     }
+    void set_can_skip_draft(bool on) { can_skip_draft_ = on; }
+    void note_fresh_batch() { last_max_take_ = -1; }
     double uniq_eff(int n_slots, int rows, double rho) const {
         if (e_ <= 0 || k_ <= 0) return 0.0;
         const int ns = std::clamp(n_slots, 1, std::max(1, rows));
@@ -502,12 +504,21 @@ public:
     }
     /// Independent-row convenience overload (`n_slots == rows`).
     void observe(int rows, double ms) { observe(rows, rows, ms); }
-    /// Fixed non-window per-round overhead (drafter pass + accept/commit/emit) took `ms`.
-    void observe_draft(double ms) {
+    /// Per-round skippable drafter overhead took `ms` at concurrency `n_slots`.
+    void observe_draft(int n_slots, double ms) {
         if (!(ms > 0.0) || !std::isfinite(ms)) return;
-        if (nd_ >= 4 && draft_ms_ > 0.0) ms = std::min(ms, std::max(draft_ms_ * 3.0, draft_ms_ + 25.0));
-        draft_ms_ = nd_ == 0 ? ms : draft_ms_ + 0.1 * (ms - draft_ms_);
-        ++nd_;
+        const auto ema = [](double& val, int64_t& cnt, double x) {
+            if (cnt >= 4 && val > 0.0) x = std::min(x, std::max(val * 3.0, val + 25.0));
+            val = cnt == 0 ? x : val + 0.1 * (x - val);
+            ++cnt;
+        };
+        ema(draft_ms_, nd_, ms);
+        if (n_slots > 0) ema(b_draft_ms_[bucket_of(n_slots)], b_nd_[bucket_of(n_slots)], ms);
+    }
+    void observe_draft(double ms) { observe_draft(0, ms); }
+    double draft_ms_for(int n_slots) const {
+        if (n_slots > 0 && b_nd_[bucket_of(n_slots)] > 0) return b_draft_ms_[bucket_of(n_slots)];
+        return draft_ms_;
     }
     bool ready() const { return ok_; }
     double rho() const { return kRhos[best_rho_]; }
@@ -522,8 +533,9 @@ public:
     /// Maximum drafts to ask the drafter to generate for the next round at concurrency `n_next`, given `slot_taken`
     /// drafts verified by this slot this round (or -1 if it had no drafts to offer) and `max_drafts = max_window - 1`.
     /// Keeps full `max_drafts` while calibrating, on concurrency drops/expansions, or ahead of probe/refresh rounds.
+    /// Returns 0 on calibrated steady rounds where zero drafts outperformed speculative drafting for every slot.
     int next_draft_cap(int n_next, int slot_taken, int max_drafts) const {
-        if (max_drafts <= 1) return std::max(0, max_drafts);
+        if (max_drafts <= 0) return 0;
         if (!ok_ || n_next <= 0 || last_was_probe_) return max_drafts;
         if (n_probe_left_ > 0 && n_next == probe_n_) return max_drafts;
         if ((rounds_ + 1) % kRefreshEvery == 0) return max_drafts;
@@ -533,6 +545,8 @@ public:
         const int hi_n = probed_max_n_ > 0 ? std::max(obs_max_n_, probed_max_n_) : obs_max_n_;
         if (hi_n > 0 && (n_next > hi_n || n_next < lo_n)) return max_drafts;
         if (last_share_n_ > 0 && n_next < last_share_n_) return max_drafts;
+        if (can_skip_draft_ && last_max_take_ == 0 && slot_taken <= 0) return 0;
+        if (max_drafts == 1) return 1;
         const int base = slot_taken >= 0 ? slot_taken : std::max(1, last_max_take_);
         return std::clamp(base + 1, 1, max_drafts);
     }
@@ -572,20 +586,24 @@ public:
                     new_n = true;
                 }
             }
-            double tok = n, best = n / (predict(n, n) + draft_ms_);
+            // Zero-draft decode skips draft_batch when supported, so m == 0 pays no drafter latency.
+            const double dms = draft_ms_for(n);
+            double tok = n, best = n / (predict(n, n) + (can_skip_draft_ ? 0.0 : dms));
             take = 0;
             for (int m = 1; m <= room; ++m) {
                 tok += marg[(size_t) m - 1].first;
-                const double v = tok / (predict(n, n + m) + draft_ms_);
+                const double v = tok / (predict(n, n + m) + dms);
                 if (v > best) {
                     best = v;
                     take = m;
                 }
             }
-            if (!new_n && n_probe_left_ > 0 && n == probe_n_ && room > 0 && marg[0].first >= 0.5 && rounds_ % 2 == 0) {
-                take = n_probe_left_ > 2 ? room : room / 3;
+            if (!new_n && n_probe_left_ > 0 && n == probe_n_ && room > 0 && rounds_ % 2 == 0) {
                 --n_probe_left_;
-                was_probe = true;
+                if (marg[0].first >= 0.5) {
+                    take = n_probe_left_ >= 2 ? room : room / 3;
+                    was_probe = true;
+                }
             } else if (!new_n && room > 0 && marg[0].first >= 0.5 && rounds_ % kRefreshEvery == 0) {
                 // Bounded periodic anchor refresh keeps both wide and narrow widths represented in the decaying
                 // Gram matrix so a transient miss spike cannot trap the controller in a narrow-band spiral.
@@ -608,7 +626,7 @@ public:
         }
         last_share_n_ = n;
         last_was_probe_ = was_probe;
-        if (!was_probe) last_max_take_ = max_take;
+        if (!was_probe && room > 0) last_max_take_ = max_take;
         return out;
     }
     std::string describe() const {
@@ -619,19 +637,21 @@ public:
         char b[224];
         std::snprintf(b, sizeof b,
                       "t(n, R) = %.3f + %.4f R + %.4f U(n + %.2f d) ms, drafter %.3f ms (%s%s, %lld windows)",
-                      p[0], p[1], p[2], r, draft_ms_, ok_ ? "fitted" : "calibrating",
+                      p[0], p[1], p[2], r, draft_ms_for(last_share_n_), ok_ ? "fitted" : "calibrating",
                       use_b ? " bucket" : "", (long long) n_);
         return b;
     }
 private:
-    static constexpr int kBuckets = 4;            // {1}, {2..3}, {4..5}, {6+}
+    static constexpr int kBuckets = 6;            // {1}, {2..3}, {4..5}, {6..8}, {9..15}, {16+}
     static constexpr double kKeep = 0.997;        // an old window's weight fades by this a window (half-life ~230)
     static constexpr int64_t kRefreshEvery = 256; // periodic anchor probe cadence once calibrated
     static constexpr double kDriftLo = 0.65, kDriftHi = 1.50;
     static constexpr int kDriftStreak = 8;
     static constexpr int kNumRhos = 5;
     static constexpr double kRhos[kNumRhos] = {0.20, 0.35, 0.50, 0.70, 1.00};
-    static int bucket_of(int n_slots) { return n_slots <= 1 ? 0 : n_slots <= 3 ? 1 : n_slots <= 5 ? 2 : 3; }
+    static int bucket_of(int n_slots) {
+        return n_slots <= 1 ? 0 : n_slots <= 3 ? 1 : n_slots <= 5 ? 2 : n_slots <= 8 ? 3 : n_slots <= 15 ? 4 : 5;
+    }
     // Exact active-set 3-variable NNLS on unit-RMS scaled columns with a scale-invariant relative ridge,
     // enumerating all 7 non-empty active subsets so correlated (R, U) columns converge cleanly.
     // Single-concurrency MoE fits keep a moderate ridge on linear slope `b` (2e-3) to prevent collinear jitter
@@ -755,19 +775,18 @@ private:
     int e_ = 0, k_ = 0;
     double m_[kNumRhos][3][3] = {}, v_[kNumRhos][3] = {}, y2_[kNumRhos] = {}, p_[3] = {}, w_ = 0.0;
     double bm_[kBuckets][kNumRhos][3][3] = {}, bv_[kBuckets][kNumRhos][3] = {}, by2_[kBuckets][kNumRhos] = {};
-    double bp_[kBuckets][3] = {}, bw_[kBuckets] = {};
+    double bp_[kBuckets][3] = {}, bw_[kBuckets] = {}, b_draft_ms_[kBuckets] = {};
     double draft_ms_ = 0.0;
-    int64_t n_ = 0, nd_ = 0, rounds_ = 0, probes_ = 0, refresh_phase_ = 0, bn_[kBuckets] = {};
+    int64_t n_ = 0, nd_ = 0, rounds_ = 0, probes_ = 0, refresh_phase_ = 0, bn_[kBuckets] = {}, b_nd_[kBuckets] = {};
     int min_rows_ = 1 << 30, max_rows_ = 0;
-    int b_min_rows_[kBuckets] = {1 << 30, 1 << 30, 1 << 30, 1 << 30}, b_max_rows_[kBuckets] = {};
+    int b_min_rows_[kBuckets] = {1 << 30, 1 << 30, 1 << 30, 1 << 30, 1 << 30, 1 << 30}, b_max_rows_[kBuckets] = {};
     int obs_min_n_ = 0, obs_max_n_ = 0, probed_min_n_ = 0, probed_max_n_ = 0, probe_n_ = 0, n_probe_left_ = 0;
     int b_obs_min_n_[kBuckets] = {}, b_obs_max_n_[kBuckets] = {};
     int b_drift_streak_[kBuckets] = {};
-    int best_rho_ = 1, b_rho_[kBuckets] = {1, 1, 1, 1};
-    int last_share_n_ = 0, last_max_take_ = 0;
+    int best_rho_ = 1, b_rho_[kBuckets] = {1, 1, 1, 1, 1, 1};
+    int last_share_n_ = 0, last_max_take_ = -1;
     bool b_ok_[kBuckets] = {}, b_probed_[kBuckets] = {};
-    bool last_wide_refresh_ = false, last_was_probe_ = false;
-    bool ok_ = false;
+    bool last_wide_refresh_ = false, last_was_probe_ = false, can_skip_draft_ = true, ok_ = false;
 };
 
 /// Whether a round runs every ready slot (arm 0) or one of them while the others wait (arm 1): on a model whose rows of

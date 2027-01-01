@@ -225,7 +225,7 @@ void run_format(const char* name, bool int8, bool q4, bool hybrid, int dst_dev, 
     CHECK(std::vector<uint8_t>(w.state_a.begin(), w.state_a.end()) == want);
     CHECK(std::vector<uint8_t>(w.state_b.begin(), w.state_b.end()) == std::vector<uint8_t>(c.state_b.begin(), c.state_b.end()));
     for (int64_t q = 0; q < g.n_qsa_layers(); ++q) {
-        auto slice = [q](const CheckpointBytes& b, uint64_t each) {
+        auto slice = [q](const SharedCheckpointBytes& b, uint64_t each) {
             return std::vector<uint8_t>(b.begin() + (std::ptrdiff_t) (q * each), b.begin() + (std::ptrdiff_t) ((q + 1) * each));
         };
         if (q < q0) {

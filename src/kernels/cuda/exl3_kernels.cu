@@ -147,8 +147,10 @@ void exl3_expert_grouped(const NativeExpertLayout& L, const unsigned long long* 
     const unsigned gy = (unsigned) ((grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups);
     const unsigned ce = (unsigned) cap_entries;
 
-    exl3_in_kernel<<<dim3((unsigned) (2 * ne / kHad), ce), kHad, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, x, xa, vec_off,
-                                                                       nullptr, ne, nf, (long long) cap_entries);
+    const dim3 in_grid((unsigned) (2 * ne / kHad), ce);
+    exl3_in_kernel<<<in_grid, kHad, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, x, xa, vec_off,
+                                            nullptr, ne, nf, (long long) cap_entries);
+    pdl_note_plain(in_grid);
     PdlScope pdl(true);   // the four after the first start early (the plan and the weights predate the call)
     RowsArgs a{grp_ptr, grp_start, n_groups, xa, gu, 0, L.up_off, (long long) cap_entries, 2, ne, nf};
     if (cpu::stq_pair_supported(L.gu_type)) launch_pair_rows(cpu::stq_pair_n(L.gu_type), dim3((unsigned) (2 * nf / 16), gy), s, a);
@@ -191,8 +193,10 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
     float* gu = (float*) (p + sp.gu_off_unfused);
     const unsigned ce = (unsigned) cap_entries;
 
-    exl3_in_kernel<<<dim3((unsigned) (2 * ne / kHad), ce), kHad, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, x, xa,
-                                                                         0, grp_vec_off, ne, nf, (long long) cap_entries);
+    const dim3 in_grid((unsigned) (2 * ne / kHad), ce);
+    exl3_in_kernel<<<in_grid, kHad, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, x, xa,
+                                            0, grp_vec_off, ne, nf, (long long) cap_entries);
+    pdl_note_plain(in_grid);
     PdlScope pdl(true);
     const bool gu_fused = try_launch_pair_v8_gu_mid(grp_ptr, grp_start, gu_grp_idx, grp_vec_off, gu_buckets,
                                                     n_gu_buckets, xa, ha_fused, (long long) cap_entries, ne, nf,

@@ -328,7 +328,7 @@ bool KernelOps::attention_batch(int il, int64_t pos0, int n_tokens, const int32_
     return batch_->run(il, pos0, n_tokens, x, out, stream, err);
 }
 
-bool KernelOps::open_batch(int max_tokens, std::string& err) {
+bool KernelOps::open_batch(int max_tokens, std::string& err, int attn_sub_cap) {
     close_batch();
     core::OnDevice here(dev_);   // the batch attention's workspaces live on this card
     AttnCaches c;
@@ -342,7 +342,9 @@ bool KernelOps::open_batch(int max_tokens, std::string& err) {
     c.freq[1] = freq_[1];
     c.rope = rope_;
     c.device = dev_;
-    const bool cacheable = prefillp::attn_batch_cacheable(max_tokens, prefillp::short_chunk(m_.prompt_dims()));
+    const bool compact_joined = attn_sub_cap > 0 && attn_sub_cap < max_tokens;
+    const bool cacheable =
+        !compact_joined && prefillp::attn_batch_cacheable(max_tokens, prefillp::short_chunk(m_.prompt_dims()));
     std::shared_ptr<AttnBatch> stale;
     {
         std::lock_guard<std::mutex> lk(m_.shared_prefill_mutex());
@@ -361,7 +363,7 @@ bool KernelOps::open_batch(int max_tokens, std::string& err) {
         return true;
     }
     stale.reset();   // free superseded idle shared AttnBatch VRAM before allocating a new one
-    std::shared_ptr<AttnBatch> fresh = make_attn_batch(m_, c, max_tokens, ctx_, err);
+    std::shared_ptr<AttnBatch> fresh = make_attn_batch(m_, c, max_tokens, ctx_, err, compact_joined ? attn_sub_cap : 0);
     if (!fresh) return false;
     if (cacheable) {
         std::lock_guard<std::mutex> lk(m_.shared_prefill_mutex());

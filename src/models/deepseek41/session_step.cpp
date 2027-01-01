@@ -40,13 +40,19 @@ void Session::finish_read(ngram::PleReader::Ticket& t) {
     t = {};
 }
 
-// Layer k's Engram rows of the window's `T` rows: both reads landed, dequantized into the mapped rows.
-bool Session::engram_rows_of(size_t k, int T, std::string& err) {
-    const EngramInfo& en = m_.pack().engram;
+// Collects layer k's pending PleReader reads into `eraw_[k]` without CPU dequantization.
+bool Session::engram_collect_of(size_t k, std::string& err) {
     for (ngram::PleReader::Ticket& t : eread_[k]) {
         if (t.id && !m_.engram_reader().collect(t, err)) return false;
         t = {};
     }
+    return true;
+}
+
+// Layer k's Engram rows of the window's `T` rows: both reads landed, dequantized into the mapped rows.
+bool Session::engram_rows_of(size_t k, int T, std::string& err) {
+    if (!engram_collect_of(k, err)) return false;
+    const EngramInfo& en = m_.pack().engram;
     for (int r = 0; r < en.hash.n_cols() * T; ++r)
         engram_row_f32(en.type, en.row_values, eraw_[k].data() + (size_t) r * en.row_bytes, erow_h_[k] + (size_t) r * 256);
     return true;
@@ -59,6 +65,79 @@ bool Session::engram_project_of(int il, int T, void* s, float* erow, void* q8, f
     if (!kvw) return false;
     const int n_cols = m_.pack().engram.hash.n_cols();
     dense_f32(*kvw, erow, q8, ekv, n_cols * 256, (int) (5 * g_.n_embd), T, s);
+    return true;
+}
+
+// Coalesced Engram pass for a batch window on card `c`: gathers every segment's pending host rows into one contiguous
+// pinned staging slice, uploads compact raw rows + GPU dequantizes (or CPU-dequantizes for unsupported formats),
+// projects `engram_kv.weight` once across all `v.w.rows` rows, and applies `engram_apply` in one launch.
+bool Session::run_batch_engram_layer(int il, int c, const model::BatchView& v, void* st) {
+    const EngramInfo& en = m_.pack().engram;
+    const size_t n = (size_t) g_.n_embd;
+    const int R = v.w.rows;
+    const int n_cols = en.hash.n_cols();
+    std::string err;
+    for (size_t k = 0; k < en.layers.size(); ++k) {
+        if (en.layers[k] != il) continue;
+        const DevTensor* gw = m_.tensor(il, "engram_gate.weight");
+        const DevTensor* kvw = m_.tensor(il, "engram_kv.weight");
+        if (!gw || !kvw) return fail("layer " + std::to_string(il) + " has no Engram tensors");
+        EngramArgs ea;
+        ea.n_embd = (int) n;
+        WindowRows* wr = rows_[(size_t) c].get();
+        const int cslot = (wr && k < wr->engram_card_slot.size()) ? wr->engram_card_slot[k] : -1;
+        const bool gpu_dq = wr && wr->batch_engram_gpu_dequant != 0 && wr->batch_eraw && wr->h_batch_eraw;
+        const bool cpu_dq = wr && !gpu_dq && wr->h_batch_erow;
+        if (wr && cslot >= 0 && wr->batch_ekv && wr->batch_erow && R <= wr->batch_engram_rows && (gpu_dq || cpu_dq)) {
+            const int hslot = (int) ((unsigned) v.handoff_slot % (unsigned) WindowRows::kHandoffSlots);
+            const size_t stage_idx = (size_t) cslot * WindowRows::kHandoffSlots + (size_t) hslot;
+            if (gpu_dq) {
+                const size_t tok_raw = (size_t) n_cols * en.row_bytes;
+                uint8_t* h_raw = wr->h_batch_eraw + stage_idx * (size_t) wr->batch_engram_rows * tok_raw;
+                for (int i = 0; i < v.n; ++i) {
+                    Session* s = static_cast<Session*>(v.ss[i]);
+                    const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
+                    if (!s->engram_collect_of(k, err)) return fail(err);
+                    std::memcpy(h_raw + (size_t) sg.row0 * tok_raw, s->eraw_[k].data(), (size_t) sg.rows * tok_raw);
+                }
+                DS_CUDA(cudaMemcpyAsync(wr->batch_eraw, h_raw, (size_t) R * tok_raw, cudaMemcpyHostToDevice,
+                                        (cudaStream_t) st));
+                kernels::pdl_state().plain = 1;
+                if (wr->batch_engram_gpu_dequant == 1)
+                    engram_dequant_mxfp8_f32(wr->batch_eraw, (int64_t) R * n_cols * 8, wr->batch_erow, st);
+                else
+                    kernels::iq_dequant_f32(en.type, wr->batch_eraw, (int64_t) R * n_cols * 256, wr->batch_erow, st);
+                kernels::pdl_state().plain = 1;
+            } else {
+                const size_t tok_f32 = (size_t) n_cols * 256;
+                float* h_f32 = wr->h_batch_erow + stage_idx * (size_t) wr->batch_engram_rows * tok_f32;
+                for (int i = 0; i < v.n; ++i) {
+                    Session* s = static_cast<Session*>(v.ss[i]);
+                    const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
+                    if (!s->engram_collect_of(k, err)) return fail(err);
+                    float* dst = h_f32 + (size_t) sg.row0 * tok_f32;
+                    for (int r = 0; r < n_cols * sg.rows; ++r)
+                        engram_row_f32(en.type, en.row_values, s->eraw_[k].data() + (size_t) r * en.row_bytes,
+                                       dst + (size_t) r * 256);
+                }
+                DS_CUDA(cudaMemcpyAsync(wr->batch_erow, h_f32, (size_t) R * tok_f32 * sizeof(float),
+                                        cudaMemcpyHostToDevice, (cudaStream_t) st));
+                kernels::pdl_state().plain = 1;
+            }
+            dense_f32(*kvw, wr->batch_erow, q8_, wr->batch_ekv, n_cols * 256, (int) (5 * n), R, st);
+            engram_apply(wr->batch_ekv, (const float*) gw->ptr, nullptr, R, ea, x_, st);
+            continue;
+        }
+        for (int i = 0; i < v.n; ++i) {
+            Session* s = static_cast<Session*>(v.ss[i]);
+            const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
+            if (!s->engram_rows_of(k, sg.rows, err)) return fail(err);
+            if (!s->engram_project_of(il, sg.rows, st, s->erow_d_on(k, c), s->eq8_on(k, c), s->ekv_on(k, c)))
+                return fail("layer " + std::to_string(il) + " has no Engram tensors");
+            engram_apply(s->ekv_on(k, c), (const float*) gw->ptr, nullptr, sg.rows, ea,
+                         x_ + (size_t) sg.row0 * kHcMult * n, st);
+        }
+    }
     return true;
 }
 

@@ -21,6 +21,11 @@ int SessionRuntime::init_before_input() {
         bs.resize((size_t) o.batch);
         slot_sampling.resize((size_t) o.batch);
     }
+    prefill_pacer_.configure((double) o.prefill_gap_ms, o.prefill_min_chunk);
+    if (o.prefill_gap_ms > 0 || o.prefill_min_chunk > 0) {
+        basalt::log::info("basalt serve", "concurrent prefill pacing: gap_ms=%d min_chunk=%d",
+                          o.prefill_gap_ms, o.prefill_min_chunk);
+    }
     conversations.emplace((size_t) o.conversation_cache_mib << 20, (size_t) o.conversation_cache_slots,
                           o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value);
     if (o.conversation_cache_mib > 0 && o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value)
@@ -125,7 +130,7 @@ void SessionRuntime::print_info() {
     // continuous: the slots are state slots over a KV pool; every request runs in a slot, a lone one too (its window is
     // the solo window), so no request moves between the solo session and a slot
     const bool continuous = o.batch > 0 && !sessions_[0]->kv_pool_line().empty();
-    const int pb_rows = o.batch >= 2 ? sessions_[0]->prefill_batch_rows() : 0;
+    const int pb_rows = o.batch >= 2 ? effective_prefill_batch_rows() : 0;
     const std::string slots = o.batch > 0 ? " batch_slots=" + std::to_string(o.batch) + " slot_cache=" +
                                                 std::to_string(o.prompt_cache > 0 ? 1 : 0) + " slot0_solo=1 solo_any_slot=1" +
                                                 (continuous ? " continuous=1" : "") + (slot_logit_bias() ? " slot_bias=1" : "") +

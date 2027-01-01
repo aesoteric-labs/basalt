@@ -131,6 +131,8 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::ppl_out: o.ppl_out = text; break;
     case Flag::vram_reserve_mib: o.vram_reserve_mib = (int) v.number; o.vram_reserve_given = true; break;
     case Flag::max_running: o.max_running = (int) v.number; break;   // a model of one slot has no slot flags: the table leaves it out
+    case Flag::prefill_gap_ms: o.prefill_gap_ms = (int) v.number; break;
+    case Flag::prefill_min_chunk: o.prefill_min_chunk = (int) v.number; break;
     case Flag::grammar: o.grammar = text == "on"; break;
     case Flag::script_filter:
         o.script_filter = text == "auto"        ? CommonOptions::ScriptFilter::auto_mode

@@ -177,12 +177,13 @@ struct ServePrefillCost {
 
 /// Greedily packs ready segments into waves whose combined token count does not exceed `cap` (and, when `cost` is
 /// ready with `target_ms > 0`, whose predicted 2-feature `(rows, attention_pairs)` latency stays within the wave's
-/// latency budget). Segments with `tokens > cap` (or when `cap <= 0`) stay isolated in single-element waves so they
-/// fall straight through the single-prompt chunked path without blocking smaller siblings from coalescing.
-/// Preserves relative order within each wave and guarantees every valid item (`tokens > 0`) appears in exactly one wave.
+/// latency budget once combined tokens exceed `min_wave_tokens`). Segments with `tokens > cap` (or when `cap <= 0`)
+/// stay isolated in single-element waves so they fall straight through the single-prompt chunked path without blocking
+/// smaller siblings from coalescing. Preserves relative order within each wave and guarantees every valid item
+/// (`tokens > 0`) appears in exactly one wave.
 inline std::vector<std::vector<int>> plan_prefill_waves(const std::vector<BatchAdmitItem>& items, int cap,
                                                         const ServePrefillCost* cost = nullptr,
-                                                        double target_ms = 0.0) {
+                                                        double target_ms = 0.0, int min_wave_tokens = 0) {
     std::vector<std::vector<int>> waves;
     if (items.empty()) return waves;
     const bool use_cost = cost != nullptr && cost->ready() && std::isfinite(target_ms) && target_ms > 0.0;
@@ -201,15 +202,17 @@ inline std::vector<std::vector<int>> plan_prefill_waves(const std::vector<BatchA
         double wave_budget = target_ms;
         for (size_t j = i; j < items.size(); ++j) {
             if (placed[j] || items[j].tokens <= 0 || items[j].tokens > cap) continue;
-            if (sum_rows + items[j].tokens > cap) continue;
+            const int64_t next_rows = sum_rows + items[j].tokens;
+            if (next_rows > cap) continue;
             const double item_pairs = prefill_attention_pairs(items[j].pos, items[j].tokens);
-            if (use_cost && !wave.empty()) {
-                const double pred = ln.predict((double) (sum_rows + items[j].tokens), sum_pairs + item_pairs);
+            const bool below_min_wave = min_wave_tokens > 0 && next_rows <= (int64_t) min_wave_tokens;
+            if (use_cost && !wave.empty() && !below_min_wave) {
+                const double pred = ln.predict((double) next_rows, sum_pairs + item_pairs);
                 if (pred > wave_budget) continue;
             }
             placed[j] = 1;
             wave.push_back(items[j].member);
-            sum_rows += items[j].tokens;
+            sum_rows = next_rows;
             sum_pairs += item_pairs;
             if (use_cost && wave.size() == 1)
                 wave_budget = std::max(target_ms, ln.predict((double) sum_rows, sum_pairs));

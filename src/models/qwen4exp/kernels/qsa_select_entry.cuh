@@ -238,7 +238,7 @@ bool topk_cluster_launch(const float* scores, const int32_t* steps, int64_t nq, 
     cfg.stream = (cudaStream_t) stream;
     cfg.attrs = at;
     cfg.numAttrs = 1;
-    if (pdl_launch_wanted()) {   // a dependent of the scores kernel
+    if (pdl_launch_wanted(pdl_grid_blocks(cfg.gridDim))) {   // a dependent of the scores kernel
         at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
         at[1].val.programmaticStreamSerializationAllowed = 1;
         cfg.numAttrs = 2;

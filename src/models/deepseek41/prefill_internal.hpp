@@ -21,6 +21,7 @@
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/prefill.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"
+#include "models/deepseek41/prefill_joined_plan.hpp"
 #include "models/deepseek41/prefill_split.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
 
@@ -56,7 +57,7 @@ inline float elapsed_ms(cudaEvent_t a, cudaEvent_t b) {
 
 class PrefillImpl final : public Prefill {
 public:
-    PrefillImpl(DsModel& m, LayerOps* const* ops, void* const* stream, int n_cards, int cap);
+    PrefillImpl(DsModel& m, LayerOps* const* ops, void* const* stream, int n_cards, int cap, int attn_cap = 0);
     ~PrefillImpl() override;
 
     bool init(std::string& err);
@@ -219,6 +220,7 @@ private:
     DsModel& m_;
     const Geometry& g_;
     int cap_;
+    int attn_cap_;
     int nc_ = 1;
     bool peer_[kMaxSplitCards - 1] = {};
     bool peer_mat_[kMaxSplitCards][kMaxSplitCards] = {};

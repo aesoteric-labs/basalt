@@ -363,10 +363,11 @@ void dequant_matrices(int type, DqArgs& a, int nm, cudaStream_t s) {
     if (cpu::stq_pair_supported(type)) {   // PAIR1: the same launch, the pair codebook and the pair-major tile order
         switch (cpu::stq_pair_n(type)) {
 #define X(N)                                                                                        \
-    case N:                                                                                         \
-        set_smem<0, N>();                                                                           \
-        exl3_dequant_kernel<0, N><<<(unsigned) base, kDqT, kDqSmem, s>>>(a);                        \
-        break;
+    case N: {                                                                                       \
+        const size_t smem = set_smem<0, N>();                                                       \
+        exl3_dequant_kernel<0, N><<<(unsigned) base, kDqT, smem, s>>>(a);                           \
+        break;                                                                                      \
+    }
             STQ_PAIR_RATES(X)
 #undef X
             default: basalt::log::error("basalt", "exl3 dequantizer: PAIR1 type %d", type); std::exit(1);
@@ -376,10 +377,11 @@ void dequant_matrices(int type, DqArgs& a, int nm, cudaStream_t s) {
     }
     switch (cpu::exl3_k2(type)) {
 #define X(K2)                                                                                 \
-    case K2:                                                                                  \
-        set_smem<K2, 0>();                                                                    \
-        exl3_dequant_kernel<K2, 0><<<(unsigned) base, kDqT, kDqSmem, s>>>(a);                 \
-        break;
+    case K2: {                                                                                \
+        const size_t smem = set_smem<K2, 0>();                                                \
+        exl3_dequant_kernel<K2, 0><<<(unsigned) base, kDqT, smem, s>>>(a);                    \
+        break;                                                                                \
+    }
         EXL3_RATES(X)
 #undef X
         default: basalt::log::error("basalt", "exl3 dequantizer: type %d", type); std::exit(1);

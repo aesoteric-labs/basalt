@@ -259,18 +259,69 @@ int main() {
         CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (RTX 3090) is sm_86; the main card must be " + kOurs);
         CHECK_STR(pick("1,0", v, "peer").error, "gpu 1,0: GPU 1 (RTX 3090) is sm_86; the main card must be " + kOurs);
     } else {
-        // Mixed Ampere (sm_86) and Turing (sm_75) cards: sm_86 runs main/peer/split/tensor; sm_75 is refused.
+        // Mixed Ampere (sm_86) and Turing (sm_75) cards: sm_86 runs main/peer/split/tensor; sm_75 is a peer only with -DPEER_TURING=ON.
         const std::vector<GpuCard> v = {card(0, "RTX 3090", 8, 6, 936, 24), card(1, "RTX 2080 Ti", 7, 5, 616, 11),
                                         card(2, "RTX 3090", 8, 6, 936, 24), card(3, "RTX 3080 Ti", 8, 6, 912, 12)};
         CHECK_STR(cards(pick("0,2,3", v, "peer")), "0,2,3");
         CHECK_STR(cards(pick("0,2,3", v, "split")), "0,2,3");
         CHECK_STR(cards(pick("0,2,3", v, "tensor")), "0,2,3");
-        CHECK_STR(pick("all", v, "peer").error, "gpu-mode peer: GPU 1 (RTX 2080 Ti) is sm_75; peer runs on sm_86 cards");
+#if defined(BASALT_PEER_TURING)
+        CHECK_STR(cards(pick("all", v, "peer")), "0,1,2,3");
+#else
+        CHECK_STR(pick("all", v, "peer").error,
+                  "gpu-mode peer: GPU 1 (RTX 2080 Ti) is sm_75; peer takes sm_75 in a -DPEER_TURING=ON build");
+#endif
         CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (RTX 2080 Ti) is sm_75; the main card must be sm_86");
     }
-    // An Ada (sm_89) card: never the main card; a peer only in a -DPEER_ADA=ON build; never in split or tensor
+    // A Turing (sm_75) card: never main, never card 1 of split or tensor; allowed as peer or trailing split+peer
+    // (idx >= 2) only in a -DPEER_TURING=ON build, and only for models with peer_turing (+ split_peer for split).
     {
-        const std::vector<GpuCard> v = {card(0, "RTX 5080", kOursMajor, kOursMinor, 960, 16), card(1, "RTX 4060 Ti", 8, 9, 288, 16)};
+        const std::vector<GpuCard> v = {card(0, "RTX A6000", kOursMajor, kOursMinor, 768, 48),
+                                        card(1, "Quadro RTX 8000", 7, 5, 672, 48),
+                                        card(2, "RTX A6000", kOursMajor, kOursMinor, 768, 48),
+                                        card(3, "RTX A6000", kOursMajor, kOursMinor, 768, 48)};
+        CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (Quadro RTX 8000) is sm_75; the main card must be " + kOurs);
+        CHECK_STR(pick("1,0", v, "peer").error, "gpu 1,0: GPU 1 (Quadro RTX 8000) is sm_75; the main card must be " + kOurs);
+        CHECK_STR(pick("1,0", v, "split").error, "gpu 1,0: GPU 1 (Quadro RTX 8000) is sm_75; the main card must be " + kOurs);
+        CHECK_STR(pick("0,1", v, "split").error,
+                  "gpu-mode split: GPU 1 (Quadro RTX 8000) is sm_75; split and tensor run on " + kOurs +
+                      " cards (peer takes sm_75 in a -DPEER_TURING=ON build)");
+        CHECK_STR(pick("2,1,0", v, "split").error,
+                  "gpu-mode split: GPU 1 (Quadro RTX 8000) is sm_75; split and tensor run on " + kOurs +
+                      " cards (peer takes sm_75 in a -DPEER_TURING=ON build)");
+        CHECK_STR(pick("2,3,0,1", v, "tensor").error,
+                  "gpu-mode tensor: GPU 1 (Quadro RTX 8000) is sm_75; split and tensor run on " + kOurs +
+                      " cards (peer takes sm_75 in a -DPEER_TURING=ON build)");
+        const GpuModes ds_modes{4, 5, 0, true, true, true};
+        const GpuModes flash_modes{4, 8, 0, true, false, false};
+        GpuChoice turing_peer;
+        turing_peer.cards = {0, 1};
+        turing_peer.mode = GpuMode::Peer;
+        GpuChoice turing_split;
+        turing_split.cards = {2, 3, 0, 1};
+        turing_split.mode = GpuMode::Split;
+        CHECK_STR(check_gpu_modes(turing_peer, "DeepSeek-V4.1", ds_modes, v), "");
+        CHECK_STR(check_gpu_modes(turing_split, "DeepSeek-V4.1", ds_modes, v), "");
+        CHECK_STR(check_gpu_modes(turing_peer, "Qwen3.8-Flash-Next", flash_modes, v),
+                  "gpu-mode peer: GPU 1 (Quadro RTX 8000) is sm_75; Qwen3.8-Flash-Next runs peer on " + kOurs + " cards");
+        CHECK_STR(check_gpu_modes(turing_split, "Qwen3.8-Flash-Next", flash_modes, v),
+                  "gpu-mode split: GPU 1 (Quadro RTX 8000) is sm_75; Qwen3.8-Flash-Next runs split on " + kOurs + " cards");
+#if defined(BASALT_PEER_TURING)
+        CHECK_STR(cards(pick("0,1", v, "peer")), "0,1");
+        CHECK_STR(cards(pick("2,3,0,1", v, "split")), "2,3,0,1");
+#else
+        CHECK_STR(pick("0,1", v, "peer").error,
+                  "gpu-mode peer: GPU 1 (Quadro RTX 8000) is sm_75; peer takes sm_75 in a -DPEER_TURING=ON build");
+        CHECK_STR(pick("2,3,0,1", v, "split").error,
+                  "gpu-mode split: GPU 1 (Quadro RTX 8000) is sm_75; split and tensor run on " + kOurs +
+                      " cards (peer takes sm_75 in a -DPEER_TURING=ON build)");
+#endif
+    }
+    // An Ada (sm_89) card: never main, never card 1 of split or tensor; a peer or trailing split+peer (idx >= 2)
+    // in a -DPEER_ADA=ON build for models that declare peer_ada (+ split_peer for split).
+    {
+        const std::vector<GpuCard> v = {card(0, "RTX 5080", kOursMajor, kOursMinor, 960, 16), card(1, "RTX 4060 Ti", 8, 9, 288, 16),
+                                        card(2, "RTX 5080", kOursMajor, kOursMinor, 960, 16)};
         CHECK_STR(pick("1,0", v, "peer").error, "gpu 1,0: GPU 1 (RTX 4060 Ti) is sm_89; the main card must be " + kOurs);
         CHECK_STR(pick("1,0", v, "split").error, "gpu 1,0: GPU 1 (RTX 4060 Ti) is sm_89; the main card must be " + kOurs);
         CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (RTX 4060 Ti) is sm_89; the main card must be " + kOurs);
@@ -278,30 +329,56 @@ int main() {
                   "gpu-mode split: GPU 1 (RTX 4060 Ti) is sm_89; split and tensor run on " + kOurs + " cards (peer takes sm_89 in a -DPEER_ADA=ON build)");
         CHECK_STR(pick("all", v, "tensor").error,
                   "gpu-mode tensor: GPU 1 (RTX 4060 Ti) is sm_89; split and tensor run on " + kOurs + " cards (peer takes sm_89 in a -DPEER_ADA=ON build)");
+        const GpuModes ds_modes{4, 6, 0, true, true, true};
+        const GpuModes flash_modes{4, 8, 0, true, false, false};
+        GpuChoice ada_split;
+        ada_split.cards = {0, 2, 1};
+        ada_split.mode = GpuMode::Split;
+        CHECK_STR(check_gpu_modes(ada_split, "DeepSeek-V4.1", ds_modes, v), "");
+        CHECK_STR(check_gpu_modes(ada_split, "Qwen3.8-Flash-Next", flash_modes, v),
+                  "gpu-mode split: GPU 1 (RTX 4060 Ti) is sm_89; Qwen3.8-Flash-Next runs split on " + kOurs +
+                      " cards (peer takes sm_89 in a -DPEER_ADA=ON build)");
 #if defined(BASALT_PEER_ADA)
         CHECK_STR(cards(pick("0,1", v, "peer")), "0,1");
-        CHECK_STR(cards(pick("all", v, "peer")), "0,1");
+        CHECK_STR(cards(pick("all", v, "peer")), "0,1,2");
+        CHECK_STR(cards(pick("0,2,1", v, "split")), "0,2,1");
 #else
         CHECK_STR(pick("0,1", v, "peer").error, "gpu-mode peer: GPU 1 (RTX 4060 Ti) is sm_89; peer takes sm_89 in a -DPEER_ADA=ON build");
         CHECK_STR(pick("all", v, "peer").error, "gpu-mode peer: GPU 1 (RTX 4060 Ti) is sm_89; peer takes sm_89 in a -DPEER_ADA=ON build");
+        CHECK_STR(pick("0,2,1", v, "split").error,
+                  "gpu-mode split: GPU 1 (RTX 4060 Ti) is sm_89; split and tensor run on " + kOurs + " cards (peer takes sm_89 in a -DPEER_ADA=ON build)");
 #endif
     }
-    // A data-centre Ampere card (sm_80): the Ampere option covers the line, not only sm_86
+    // A data-centre Ampere card (sm_80): the Ampere option covers the line, not only sm_86, including trailing split+peer
     {
-        const std::vector<GpuCard> v = {card(0, "RTX 5090", kOursMajor, kOursMinor, 1792, 32), card(1, "A100-PCIE-40GB", 8, 0, 1555, 40)};
+        const std::vector<GpuCard> v = {card(0, "RTX 5090", kOursMajor, kOursMinor, 1792, 32), card(1, "A100-PCIE-40GB", 8, 0, 1555, 40),
+                                        card(2, "RTX 5090", kOursMajor, kOursMinor, 1792, 32)};
         CHECK_STR(pick("1,0", v, "peer").error, "gpu 1,0: GPU 1 (A100-PCIE-40GB) is sm_80; the main card must be " + kOurs);
         CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (A100-PCIE-40GB) is sm_80; the main card must be " + kOurs);
         CHECK_STR(pick("0,1", v, "split").error,
                   "gpu-mode split: GPU 1 (A100-PCIE-40GB) is sm_80; split and tensor run on " + kOurs +
                       " cards (peer takes sm_80 in a -DPEER_AMPERE=ON build)");
+        const GpuModes ds_modes{4, 6, 0, true, true, true};
+        const GpuModes flash_modes{4, 8, 0, true, false, false};
+        GpuChoice amp_split;
+        amp_split.cards = {0, 2, 1};
+        amp_split.mode = GpuMode::Split;
+        CHECK_STR(check_gpu_modes(amp_split, "DeepSeek-V4.1", ds_modes, v), "");
+        CHECK_STR(check_gpu_modes(amp_split, "Qwen3.8-Flash-Next", flash_modes, v),
+                  "gpu-mode split: GPU 1 (A100-PCIE-40GB) is sm_80; Qwen3.8-Flash-Next runs split on " + kOurs +
+                      " cards (peer takes sm_80 in a -DPEER_AMPERE=ON build)");
 #if defined(BASALT_PEER_AMPERE)
         CHECK_STR(cards(pick("0,1", v, "peer")), "0,1");
-        CHECK_STR(cards(pick("all", v, "peer")), "0,1");
+        CHECK_STR(cards(pick("all", v, "peer")), "0,1,2");
+        CHECK_STR(cards(pick("0,2,1", v, "split")), "0,2,1");
 #else
         CHECK_STR(pick("0,1", v, "peer").error,
                   "gpu-mode peer: GPU 1 (A100-PCIE-40GB) is sm_80; peer takes sm_80 in a -DPEER_AMPERE=ON build");
         CHECK_STR(pick("all", v, "peer").error,
                   "gpu-mode peer: GPU 1 (A100-PCIE-40GB) is sm_80; peer takes sm_80 in a -DPEER_AMPERE=ON build");
+        CHECK_STR(pick("0,2,1", v, "split").error,
+                  "gpu-mode split: GPU 1 (A100-PCIE-40GB) is sm_80; split and tensor run on " + kOurs +
+                      " cards (peer takes sm_80 in a -DPEER_AMPERE=ON build)");
 #endif
     }
     // A laptop's own card beside a desktop card in an enclosure: the order is the user's, and unset is GPU 0 alone.

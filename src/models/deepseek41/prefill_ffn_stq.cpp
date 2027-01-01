@@ -46,7 +46,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         if (!v.empty() && v.back() / K == p / K) unique_tok = false;
         v.push_back(p);
     }
-    record_route_hist(il, by);
+    record_route_hist(il, T, by);
     struct ActiveExp {
         int e = 0;
         int64_t pos = 0;
@@ -521,6 +521,18 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         if (ae.ne <= kStqFusedRows) other_small.push_back(ae);
         else other_large.push_back(ae);
     }
+    auto readiness_of = [](const ActiveExp& ae) {
+        return static_cast<uint8_t>(
+            prefillp::expert_readiness_tier(ae.src.dev != nullptr, ae.src.pinned != nullptr, ae.src.peer != nullptr));
+    };
+    if (other_small.size() > 1) {
+        std::sort(other_small.begin(), other_small.end(), [&](const ActiveExp& a, const ActiveExp& b) {
+            const uint8_t ta = readiness_of(a), tb = readiness_of(b);
+            if (ta != tb) return ta < tb;
+            if (a.ne != b.ne) return a.ne < b.ne;
+            return a.e < b.e;
+        });
+    }
     // Small-row fast path: run fused exl3_expert_grouped directly on the compressed PAIR1 blob
     // instead of writing and re-reading 70.8 MiB of FP16 weights for a handful of tokens.
     for (size_t i = 0; i < other_small.size(); ++i) {
@@ -576,12 +588,20 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         if (staged) cudaEventRecord(staged->done, st);
     }
 
-    // Group large experts by (gu_type, d_type) so consecutive batches share an identical NativeExpertLayout and
-    // launch up to stq_dq_batch_ (<= 4) experts per exl3_dequant_*_multi call (each writes disjoint rows_ slices).
-    if (stq_dq_batch_ > 1 && other_large.size() > 1) {
-        std::stable_sort(other_large.begin(), other_large.end(), [](const ActiveExp& a, const ActiveExp& b) {
-            if (a.L.gu_type != b.L.gu_type) return a.L.gu_type < b.L.gu_type;
-            return a.L.d_type < b.L.d_type;
+    // Order large experts by readiness tier (VRAM -> pinned RAM -> peer/file) so resident experts dequant and GEMM
+    // while RAM/file blobs stage in parallel; within each tier group by (gu_type, d_type) when batching dequant,
+    // then ascending row count and expert id.
+    if (other_large.size() > 1) {
+        const bool group_rates = stq_dq_batch_ > 1;
+        std::sort(other_large.begin(), other_large.end(), [&](const ActiveExp& a, const ActiveExp& b) {
+            const uint8_t ta = readiness_of(a), tb = readiness_of(b);
+            if (ta != tb) return ta < tb;
+            if (group_rates) {
+                if (a.L.gu_type != b.L.gu_type) return a.L.gu_type < b.L.gu_type;
+                if (a.L.d_type != b.L.d_type) return a.L.d_type < b.L.d_type;
+            }
+            if (a.ne != b.ne) return a.ne < b.ne;
+            return a.e < b.e;
         });
     }
     const int64_t chunk_rows = std::min<int64_t>(stq_chunk_rows_, max_rows_);
@@ -590,9 +610,11 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
         int m = 0;
         size_t n_staged = 0;
         int n_file = 0;
+        const bool vram_batch = other_large[i].src.dev != nullptr;
         while (i + (size_t) m < other_large.size() && m < stq_dq_batch_) {
             const ActiveExp& cand = other_large[i + (size_t) m];
             if (m > 0 && (cand.L.gu_type != L0.gu_type || cand.L.d_type != L0.d_type)) break;
+            if (m > 0 && vram_batch && cand.src.dev == nullptr) break;
             const bool need_stage = cand.src.dev == nullptr;
             const bool from_file = need_stage && !cand.src.pinned && !(cand.src.peer && tier_ && tier_->peer_for(tl));
             if (need_stage && n_staged + 1 > stq_stage_cap_) break;
