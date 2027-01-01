@@ -270,8 +270,10 @@ __device__ __forceinline__ bool mqa_tc_loop(MqaTcSmem& sm, const float* q_ptr, f
             for (int o = 8; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
             // Single-owner access on sm.m_s[h_sm] (k16 == 0 loads & broadcasts via warp shuffle) avoids any WAR race.
             const float m_old = __shfl_sync(0xffffffffu, k16 == 0 ? sm.m_s[h_sm] : 0.f, lane & 16);
-            const float nm = fmaxf(m_old, mx);
-            const float alpha = (!kFused && m_old == -INFINITY) ? 0.f : __expf(m_old - nm);
+            const bool init_inf = !kFused && (m_old == -INFINITY);
+            const bool rescale = mx > m_old;
+            const float nm = rescale ? mx : m_old;
+            const float alpha = init_inf ? 0.f : (rescale ? __expf(m_old - nm) : 1.f);
             const float p = (valid && sc > -INFINITY) ? __expf(sc - nm) : 0.f;
             float sum = p;
 #pragma unroll
@@ -279,7 +281,7 @@ __device__ __forceinline__ bool mqa_tc_loop(MqaTcSmem& sm, const float* q_ptr, f
             sm.ph[h_sm * kTcPLd + k16] = __half_as_ushort(__float2half_rn(p));
             if (k16 == 0) {
                 sm.m_s[h_sm] = nm;
-                sm.l_s[h_sm] = sm.l_s[h_sm] * alpha + sum;
+                sm.l_s[h_sm] = (rescale || init_inf) ? (sm.l_s[h_sm] * alpha + sum) : (sm.l_s[h_sm] + sum);
                 sm.alpha_s[h_sm] = alpha;
             }
         }
@@ -288,10 +290,19 @@ __device__ __forceinline__ bool mqa_tc_loop(MqaTcSmem& sm, const float* q_ptr, f
         // O = O * alpha + P V (8 warps x 64 output dims, k = 16 single step).
         {
             const float a0 = sm.alpha_s[lane >> 2], a1 = sm.alpha_s[(lane >> 2) + 8];
+            if (__any_sync(0xffffffffu, a0 != 1.f)) {
 #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                acc[j][0] *= a0; acc[j][1] *= a0;
-                acc[j][2] *= a1; acc[j][3] *= a1;
+                for (int j = 0; j < 8; ++j) {
+                    acc[j][0] *= a0;
+                    acc[j][1] *= a0;
+                }
+            }
+            if (__any_sync(0xffffffffu, a1 != 1.f)) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    acc[j][2] *= a1;
+                    acc[j][3] *= a1;
+                }
             }
             uint32_t ah[4];
             ldsm4(ah, sm.ph + ((id & 1) * 8 + r8) * kTcPLd + (id >> 1) * 8);

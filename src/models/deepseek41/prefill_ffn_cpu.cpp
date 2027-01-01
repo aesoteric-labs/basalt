@@ -36,6 +36,7 @@ void quant_cpu_inputs(const PromptHost& host, const kernels::cpu::NativeFmt& fmt
 void prefill_ffn_detail::CpuRows::run(const PromptHost& host, const kernels::cpu::NativeFmt& fmt,
                                      kernels::cpu::ExpertPool& pool, bool parallel_quant) {
     quant_cpu_inputs(host, fmt, pool, (int) act_tokens.size(), parallel_quant);
+    kernels::cpu::sort_jobs_lpt(jobs.data(), (int) jobs.size());
     pool.run_split_multi_native(fmt, jobs.data(), (int) jobs.size());
 }
 

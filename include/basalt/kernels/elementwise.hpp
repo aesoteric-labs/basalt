@@ -112,6 +112,16 @@ void copy_2d_to_mapped(float* dst, int64_t dst_ld, const float* src, int64_t col
 /// `count` (device), only r < *count: n is then the most there can be.
 void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t n, int64_t width, void* stream,
                       const int32_t* count = nullptr);
+/// multi-GPU: dst[r * width ..] = src[src_rows[r] * width ..] for r < n (float4; src may be mapped host memory).
+/// With `count` (device), only r < *count: n is the maximum rows launched.
+void gather_rows_f32(const float* src, float* dst, const int32_t* src_rows, int64_t n, int64_t width, void* stream,
+                     const int32_t* count = nullptr);
+/// multi-GPU on-peer weighted top-K reduction: for each active token m < n (or m < *tok_count when `tok_count` is
+/// non-null), computes exact FP32 sum `dst[dst_rows[m]] = sum_{j=tok_start[m]..tok_start[m+1]-1} weights[j] * src[src_rows[j]]`
+/// (`width` multiple of 4, both `src` and `dst` 16-byte aligned; `dst` may be mapped host memory or P2P device memory).
+void reduce_weighted_rows_f32(const float* src, float* dst, const int32_t* tok_start, const int32_t* src_rows,
+                              const float* weights, const int32_t* dst_rows, int64_t max_tokens, int64_t width,
+                              void* stream, const int32_t* tok_count = nullptr);
 void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows,
                            const int32_t* count, void* stream);
 /// Accumulates `acc[tok[r]] += w[pair[r]] * rows[r]` for `r` in `[0, rows_n)` (`width` floats per row, multiple of 4).

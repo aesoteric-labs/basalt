@@ -111,6 +111,11 @@ void test_detect_and_env_override() {
     check(basalt::core::flush_d2h_tail(nullptr, 64, nullptr) == cudaSuccess, "flush_d2h_tail(nullptr, 64) -> cudaSuccess");
     const uint64_t word = 0;
     check(basalt::core::flush_d2h_tail(&word, 0, nullptr) == cudaSuccess, "flush_d2h_tail(&word, 0) -> cudaSuccess");
+    check(basalt::core::flush_d2h_tails_batch(nullptr, 0, nullptr) == cudaSuccess,
+          "flush_d2h_tails_batch(nullptr, 0) -> cudaSuccess");
+    const basalt::core::D2hFenceSpan empty_spans[] = {{nullptr, 64}, {&word, 0}};
+    check(basalt::core::flush_d2h_tails_batch(empty_spans, 2, nullptr) == cudaSuccess,
+          "flush_d2h_tails_batch(all empty spans) -> cudaSuccess");
 
     std::filesystem::remove(p_on, ec);
     std::filesystem::remove(p_off, ec);

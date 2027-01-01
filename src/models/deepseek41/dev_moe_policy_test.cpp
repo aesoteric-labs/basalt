@@ -77,25 +77,41 @@ void test_ref_plan_cases() {
     std::vector<uint64_t> ptab(n_exp, 0ull);
     for (int e = 0; e < n_exp; ++e) ptab[(size_t) e] = 0x100000ull + (uint64_t) e * 4096ull;
 
-    // 1. All-hits with duplicate experts across tokens, checking first-occurrence order & ascending entries.
+    // 1. All-hits with duplicate experts across tokens: descending row-count order (32-bin stable) & ascending entries.
     {
-        const int32_t ids[12] = {10, 5, 383, 0, 42, 7, 5, 100, 10, 7, 200, 10};
+        // Expert 42 appears 4x (first=4), expert 10 appears 3x (first=0), expert 7 appears 3x (first=5),
+        // expert 5 appears 2x (first=1), and experts 383/0/200/99 appear 1x (first=2,3,12,14).
+        // Put the heavy expert (42, 4x) late in the array to verify it jumps to group 0 ahead of earlier experts.
+        const int32_t ids[16] = {10, 5, 383, 0, 42, 7, 5, 42, 10, 7, 42, 10, 200, 42, 99, 7};
         ds::DevMoeRefPlan p;
-        ds::dev_moe_build_ref_plan(ids, 12, K, ptab.data(), n_exp, p);
-        CHECK(p.n_hits == 12);
+        ds::dev_moe_build_ref_plan(ids, 16, K, ptab.data(), n_exp, p);
+        CHECK(p.n_hits == 16);
         CHECK(p.n_misses == 0);
         CHECK(p.n_dropped == 0);
         CHECK(p.n_groups == 8);
-        CHECK(p.max_group_rows == 3);   // expert 10 appears at indices 0, 8, 11
-        CHECK(p.grp_ptr[0] == ptab[10]);
-        CHECK(p.grp_start[0] == 0 && p.grp_start[1] == 3);
-        CHECK(p.ent_dst[0] == 0 && p.ent_dst[1] == 8 && p.ent_dst[2] == 11);
-        CHECK(p.ent_tok[0] == 0 && p.ent_tok[1] == 1 && p.ent_tok[2] == 1);
-        CHECK(p.grp_ptr[1] == ptab[5]);
-        CHECK(p.grp_start[1] == 3 && p.grp_start[2] == 5);
-        CHECK(p.ent_dst[3] == 1 && p.ent_dst[4] == 6);
-        CHECK(p.ent_tok[3] == 0 && p.ent_tok[4] == 1);
-        CHECK(p.grp_start[p.n_groups] == 12);
+        CHECK(p.max_group_rows == 4);   // expert 42 appears 4x at indices 4, 7, 10, 13
+        // Group 0: expert 42 (count 4)
+        CHECK(p.grp_ptr[0] == ptab[42]);
+        CHECK(p.grp_start[0] == 0 && p.grp_start[1] == 4);
+        CHECK(p.ent_dst[0] == 4 && p.ent_dst[1] == 7 && p.ent_dst[2] == 10 && p.ent_dst[3] == 13);
+        // Group 1 & 2: count 3 -> expert 10 (first=0) before expert 7 (first=5)
+        CHECK(p.grp_ptr[1] == ptab[10]);
+        CHECK(p.grp_start[1] == 4 && p.grp_start[2] == 7);
+        CHECK(p.ent_dst[4] == 0 && p.ent_dst[5] == 8 && p.ent_dst[6] == 11);
+        CHECK(p.ent_tok[4] == 0 && p.ent_tok[5] == 1 && p.ent_tok[6] == 1);
+        CHECK(p.grp_ptr[2] == ptab[7]);
+        CHECK(p.grp_start[2] == 7 && p.grp_start[3] == 10);
+        CHECK(p.ent_dst[7] == 5 && p.ent_dst[8] == 9 && p.ent_dst[9] == 15);
+        // Group 3: count 2 -> expert 5
+        CHECK(p.grp_ptr[3] == ptab[5]);
+        CHECK(p.grp_start[3] == 10 && p.grp_start[4] == 12);
+        CHECK(p.ent_dst[10] == 1 && p.ent_dst[11] == 6);
+        // Groups 4..7: count 1 in stable first-occurrence order (383, 0, 200, 99)
+        CHECK(p.grp_ptr[4] == ptab[383]);
+        CHECK(p.grp_ptr[5] == ptab[0]);
+        CHECK(p.grp_ptr[6] == ptab[200]);
+        CHECK(p.grp_ptr[7] == ptab[99]);
+        CHECK(p.grp_start[p.n_groups] == 16);
     }
 
     // 2. Partial residency + dropped (-1) + invalid OOB expert id (treated as miss so host reports error).
@@ -140,6 +156,30 @@ void test_ref_plan_cases() {
         CHECK(p.grp_start[0] == 0);
     }
 
+    // 4b. Bin-0 saturation (cnt >= 32) stability + multi-chunk warp-0 sort (n_groups > 32).
+    {
+        std::vector<int32_t> ids;
+        // First insert 40 unique single-occurrence experts (indices 0..39 -> experts 100..139).
+        for (int i = 0; i < 40; ++i) ids.push_back(100 + i);
+        // Then two heavy experts in bin 0: expert 50 (35x, first=40) before expert 60 (40x, first=75).
+        // Both saturate bin 0 (`cnt >= 32`), so first-occurrence order places 50 at group 0 and 60 at group 1,
+        // ahead of a 12x expert 70 at group 2 and all 40 single-occurrence experts in groups 3..42.
+        for (int i = 0; i < 35; ++i) ids.push_back(50);
+        for (int i = 0; i < 40; ++i) ids.push_back(60);
+        for (int i = 0; i < 12; ++i) ids.push_back(70);
+        ds::DevMoeRefPlan p;
+        ds::dev_moe_build_ref_plan(ids.data(), (int) ids.size(), K, ptab.data(), n_exp, p);
+        CHECK(p.n_groups == 43);
+        CHECK(p.max_group_rows == 40);
+        CHECK(p.grp_ptr[0] == ptab[50] && p.grp_start[0] == 0 && p.grp_start[1] == 35);
+        CHECK(p.grp_ptr[1] == ptab[60] && p.grp_start[1] == 35 && p.grp_start[2] == 75);
+        CHECK(p.grp_ptr[2] == ptab[70] && p.grp_start[2] == 75 && p.grp_start[3] == 87);
+        for (int i = 0; i < 40; ++i) {
+            CHECK(p.grp_ptr[3 + i] == ptab[100 + i]);
+            CHECK(p.grp_start[3 + i] == 87 + i && p.grp_start[4 + i] == 88 + i);
+        }
+    }
+
     // 5. Randomized stress across R = 1, 4, 8, 32, 64 at K = 6, n_expert = 384 (including wide groups > 8 entries).
     std::mt19937 rng(0xD541u);
     for (int R : {1, 4, 8, 32, 64}) {
@@ -164,6 +204,14 @@ void test_ref_plan_cases() {
         std::vector<int> seen((size_t) n_entries, 0);
         for (int g = 0; g < p.n_groups; ++g) {
             CHECK(p.grp_start[g] < p.grp_start[g + 1]);
+            const int cnt = p.grp_start[g + 1] - p.grp_start[g];
+            if (g > 0) {
+                const int prev_cnt = p.grp_start[g] - p.grp_start[g - 1];
+                CHECK(ds::dev_moe_count_sort_bin(prev_cnt) <= ds::dev_moe_count_sort_bin(cnt));
+                if (ds::dev_moe_count_sort_bin(prev_cnt) == ds::dev_moe_count_sort_bin(cnt)) {
+                    CHECK(p.ent_dst[p.grp_start[g - 1]] < p.ent_dst[p.grp_start[g]]);
+                }
+            }
             const int exp0 = ids[(size_t) p.ent_dst[p.grp_start[g]]];
             CHECK(exp0 >= 0 && exp0 < n_exp && mix[(size_t) exp0] == p.grp_ptr[g]);
             for (int e = p.grp_start[g]; e < p.grp_start[g + 1]; ++e) {

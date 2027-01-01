@@ -15,6 +15,12 @@ target_link_libraries(pcie_d2h_fence_test PRIVATE core ${_gpu_runtime_target})
 basalt_embed_manifest(pcie_d2h_fence_test)
 basalt_cpu_test(NAME pcie_d2h_fence_test COMMAND pcie_d2h_fence_test)
 set_tests_properties(pcie_d2h_fence_test PROPERTIES TIMEOUT 60)
+# Disjoint 2-way CUDA Green Context SM partition math and graceful fallback (CPU only).
+add_executable(green_ctx_test tests/core/green_ctx_test.cpp)
+target_link_libraries(green_ctx_test PRIVATE core ${_gpu_runtime_target})
+basalt_embed_manifest(green_ctx_test)
+basalt_cpu_test(NAME green_ctx_test COMMAND green_ctx_test)
+set_tests_properties(green_ctx_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 60)
 if(NOT WIN32)
   add_executable(pcie_d2h_fence_wrap_test tests/core/pcie_d2h_fence_wrap_test.cpp src/core/pcie_d2h_fence.cpp)
   target_include_directories(pcie_d2h_fence_wrap_test PRIVATE include ${_gpu_include_directories})
@@ -25,6 +31,29 @@ if(NOT WIN32)
     -Wl,--wrap=cudaPointerGetAttributes -Wl,--wrap=cudaMemcpyAsync)
   basalt_cpu_test(NAME pcie_d2h_fence_wrap_test COMMAND pcie_d2h_fence_wrap_test)
   set_tests_properties(pcie_d2h_fence_wrap_test PROPERTIES ENVIRONMENT "BASALT_PCIE_D2H_FENCE=1" TIMEOUT 60)
+endif()
+# P2P IOMMU & PCIe topology diagnostics (CPU only).
+add_executable(card_link_test tests/core/card_link_test.cpp)
+target_link_libraries(card_link_test PRIVATE core ${_gpu_runtime_target})
+basalt_embed_manifest(card_link_test)
+basalt_cpu_test(NAME card_link_test COMMAND card_link_test)
+set_tests_properties(card_link_test PROPERTIES TIMEOUT 60)
+if(NOT WIN32)
+  add_executable(card_link_wrap_test tests/core/card_link_wrap_test.cpp src/core/card_link.cpp src/core/pcie_d2h_fence.cpp)
+  target_include_directories(card_link_wrap_test PRIVATE include ${_gpu_include_directories})
+  target_link_libraries(card_link_wrap_test PRIVATE platform warnings Threads::Threads ${_gpu_runtime_target})
+  target_link_options(card_link_wrap_test PRIVATE
+    -Wl,--wrap=cudaGetDevice -Wl,--wrap=cudaSetDevice -Wl,--wrap=cudaGetLastError
+    -Wl,--wrap=cudaDeviceCanAccessPeer -Wl,--wrap=cudaDeviceGetPCIBusId
+    -Wl,--wrap=cudaDeviceEnablePeerAccess -Wl,--wrap=cudaDeviceDisablePeerAccess
+    -Wl,--wrap=cudaMalloc -Wl,--wrap=cudaFree -Wl,--wrap=cudaHostAlloc -Wl,--wrap=cudaFreeHost
+    -Wl,--wrap=cudaStreamCreateWithFlags -Wl,--wrap=cudaStreamDestroy
+    -Wl,--wrap=cudaEventCreateWithFlags -Wl,--wrap=cudaEventDestroy
+    -Wl,--wrap=cudaEventRecord -Wl,--wrap=cudaEventQuery
+    -Wl,--wrap=cudaStreamIsCapturing -Wl,--wrap=cudaPointerGetAttributes
+    -Wl,--wrap=cudaMemcpyAsync -Wl,--wrap=cudaMemcpyPeerAsync)
+  basalt_cpu_test(NAME card_link_wrap_test COMMAND card_link_wrap_test)
+  set_tests_properties(card_link_wrap_test PROPERTIES ENVIRONMENT "BASALT_PCIE_D2H_FENCE=1" TIMEOUT 60)
 endif()
 # an integrated GPU's free memory from the host's available memory (CPU only).
 add_executable(gpu_mem_info_test tests/core/gpu_mem_info_test.cpp)
@@ -491,6 +520,12 @@ basalt_cpu_test(NAME kv_pool_test COMMAND kv_pool_test)
 add_executable(kv_reservoir_test tests/core/kv_reservoir_test.cpp)
 target_include_directories(kv_reservoir_test PRIVATE include)
 basalt_cpu_test(NAME kv_reservoir_test COMMAND kv_reservoir_test)
+add_executable(cow_kv_test tests/core/cow_kv_test.cpp)
+target_link_libraries(cow_kv_test PRIVATE core ${_gpu_runtime_target})
+basalt_cpu_test(NAME cow_kv_test COMMAND cow_kv_test)
+add_executable(peer_plan_test tests/core/peer_plan_test.cpp)
+target_include_directories(peer_plan_test PRIVATE include)
+basalt_cpu_test(NAME peer_plan_test COMMAND peer_plan_test)
 add_executable(kv_floor_test tests/core/kv_floor_test.cpp)
 target_include_directories(kv_floor_test PRIVATE include)
 basalt_cpu_test(NAME kv_floor_test COMMAND kv_floor_test)

@@ -45,7 +45,9 @@ from serve.engine.errors import EngineStartError  # noqa: E402
 from serve.engine.image_source import image_sources_of  # noqa: E402
 from serve.engine.flags import flag_int, flag_value  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
+from serve.engine.deadlock import DEFAULT_DEADLOCK_S  # noqa: E402
 from serve.engine.process import ProcessEngine  # noqa: E402
+from serve.engine.shared_arena import create_shared_arena_memfd, supports_shared_expert_arena  # noqa: E402
 from serve.engine.vision import (EngineVision, Vision, check_gpu, child_env, engine_args, flag_refused, gpu_card_name,  # noqa: E402
                                  VIDEO_MAX_TOKENS, gpu_text, gpus_in_play, model_plan, vision_card, vision_env, vision_item)
 from serve.models import dialect_for  # noqa: E402
@@ -189,6 +191,8 @@ def replica_configs(cfg: dict) -> list[dict]:
     if "pool_plans" not in cfg:
         return [cfg]
     share = f"pool-{os.getpid()}-{secrets.token_hex(6)}"
+    arena_memfd = (create_shared_arena_memfd(f"basalt-arena-{os.getpid()}")
+                   if supports_shared_expert_arena(cfg) else None)
     replicas = []
     cards = cfg.get("max_running_cards")                # per-card slot counts, checked in check_model
     for i, plan in enumerate(cfg["pool_plans"]):
@@ -196,6 +200,8 @@ def replica_configs(cfg: dict) -> list[dict]:
         suffix = f"gpu-{card['smi'] if card['smi'] >= 0 else card['visible']}"
         log = Path(cfg["log"])
         args = cfg["args"] + ["--gpu", "0"]
+        if arena_memfd is not None:
+            args = [*args, "--shared-expert-arena", arena_memfd.path]
         if cards:
             # this card's own slot count in place of the shared (largest) one
             args = list(args)
@@ -206,7 +212,9 @@ def replica_configs(cfg: dict) -> list[dict]:
         where = flag_value(args, "--conversation-cache-dir")
         if where:
             args += ["--conversation-cache-dir", str(Path(where) / suffix)]
-        replicas.append({**cfg, "gpu": plan["devices"], "gpu_smi": [card["smi"]], "args": args,
+        extra_rep = ({"pass_fds": (arena_memfd.fd,), "shared_arena_memfd": arena_memfd}
+                     if arena_memfd is not None else {})
+        replicas.append({**cfg, **extra_rep, "gpu": plan["devices"], "gpu_smi": [card["smi"]], "args": args,
                          "ram_table_share": share,
                          "log": str(log.with_stem(f"{log.stem}-{suffix}")),
                          "start_lines": plan.get("notes") or [],
@@ -492,7 +500,11 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         margs = engine_args(cfg)
         gwarn_words = debug_gap_words(a.debug, known, margs) + debug_trace_words(a.debug, known, margs)
         # always built unloaded: the load itself is the lazy path's, started by the caller instead of by a request
-        engine = ProcessEngine(cfg["engine_bin"], margs + gwords + gwarn_words, log=cfg.get("log"), env=env, lazy=True)
+        engine = ProcessEngine(cfg["engine_bin"], margs + gwords + gwarn_words, log=cfg.get("log"), env=env, lazy=True,
+                               pass_fds=cfg.get("pass_fds", ()),
+                               shared_arena_memfd=cfg.get("shared_arena_memfd"),
+                               gpu_indices=gpus_in_play(cfg, margs),
+                               deadlock_s=DEFAULT_DEADLOCK_S)
         if cfg.get("log"):                              # follow the engine's log file
             print(f"[server] engine log: {cfg['log']}", flush=True)
             echo_engine_line = engine_echo(engine)

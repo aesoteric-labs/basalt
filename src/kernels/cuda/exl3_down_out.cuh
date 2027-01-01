@@ -63,6 +63,31 @@ struct DownOutGroupSmem {
     int more_groups;
 };
 
+// Non-blocking L2 prefetch of Down weights issued before pdl_wait() so weights arrive in L2 while waiting for
+// Gate/Up completion. `t0` points to band-pair (4 * ob) at the warp's first K-block b0 (with b0 < b1 <= n_in / 128).
+// Prefetches half 1 of sub=0 and half 0 of sub=1..3 at 128-byte cache-line stride (pure read-only hint).
+__device__ __forceinline__ void pair_prefetch_down_l2(const uint32_t* t0, int n0, int kt_n, int lane) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    const int half_words = 4 * n0;
+    const int lane_word = lane * 32;
+    if (lane_word < half_words) {
+        const size_t sub_stride = (size_t) kt_n * (size_t) n0;
+        const uint32_t* p0 = t0 + (size_t) half_words + (size_t) lane_word;
+        asm volatile("prefetch.global.L2 [%0];\n" :: "l"(p0));
+#pragma unroll
+        for (int sub = 1; sub < 4; ++sub) {
+            const uint32_t* ps = t0 + (size_t) sub * sub_stride + (size_t) lane_word;
+            asm volatile("prefetch.global.L2 [%0];\n" :: "l"(ps));
+        }
+    }
+#else
+    (void) t0;
+    (void) n0;
+    (void) kt_n;
+    (void) lane;
+#endif
+}
+
 // Shared epilogue: transforms dn_buf[0..nc-1][0..127] through fwht128 + svh_d and scatters directly to
 // out[ent_dst[e + c] * n_out + ob * 128 + tx]. `sm` (128 floats) is a slice of dead cp.async SMEM.
 template<int NWARP, int MAX_NC>
@@ -233,6 +258,7 @@ __device__ __forceinline__ void exl3_pair_down_out_v8_narrow_stage(
                     const uint32_t* t0 = (const uint32_t*) (a.grp_ptr[g0] + (size_t) a.grp_down_off[g0]) +
                                          (size_t) (4 * ob) * (size_t) kt_n * (size_t) n0 + (size_t) (8 * b0) * (size_t) n0;
                     pair_issue_half_ef<true>(ws[warp].wsmem[0], t0, n0, 0, lane, pair_l2_evict_first_policy());
+                    pair_prefetch_down_l2(t0, n0, kt_n, lane);
                 }
             }
         }
@@ -298,6 +324,7 @@ __device__ __forceinline__ void exl3_pair_down_out_v8_wide_stage(
                     const uint32_t* t0 = (const uint32_t*) (a.grp_ptr[g0] + (size_t) a.grp_down_off[g0]) +
                                          (size_t) (4 * ob) * (size_t) kt_n * (size_t) n0 + (size_t) (8 * b0) * (size_t) n0;
                     pair_issue_half_ef<true>(wsmem[warp][0], t0, n0, 0, lane, pair_l2_evict_first_policy());
+                    pair_prefetch_down_l2(t0, n0, kt_n, lane);
                 }
             }
         }
@@ -365,6 +392,7 @@ __device__ __forceinline__ void exl3_pair_down_out_v8_dev_narrow_stage(
                         const uint32_t* t0 = (const uint32_t*) (a.grp_ptr[by] + (size_t) d0.down_off) +
                                              (size_t) (4 * ob) * (size_t) kt_n * (size_t) n0 + (size_t) (8 * b0) * (size_t) n0;
                         pair_issue_half_ef<true>(ws[warp].wsmem[0], t0, n0, 0, lane, pair_l2_evict_first_policy());
+                        pair_prefetch_down_l2(t0, n0, kt_n, lane);
                     }
                 }
             }
@@ -440,6 +468,7 @@ __device__ __forceinline__ void exl3_pair_down_out_v8_dev_wide_stage(
                         const uint32_t* t0 = (const uint32_t*) (a.grp_ptr[by] + (size_t) d0.down_off) +
                                              (size_t) (4 * ob) * (size_t) kt_n * (size_t) n0 + (size_t) (8 * b0) * (size_t) n0;
                         pair_issue_half_ef<true>(wsmem[warp][0], t0, n0, 0, lane, pair_l2_evict_first_policy());
+                        pair_prefetch_down_l2(t0, n0, kt_n, lane);
                     }
                 }
             }

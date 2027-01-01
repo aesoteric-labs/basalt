@@ -481,6 +481,7 @@ void ExpertTier::start_cpu_rows(int layer, const float* x, const Lookup& lk, con
     }
     note_cpu_start(n, reading);
     if (n > 0) {
+        kernels::cpu::sort_jobs_lpt(cpu_jobs_, n);
         const auto t0 = std::chrono::steady_clock::now();
         cpu_batch_active_ = pool_->start_split_multi_native(f, cpu_jobs_, n);
         if (!cpu_batch_active_ && !reading) {
@@ -558,6 +559,7 @@ void ExpertTier::cpu_start_grouped(int layer, const float* x, const Lookup& lk, 
         }
         if (start == nullptr && n > 0) kernels::cpu::native_quant_act(f, x, act_);
         if (n > 0) {
+            kernels::cpu::sort_jobs_lpt(cpu_jobs_, n);
             total_jobs += n;
             note_cpu_start(total_jobs, reading);
             const auto t0 = std::chrono::steady_clock::now();

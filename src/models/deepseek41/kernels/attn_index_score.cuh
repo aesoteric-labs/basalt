@@ -74,7 +74,7 @@ __global__ void idx_score_kernel(const float* iq, const float* iw,
     kernels::pdl_launch_dependents();
     __shared__ __align__(16) float q[kIdxHeads * kIdxDim];
     __shared__ float w[kIdxHeads];
-    const int t = blockIdx.y;
+    const int t = (int) (gridDim.y - 1u - blockIdx.y);
     const int n_eff = eff_rows(pos, gridDim.y, ratio, n_comp);
     if (blockIdx.x * blockDim.x >= n_eff) return;
     for (int i = threadIdx.x; i < kIdxHeads * kIdxDim; i += blockDim.x) q[i] = iq[(size_t) t * kIdxHeads * kIdxDim + i];
@@ -476,7 +476,7 @@ idx_score_tc_kernel(const float* iq, const float* iw,
     const int tok = warp >> 1;
     const int half = warp & 1;
 
-    const int t0 = blockIdx.y * kTok;
+    const int t0 = (int) (gridDim.y - 1u - blockIdx.y) * kTok;
     const int nt = min(kTok, n_tokens - t0);
     const int n_eff = eff_rows(pos, n_tokens, ratio, n_comp);
     if (blockIdx.x * kTcRows >= n_eff) return;
@@ -566,7 +566,7 @@ __global__ void __launch_bounds__(kL2Threads, 6) idx_score_l2_tc_kernel(
     const int group = lane >> 2;
     const int half = warp & 1;
     const int n_half = warp >> 1;  // 0: keys 0..31, 1: keys 32..63
-    const int t = blockIdx.y;
+    const int t = (int) (gridDim.y - 1u - blockIdx.y);
 
     const int nv = min(n_comp, (pos[t] + 1) / ratio);
     const int n_blk = (n_comp + block_size - 1) / block_size;
@@ -644,7 +644,7 @@ __global__ void block_max_kernel(const float* scores, const int32_t* pos, int n_
                                  int ratio, int block_size, float* __restrict__ bscore) {
     kernels::pdl_wait();
     kernels::pdl_launch_dependents();
-    const int t = blockIdx.y;
+    const int t = (int) (gridDim.y - 1u - blockIdx.y);
     const int n_blk = (n_comp + block_size - 1) / block_size;
     const int n_eff = eff_rows(pos, gridDim.y, ratio, n_comp);
     const int n_eff_blk = (n_eff + block_size - 1) / block_size;

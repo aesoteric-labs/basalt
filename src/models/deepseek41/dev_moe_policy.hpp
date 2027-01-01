@@ -12,7 +12,17 @@ namespace basalt::models::deepseek41 {
 
 inline constexpr int kDevMoeMaxEntries = 512;   ///< max R * K routed entries per window (64 * 8)
 inline constexpr int kDevMoeMaxExperts = 512;   ///< max experts per layer (DeepSeek-V4.1 = 384)
+inline constexpr int kDevMoeSortBins = 32;      ///< 32-bin descending-count sort bins (1 warp)
 inline constexpr int kDevMoeMaxGridGroups = 128;
+
+/// Descending row-count bin for 32-bin stable counting sort: heavy straggler experts (`cnt >= 32`) land in bin 0
+/// and counts 31..1 map to bins 1..31 so wide experts always launch first in the wave.
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline constexpr int dev_moe_count_sort_bin(int cnt) noexcept {
+    return cnt >= kDevMoeSortBins ? 0 : (kDevMoeSortBins - cnt);
+}
 inline constexpr int kDevStatusStride = 8;      ///< uint64_t stride per card-local layer (64 B cache line)
 inline constexpr int kDevDoorbellStride = 16;   ///< uint32_t stride per card-local layer (64 B cache line)
 inline constexpr int kDevPredMaxMisses = 64;    ///< max unique predicted off-card expert IDs published per layer
@@ -120,7 +130,8 @@ inline constexpr bool dev_moe_layer_eligible(bool all_pair1, int n_embd, int n_f
     return n_rows * n_used <= kDevMoeMaxEntries;
 }
 
-/// CPU reference output of `ds41_dev_moe_plan`: identical first-occurrence group ordering and ascending entry order.
+/// CPU reference output of `ds41_dev_moe_plan`: 32-bin descending row-count group ordering (stable first-occurrence
+/// within each bin) and ascending entry order per expert.
 struct DevMoeRefPlan {
     uint64_t grp_ptr[kDevMoeMaxEntries] = {};
     int32_t grp_start[kDevMoeMaxEntries + 1] = {};
@@ -134,8 +145,8 @@ struct DevMoeRefPlan {
 };
 
 /// Pure CPU reference implementation of `ds41_dev_moe_plan_stage`: groups resident hit entries (`ptab[eid] != 0`)
-/// in first-occurrence expert order with ascending entry indices, counts misses (`eid >= 0 && ptab[eid] == 0` or
-/// out-of-range invalid IDs) and dropped entries (`eid == -1`).
+/// ordered by 32-bin descending row count (stable ascending first-occurrence within each bin) with ascending entry
+/// indices, counts misses (`eid >= 0 && ptab[eid] == 0` or out-of-range invalid IDs) and dropped entries (`eid == -1`).
 inline void dev_moe_build_ref_plan(const int32_t* ids, int n_entries, int k, const uint64_t* ptab, int n_expert,
                                    DevMoeRefPlan& out) noexcept {
     out = DevMoeRefPlan{};
@@ -144,10 +155,10 @@ inline void dev_moe_build_ref_plan(const int32_t* ids, int n_entries, int k, con
         out.grp_start[0] = 0;
         return;
     }
-    int32_t exp_to_grp[kDevMoeMaxExperts];
-    int32_t grp_exp[kDevMoeMaxEntries];
-    int32_t grp_cnt[kDevMoeMaxEntries];
-    for (int e = 0; e < n_expert; ++e) exp_to_grp[e] = -1;
+    int32_t exp_to_fo[kDevMoeMaxExperts];
+    int32_t fo_exp[kDevMoeMaxEntries];
+    int32_t fo_cnt[kDevMoeMaxEntries];
+    for (int e = 0; e < n_expert; ++e) exp_to_fo[e] = -1;
     int ng = 0;
     for (int j = 0; j < n_entries; ++j) {
         const int32_t eid = ids[j];
@@ -160,14 +171,34 @@ inline void dev_moe_build_ref_plan(const int32_t* ids, int n_entries, int k, con
             continue;
         }
         ++out.n_hits;
-        int g = exp_to_grp[eid];
+        int g = exp_to_fo[eid];
         if (g < 0) {
             g = ng++;
-            exp_to_grp[eid] = g;
-            grp_exp[g] = eid;
-            grp_cnt[g] = 0;
+            exp_to_fo[eid] = g;
+            fo_exp[g] = eid;
+            fo_cnt[g] = 0;
         }
-        ++grp_cnt[g];
+        ++fo_cnt[g];
+    }
+    // Stable 32-bin counting sort descending by row count (tie-broken by first-occurrence order).
+    int32_t bin_cnt[kDevMoeSortBins] = {};
+    int32_t bin_off[kDevMoeSortBins] = {};
+    for (int g = 0; g < ng; ++g) ++bin_cnt[dev_moe_count_sort_bin(fo_cnt[g])];
+    int acc = 0;
+    for (int b = 0; b < kDevMoeSortBins; ++b) {
+        bin_off[b] = acc;
+        acc += bin_cnt[b];
+    }
+    int32_t grp_exp[kDevMoeMaxEntries];
+    int32_t grp_cnt[kDevMoeMaxEntries];
+    int32_t exp_to_grp[kDevMoeMaxExperts];
+    for (int e = 0; e < n_expert; ++e) exp_to_grp[e] = -1;
+    for (int g0 = 0; g0 < ng; ++g0) {
+        const int b = dev_moe_count_sort_bin(fo_cnt[g0]);
+        const int g = bin_off[b]++;
+        grp_exp[g] = fo_exp[g0];
+        grp_cnt[g] = fo_cnt[g0];
+        exp_to_grp[fo_exp[g0]] = g;
     }
     int off = 0;
     int32_t fill[kDevMoeMaxEntries];

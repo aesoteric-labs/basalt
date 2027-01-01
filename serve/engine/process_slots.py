@@ -317,10 +317,16 @@ class EngineSlots:
                 coalesce.wait_entry = entry
                 waiters = self.__dict__.setdefault("_admit_waiters", [])
                 waiters.append(coalesce)
+            ptl = self.__dict__.get("_pending_tl")
+            on_reg = getattr(ptl, "release_locked", None) if ptl is not None else None
+            if on_reg is not None:
+                ptl.release_locked = None
+                on_reg()
             if getattr(self, "admitting", 0) > 0:
                 lines = getattr(self, "lines", None)
                 if lines is not None:
                     lines.put(_WAKE)
+            self.slot_cv.notify_all()
         beat = time.monotonic()
         acquired = False
         promoted = False

@@ -2,6 +2,7 @@
 #include "models/deepseek41/prompt_host.hpp"
 
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/pcie_d2h_fence.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
@@ -65,9 +66,11 @@ bool PromptHost::read_cpu_inputs(const float* x, size_t n, const std::vector<int
         if (submitted != cudaSuccess) break;
     }
 #endif
+    cudaError_t fenced = cudaSuccess;
+    if (submitted == cudaSuccess) fenced = core::flush_d2h_tail(hrows, count * n * sizeof(float), st);
     // Drain even on a failed submission before the caller can reuse the shared pinned rows.
     const cudaError_t completed = cudaStreamSynchronize(st);
-    return submitted == cudaSuccess && completed == cudaSuccess;
+    return submitted == cudaSuccess && fenced == cudaSuccess && completed == cudaSuccess;
 }
 
 PromptHost::~PromptHost() {
