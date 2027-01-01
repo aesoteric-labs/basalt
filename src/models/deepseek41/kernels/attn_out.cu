@@ -41,7 +41,7 @@ size_t attn_out_scratch_floats(int n_tokens) { return (size_t) n_tokens * kAttnO
 
 void attn_out_q8(const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch, float* out,
                  void* stream) {
-    if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("attn_out_q8: n_tokens");
+    if (n_tokens < 1 || n_tokens > kAttnBatchDevMaxRows) throw std::invalid_argument("attn_out_q8: n_tokens");
     // Fused path: wo_a_grouped_q81 quantizes oa directly into oa_scratch (disjoint from xq_scratch; 9 KiB/tok <= 32 KiB/tok).
     const size_t in_tile_q8 = kernels::native_q8_1_bytes(kAttnHeads * kAttnHeadDim, 1);
     const size_t out_tile_q8 = kernels::native_q8_1_bytes(kAttnOutWidth, 1);
@@ -79,7 +79,7 @@ void attn_out_q8(const AttnOutWeights& w, int n_tokens, void* xq_scratch, float*
 
 void attn_out(const float* attn, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch,
               float* out, void* stream) {
-    if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("attn_out: n_tokens");
+    if (n_tokens < 1 || n_tokens > kAttnBatchDevMaxRows) throw std::invalid_argument("attn_out: n_tokens");
     // the T x 64 x 512 result is T * 8 contiguous columns of 4096
     kernels::native_quantize_q8_1(attn, xq_scratch, kAttnHeads * kAttnHeadDim, n_tokens, stream);
     attn_out_q8(w, n_tokens, xq_scratch, oa_scratch, out, stream);

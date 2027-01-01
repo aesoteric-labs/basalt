@@ -58,8 +58,10 @@ struct WindowRowPtrs {
 void weighted_sum_window(const WindowRowPtrs& rows, const float* w, int n_tokens, int n_rows, int n, float* out,
                          void* stream, const float* add = nullptr);
 
-/// out[r] = index of the first largest of x[r][0..n) for r < n_rows (one launch per row, sharing `ws`).
+/// out[r] = index of the first largest of x[r][0..n) for r < n_rows in a single 2D launch.
+/// `ws` is zero-initialized device scratch of at least argmax_rows_workspace_bytes(n_rows) bytes.
 void argmax_rows(const float* x, int n_rows, int n, int32_t* out, void* ws, void* stream);
+size_t argmax_rows_workspace_bytes(int max_rows);
 
 /// *out = index of the first largest of x[0..n); `ws` is device scratch of argmax_workspace_bytes().
 void argmax_index(const float* x, int n, int32_t* out, void* ws, void* stream);

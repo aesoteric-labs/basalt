@@ -32,7 +32,8 @@ constexpr int kAttnGroupIn = kAttnHeads * kAttnHeadDim / kAttnGroups;   ///< 409
 constexpr int kAttnOutRank = 1024;                     ///< per group
 constexpr int kAttnWindow = 128;
 constexpr int kAttnMaxTokens = 8;                      ///< tokens of a sparse_mqa call (a session's window)
-constexpr int kAttnMaxRows = 64;                       ///< rows of q_latent, q_heads and attn_out (a batch window's)
+constexpr int kAttnMaxRows = 64;                       ///< rows of host-marshaled MqaBatchArgs (a main-model batch window)
+constexpr int kAttnBatchDevMaxRows = 128;              ///< rows of device-pointer sparse_mqa_batch_dev and dense attention projections
 constexpr int kAttnChunk = 64;                         ///< keys per partial-attention block
 
 // ---- RoPE -------------------------------------------------------------------------------------------------------
@@ -174,7 +175,7 @@ void sparse_mqa_batch(const MqaBatchArgs& a, int ws_cap, float* workspace, void*
 /// per-segment pointers (`seg_win`, `seg_comp`, `seg_dpos`) and `row_seg`/`row_local` read from device memory at
 /// replay time. Bitwise identical to sparse_mqa_batch().
 struct MqaBatchDevArgs {
-    int n_rows = 0;                                    ///< total rows across segments (1..kAttnMaxRows)
+    int n_rows = 0;                                    ///< total rows across segments (1..kAttnBatchDevMaxRows)
     int pos_stride = kAttnMaxTokens;                   ///< int32 stride inside each segment's dpos
     int dpos_layer_offset = 0;                         ///< int32 offset into each segment's dpos for this layer
     int win_cap = kAttnWindow;

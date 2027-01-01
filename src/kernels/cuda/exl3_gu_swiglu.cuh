@@ -179,8 +179,8 @@ __device__ __forceinline__ void gu_mid_narrow_group(
                 const size_t m_in = (size_t) m * (size_t) cap * (size_t) n_in;
                 const size_t m_inv = (size_t) m * (size_t) cap * (size_t) nb;
                 const size_t xrow = ((size_t) e + min(eb, nc - 1)) * (size_t) n_in;
-                const uint2* __restrict__ xh = (const uint2*) ((gid >= 4 ? x.lo : x.hi) + m_in + xrow) + tig;
-                const float* __restrict__ x_inv = x.inv + m_inv;
+                const uint2* xh = (const uint2*) ((gid >= 4 ? x.lo : x.hi) + m_in + xrow) + tig;
+                const float* x_inv = x.inv + m_inv;
                 const uint32_t inv_off0 = (uint32_t) (e + min(ec0, nc - 1)) * (uint32_t) nb;
                 const uint32_t inv_off1 = (uint32_t) (e + min(ec1, nc - 1)) * (uint32_t) nb;
                 const uint32_t* tiles = (const uint32_t*) (sg.blob + (size_t) m * sg.up_off) +

@@ -359,6 +359,85 @@ int main() {
                                5.0 * (double) T * N * 4);
         }
     }
+    // Single-launch 2D argmax_rows parity vs CPU reference and per-row argmax_index (ties, width/pos invariance, graph)
+    {
+        constexpr int kV = 129280, kMaxR = 32;
+        std::vector<float> h_logits = dstest::randn((size_t) kMaxR * kV, 91);
+        // Inject explicit ties across different blocks and lanes, plus an all-equal row.
+        for (int r = 0; r < kMaxR; ++r) {
+            float* row = h_logits.data() + (size_t) r * kV;
+            if (r == 1) {
+                row[17] = 100.0f;
+                row[4096 + 17] = 100.0f;
+                row[kV - 1] = 100.0f;
+            } else if (r == 5) {
+                std::fill(row, row + kV, -INFINITY);
+            } else if (r == 9) {
+                row[kV - 5] = 75.0f;
+                row[12345] = 75.0f;
+            }
+        }
+        std::vector<int32_t> ref((size_t) kMaxR, 0);
+        for (int r = 0; r < kMaxR; ++r) {
+            const float* row = h_logits.data() + (size_t) r * kV;
+            float bv = -INFINITY;
+            int32_t bi = 0;
+            bool any = false;
+            for (int i = 0; i < kV; ++i) {
+                if (!any || row[i] > bv) {
+                    bv = row[i];
+                    bi = i;
+                    any = true;
+                }
+            }
+            ref[(size_t) r] = bi;
+        }
+        Dev<float> d_logits(h_logits);
+        Dev<int32_t> d_out(kMaxR), d_ref(kMaxR);
+        Dev<uint8_t> d_ws(argmax_rows_workspace_bytes(kMaxR));
+        check(cudaMemsetAsync(d_ws.p, 0, d_ws.n, st), "argmax ws zero");
+        bool exact = true;
+        for (int R : {1, 2, 4, 8, 16, 32}) {
+            check(cudaMemsetAsync(d_out.p, 0xff, (size_t) kMaxR * sizeof(int32_t), st), "argmax out poison");
+            argmax_rows(d_logits.p, R, kV, d_out.p, d_ws.p, st);
+            for (int r = 0; r < R; ++r)
+                argmax_index(d_logits.p + (size_t) r * kV, kV, d_ref.p + r, d_ws.p, st);
+            check(cudaStreamSynchronize(st), "argmax_rows sync");
+            const auto got = d_out.down();
+            const auto got_ref = d_ref.down();
+            for (int r = 0; r < R; ++r)
+                if (got[(size_t) r] != ref[(size_t) r] || got[(size_t) r] != got_ref[(size_t) r]) exact = false;
+            for (int r = R; r < kMaxR; ++r)
+                if (got[(size_t) r] != -1) exact = false;
+        }
+        // Graph capture + replay safety for single-launch 2D argmax_rows.
+        cudaGraph_t ag = nullptr;
+        cudaGraphExec_t age = nullptr;
+        check(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "argmax graph begin");
+        argmax_rows(d_logits.p, kMaxR, kV, d_out.p, d_ws.p, st);
+        check(cudaStreamEndCapture(st, &ag), "argmax graph end");
+        check(cudaGraphInstantiateWithFlags(&age, ag, 0), "argmax graph instantiate");
+        cudaGraphDestroy(ag);
+        for (int rep = 0; rep < 3; ++rep) {
+            check(cudaMemsetAsync(d_out.p, 0xff, (size_t) kMaxR * sizeof(int32_t), st), "argmax graph poison");
+            check(cudaGraphLaunch(age, st), "argmax graph launch");
+            check(cudaStreamSynchronize(st), "argmax graph sync");
+            const auto got = d_out.down();
+            for (int r = 0; r < kMaxR; ++r)
+                if (got[(size_t) r] != ref[(size_t) r]) exact = false;
+        }
+        cudaGraphExecDestroy(age);
+        std::printf("argmax_rows 2D (R=1..32, ties, graph replay): %s\n", exact ? "bitwise" : "DIFFERS");
+        v.expect(exact, "argmax_rows 2D matches CPU reference and argmax_index bitwise");
+        for (int R : {8, 16, 32}) {
+            char name[64];
+            std::snprintf(name, sizeof name, "argmax_rows 2D R=%2d V=%d", R, kV);
+            dstest::bench_line(name, dstest::bench_stream_us([&](void* s) {
+                                   argmax_rows(d_logits.p, R, kV, d_out.p, d_ws.p, s);
+                               }),
+                               (double) R * kV * sizeof(float));
+        }
+    }
     cudaFreeHost(xh);
     cudaFreeHost(wh);
     cudaStreamDestroy(st);

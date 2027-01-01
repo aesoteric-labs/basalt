@@ -144,12 +144,12 @@ __global__ void __launch_bounds__(NB) q80p_unpack_kernel(uint8_t* __restrict__ w
 }
 
 template <int NB>
-__device__ __forceinline__ void load_xe(const Q81Block* __restrict__ x, int ncols, int4* __restrict__ xe) {
+__device__ __forceinline__ void load_xe(const Q81Block* x, int ncols, int4* __restrict__ xe) {
     for (int i = threadIdx.x; i < ncols * NB * 4; i += blockDim.x) {
         const Q81Block* blk = x + i / 4;
         const int* q8 = reinterpret_cast<const int*>(blk->qs) + 2 * (i % 4);
-        const unsigned dsb = __ldg(reinterpret_cast<const unsigned*>(&blk->ds));
-        xe[i] = make_int4(__ldg(q8), __ldg(q8 + 1), __float_as_int(__low2float(*reinterpret_cast<const half2*>(&dsb))), 0);
+        const unsigned dsb = *reinterpret_cast<const unsigned*>(&blk->ds);
+        xe[i] = make_int4(q8[0], q8[1], __float_as_int(__low2float(*reinterpret_cast<const half2*>(&dsb))), 0);
     }
 }
 
@@ -158,10 +158,10 @@ __device__ __forceinline__ void load_xe(const Q81Block* __restrict__ x, int ncol
 // y reaches the column's threshold, a warp per listed row.
 template <int NB, int NC>
 __global__ void __launch_bounds__(WPB * WARP) q80p_rows_kernel(const uint8_t* __restrict__ w,
-                                                               const Q81Block* __restrict__ x, float* __restrict__ y,
+                                                               const Q81Block* x, float* __restrict__ y,
                                                                int n_out, int n_scr, int per_block,
                                                                const int* __restrict__ k,
-                                                               const VScratch* __restrict__ vs) {
+                                                               const VScratch* vs) {
     extern __shared__ __align__(16) int4 xe[];
     __shared__ uint32_t list[kListCap];
     __shared__ int cnt;
@@ -409,7 +409,7 @@ constexpr size_t kScreenSmem = (size_t) NC * NB * (2 * sizeof(int4) + sizeof(flo
 
 template <int NB, int NC>
 __global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* __restrict__ w,
-                                                                 const Q81Block* __restrict__ x, float* __restrict__ y,
+                                                                 const Q81Block* x, float* __restrict__ y,
                                                                  int n_out, int n_scr, const int* __restrict__ k,
                                                                  VScratch* __restrict__ vs, unsigned* pub,
                                                                  const unsigned* sub) {
@@ -441,11 +441,11 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* 
         unsigned sabs = 0u;
 #pragma unroll
         for (int t = 0; t < 8; ++t) {
-            v[t] = __ldg(q + t);
+            v[t] = q[t];
             sum = DP4A(v[t], 0x01010101, sum);
             sabs = __dp4a((unsigned) __vabs4((unsigned) v[t]), 0x01010101u, sabs);   // |-128| counts 128
         }
-        const unsigned dsb = __ldg(reinterpret_cast<const unsigned*>(&blk->ds));
+        const unsigned dsb = *reinterpret_cast<const unsigned*>(&blk->ds);
         const float d = __low2float(*reinterpret_cast<const half2*>(&dsb));
         sy[(size_t) (j * 2 + 0) * NB + b] = make_int4(v[0], v[1], v[2], v[3]);
         sy[(size_t) (j * 2 + 1) * NB + b] = make_int4(v[4], v[5], v[6], v[7]);

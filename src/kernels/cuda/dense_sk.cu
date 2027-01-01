@@ -50,7 +50,7 @@ static_assert(Chain<4>::K == 2048 && Chain<8>::K == 4096, "chain shapes");
 template <int T, int CH>
 __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, int n0,
                                                                     const uint8_t* __restrict__ w1, float* __restrict__ y1, int n1,
-                                                                    const uint8_t* __restrict__ x) {
+                                                                    const uint8_t* x) {
     static_assert(T >= 1 && T <= 8, "a tile of one to eight columns");
     using C = Chain<CH>;
     constexpr int K = C::K, NB = C::NB, NBL = C::NBL;
@@ -199,7 +199,7 @@ struct Steps {
 template <int CH, int BM, int BN, int WM, int WN, int ST>
 __global__ void __launch_bounds__(32 * WM * WN) dense_sk_mma_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, int n0,
                                                            const uint8_t* __restrict__ w1, float* __restrict__ y1, int n1,
-                                                           const uint8_t* __restrict__ x, int ncols) {
+                                                           const uint8_t* x, int ncols) {
     using C = Chain<CH>;
     using S = Steps<CH>;
     constexpr int NT = 32 * WM * WN, K = C::K, NB = C::NB, Q = C::Q, TM = BM / WM, TN = BN / WN, MI = TM / 16, NI = TN / 8;

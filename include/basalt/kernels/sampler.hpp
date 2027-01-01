@@ -87,13 +87,43 @@ struct SamplerParams {
 };
 
 // Host checks for batching per-row sampled draws: no greedy, no penalty window, no thinking phase, no bias, mask,
-// kept-list output, drawn drafts, XTC or per-row draw-offset array.
+// kept-list output, XTC, or per-row draw-offset array. Drawn drafts are allowed when well-formed (`n_drawn == 0`,
+// or `n_drawn > 0` with valid `drafts`, `q_ids`, `q_p`, and `q_n > 0`) and sliced per row via
+// `sampler_slice_drawn_row` before `sample_rows_sorted`.
 inline bool sampler_rows_batchable(const SamplerParams& p) {
-    return !p.greedy && p.temperature > 0.0f && p.penalty_last_n <= 0 && p.think_temperature < 0.0f &&
-           p.logit_bias == nullptr && p.allow_mask == nullptr && p.top_ids == nullptr && p.n_top == 0 &&
-           p.drafts == nullptr && p.q_ids == nullptr && p.q_p == nullptr && p.drawn_alpha == nullptr &&
-           p.n_drawn == 0 && !p.draw_drafts &&
-           p.xtc_prob <= 0.0f && p.row_offsets == nullptr;
+    if (p.greedy || p.temperature <= 0.0f || p.penalty_last_n > 0 || p.think_temperature >= 0.0f ||
+        p.logit_bias != nullptr || p.allow_mask != nullptr || p.top_ids != nullptr || p.n_top != 0 ||
+        p.xtc_prob > 0.0f || p.row_offsets != nullptr)
+        return false;
+    if (p.n_drawn < 0) return false;
+    if (p.n_drawn > 0) return p.drafts != nullptr && p.q_ids != nullptr && p.q_p != nullptr && p.q_n > 0;
+    return true;
+}
+
+// Slices segment-level `base` into row `row_in_seg` of `seg_rows` for a single-launch `sample_rows_sorted` call:
+// advances the Philox draw counter and binds at most one drawn draft (`n_drawn = 1`) for speculative draft rows
+// (`seg_rows > 1 && row_in_seg < base.n_drawn`), clearing drawn-draft fields on bonus/plain rows.
+inline void sampler_slice_drawn_row(SamplerParams& rp, const SamplerParams& base, int row_in_seg, int seg_rows,
+                                    const int* draft_ptr, const int* q_ids_ptr, const float* q_p_ptr,
+                                    float* alpha_ptr) {
+    rp = base;
+    rp.draw_drafts = false;
+    rp.counter = base.counter + (uint64_t) row_in_seg;
+    if (seg_rows > 1 && row_in_seg >= 0 && row_in_seg < base.n_drawn && draft_ptr != nullptr && q_ids_ptr != nullptr &&
+        q_p_ptr != nullptr && base.q_n > 0) {
+        rp.n_drawn = 1;
+        rp.drafts = draft_ptr;
+        rp.q_ids = q_ids_ptr;
+        rp.q_p = q_p_ptr;
+        rp.drawn_alpha = alpha_ptr;
+    } else {
+        rp.n_drawn = 0;
+        rp.q_n = 0;
+        rp.drafts = nullptr;
+        rp.q_ids = nullptr;
+        rp.q_p = nullptr;
+        rp.drawn_alpha = nullptr;
+    }
 }
 
 // logits (n_tokens, n_vocab) -> one sampled token id per row in `out`.
@@ -129,8 +159,8 @@ void sample_tokens_split(int split, const float* logits, int n_tokens, int n_voc
 // ..) and so bit for bit the one-row sample_tokens call of that row: `host_params` (copied to the stream; it must stay readable until the call returns) is one entry per row, row t
 // reads logits[t], history[t] (a row whose params carry penalty_last_n 0 ignores it) and writes out[t].  A greedy row (or
 // temperature <= 0) is left to the caller.  sample_rows_supported says (from the host copy of the params) whether the
-// launch can take these rows: no more than the split's rows, a list of 64 or fewer, no drawn drafts, the stream not
-// capturing; when false the caller samples row by row.
+// launch can take these rows: no more than the split's rows, a list of 64 or fewer, at most one drawn draft per row,
+// the stream not capturing; when false the caller samples row by row.
 bool sample_rows_supported(const SamplerParams* host, int n_rows, int n_vocab, void* stream);
 // Reserves the per-stream device parameter staging and split scratch needed by `sample_rows_sorted` (outside capture).
 bool sample_rows_reserve(int n_vocab, int max_rows, void* stream);

@@ -45,6 +45,11 @@ inline void fill(CheckpointBytes& b, size_t n) {
     b.resize(n);
     for (auto& x : b) x = (uint8_t) rng();
 }
+inline void fill(SharedCheckpointBytes& b, size_t n) {
+    b.resize(n);
+    uint8_t* p = b.mutable_data();
+    for (size_t i = 0; i < n; ++i) p[i] = (uint8_t) rng();
+}
 inline void fill(ConversationBuffer& b, size_t n) {
     b.resize(n);
     b.visit(0, n, [](uint8_t* p, size_t c, size_t) { for (size_t i = 0; i < c; ++i) p[i] = (uint8_t) rng(); return true; });

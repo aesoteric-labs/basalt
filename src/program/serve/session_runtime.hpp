@@ -145,10 +145,10 @@ public:
     int64_t slot_context(int) const override { return o.max_context; }
     bool slot0_solo() const override { return o.batch > 0; }
     bool checkpoint_at(int64_t to, ConvCheckpoint::Source source, const std::vector<int64_t>& prompt);
-    basalt::model::Result save_running_now(basalt::core::CheckpointBytes& to, int64_t pos);
+    basalt::model::Result save_running_now(basalt::core::SharedCheckpointBytes& to, int64_t pos);
     size_t running_bytes_at(int64_t pos);
     // session_pool.cpp
-    basalt::model::Result restore_running_from(const basalt::core::CheckpointBytes& from, int64_t pos);
+    basalt::model::Result restore_running_from(const basalt::core::SharedCheckpointBytes& from, int64_t pos);
     bool reserve_checkpoints();
     std::vector<std::pair<double, int>> pool_idle(int keep, bool solo) const;
     /// True when idle conversation `b` (a batch slot, -1: the solo session's) stayed in VRAM in its current idle spell because

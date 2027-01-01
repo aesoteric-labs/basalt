@@ -70,9 +70,12 @@ constexpr size_t kTokenBytes = 4 * (6 + kTopK + 1 + kMaxCandBlocks + 1);
 
 class Impl final : public AttnBatch {
 public:
-    Impl(const DsModel& m, const AttnCaches& c, int cap, int max_pos)
-        : m_(m), g_(m.geo()), c_(c), cap_(cap), sub_(std::clamp(cap, 1, kSub)), stage_slots_(sub_ + kWindow),
-          index_budget_(cap <= kShortSub ? kShortIndexBudget : kIndexBudget), max_pos_(max_pos) {
+    Impl(const DsModel& m, const AttnCaches& c, int cap, int max_pos, int attn_sub_cap)
+        : m_(m), g_(m.geo()), c_(c), cap_(cap),
+          sub_(std::clamp(attn_sub_cap > 0 ? std::min(cap, attn_sub_cap) : cap, 1, kSub)),
+          stage_slots_(sub_ + kWindow),
+          index_budget_((attn_sub_cap > 0 ? std::min(cap, attn_sub_cap) : cap) <= kShortSub ? kShortIndexBudget : kIndexBudget),
+          max_pos_(max_pos) {
         if (c.device >= 0) {
             dev_ = c.device;
         } else {
@@ -723,8 +726,8 @@ uint64_t attn_batch_fixed_bytes(CacheFormat format, int max_tokens) {
 uint64_t attn_batch_token_bytes() { return kTokenBytes; }
 
 std::unique_ptr<AttnBatch> make_attn_batch(const DsModel& model, const AttnCaches& caches, int max_tokens, int max_positions,
-                                           std::string& err) {
-    auto p = std::make_unique<Impl>(model, caches, max_tokens, max_positions);
+                                           std::string& err, int attn_sub_cap) {
+    auto p = std::make_unique<Impl>(model, caches, max_tokens, max_positions, attn_sub_cap);
     if (!p->init(err)) return nullptr;
     return p;
 }
