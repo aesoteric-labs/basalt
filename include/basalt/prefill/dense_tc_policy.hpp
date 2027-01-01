@@ -1,5 +1,6 @@
 // include/basalt/prefill/dense_tc_policy.hpp - sensitivity gating, architecture selection, and transient-slab
-// sizing for dense prefill Tensor Core GEMMs. Header-only and CUDA-free so CPU tests can verify every rule.
+// sizing for dense prefill Tensor Core GEMMs (sm_120/121 transient-slab Q8_0->MXFP8 cuBLASLt). Header-only and
+// CUDA-free so CPU tests can verify every rule.
 #pragma once
 
 #include <cstddef>
@@ -19,13 +20,11 @@ enum class ProjRole : uint8_t {
 
 enum class DenseTcBackend : uint8_t {
     None = 0,        ///< fall back transparently to prefill::mmq
-    Q8Block32Mma,    ///< block-32 Q8_0 x Q8_1 mma.m16n8k32.s8 (0-ULP exact to block-32 Q8_0 x Q8_1, 36 KiB SMEM)
     Mxfp8CublasLt,   ///< transient-slab zero-VRAM Q8_0 -> MXFP8 (VEC32_UE8M0) cuBLASLt GEMM (sm_120/121)
 };
 
 inline constexpr int kGgmlTypeQ8_0 = 8;
 inline constexpr int kMinTokensMxfp8 = 64;
-inline constexpr int kMinTokensQ8Mma = 64;
 inline constexpr int kMxfp8MaxSlabRows = 2048;
 inline constexpr size_t kMxfp8MinLtWorkspace = 2ull << 20;
 inline constexpr size_t kMxfp8PrefLtWorkspace = 4ull << 20;
@@ -46,33 +45,15 @@ inline bool role_allows_mxfp8(ProjRole role, int layer) noexcept {
     }
 }
 
-/// True when `role` may use the exact block-32 Q8_0 x Q8_1 Tensor Core kernel (0-ULP exact to block-32 Q8_0 x Q8_1,
-/// never per-row W8A8). Safe on all layers including layer 0.
-inline bool role_allows_q8_tc(ProjRole role) noexcept {
-    switch (role) {
-        case ProjRole::WqB:
-        case ProjRole::WoA:
-        case ProjRole::WoB:
-        case ProjRole::SharedGateUp:
-        case ProjRole::SharedDown:
-            return true;
-        default:
-            return false;
-    }
-}
-
 /// Selects the dense prefill Tensor Core backend for a single projection.
+/// Only sm_120/sm_121 engages transient-slab cuBLASLt MXFP8 (sensitivity-gated, layer >= 1, !reproducible, T >= 64);
+/// older architectures (e.g. sm_86), layer 0, sensitive roles, --reproducible, and small T stay on prefill::mmq.
 inline DenseTcBackend select_backend(ProjRole role, int layer, int weight_type, int rows, int cols, int n_tokens,
                                      int cc, bool reproducible) noexcept {
     if (weight_type != kGgmlTypeQ8_0 || rows <= 0 || cols <= 0 || n_tokens <= 0) return DenseTcBackend::None;
-    // sm_120/sm_121: sensitivity-gated transient-slab Q8_0 -> MXFP8 cuBLASLt when not --reproducible.
     if (cc >= 120 && !reproducible && role_allows_mxfp8(role, layer) && n_tokens >= kMinTokensMxfp8 &&
         (rows % 128) == 0 && (cols % 128) == 0) {
         return DenseTcBackend::Mxfp8CublasLt;
-    }
-    // sm_80+ (including sm_86 and exact L0/--reproducible fallback on sm_120+): block-32 Q8_0 x Q8_1 TC.
-    if (cc >= 80 && role_allows_q8_tc(role) && n_tokens >= kMinTokensQ8Mma && (rows % 64) == 0 && (cols % 256) == 0) {
-        return DenseTcBackend::Q8Block32Mma;
     }
     return DenseTcBackend::None;
 }

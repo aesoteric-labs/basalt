@@ -496,46 +496,8 @@ struct StqPeerPrefill::Impl {
             const int ob = job.reduce_out ? 0 : (int) (out_seq_++ & 1);
             if (!job.reduce_out && !ck(cudaStreamWaitEvent(comp_st_, out_free_ev_[ob], 0), "wait out_free"))
                 return false;
-            if (stq_path == sf16::StqPrefillPath::GroupedMmaHalfAcc) {
-                sf16::StqGroupedGuArgs ga{};
-                ga.n_experts = 1;
-                ga.w_gu[0] = dq_gu_[dq];
-                ga.h_row_off[0] = 0;
-                ga.rows[0] = nc;
-                ga.h_f16 = d_xq2_;
-                ga.n_embd = n;
-                ga.n_ff = ff;
-                ga.clamp_limit = job.clamp_limit;
-                if (job.use_f16_x && job.x_f16_scales_main) {
-                    ga.tok_idx[0] = d_tok_ + tok_off + r0;
-                    ga.x_f16 = reinterpret_cast<const uint16_t*>(d_x_);
-                    ga.x_scales = d_x_scale_;
-                } else {
-                    if (job.use_f16_x)
-                        sf16::gather_f16_rowscaled(reinterpret_cast<const uint16_t*>(d_x_), d_tok_ + tok_off + r0,
-                                                   d_xq1_, d_row_scale_, nc, n, comp_st_);
-                    else
-                        sf16::gather_f32_to_f16_rowscaled(d_x_, d_tok_ + tok_off + r0, d_xq1_, d_row_scale_, nc, n,
-                                                          comp_st_);
-                    ga.tok_idx[0] = nullptr;
-                    ga.x_row_off[0] = 0;
-                    ga.x_f16 = d_xq1_;
-                    ga.x_scales = d_row_scale_;
-                }
-                sf16::grouped_gu_swiglu_f16(ga, comp_st_);
-                sf16::StqGroupedDownArgs da{};
-                da.n_experts = 1;
-                da.w_dn[0] = dq_dn_[dq];
-                da.h_row_off[0] = 0;
-                da.out_row_off[0] = 0;
-                da.rows[0] = nc;
-                da.h_f16 = d_xq2_;
-                da.out_f32 = d_out_[ob];
-                da.n_embd = n;
-                da.n_ff = ff;
-                sf16::grouped_down_f16(da, comp_st_);
-            } else if (stq_path == sf16::StqPrefillPath::CublasF16RowScaled &&
-                       (size_t) nc * (size_t) std::max(2 * ff, n) * sizeof(uint16_t) <= gu_cap_bytes) {
+            if (stq_path == sf16::StqPrefillPath::CublasF16RowScaled &&
+                (size_t) nc * (size_t) std::max(2 * ff, n) * sizeof(uint16_t) <= gu_cap_bytes) {
                 if (job.use_f16_x && job.x_f16_scales_main)
                     sf16::gather_f16_with_scales(reinterpret_cast<const uint16_t*>(d_x_), d_x_scale_,
                                                  d_tok_ + tok_off + r0, d_xq1_, d_row_scale_, nc, n, comp_st_);

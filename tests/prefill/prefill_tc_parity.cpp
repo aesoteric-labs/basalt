@@ -1,11 +1,9 @@
-// tests/prefill/prefill_tc_parity.cpp - GPU parity and microbench for:
-// 1. STQ/EXL3 FP16-acc prefill: Path A (row-scaled CUBLAS_COMPUTE_16F) and Path B (grouped BM={32,64,96,128}
-//    mma.m16n8k16.f16 with per-K=32 FP32 flush + fused clamped SwiGLU) vs CUBLAS_COMPUTE_32F and CPU FP64, plus
-//    batch-width and token-position invariance across all four BM instantiations.
-// 2. Dense prefill Tensor Cores: exact block-32 Q8_0xQ8_1 MMA (single + grouped wo_a) vs CPU FP64 and prefill::mmq,
-//    plus width/position invariance; transient-slab Q8_0->MXFP8 cuBLASLt (single + non-128 T + grouped wo_a) on sm_120+.
+// tests/prefill/prefill_tc_parity.cpp - GPU parity and side-by-side A/B microbench for:
+// 1. STQ/EXL3 FP16-acc prefill: row-scaled CUBLAS_COMPUTE_16F + fused inverse-scale clamped SwiGLU + FP16->FP32 down
+//    rescale vs CUBLAS_COMPUTE_32F and CPU FP64, plus token-position invariance and A/B throughput comparison.
+// 2. Dense prefill Tensor Cores (sm_120+): transient-slab zero-VRAM Q8_0->MXFP8 (VEC32_UE8M0) cuBLASLt (single
+//    non-128 T, large T=1024, and grouped wo_a) vs CPU FP64 and prefill::mmq, plus A/B throughput comparison.
 #include "basalt/ggml/ggml.h"
-#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/prefill/dense_tc_gemm.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/stq_fp16_gemm.hpp"
@@ -25,7 +23,6 @@
 namespace sf16 = basalt::prefill::stq_fp16;
 namespace dtc = basalt::prefill::dense_tc;
 namespace mmq = basalt::prefill::mmq;
-namespace kg = basalt::kernels;
 
 namespace {
 
@@ -131,7 +128,7 @@ double bench_us(Fn&& fn, cudaStream_t st, int iters = 20) {
     return (double) ms * 1000.0 / (double) iters;
 }
 
-void test_stq_fp16_paths(cudaStream_t st, int cc) {
+void test_stq_fp16_path(cudaStream_t st) {
     constexpr int H = 5120, FF = 2304, T = 256;
     constexpr float kLimit = 10.0f;
     const int exp_rows[4] = {28, 64, 96, 140};
@@ -152,7 +149,7 @@ void test_stq_fp16_paths(cudaStream_t st, int cc) {
     DevBuf<uint16_t> dx_f16((size_t) T * H), d_x_gathered((size_t) total_rows * H), dh_f16((size_t) total_rows * FF),
         dgu_f16((size_t) total_rows * std::max(2 * FF, H));
     DevBuf<float> dx_scale(T), d_row_scale(total_rows), dh_scale(total_rows), dgu_f32((size_t) total_rows * 2 * FF);
-    DevBuf<float> dout_ref((size_t) total_rows * H), dout_a((size_t) total_rows * H), dout_b((size_t) total_rows * H);
+    DevBuf<float> dout_ref((size_t) total_rows * H), dout_a((size_t) total_rows * H);
     DevBuf<int32_t> dtok(tok);
     DevBuf<uint16_t> dw_gu0(w_gu_h[0]), dw_gu1(w_gu_h[1]), dw_gu2(w_gu_h[2]), dw_gu3(w_gu_h[3]);
     DevBuf<uint16_t> dw_dn0(w_dn_h[0]), dw_dn1(w_dn_h[1]), dw_dn2(w_dn_h[2]), dw_dn3(w_dn_h[3]);
@@ -219,124 +216,90 @@ void test_stq_fp16_paths(cudaStream_t st, int cc) {
         cpu_out[(size_t) r] = s;
     }
 
-    // Path A: row-scaled CUBLAS_COMPUTE_16F
-    off = 0;
-    for (int j = 0; j < 4; ++j) {
-        const int nr = exp_rows[j];
-        sf16::gather_f16_with_scales(dx_f16.p, dx_scale.p, dtok.p + off, d_x_gathered.p, d_row_scale.p, nr, H, st);
-        expect(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, 2 * FF, nr, H, &h_one, w_gu_p[j], CUDA_R_16F, H,
-                            d_x_gathered.p, CUDA_R_16F, H, &h_zero, dgu_f16.p, CUDA_R_16F, 2 * FF, CUBLAS_COMPUTE_16F,
-                            CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS,
-               "pathA gu");
-        sf16::swiglu_interleaved_clamped_f16_rowscaled(dgu_f16.p, d_row_scale.p, dh_f16.p, dh_scale.p, nr, FF, kLimit, st);
-        expect(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, H, nr, FF, &h_one, w_dn_p[j], CUDA_R_16F, FF, dh_f16.p,
-                            CUDA_R_16F, FF, &h_zero, dgu_f16.p, CUDA_R_16F, H, CUBLAS_COMPUTE_16F,
-                            CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS,
-               "pathA dn");
-        sf16::rescale_f16_to_f32(dgu_f16.p, dh_scale.p, dout_a.p + (size_t) off * H, nr, H, st);
-        off += nr;
-    }
-
-    // Path B: grouped kMmaHalfAcc (sm_80+)
-    sf16::StqGroupedGuArgs ga{};
-    sf16::StqGroupedDownArgs da{};
-    ga.n_experts = da.n_experts = 4;
-    ga.x_f16 = dx_f16.p;
-    ga.x_scales = dx_scale.p;
-    ga.h_f16 = dh_f16.p;
-    ga.n_embd = da.n_embd = H;
-    ga.n_ff = da.n_ff = FF;
-    ga.clamp_limit = kLimit;
-    da.h_f16 = dh_f16.p;
-    da.out_f32 = dout_b.p;
-    off = 0;
-    for (int j = 0; j < 4; ++j) {
-        ga.w_gu[j] = w_gu_p[j];
-        ga.tok_idx[j] = dtok.p + off;
-        ga.h_row_off[j] = off;
-        ga.rows[j] = exp_rows[j];
-        da.w_dn[j] = w_dn_p[j];
-        da.h_row_off[j] = off;
-        da.out_row_off[j] = off;
-        da.rows[j] = exp_rows[j];
-        off += exp_rows[j];
-    }
-    if (cc >= 80) {
-        sf16::grouped_gu_swiglu_f16(ga, st);
-        sf16::grouped_down_f16(da, st);
-    }
-    ck(cudaStreamSynchronize(st), "stq paths sync");
+    // Row-scaled CUBLAS_COMPUTE_16F path
+    auto run_f16_path = [&] {
+        int o = 0;
+        for (int j = 0; j < 4; ++j) {
+            const int nr = exp_rows[j];
+            sf16::gather_f16_with_scales(dx_f16.p, dx_scale.p, dtok.p + o, d_x_gathered.p, d_row_scale.p, nr, H, st);
+            expect(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, 2 * FF, nr, H, &h_one, w_gu_p[j], CUDA_R_16F, H,
+                                d_x_gathered.p, CUDA_R_16F, H, &h_zero, dgu_f16.p, CUDA_R_16F, 2 * FF,
+                                CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS,
+                   "f16 gu");
+            sf16::swiglu_interleaved_clamped_f16_rowscaled(dgu_f16.p, d_row_scale.p, dh_f16.p, dh_scale.p, nr, FF,
+                                                           kLimit, st);
+            expect(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, H, nr, FF, &h_one, w_dn_p[j], CUDA_R_16F, FF, dh_f16.p,
+                                CUDA_R_16F, FF, &h_zero, dgu_f16.p, CUDA_R_16F, H, CUBLAS_COMPUTE_16F,
+                                CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS,
+                   "f16 dn");
+            sf16::rescale_f16_to_f32(dgu_f16.p, dh_scale.p, dout_a.p + (size_t) o * H, nr, H, st);
+            o += nr;
+        }
+    };
+    run_f16_path();
+    ck(cudaStreamSynchronize(st), "stq f16 sync");
 
     const std::vector<float> ref_h = dout_ref.down(), got_a = dout_a.down();
     const Err ea = compare(got_a, ref_h);
     const Err ea_cpu = compare(std::vector<float>(got_a.begin(), got_a.begin() + 64), cpu_out);
-    std::printf("STQ Path A vs F32 ref: rel RMS %.3e max abs %.3e; vs FP64: rel RMS %.3e\n", ea.rms_rel, ea.max_abs,
-                ea_cpu.rms_rel);
-    expect(ea.rms_rel < 5e-3 && ea_cpu.rms_rel < 5e-3, "STQ Path A rel RMS < 5e-3");
+    std::printf("STQ CublasF16RowScaled vs F32 ref: rel RMS %.3e max abs %.3e; vs FP64: rel RMS %.3e\n", ea.rms_rel,
+                ea.max_abs, ea_cpu.rms_rel);
+    expect(ea.rms_rel < 5e-3 && ea_cpu.rms_rel < 5e-3, "STQ CublasF16RowScaled rel RMS < 5e-3");
 
-    if (cc >= 80) {
-        const std::vector<float> got_b = dout_b.down();
-        const Err eb = compare(got_b, ref_h);
-        const Err eb_cpu = compare(std::vector<float>(got_b.begin(), got_b.begin() + 64), cpu_out);
-        std::printf("STQ Path B vs F32 ref: rel RMS %.3e max abs %.3e; vs FP64: rel RMS %.3e\n", eb.rms_rel, eb.max_abs,
-                    eb_cpu.rms_rel);
-        expect(eb.rms_rel < 5e-3 && eb_cpu.rms_rel < 5e-3, "STQ Path B rel RMS < 5e-3");
-
-        // Exercise ALL 4 BM instantiations (BM=32, 64, 96, 128 including ensure_smem_opt_in + WM=4,WN=2) +
-        // width & token-position invariance (reversed token order inside each launch).
-        for (int nr : {28, 60, 92, 140}) {
-            const int bm_sel = sf16::choose_grouped_bm(&nr, 1);
-            std::vector<int32_t> rev_tok((size_t) nr);
-            for (int r = 0; r < nr; ++r) rev_tok[(size_t) r] = tok[(size_t) (nr - 1 - r)];
-            DevBuf<int32_t> drev(rev_tok);
-            DevBuf<uint16_t> dh_bm((size_t) nr * FF);
-            DevBuf<float> dout_bm((size_t) nr * H);
-            sf16::StqGroupedGuArgs gb{};
-            gb.n_experts = 1;
-            gb.w_gu[0] = w_gu_p[0];
-            gb.tok_idx[0] = drev.p;
-            gb.rows[0] = nr;
-            gb.x_f16 = dx_f16.p;
-            gb.x_scales = dx_scale.p;
-            gb.h_f16 = dh_bm.p;
-            gb.n_embd = H;
-            gb.n_ff = FF;
-            gb.clamp_limit = kLimit;
-            sf16::StqGroupedDownArgs db{};
-            db.n_experts = 1;
-            db.w_dn[0] = w_dn_p[0];
-            db.rows[0] = nr;
-            db.h_f16 = dh_bm.p;
-            db.out_f32 = dout_bm.p;
-            db.n_embd = H;
-            db.n_ff = FF;
-            sf16::grouped_gu_swiglu_f16(gb, st);
-            sf16::grouped_down_f16(db, st);
-            ck(cudaStreamSynchronize(st), "bm test sync");
-            const std::vector<float> got_bm = dout_bm.down();
-            // Last row of reversed launch corresponds to tok[0] -> must match row 0 of grouped launch bitwise!
-            const bool bit_same =
-                std::memcmp(&got_bm[(size_t) (nr - 1) * H], got_b.data(), (size_t) H * sizeof(float)) == 0;
-            std::printf("  STQ Path B BM=%d (rows=%d, reversed pos): %s\n", bm_sel, nr,
-                        bit_same ? "bitwise invariant" : "DIFFERS");
-            expect(bit_same, "STQ Path B BM/width/position bitwise invariance");
+    // Verify gather_f16_unscale round-trip matches direct FP16 quantization closely
+    {
+        DevBuf<uint16_t> d_unsc((size_t) exp_rows[0] * H);
+        sf16::gather_f16_unscale(dx_f16.p, dx_scale.p, dtok.p, d_unsc.p, exp_rows[0], H, st);
+        ck(cudaStreamSynchronize(st), "unscale sync");
+        const std::vector<uint16_t> u_h = d_unsc.down();
+        std::vector<float> got_u((size_t) exp_rows[0] * H), ref_u((size_t) exp_rows[0] * H);
+        for (int r = 0; r < exp_rows[0]; ++r) {
+            const int tr = tok[(size_t) r];
+            for (int c = 0; c < H; ++c) {
+                got_u[(size_t) r * H + c] = __half2float(__ushort_as_half(u_h[(size_t) r * H + c]));
+                ref_u[(size_t) r * H + c] = __half2float(__ushort_as_half(x_unscaled_h[(size_t) tr * H + c]));
+            }
         }
-
-        const double flops = 2.0 * (double) total_rows * (2.0 * FF * H + (double) H * FF);
-        const double us_b = bench_us(
-            [&] {
-                sf16::grouped_gu_swiglu_f16(ga, st);
-                sf16::grouped_down_f16(da, st);
-            },
-            st);
-        std::printf("  STQ Path B (4 experts, %d rows): %.1f us (%.1f TFLOP/s)\n", total_rows, us_b,
-                    flops / (us_b * 1e6));
+        const Err eu = compare(got_u, ref_u);
+        std::printf("  gather_f16_unscale round-trip vs direct FP16: rel RMS %.3e\n", eu.rms_rel);
+        expect(eu.rms_rel < 1e-3, "gather_f16_unscale round-trip < 1e-3");
     }
+
+    // Side-by-side A/B microbench: CUBLAS_COMPUTE_32F baseline vs row-scaled CUBLAS_COMPUTE_16F
+    auto run_f32_gemms = [&] {
+        int o = 0;
+        for (int j = 0; j < 4; ++j) {
+            const int nr = exp_rows[j];
+            sf16::gather_f16_with_scales(dx_f16.p, dx_scale.p, dtok.p + o, d_x_gathered.p, d_row_scale.p, nr, H, st);
+            cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, 2 * FF, nr, H, &one, w_gu_p[j], CUDA_R_16F, H, d_x_gathered.p,
+                         CUDA_R_16F, H, &zero, dgu_f32.p, CUDA_R_32F, 2 * FF, CUBLAS_COMPUTE_32F,
+                         CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, H, nr, FF, &one, w_dn_p[j], CUDA_R_16F, FF, dh_f16.p,
+                         CUDA_R_16F, FF, &zero, dout_ref.p + (size_t) o * H, CUDA_R_32F, H, CUBLAS_COMPUTE_32F,
+                         CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            o += nr;
+        }
+    };
+    const double flops = 2.0 * (double) total_rows * (2.0 * FF * H + (double) H * FF);
+    const double us_f32 = bench_us(run_f32_gemms, st);
+    const double us_f16 = bench_us(run_f16_path, st);
+    std::printf("  STQ F32 baseline  (4 experts, %d rows): %.1f us (%.1f TFLOP/s)\n", total_rows, us_f32,
+                flops / (us_f32 * 1e6));
+    std::printf("  STQ F16 rowscaled (4 experts, %d rows): %.1f us (%.1f TFLOP/s, %.2fx vs F32)\n", total_rows, us_f16,
+                flops / (us_f16 * 1e6), us_f32 / us_f16);
     cublasDestroy(blas);
 }
 
-void test_dense_tc_paths(cudaStream_t st, int cc) {
-    // 1. Single projection (shexp_gate geometry: 2304 x 5120, non-128 T=130 to exercise tail padding)
+void test_dense_tc_mxfp8(cudaStream_t st, int cc) {
+    if (cc < 120) {
+        expect(dtc::select_backend(dtc::ProjRole::WqB, 1, dtc::kGgmlTypeQ8_0, 32768, 1280, 128, cc, false) ==
+                   dtc::DenseTcBackend::None,
+               "sm_<120 stays on prefill::mmq");
+        std::printf("dense_tc MXFP8: skipped on sm_%d (requires sm_120+; sm_%d stays on prefill::mmq)\n", cc, cc);
+        return;
+    }
+
+    // 1. Single projection (shexp_gate geometry: 2304 x 5120, non-128 T=130) + A/B vs prefill::mmq
     {
         constexpr int R = 2304, C = 5120, T = 130;
         const std::vector<float> wf_src = randn((size_t) R * C, 401, 0.05f);
@@ -345,94 +308,65 @@ void test_dense_tc_paths(cudaStream_t st, int cc) {
         const std::vector<float> x = randn((size_t) T * C, 402, 1.0f);
 
         DevBuf<uint8_t> dw(wq);
-        DevBuf<float> dx(x), dout_q8((size_t) T * R), dout_mmq((size_t) T * R), dout_mx((size_t) T * R);
+        DevBuf<float> dx(x), dout_mmq((size_t) T * R), dout_mx((size_t) T * R);
         const size_t scr_bytes = 32ull << 20;
         DevBuf<uint8_t> dscr(scr_bytes);
 
-        kg::native_quantize_q8_1(dx.p, dscr.p, C, T, st);
-        expect(dtc::q8_block32_gemm(dw.p, dscr.p, dout_q8.p, R, C, T, st), "q8_block32_gemm");
-
-        // Replaced Basalt kernel: prefill::mmq on the same Q8_0 weights
+        // Baseline: prefill::mmq on the same Q8_0 weights
         DevBuf<uint8_t> xq_mmq(mmq::q8_bytes(T, C));
         std::vector<int32_t> ih((size_t) T);
         for (int i = 0; i < T; ++i) ih[(size_t) i] = i;
         DevBuf<int32_t> ident(ih), bnd(std::vector<int32_t>{0, T});
         mmq::Context ctx;
         mmq::load(GGML_TYPE_Q8_0, R);
-        mmq::quantize(dx.p, nullptr, xq_mmq.p, GGML_TYPE_Q8_0, C, C, T, st);
-        mmq::Product mp;
-        mp.w = dw.p;
-        mp.type = GGML_TYPE_Q8_0;
-        mp.w_rows = R;
-        mp.w_cols = C;
-        mp.expert_bytes = mmq::matrix_bytes(GGML_TYPE_Q8_0, R, C);
-        mp.n = 1;
-        mp.xq = xq_mmq.p;
-        mp.bounds = bnd.p;
-        mp.ids = ident.p;
-        mp.total_rows = T;
-        mp.max_rows = T;
-        mp.dst = dout_mmq.p;
-        mp.ld_dst = R;
-        ctx.run(mp, st);
-        ck(cudaStreamSynchronize(st), "q8_block32 + mmq sync");
-
-        const std::vector<float> got_q8 = dout_q8.down(), got_mmq = dout_mmq.down();
-        std::vector<double> ref(8 * 64);
-        std::vector<float> got_q8_sub;
-        for (int t = 0; t < 8; ++t) {
-            for (int r = 0; r < 64; ++r) {
-                double s = 0.0;
-                for (int k = 0; k < C; ++k) s += (double) wf[(size_t) r * C + k] * (double) x[(size_t) t * C + k];
-                ref[(size_t) t * 64 + r] = s;
-                got_q8_sub.push_back(got_q8[(size_t) t * R + r]);
+        auto run_mmq = [&] {
+            mmq::quantize(dx.p, nullptr, xq_mmq.p, GGML_TYPE_Q8_0, C, C, T, st);
+            mmq::Product mp;
+            mp.w = dw.p;
+            mp.type = GGML_TYPE_Q8_0;
+            mp.w_rows = R;
+            mp.w_cols = C;
+            mp.expert_bytes = mmq::matrix_bytes(GGML_TYPE_Q8_0, R, C);
+            mp.n = 1;
+            mp.xq = xq_mmq.p;
+            mp.bounds = bnd.p;
+            mp.ids = ident.p;
+            mp.total_rows = T;
+            mp.max_rows = T;
+            mp.dst = dout_mmq.p;
+            mp.ld_dst = R;
+            ctx.run(mp, st);
+        };
+        run_mmq();
+        const bool ok_mx = dtc::mxfp8_transient_gemm(dw.p, dx.p, dout_mx.p, R, C, T, dscr.p, scr_bytes, st);
+        ck(cudaStreamSynchronize(st), "mxfp8 sync");
+        expect(ok_mx, "mxfp8_transient_gemm succeeds on sm_120+");
+        if (ok_mx) {
+            const std::vector<float> got_mx = dout_mx.down(), got_mmq = dout_mmq.down();
+            std::vector<double> ref(8 * 64);
+            std::vector<float> got_mx_sub;
+            for (int t = 0; t < 8; ++t) {
+                for (int r = 0; r < 64; ++r) {
+                    double s = 0.0;
+                    for (int k = 0; k < C; ++k) s += (double) wf[(size_t) r * C + k] * (double) x[(size_t) t * C + k];
+                    ref[(size_t) t * 64 + r] = s;
+                    got_mx_sub.push_back(got_mx[(size_t) t * R + r]);
+                }
             }
-        }
-        const Err eq = compare(got_q8_sub, ref);
-        const Err eq_mmq = compare(got_q8, got_mmq);
-        std::printf("dense_tc Q8Block32Mma (%dx%d T=%d) vs FP64: rel RMS %.3e; vs MMQ: rel RMS %.3e max abs %.3e\n", R,
-                    C, T, eq.rms_rel, eq_mmq.rms_rel, eq_mmq.max_abs);
-        expect(eq.rms_rel < 5e-3 && eq_mmq.rms_rel < 5e-3, "Q8Block32Mma matches FP64 and MMQ");
+            const Err em = compare(got_mx_sub, ref);
+            const Err em_mmq = compare(got_mx, got_mmq);
+            std::printf("dense_tc Mxfp8CublasLt (%dx%d T=%d) vs FP64: rel RMS %.3e; vs MMQ: rel RMS %.3e\n", R, C, T,
+                        em.rms_rel, em_mmq.rms_rel);
+            expect(em.rms_rel < 3e-2 && em_mmq.rms_rel < 3e-2, "Mxfp8CublasLt matches FP64 and MMQ within MXFP8 error");
 
-        // Width + position invariance: reversed rows and T=1 match T=130 bitwise!
-        std::vector<float> x_rev((size_t) T * C);
-        for (int t = 0; t < T; ++t)
-            std::memcpy(&x_rev[(size_t) t * C], &x[(size_t) (T - 1 - t) * C], (size_t) C * sizeof(float));
-        DevBuf<float> dx_rev(x_rev), dout_rev((size_t) T * R), dout_t1(R);
-        kg::native_quantize_q8_1(dx_rev.p, dscr.p, C, T, st);
-        expect(dtc::q8_block32_gemm(dw.p, dscr.p, dout_rev.p, R, C, T, st), "q8_block32_gemm rev");
-        kg::native_quantize_q8_1(dx.p, dscr.p, C, 1, st);
-        expect(dtc::q8_block32_gemm(dw.p, dscr.p, dout_t1.p, R, C, 1, st), "q8_block32_gemm T=1");
-        ck(cudaStreamSynchronize(st), "q8 inv sync");
-        const std::vector<float> got_rev = dout_rev.down(), got_t1 = dout_t1.down();
-        expect(std::memcmp(got_t1.data(), got_q8.data(), (size_t) R * sizeof(float)) == 0,
-               "Q8Block32Mma T=1 matches T=130 row 0 bitwise");
-        expect(std::memcmp(&got_rev[(size_t) (T - 1) * R], got_q8.data(), (size_t) R * sizeof(float)) == 0,
-               "Q8Block32Mma reversed token position matches bitwise");
-
-        const double flops = 2.0 * (double) T * (double) R * (double) C;
-        kg::native_quantize_q8_1(dx.p, dscr.p, C, T, st);
-        const double us_q8 = bench_us([&] { dtc::q8_block32_gemm(dw.p, dscr.p, dout_q8.p, R, C, T, st); }, st);
-        std::printf("  Q8Block32Mma (%dx%d T=%d): %.1f us (%.1f TFLOP/s)\n", R, C, T, us_q8, flops / (us_q8 * 1e6));
-
-        if (cc >= 120) {
-            const bool ok_mx = dtc::mxfp8_transient_gemm(dw.p, dx.p, dout_mx.p, R, C, T, dscr.p, scr_bytes, st);
-            ck(cudaStreamSynchronize(st), "mxfp8 sync");
-            expect(ok_mx, "mxfp8_transient_gemm succeeds on sm_120+");
-            if (ok_mx) {
-                const std::vector<float> got_mx = dout_mx.down();
-                std::vector<float> got_mx_sub;
-                for (int t = 0; t < 8; ++t)
-                    for (int r = 0; r < 64; ++r) got_mx_sub.push_back(got_mx[(size_t) t * R + r]);
-                const Err em = compare(got_mx_sub, ref);
-                std::printf("dense_tc Mxfp8CublasLt (%dx%d T=%d) vs FP64: rel RMS %.3e max abs %.3e\n", R, C, T,
-                            em.rms_rel, em.max_abs);
-                expect(em.rms_rel < 3e-2, "Mxfp8CublasLt matches FP64 within MXFP8 error");
-                const double us_mx = bench_us(
-                    [&] { dtc::mxfp8_transient_gemm(dw.p, dx.p, dout_mx.p, R, C, T, dscr.p, scr_bytes, st); }, st);
-                std::printf("  Mxfp8CublasLt (%dx%d T=%d): %.1f us (%.1f TFLOP/s)\n", R, C, T, us_mx,
-                            flops / (us_mx * 1e6));
-            }
+            const double flops = 2.0 * (double) T * (double) R * (double) C;
+            const double us_mmq = bench_us(run_mmq, st);
+            const double us_mx = bench_us(
+                [&] { dtc::mxfp8_transient_gemm(dw.p, dx.p, dout_mx.p, R, C, T, dscr.p, scr_bytes, st); }, st);
+            std::printf("  MMQ baseline   (%dx%d T=%d): %.1f us (%.1f TFLOP/s)\n", R, C, T, us_mmq,
+                        flops / (us_mmq * 1e6));
+            std::printf("  Mxfp8CublasLt  (%dx%d T=%d): %.1f us (%.1f TFLOP/s, %.2fx vs MMQ)\n", R, C, T, us_mx,
+                        flops / (us_mx * 1e6), us_mmq / us_mx);
         }
     }
 
@@ -445,50 +379,34 @@ void test_dense_tc_paths(cudaStream_t st, int cc) {
         const std::vector<float> x = randn((size_t) T * G * C, 502, 1.0f);
 
         DevBuf<uint8_t> dw(wq);
-        DevBuf<float> dx(x), dout_q8((size_t) T * G * R), dout_mx((size_t) T * G * R);
+        DevBuf<float> dx(x), dout_mx((size_t) T * G * R);
         const size_t scr_bytes = 32ull << 20;
         DevBuf<uint8_t> dscr(scr_bytes);
-        expect(dtc::try_dense_tc_grouped(dtc::ProjRole::WoA, 1, dw.p, dtc::kGgmlTypeQ8_0, dx.p, dout_q8.p, R, C, T, G,
-                                         G * R, /*reproducible=*/true, dscr.p, scr_bytes, st),
-               "try_dense_tc_grouped wo_a Q8");
-        ck(cudaStreamSynchronize(st), "wo_a q8 sync");
-        const std::vector<float> got_q8 = dout_q8.down();
+        expect(dtc::try_dense_tc_grouped(dtc::ProjRole::WoA, 1, dw.p, dtc::kGgmlTypeQ8_0, dx.p, dout_mx.p, R, C, T, G,
+                                         G * R, /*reproducible=*/false, dscr.p, scr_bytes, st),
+               "try_dense_tc_grouped wo_a MXFP8");
+        ck(cudaStreamSynchronize(st), "wo_a mxfp8 sync");
+        const std::vector<float> got_mx = dout_mx.down();
         std::vector<double> ref;
-        std::vector<float> sub_q8;
+        std::vector<float> sub_mx;
         for (int t = 0; t < 4; ++t) {
             for (int g = 0; g < G; ++g) {
                 for (int r = 0; r < 16; ++r) {
                     double s = 0.0;
                     for (int k = 0; k < C; ++k) {
-                        s += (double) wf[((size_t) g * R + r) * C + k] *
-                             (double) x[((size_t) t * G + g) * C + k];
+                        s += (double) wf[((size_t) g * R + r) * C + k] * (double) x[((size_t) t * G + g) * C + k];
                     }
                     ref.push_back(s);
-                    sub_q8.push_back(got_q8[(size_t) t * G * R + (size_t) g * R + r]);
+                    sub_mx.push_back(got_mx[(size_t) t * G * R + (size_t) g * R + r]);
                 }
             }
         }
-        const Err eg = compare(sub_q8, ref);
-        std::printf("dense_tc wo_a Q8 grouped (8x%dx%d T=%d) vs FP64: rel RMS %.3e\n", R, C, T, eg.rms_rel);
-        expect(eg.rms_rel < 5e-3, "wo_a Q8 grouped matches FP64");
-
-        if (cc >= 120) {
-            expect(dtc::try_dense_tc_grouped(dtc::ProjRole::WoA, 1, dw.p, dtc::kGgmlTypeQ8_0, dx.p, dout_mx.p, R, C, T,
-                                             G, G * R, /*reproducible=*/false, dscr.p, scr_bytes, st),
-                   "try_dense_tc_grouped wo_a MXFP8");
-            ck(cudaStreamSynchronize(st), "wo_a mxfp8 sync");
-            const std::vector<float> got_mx = dout_mx.down();
-            std::vector<float> sub_mx;
-            for (int t = 0; t < 4; ++t)
-                for (int g = 0; g < G; ++g)
-                    for (int r = 0; r < 16; ++r) sub_mx.push_back(got_mx[(size_t) t * G * R + (size_t) g * R + r]);
-            const Err emg = compare(sub_mx, ref);
-            std::printf("dense_tc wo_a MXFP8 grouped (8x%dx%d T=%d) vs FP64: rel RMS %.3e\n", R, C, T, emg.rms_rel);
-            expect(emg.rms_rel < 3e-2, "wo_a MXFP8 grouped matches FP64");
-        }
+        const Err emg = compare(sub_mx, ref);
+        std::printf("dense_tc wo_a MXFP8 grouped (8x%dx%d T=%d) vs FP64: rel RMS %.3e\n", R, C, T, emg.rms_rel);
+        expect(emg.rms_rel < 3e-2, "wo_a MXFP8 grouped matches FP64");
     }
 
-    // 3. Large-T single projection (wq_b-like K=1280, T=1024 > 320 chunked q8_1 quantization)
+    // 3. Large-T single projection (wq_b-like K=1280, T=1024)
     {
         constexpr int R = 512, C = 1280, T = 1024;
         const std::vector<float> wf_src = randn((size_t) R * C, 601, 0.04f);
@@ -497,27 +415,27 @@ void test_dense_tc_paths(cudaStream_t st, int cc) {
         const std::vector<float> x = randn((size_t) T * C, 602, 1.0f);
 
         DevBuf<uint8_t> dw(wq);
-        DevBuf<float> dx(x), dout_q8((size_t) T * R);
+        DevBuf<float> dx(x), dout_mx((size_t) T * R);
         const size_t scr_bytes = 8ull << 20;
         DevBuf<uint8_t> dscr(scr_bytes);
-        expect(dtc::try_dense_tc(dtc::ProjRole::WqB, 1, dw.p, dtc::kGgmlTypeQ8_0, dx.p, dout_q8.p, R, C, T,
-                                 /*reproducible=*/true, dscr.p, scr_bytes, st),
-               "try_dense_tc wq_b Q8 T=1024");
-        ck(cudaStreamSynchronize(st), "wq_b T=1024 sync");
-        const std::vector<float> got_q8 = dout_q8.down();
+        expect(dtc::try_dense_tc(dtc::ProjRole::WqB, 1, dw.p, dtc::kGgmlTypeQ8_0, dx.p, dout_mx.p, R, C, T,
+                                 /*reproducible=*/false, dscr.p, scr_bytes, st),
+               "try_dense_tc wq_b MXFP8 T=1024");
+        ck(cudaStreamSynchronize(st), "wq_b mxfp8 T=1024 sync");
+        const std::vector<float> got_mx = dout_mx.down();
         std::vector<double> ref;
-        std::vector<float> sub_q8;
+        std::vector<float> sub_mx;
         for (int t : {0, 319, 320, 640, 1023}) {
             for (int r = 0; r < 32; ++r) {
                 double s = 0.0;
                 for (int k = 0; k < C; ++k) s += (double) wf[(size_t) r * C + k] * (double) x[(size_t) t * C + k];
                 ref.push_back(s);
-                sub_q8.push_back(got_q8[(size_t) t * R + r]);
+                sub_mx.push_back(got_mx[(size_t) t * R + r]);
             }
         }
-        const Err elg = compare(sub_q8, ref);
-        std::printf("dense_tc wq_b Q8 chunked (%dx%d T=%d) vs FP64: rel RMS %.3e\n", R, C, T, elg.rms_rel);
-        expect(elg.rms_rel < 5e-3, "wq_b Q8 T=1024 chunked matches FP64");
+        const Err elg = compare(sub_mx, ref);
+        std::printf("dense_tc wq_b MXFP8 (%dx%d T=%d) vs FP64: rel RMS %.3e\n", R, C, T, elg.rms_rel);
+        expect(elg.rms_rel < 3e-2, "wq_b MXFP8 T=1024 matches FP64");
     }
 }
 
@@ -536,8 +454,8 @@ int main() {
     }
     cudaStream_t st = nullptr;
     ck(cudaStreamCreate(&st), "stream create");
-    test_stq_fp16_paths(st, cc);
-    test_dense_tc_paths(st, cc);
+    test_stq_fp16_path(st);
+    test_dense_tc_mxfp8(st, cc);
     cudaStreamDestroy(st);
     std::printf(g_fail ? "FAILED (%d failures)\n" : "PASS\n", g_fail);
     return g_fail ? 1 : 0;

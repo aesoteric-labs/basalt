@@ -2,7 +2,6 @@
 // and the top-level sensitivity-gated dense prefill Tensor Core dispatcher.
 #include "basalt/prefill/dense_tc_gemm.hpp"
 
-#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/log.hpp"
 #include "basalt/prefill/stq_fp16_gemm.hpp"
 
@@ -326,33 +325,9 @@ bool try_dense_tc_grouped(ProjRole role, int layer, const void* w, int weight_ty
     if (!w || !x_f32 || !out || !scratch || rows <= 0 || cols <= 0 || n_tokens <= 0 || n_groups <= 0) return false;
     const int cc = stq_fp16::device_cc_cached(-1);
     const DenseTcBackend backend = select_backend(role, layer, weight_type, rows, cols, n_tokens, cc, reproducible);
-    if (backend == DenseTcBackend::None) return false;
-
-    if (backend == DenseTcBackend::Mxfp8CublasLt) {
-        if (mxfp8_transient_gemm_grouped(w, x_f32, out, rows, cols, n_tokens, n_groups, ld_dst, scratch, scratch_bytes,
-                                         stream)) {
-            return true;
-        }
-        // Fallback if cuBLASLt MXFP8 heuristic was unavailable or scratch was smaller than one slab:
-        // try exact block-32 Q8_0 x Q8_1 TC if alignment/role allow.
-        if (!role_allows_q8_tc(role) || n_tokens < kMinTokensQ8Mma || (rows % 64) != 0 || (cols % 256) != 0) {
-            return false;
-        }
-    }
-
-    const int total_cols = n_tokens * n_groups;
-    const size_t row_q8_bytes = kernels::native_q8_1_bytes(cols, 1);
-    const size_t q8_need = (size_t) total_cols * row_q8_bytes;
-    if (q8_need > scratch_bytes || (((uintptr_t) w & 15u) != 0) || (((uintptr_t) scratch & 15u) != 0)) return false;
-    // native_quantize_q8_1 enforces 1 <= ncols <= 320; columns quantize independently into contiguous Q8_1 rows.
-    constexpr int kMaxQuantCols = 320;
-    auto* const q8_dst = static_cast<uint8_t*>(scratch);
-    for (int c0 = 0; c0 < total_cols; c0 += kMaxQuantCols) {
-        const int nc = (total_cols - c0) < kMaxQuantCols ? (total_cols - c0) : kMaxQuantCols;
-        kernels::native_quantize_q8_1(x_f32 + (size_t) c0 * (size_t) cols, q8_dst + (size_t) c0 * row_q8_bytes, cols,
-                                      nc, stream);
-    }
-    return q8_block32_gemm_grouped(w, scratch, out, rows, cols, n_tokens, n_groups, ld_dst, stream);
+    if (backend != DenseTcBackend::Mxfp8CublasLt) return false;
+    return mxfp8_transient_gemm_grouped(w, x_f32, out, rows, cols, n_tokens, n_groups, ld_dst, scratch, scratch_bytes,
+                                        stream);
 }
 
 }  // namespace basalt::prefill::dense_tc
