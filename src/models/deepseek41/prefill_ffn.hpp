@@ -37,6 +37,11 @@ struct ExpertTails {
 void swiglu_split_clamped(const float* gu, float* h, int64_t rows, int n_ff, float limit, void* stream,
                           const ExpertTails* tails = nullptr);
 
+/// h[i] = silu(min(gate[i], limit)) * clamp(up[i], -limit, limit) for separate gate/up [rows][n_ff] arrays (in-place
+/// `h == gate` allowed).
+void swiglu_separate_clamped(const float* gate, const float* up, float* h, int64_t rows, int n_ff, float limit,
+                             void* stream);
+
 /// out[t][i] = (extra ? extra[t][i] : 0) + sum_{k: map[t][k] >= 0} w[t][k] * rows[map[t][k]][i], summed in k order.
 void weighted_sum_tokens(const float* rows, const int32_t* map, const float* w, int n_tokens, int n_rows, int n, float* out,
                          void* stream, const float* extra = nullptr);

@@ -31,6 +31,17 @@ __global__ void k_swiglu_split(const float* gu, float* h, int64_t n, int n_ff, f
     else h[i] = g / (1.f + __expf(-g)) * u;
 }
 
+__global__ void k_swiglu_separate_clamped(const float* gate, const float* up, float* h, int64_t n, float limit) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float g = gate[i], u = up[i];
+    if (limit > 0.f) {
+        g = fminf(g, limit);
+        u = fminf(fmaxf(u, -limit), limit);
+    }
+    h[i] = g / (1.f + expf(-g)) * u;
+}
+
 __global__ void k_wsum_tokens(const float* rows, const int32_t* map, const float* w, int n_rows, int n, float* out,
                               const float* extra) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -156,6 +167,13 @@ void swiglu_split_clamped(const float* gu, float* h, int64_t rows, int n_ff, flo
         k_swiglu_split<true><<<blocks, 256, 0, (cudaStream_t) stream>>>(gu, h, n, n_ff, limit, *tails);
     else
         k_swiglu_split<false><<<blocks, 256, 0, (cudaStream_t) stream>>>(gu, h, n, n_ff, limit, ExpertTails{});
+}
+
+void swiglu_separate_clamped(const float* gate, const float* up, float* h, int64_t rows, int n_ff, float limit,
+                             void* stream) {
+    const int64_t n = rows * n_ff;
+    if (n <= 0) return;
+    k_swiglu_separate_clamped<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(gate, up, h, n, limit);
 }
 
 }  // namespace basalt::models::deepseek41

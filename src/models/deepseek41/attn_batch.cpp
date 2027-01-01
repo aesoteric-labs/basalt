@@ -11,6 +11,7 @@
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/prefill_attn.hpp"
 #include "basalt/models/deepseek41/prefill_index.hpp"
+#include "basalt/prefill/dense_tc_gemm.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "models/deepseek41/attn_batch_plan.hpp"
 #include "models/deepseek41/attn_dense.hpp"
@@ -107,6 +108,7 @@ public:
         namespace mmq = basalt::prefill::mmq;
         const size_t C = (size_t) cap_;
         const Sizes z = sizes(c_.format, sub_, index_budget_);
+        xq_bytes_ = z.xq;
         qa_buf_bytes_ = z.q + z.attn;
         bool ok = alloc(&xq_, z.xq) && alloc(&kvraw_, z.kvraw) && alloc(&qr_, z.qr) && alloc(&qa_buf_, qa_buf_bytes_) &&
                   alloc(&oa_, z.oa) && alloc(&ident_, C * 4) && alloc(&stage_, z.stage) &&
@@ -491,8 +493,12 @@ private:
         if (qa->type != wkv->type) mmq::quantize(x, nullptr, xq_, qa->type, kAttnEmbd, kAttnEmbd, S, stream);
         gemm(qa, kAttnQRank, kAttnEmbd, xq_, S, qr_, stream);
         rms_norm_rows(qr_, (const float*) qan->ptr, kAttnQRank, g_.rms_eps, S, stream);
-        mmq::quantize(qr_, nullptr, xq_, qb->type, kAttnQRank, kAttnQRank, S, stream);
-        gemm(qb, kAttnHeads * kAttnHeadDim, kAttnQRank, xq_, S, q_, stream);
+        if (!basalt::prefill::dense_tc::try_dense_tc(basalt::prefill::dense_tc::ProjRole::WqB, il, qb->ptr, qb->type,
+                                                     qr_, q_, kAttnHeads * kAttnHeadDim, kAttnQRank, S,
+                                                     m_.tiers().reproducible, xq_, xq_bytes_, stream)) {
+            mmq::quantize(qr_, nullptr, xq_, qb->type, kAttnQRank, kAttnQRank, S, stream);
+            gemm(qb, kAttnHeads * kAttnHeadDim, kAttnQRank, xq_, S, q_, stream);
+        }
         rope_rows(q_, S * kAttnHeads, kAttnHeadDim, kAttnHeads, d_pos_ + pos_off,
                   caches.rope[g_.compress_ratio[(size_t) il] ? 1 : 0], false, stream);
         return true;
@@ -506,22 +512,27 @@ private:
             return false;
         }
         // wo_a is block-diagonal: group g multiplies column g of every token's [8][4096] attention row
-        mmq::quantize(attn_, wo_ids_, xq_, oa->type, kAttnGroupIn, kAttnGroupIn, (int64_t) kAttnGroups * S, stream);
-        mmq::Product p;
-        p.w = oa->ptr;
-        p.type = oa->type;
-        p.w_rows = kAttnOutRank;
-        p.w_cols = kAttnGroupIn;
-        p.expert_bytes = mmq::matrix_bytes(oa->type, kAttnOutRank, kAttnGroupIn);
-        p.n = kAttnGroups;
-        p.xq = xq_;
-        p.bounds = bounds_ + 2;
-        p.ids = wo_ids_;
-        p.total_rows = (int64_t) kAttnGroups * S;
-        p.max_rows = S;
-        p.dst = oa_dst;
-        p.ld_dst = kAttnOutRank;
-        ctx_.run(p, stream);
+        if (!basalt::prefill::dense_tc::try_dense_tc_grouped(
+                basalt::prefill::dense_tc::ProjRole::WoA, il, oa->ptr, oa->type, attn_, oa_dst, kAttnOutRank,
+                kAttnGroupIn, S, kAttnGroups, kAttnGroups * kAttnOutRank, m_.tiers().reproducible, xq_, xq_bytes_,
+                stream)) {
+            mmq::quantize(attn_, wo_ids_, xq_, oa->type, kAttnGroupIn, kAttnGroupIn, (int64_t) kAttnGroups * S, stream);
+            mmq::Product p;
+            p.w = oa->ptr;
+            p.type = oa->type;
+            p.w_rows = kAttnOutRank;
+            p.w_cols = kAttnGroupIn;
+            p.expert_bytes = mmq::matrix_bytes(oa->type, kAttnOutRank, kAttnGroupIn);
+            p.n = kAttnGroups;
+            p.xq = xq_;
+            p.bounds = bounds_ + 2;
+            p.ids = wo_ids_;
+            p.total_rows = (int64_t) kAttnGroups * S;
+            p.max_rows = S;
+            p.dst = oa_dst;
+            p.ld_dst = kAttnOutRank;
+            ctx_.run(p, stream);
+        }
         return true;
     }
 
@@ -532,12 +543,18 @@ private:
             err = "deepseek41: layer " + std::to_string(il) + " lacks attention tensors";
             return false;
         }
-        // For B > sub_, [q_, attn_] (qa_buf_) is dead and holds up to 16384 quantized wo_b rows with zero extra VRAM.
+        // For B > sub_, [q_, attn_] (qa_buf_) is dead and holds up to 16384 quantized wo_b rows (or transient MXFP8
+        // slabs) with zero extra VRAM.
         void* xq_b = (B <= sub_) ? xq_ : static_cast<void*>(qa_buf_);
-        const int32_t* bd = (B <= sub_) ? bounds_ : select_wob_bounds(B, stream);
-        mmq::quantize(oa_src, nullptr, xq_b, ob->type, kAttnGroups * kAttnOutRank, kAttnGroups * kAttnOutRank, B,
-                      stream);
-        gemm_with_bounds(ob, kAttnEmbd, kAttnGroups * kAttnOutRank, xq_b, bd, B, out, stream);
+        const size_t xq_b_bytes = (B <= sub_) ? xq_bytes_ : qa_buf_bytes_;
+        if (!basalt::prefill::dense_tc::try_dense_tc(basalt::prefill::dense_tc::ProjRole::WoB, il, ob->ptr, ob->type,
+                                                     oa_src, out, kAttnEmbd, kAttnGroups * kAttnOutRank, B,
+                                                     m_.tiers().reproducible, xq_b, xq_b_bytes, stream)) {
+            const int32_t* bd = (B <= sub_) ? bounds_ : select_wob_bounds(B, stream);
+            mmq::quantize(oa_src, nullptr, xq_b, ob->type, kAttnGroups * kAttnOutRank, kAttnGroups * kAttnOutRank, B,
+                          stream);
+            gemm_with_bounds(ob, kAttnEmbd, kAttnGroups * kAttnOutRank, xq_b, bd, B, out, stream);
+        }
         m_.apply_proj_edit(il, ProjEditSite::AttnWoB, out, B, stream);
         return true;
     }
@@ -702,6 +719,7 @@ private:
     void* stage_ = nullptr;
     std::vector<void*> allocs_;
     void *xq_ = nullptr, *cws_ = nullptr, *iws_ = nullptr;
+    size_t xq_bytes_ = 0;
     float *kvraw_ = nullptr, *qr_ = nullptr, *qa_buf_ = nullptr, *q_ = nullptr, *attn_ = nullptr, *oa_ = nullptr,
           *oa_defer_ = nullptr;
     int32_t *d_pos_buf_ = nullptr, *h_pos_ = nullptr;

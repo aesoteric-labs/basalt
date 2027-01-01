@@ -171,6 +171,7 @@ struct PrefillSplitShares {
                 d.peer_reserve_bytes = floor_c[p] + kSplitShareHeadroom;
                 d.enable_reduce = true;
                 d.allow_fp16_x = true;
+                d.reproducible = m.tiers().reproducible;
                 auto sp = std::make_unique<StqPeerPrefill>();
                 std::string ignore;
                 if (!sp->open(d, ignore)) continue;

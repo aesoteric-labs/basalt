@@ -107,6 +107,7 @@ bool PrefillFfnImpl::init(std::string& err) {
                             min_gu})
         : R * 2 * ff * 4;
     ok = ok && dev(gu_, gu_bytes);
+    gu_bytes_ = gu_bytes;
     ok = ok && dev(ident_, E * 4) && dev(rows_, E * n * 4) && dev(map_, E * 4) && dev(sbnd_, 8 * 4) &&
          dev(bnd_all_, bnd_cap * 4);
     if (has_stq_) {
@@ -120,6 +121,9 @@ bool PrefillFfnImpl::init(std::string& err) {
         }
         stq_v8_max_rows_ = lo;
         ok = ok && dev(tok_all_, E * 4) &&
+             dev(x_scale_, (size_t) cap_ * sizeof(float)) &&
+             dev(stq_row_scale_, (size_t) stq_chunk_rows_ * sizeof(float)) &&
+             dev(stq_h_scale_, (size_t) stq_chunk_rows_ * sizeof(float)) &&
              dev(stq_fused_scr_, kernels::exl3_expert_scratch_bytes(kStqFusedRows, g_.n_embd, g_.n_ff_exp)) &&
              dev(stq_fused_plan_, 2 * (size_t) g_.n_expert * sizeof(StqFusedPlan)) &&
              pin(h_fused_plan_, 2 * (size_t) g_.n_expert * sizeof(StqFusedPlan)) &&
@@ -280,6 +284,7 @@ bool PrefillFfnImpl::init(std::string& err) {
                 dims.peer_reserve_bytes += (uint64_t) (m_.cards() - 1 - my_card) * StqPeerPrefill::min_reserve_bytes(dims);
             dims.enable_reduce = (tier_->peer_homes() == 0);
             dims.allow_fp16_x = (x_f16_ != nullptr);
+            dims.reproducible = m_.tiers().reproducible;
             auto sp = std::make_unique<StqPeerPrefill>();
             std::string pe;
             if (!sp->open(dims, pe)) {
@@ -390,6 +395,7 @@ void PrefillFfnImpl::detach() {
     ids_staged_layer_ = -1;
     ids_staged_tokens_ = 0;
     ids_x_f16_ready_ = false;
+    ids_x_f16_scaled_ = false;
     run_layers_ = 0;
     layer_tokens_.clear();
     on_peer_.clear();
@@ -416,6 +422,7 @@ void PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
     cudaStream_t st = (cudaStream_t) stream;
     if (ids_staged_layer_ >= 0) cudaEventSynchronize(ids_ev_out_);
     ids_x_f16_ready_ = false;
+    ids_x_f16_scaled_ = false;
     cudaEventRecord(ids_ev_in_, st);
     cudaStreamWaitEvent(ids_st_, ids_ev_in_, 0);
     const size_t ids_bytes = (size_t) T * (size_t) g_.n_used * sizeof(int32_t);
@@ -424,7 +431,15 @@ void PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
     cudaEventRecord(ids_ev_out_, ids_st_);
     if (x && has_stq_ && x_f16_ && T >= 64 && layer_is_exl3(m_.pack().experts[(size_t) il]) &&
         stq_peer_for(il - tier_lo_) != nullptr) {
-        cast_f32_to_f16(x, x_f16_, (int64_t) T * (int64_t) g_.n_embd, st);
+        const auto path = prefill::stq_fp16::select_stq_prefill_path(
+            g_.n_embd, g_.n_ff_exp, g_.clamp_exp[(size_t) il], m_.tiers().reproducible,
+            prefill::stq_fp16::device_cc_cached(device_));
+        if (path != prefill::stq_fp16::StqPrefillPath::CublasF32 && x_scale_) {
+            prefill::stq_fp16::cast_f32_to_f16_rowscaled(x, x_f16_, x_scale_, T, g_.n_embd, st);
+            ids_x_f16_scaled_ = true;
+        } else {
+            cast_f32_to_f16(x, x_f16_, (int64_t) T * (int64_t) g_.n_embd, st);
+        }
         cudaEventRecord(x_f16_ev_, st);
         ids_x_f16_ready_ = true;
     }
@@ -679,17 +694,67 @@ bool PrefillFfnImpl::shared(int il, int T, const float* x, float* out, void* str
     }
     float* sg = gu_;
     float* su = gu_ + (size_t) shared_rows_ * nf;
-    // the three dense products over sub-chunks of shared_rows_ tokens
+    namespace dtc = basalt::prefill::dense_tc;
+    const bool rep = m_.tiers().reproducible;
+    const size_t sg_su_off = ((size_t) shared_rows_ * 2 * (size_t) nf * sizeof(float) + 255u) & ~size_t(255u);
+    void* const gu_tail = gu_bytes_ > sg_su_off ? (reinterpret_cast<uint8_t*>(gu_) + sg_su_off) : nullptr;
+    const size_t gu_tail_bytes = gu_bytes_ > sg_su_off ? (gu_bytes_ - sg_su_off) : 0;
+    void* const tc_scr_gu = gu_tail_bytes >= xq1_bytes_ ? gu_tail : xq1_;
+    const size_t tc_scr_gu_bytes = gu_tail_bytes >= xq1_bytes_ ? gu_tail_bytes : xq1_bytes_;
+    // the three dense products over sub-chunks of shared_rows_ tokens (native TC when eligible, else MMQ)
     for (int t0 = 0; t0 < T; t0 += shared_rows_) {
         const int nc = std::min(shared_rows_, T - t0);
+        const float* const xt = x + (size_t) t0 * n;
         const int32_t b[2] = {0, nc};
-        put_words(b, sbnd_, 2, stream);
-        mmq::quantize(x + (size_t) t0 * n, nullptr, xq1_, gt->type, n, n, nc, stream);
-        dense(gt, nf, n, xq1_, nc, sg, stream);
-        if (up->type != gt->type) mmq::quantize(x + (size_t) t0 * n, nullptr, xq1_, up->type, n, n, nc, stream);
-        dense(up, nf, n, xq1_, nc, su, stream);
-        mmq::swiglu_clamped_quantize(sg, su, xq2_, dn->type, nc, nf, g_.clamp_shexp[(size_t) il], stream);
-        dense(dn, n, nf, xq2_, nc, out + (size_t) t0 * n, stream);
+        bool sbnd_set = false;
+        auto ensure_sbnd = [&] {
+            if (!sbnd_set) {
+                put_words(b, sbnd_, 2, stream);
+                sbnd_set = true;
+            }
+        };
+        const bool gt_tc = dtc::try_dense_tc(dtc::ProjRole::SharedGateUp, il, gt->ptr, gt->type, xt, sg, nf, n, nc, rep,
+                                             tc_scr_gu, tc_scr_gu_bytes, stream);
+        bool xq1_has_gt = false;
+        if (!gt_tc) {
+            ensure_sbnd();
+            mmq::quantize(xt, nullptr, xq1_, gt->type, n, n, nc, stream);
+            dense(gt, nf, n, xq1_, nc, sg, stream);
+            xq1_has_gt = true;
+        }
+        if (!dtc::try_dense_tc(dtc::ProjRole::SharedGateUp, il, up->ptr, up->type, xt, su, nf, n, nc, rep, tc_scr_gu,
+                               tc_scr_gu_bytes, stream)) {
+            ensure_sbnd();
+            if (!xq1_has_gt || up->type != gt->type || tc_scr_gu == xq1_)
+                mmq::quantize(xt, nullptr, xq1_, up->type, n, n, nc, stream);
+            dense(up, nf, n, xq1_, nc, su, stream);
+        }
+        const int cc = basalt::prefill::stq_fp16::device_cc_cached(device_);
+        const bool try_dn_tc =
+            dtc::select_backend(dtc::ProjRole::SharedDown, il, dn->type, n, nf, nc, cc, rep) != dtc::DenseTcBackend::None;
+        bool dn_done = false;
+        if (try_dn_tc) {
+            swiglu_separate_clamped(sg, su, sg, nc, nf, g_.clamp_shexp[(size_t) il], stream);
+            // After in-place SwiGLU, only rows [0, nc) of `sg` are live (`su` and any unused tail of `sg` are dead);
+            // mxfp8_transient_gemm only reads rows [0, nc) of `sg`, so `gu_ + sg_off` is disjoint transient scratch.
+            const size_t sg_off = ((size_t) nc * (size_t) nf * sizeof(float) + 255u) & ~size_t(255u);
+            const size_t gu_rem = gu_bytes_ > sg_off ? (gu_bytes_ - sg_off) : 0;
+            void* const dn_scr = gu_rem >= xq1_bytes_ ? (reinterpret_cast<uint8_t*>(gu_) + sg_off) : xq1_;
+            const size_t dn_scr_bytes = gu_rem >= xq1_bytes_ ? gu_rem : xq1_bytes_;
+            dn_done = dtc::try_dense_tc(dtc::ProjRole::SharedDown, il, dn->ptr, dn->type, sg, out + (size_t) t0 * n, n,
+                                        nf, nc, rep, dn_scr, dn_scr_bytes, stream);
+            if (!dn_done) {
+                ensure_sbnd();
+                mmq::quantize(sg, nullptr, xq2_, dn->type, nf, nf, nc, stream);
+                dense(dn, n, nf, xq2_, nc, out + (size_t) t0 * n, stream);
+                dn_done = true;
+            }
+        }
+        if (!dn_done) {
+            ensure_sbnd();
+            mmq::swiglu_clamped_quantize(sg, su, xq2_, dn->type, nc, nf, g_.clamp_shexp[(size_t) il], stream);
+            dense(dn, n, nf, xq2_, nc, out + (size_t) t0 * n, stream);
+        }
         m_.apply_proj_edit(il, ProjEditSite::FfnSharedDown, out + (size_t) t0 * n, nc, stream);
     }
     return true;
