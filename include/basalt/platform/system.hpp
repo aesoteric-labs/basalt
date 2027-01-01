@@ -138,4 +138,7 @@ ThreadWaits threads_in_disk_wait();
 /// started.
 std::optional<std::string> capture_output(const std::vector<std::string>& argv, bool include_stderr);
 
+/// Value of environment variable `name`, or `std::nullopt` when unset (uses `_dupenv_s` on Windows to stay warning-free).
+std::optional<std::string> env_get(const char* name);
+
 }  // namespace basalt::platform

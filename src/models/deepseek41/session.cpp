@@ -1,5 +1,6 @@
 // src/models/deepseek41/session.cpp - Session construction, card setup, the drafter, the split hand-offs and the carried feature slots.
 #include "models/deepseek41/session_internal.hpp"
+#include "basalt/core/green_ctx.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -245,6 +246,8 @@ bool Session::init(std::string& err) {
 
 // One card's streams, events, decode rows, Engram pieces, graphs and layer state, on that card's device.
 bool Session::init_card(int card, std::string& err) {
+    // Opt-in disjoint 2-way CUDA Green Contexts (--green-ctx / BASALT_GREEN_CTX=1, default off).
+    if (core::green_ctx_enabled()) (void) core::maybe_device_green_ctx(cs_[(size_t) card].dev);
     // the layer's chain runs ahead of the mixes branch, one step below the attention's branches, which hold the chain
     // up on the compressor's layers (graph nodes keep their stream's priority)
     int least = 0, greatest = 0;

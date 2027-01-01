@@ -18,6 +18,7 @@ struct Diag {
     double trace_gap_ms = 0;   ///< --trace-gap-ms MS: a decode gap of MS or more dumps the flight recorder (at most once a minute)
     std::string draft_log;     ///< --draft-log FILE: one line per verify window (width, accepted, ms)
     bool zero_doorbell = false;   ///< --force-zero-doorbell: every window on the zero-doorbell graph (a scheduling test)
+    bool green_ctx = false;       ///< --green-ctx: opt-in disjoint 2-way CUDA Green Contexts (default off)
     bool main_card_bits = false;   ///< --diag-main-card-bits: a stage on another card computes the main card's bits (its cuBLAS algorithms, the SM count its kernels plan by): the bitwise A/B of a peer or a split against one card
     std::map<std::string, double> exp;   ///< --exp NAME=V: short-lived experiment gates, removed when they resolve
     std::string exp_case;   ///< --exp <name>=PATH: path argument for an experiment gate

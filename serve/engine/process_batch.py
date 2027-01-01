@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import queue
+import threading
 import time
 
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
-from serve.engine.batch_admit import CoalesceCandidate, format_bgenm_payload, is_coalesce_eligible
+from serve.engine.batch_admit import (COALESCE_BURST_WINDOW_S, CoalesceCandidate, format_bgenm_payload,
+                                      is_coalesce_eligible, wait_for_coalesce_burst)
 from serve.engine.errors import EngineDied, EngineError
 from serve.engine.process_control import DeadlinePassed, ProgressDeadline, ProgressPump, _NO_LINE
 from serve.engine.process_lines import request_err
@@ -27,6 +29,7 @@ class EngineBatch:
         budget = cap - leader_work
         if budget <= 0 or cap <= 0 or self.batch < 2:
             return []
+        wait_for_coalesce_burst(self, budget)
         followers: list[CoalesceCandidate] = []
         tried: set[int] = set()
         try:
@@ -125,15 +128,50 @@ class EngineBatch:
         self.progress = None
         self._reset_read()
         self._reset_windows()
-        handle, n = self._hold_prompt(ids, embeddings)
+        pending_active = True
+        pending_gen = self.gen
+        with self.slot_cv:
+            now_arr = time.monotonic()
+            prev_pending = int(getattr(self, "_prompt_pending", 0) or 0)
+            prev_arr = float(getattr(self, "_last_arrival_at", 0.0) or 0.0)
+            self._prompt_pending = prev_pending + 1
+            self._last_arrival_at = now_arr
+            if (prev_pending > 0 or self.waiting > 0 or getattr(self, "admitting", 0) > 0
+                    or (prev_arr > 0.0 and (now_arr - prev_arr) <= COALESCE_BURST_WINDOW_S)):
+                self._last_burst_at = now_arr
+            self.slot_cv.notify_all()
+
+        def release_pending_locked() -> None:
+            nonlocal pending_active
+            if not pending_active:
+                return
+            pending_active = False
+            if self.gen == pending_gen:
+                self._prompt_pending = max(0, int(getattr(self, "_prompt_pending", 0) or 0) - 1)
+
+        def release_pending() -> None:
+            if not pending_active:
+                return
+            with self.slot_cv:
+                release_pending_locked()
+                self.slot_cv.notify_all()
+
+        try:
+            handle, n = self._hold_prompt(ids, embeddings)
+        except BaseException:
+            release_pending()
+            raise
         held = {"handle": handle, "gen": self.gen}      # the prompt on this engine process (a restart loses it)
         try:
             if isinstance(ids, PromptText):     # counted: an over-long prompt is refused here, before the stream starts
                 max_new = ids.settle(n, int(max_new), self.max_context)
+                release_pending()
                 yield None
             yield from self._generate_batched(ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon,
-                                              pin_session=pin_session, stamps=stamps)
+                                              pin_session=pin_session, stamps=stamps,
+                                              on_wait_registered=release_pending_locked)
         finally:
+            release_pending()
             if held["gen"] == self.gen and self.alive():
                 try:
                     self._send(f"PFREE {held['handle']}")       # the engine drops the held prompt
@@ -141,7 +179,7 @@ class EngineBatch:
                     pass
 
     def _generate_batched(self, ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon,
-                          pin_session=False, stamps=None):
+                          pin_session=False, stamps=None, on_wait_registered=None):
         sampling = sampling or {}
         req_scope = sampling.get(_CACHE_SCOPE_KEY) or None
         req_no_store = bool(sampling.get(_CACHE_NO_STORE_KEY))
@@ -301,10 +339,22 @@ class EngineBatch:
             )
 
         cand = make_coalesce_cand()
-        ok = yield from (
-            self._take_control(cancel, wait_work(), coalesce=cand) if cand is not None
-            else self._take_control(cancel, wait_work())
-        )
+        if on_wait_registered is not None:
+            ptl = self.__dict__.setdefault("_pending_tl", threading.local())
+            ptl.release_locked = on_wait_registered
+        try:
+            ok = yield from (
+                self._take_control(cancel, wait_work(), coalesce=cand) if cand is not None
+                else self._take_control(cancel, wait_work())
+            )
+        finally:
+            if on_wait_registered is not None:
+                ptl = self.__dict__.get("_pending_tl")
+                if ptl is not None and getattr(ptl, "release_locked", None) is on_wait_registered:
+                    ptl.release_locked = None
+                    with self.slot_cv:
+                        on_wait_registered()
+                        self.slot_cv.notify_all()
         if not ok:
             return
         coalesced_cand = cand if ok == "coalesced" else None
@@ -480,6 +530,7 @@ class EngineBatch:
                             if slot is None:
                                 # prefer the slot holding this prompt's start, else the longest unused
                                 refresh = False
+                                slot_work = wait_work()
                                 with self.slot_cv:
                                     while True:
                                         if any(not self.slot_busy[b] and self.slot_held[b] > 0
@@ -490,7 +541,10 @@ class EngineBatch:
                                         # a request not yet entitled to ask for room holds no place in the slot line
                                         if self.admission.room_may_ask(place, self.slot_ends, not any(self.slot_busy)):
                                             if ticket is None:
-                                                ticket = self.admission.join(session if pin_session else None)
+                                                pinned = session if pin_session else None
+                                                ticket = (self.admission.join_with_work(pinned, slot_work)
+                                                          if hasattr(self.admission, "join_with_work")
+                                                          else self.admission.join(pinned))
                                         elif ticket is not None:
                                             self.admission.leave(ticket)
                                             ticket = None
@@ -504,7 +558,10 @@ class EngineBatch:
                                                 self.slot_busy[slot] = True
                                                 self.claim_slot(slot, session, scope=req_scope, no_store=req_no_store)
                                                 slot_gen = self.gen
-                                                self.admission.leave(ticket)
+                                                if hasattr(self.admission, "claim"):
+                                                    self.admission.claim(ticket, busy_sessions)
+                                                else:
+                                                    self.admission.leave(ticket)
                                                 ticket = None
                                                 self.slot_cv.notify_all()
                                                 break

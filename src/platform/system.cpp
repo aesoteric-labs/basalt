@@ -263,6 +263,16 @@ ThreadWaits threads_in_disk_wait() {
     return ThreadWaits{};   // state D and wchan are Linux readings; there is no per-thread wait address to list here
 }
 
+std::optional<std::string> env_get(const char* name) {
+    if (name == nullptr || name[0] == '\0') return std::nullopt;
+    char* buf = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&buf, &len, name) != 0 || buf == nullptr) return std::nullopt;
+    std::string out(buf);
+    std::free(buf);
+    return out;
+}
+
 #else
 // --------------------------------------------------------------------------------------------- Linux
 
@@ -408,6 +418,13 @@ ThreadWaits threads_in_disk_wait() {
         ++w.where[name.empty() || name == "0" ? "?" : name];
     }
     return w;
+}
+
+std::optional<std::string> env_get(const char* name) {
+    if (name == nullptr || name[0] == '\0') return std::nullopt;
+    const char* v = std::getenv(name);
+    if (v == nullptr) return std::nullopt;
+    return std::string(v);
 }
 
 #endif

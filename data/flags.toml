@@ -350,6 +350,7 @@ reproducible.doc = {binary = "serve", text = "Decisions that otherwise follow me
 force-zero-doorbell.flag = {models = ["qwen4exp"]}
 force-zero-doorbell.help = "TEST: every decode window on the zero-doorbell graph; the routed\nexperts not in VRAM drop out, so the output is wrong (serve path)"
 force-zero-doorbell.doc = {binary = "serve", text = "Scheduling test on a card that cannot hold every expert. The output is wrong by design."}
+green-ctx.help = "experimental: partition GPU SMs into two disjoint CUDA Green Contexts (decode + background)"
 ppl-base.flag = {value = "FILE", type = "string"}
 ppl-base.help = "llama.cpp KL-divergence base for ppl= requests (wikitext KLD gate)"
 ppl-base.doc = {binary = "serve", default = "", text = "Base file for `ppl=` requests (wikitext KLD), and where `ppl=` and `score=` requests write rows."}
