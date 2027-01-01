@@ -444,14 +444,15 @@ bool Runtime::capture_check(basalt::model::ModelSession& s, int64_t to, ConvChec
         return false;
     }
     c.state_a.resize(rs.bytes());
-    std::memcpy(c.state_a.data(), rs.head.data(), rs.head.size());
+    uint8_t* dst = c.state_a.mutable_data();
+    std::memcpy(dst, rs.head.data(), rs.head.size());
     // each card's part on its own device
-    const std::vector<basalt::core::SaveSegment> seg{{c.state_a.data() + rs.head.size(), rs.regions}};
+    const std::vector<basalt::core::SaveSegment> seg{{dst + rs.head.size(), rs.regions}};
     // every caller drains the pending save first (ckd_finish), so nothing but this checkpoint's own part is in flight here
-    if (!ckd.save(seg, (cudaStream_t) rs.stream, c.state_a.data(), err)) return false;
+    if (!ckd.save(seg, (cudaStream_t) rs.stream, dst, err)) return false;
     // a later card's part can fail while an earlier one is still on its way into these bytes, and the caller destroys
     // `c` (it is in no chain yet, so ckd_finish must not run here): let every part keyed to them land first
-    const void* key = c.state_a.data();
+    const void* key = dst;
     const auto settle = [this, key](std::string& fe) {
         if (ckd.pending() == key) ckd.finish(fe);
         if (ckd_peer.pending() == key) {
@@ -466,8 +467,8 @@ bool Runtime::capture_check(basalt::model::ModelSession& s, int64_t to, ConvChec
     if (!rs.peer_regions.empty()) {
         const basalt::core::OnDevice on(rs.peer_device);
         ckd_peer_dev = rs.peer_device;
-        const std::vector<basalt::core::SaveSegment> ps{{c.state_a.data() + rs.head.size() + rs.regions_bytes(), rs.peer_regions}};
-        if (!ckd_peer.save(ps, (cudaStream_t) rs.peer_stream, c.state_a.data(), err)) {
+        const std::vector<basalt::core::SaveSegment> ps{{dst + rs.head.size() + rs.regions_bytes(), rs.peer_regions}};
+        if (!ckd_peer.save(ps, (cudaStream_t) rs.peer_stream, dst, err)) {
             std::string fe;
             settle(fe);
             return false;
@@ -486,8 +487,8 @@ bool Runtime::capture_check(basalt::model::ModelSession& s, int64_t to, ConvChec
         }
         const basalt::core::OnDevice on(later.device);
         ckd_further_dev[fi] = later.device;
-        const std::vector<basalt::core::SaveSegment> later_seg{{c.state_a.data() + skip, later.regions}};
-        if (!ckd_further[fi].save(later_seg, (cudaStream_t) later.stream, c.state_a.data(), err)) {
+        const std::vector<basalt::core::SaveSegment> later_seg{{dst + skip, later.regions}};
+        if (!ckd_further[fi].save(later_seg, (cudaStream_t) later.stream, dst, err)) {
             std::string fe;
             settle(fe);
             return false;
@@ -553,15 +554,6 @@ bool Runtime::slot_turn_checkpoint(int b) {
     return true;
 }
 
-namespace {
-// A checkpoint's running-state bytes, every card's part.
-uint64_t state_bytes(const ConvCheckpoint& c) {
-    uint64_t n = c.state_a.size() + c.state_b.size() + c.state_c.size() + c.state_d.size() + c.state_e.size();
-    for (const ConvCheckpoint& p : c.stage_parts) n += state_bytes(p);
-    return n;
-}
-}  // namespace
-
 void Runtime::trim_check_pool() {
     for (;;) {   // the pool every chain shares: the solo session's, the one a request in another slot set aside, every slot's
         std::vector<std::vector<ConvCheckpoint>*> chains{&checks};
@@ -570,10 +562,13 @@ void Runtime::trim_check_pool() {
         std::vector<std::vector<uint64_t>> stamps(chains.size());
         size_t held = 0;
         uint64_t held_bytes = 0;
+        std::set<const basalt::core::CheckpointBytes*> seen_payloads;
         for (size_t i = 0; i < chains.size(); ++i) {
             for (const ConvCheckpoint& k : *chains[i]) {
                 stamps[i].push_back(k.used);
-                held_bytes += state_bytes(k);
+                k.visit_payloads([&](const basalt::core::CheckpointBytes* p) {
+                    if (seen_payloads.insert(p).second) held_bytes += p->size();
+                });
             }
             held += chains[i]->size();
         }
