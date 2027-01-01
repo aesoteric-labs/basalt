@@ -2,8 +2,12 @@
 // and the top-level sensitivity-gated dense prefill Tensor Core dispatcher.
 #include "basalt/prefill/dense_tc_gemm.hpp"
 
+#include "basalt/ggml/ggml.h"
 #include "basalt/log.hpp"
 #include "basalt/prefill/stq_fp16_gemm.hpp"
+
+static_assert(basalt::prefill::dense_tc::kGgmlTypeQ8_0 == GGML_TYPE_Q8_0,
+              "kGgmlTypeQ8_0 must match GGML_TYPE_Q8_0");
 
 #include <cublasLt.h>
 #include <cuda_fp16.h>

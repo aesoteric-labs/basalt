@@ -11,8 +11,8 @@ namespace basalt::prefill::dense_tc {
 
 /// Transient-slab zero-VRAM Q8_0 -> MXFP8 (VEC32_UE8M0) cuBLASLt GEMM for sm_120/121.
 /// Uses `scratch` (`scratch_bytes`) transiently for E4M3 codes, 128x4 swizzled UE8M0 scales, and cuBLASLt workspace.
-/// When `n_groups > 1` (e.g. block-diagonal wo_a), reads `x` as [n_tokens][n_groups][cols] FP32 and writes each group g
-/// to `out + g * rows` with leading dimension `ld_dst = n_groups * rows`.
+/// When `n_groups > 1` (e.g. block-diagonal wo_a), reads `x` as [n_tokens][n_groups][cols] FP32 and writes token-major
+/// `out[t * ld_dst + g * rows + r]` (`ld_dst >= n_groups * rows`, typically `n_groups * rows`).
 /// Returns false with nothing overwritten if the device lacks MXFP8 cuBLASLt support, scratch is too small, or
 /// cuBLASLt returns no heuristic (caller falls back transparently to prefill::mmq).
 bool mxfp8_transient_gemm_grouped(const void* w_q8_0, const float* x_f32, float* out, int rows, int cols, int n_tokens,

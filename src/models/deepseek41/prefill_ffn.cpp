@@ -731,6 +731,8 @@ bool PrefillFfnImpl::shared(int il, int T, const float* x, float* out, void* str
         bool dn_done = false;
         if (try_dn_tc) {
             swiglu_separate_clamped(sg, su, sg, nc, nf, g_.clamp_shexp[(size_t) il], stream);
+            // After in-place SwiGLU, only rows [0, nc) of `sg` are live (`su` and any unused tail of `sg` are dead);
+            // mxfp8_transient_gemm only reads rows [0, nc) of `sg`, so `gu_ + sg_off` is disjoint transient scratch.
             const size_t sg_off = ((size_t) nc * (size_t) nf * sizeof(float) + 255u) & ~size_t(255u);
             const size_t gu_rem = gu_bytes_ > sg_off ? (gu_bytes_ - sg_off) : 0;
             void* const dn_scr = gu_rem >= xq1_bytes_ ? (reinterpret_cast<uint8_t*>(gu_) + sg_off) : xq1_;

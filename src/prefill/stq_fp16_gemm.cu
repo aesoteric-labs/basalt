@@ -156,12 +156,12 @@ __device__ __forceinline__ void gather_f16_with_scales_stage(unsigned bx, unsign
                                                              const float* __restrict__ xs,
                                                              const int32_t* __restrict__ tok,
                                                              uint16_t* __restrict__ dst, float* __restrict__ ds,
-                                                             int64_t rows, int cols) {
+                                                             int64_t rows, int cols, bool vec8) {
     const int64_t r = (int64_t) bx;
     if (r >= rows) return;
     const int32_t src_r = tok[r];
     if (by == 0 && tid_u == 0) ds[r] = xs[src_r];
-    if ((cols & 7) == 0 && (((uintptr_t) x & 15u) == 0) && (((uintptr_t) dst & 15u) == 0)) {
+    if (vec8) {
         const int n8 = cols >> 3;
         const int c = (int) (by * 256u + tid_u);
         if (c < n8) {
@@ -176,8 +176,8 @@ __device__ __forceinline__ void gather_f16_with_scales_stage(unsigned bx, unsign
 
 __global__ void k_gather_f16_with_scales(const uint16_t* __restrict__ x, const float* __restrict__ xs,
                                          const int32_t* __restrict__ tok, uint16_t* __restrict__ dst,
-                                         float* __restrict__ ds, int64_t rows, int cols) {
-    gather_f16_with_scales_stage(blockIdx.x, blockIdx.y, threadIdx.x, x, xs, tok, dst, ds, rows, cols);
+                                         float* __restrict__ ds, int64_t rows, int cols, bool vec8) {
+    gather_f16_with_scales_stage(blockIdx.x, blockIdx.y, threadIdx.x, x, xs, tok, dst, ds, rows, cols, vec8);
 }
 
 __device__ __forceinline__ void gather_f16_unscale_stage(unsigned bx, unsigned by, unsigned tid_u,
@@ -266,11 +266,12 @@ __global__ void k_swiglu_f16_rowscaled(const uint16_t* __restrict__ gu_f16, cons
 __device__ __forceinline__ void rescale_f16_to_f32_stage(unsigned bx, unsigned by, unsigned tid_u,
                                                          const uint16_t* __restrict__ src_f16,
                                                          const float* __restrict__ row_scales,
-                                                         float* __restrict__ dst_f32, int64_t rows, int cols) {
+                                                         float* __restrict__ dst_f32, int64_t rows, int cols,
+                                                         bool vec4) {
     const int64_t r = (int64_t) bx;
     if (r >= rows) return;
     const float sc = row_scales[r];
-    if ((cols & 3) == 0 && (((uintptr_t) src_f16 & 7u) == 0) && (((uintptr_t) dst_f32 & 15u) == 0)) {
+    if (vec4) {
         const int n4 = cols >> 2;
         const int c = (int) (by * 256u + tid_u);
         if (c < n4) {
@@ -287,8 +288,8 @@ __device__ __forceinline__ void rescale_f16_to_f32_stage(unsigned bx, unsigned b
 }
 
 __global__ void k_rescale_f16_to_f32(const uint16_t* __restrict__ src_f16, const float* __restrict__ row_scales,
-                                     float* __restrict__ dst_f32, int64_t rows, int cols) {
-    rescale_f16_to_f32_stage(blockIdx.x, blockIdx.y, threadIdx.x, src_f16, row_scales, dst_f32, rows, cols);
+                                     float* __restrict__ dst_f32, int64_t rows, int cols, bool vec4) {
+    rescale_f16_to_f32_stage(blockIdx.x, blockIdx.y, threadIdx.x, src_f16, row_scales, dst_f32, rows, cols, vec4);
 }
 
 }  // namespace
@@ -344,7 +345,7 @@ void gather_f16_with_scales(const uint16_t* x_f16, const float* x_scales, const 
     const int units = vec8 ? (cols >> 3) : cols;
     const dim3 grid((unsigned) rows, (unsigned) ((units + 255) / 256));
     k_gather_f16_with_scales<<<grid, 256, 0, (cudaStream_t) stream>>>(x_f16, x_scales, tok, dst_f16, dst_scales, rows,
-                                                                      cols);
+                                                                      cols, vec8);
     ck("gather_f16_with_scales");
 }
 
@@ -370,7 +371,7 @@ void rescale_f16_to_f32(const uint16_t* src_f16, const float* row_scales, float*
     const bool vec4 = (cols & 3) == 0 && (((uintptr_t) src_f16 & 7u) == 0) && (((uintptr_t) dst_f32 & 15u) == 0);
     const int units = vec4 ? (cols >> 2) : cols;
     const dim3 grid((unsigned) rows, (unsigned) ((units + 255) / 256));
-    k_rescale_f16_to_f32<<<grid, 256, 0, (cudaStream_t) stream>>>(src_f16, row_scales, dst_f32, rows, cols);
+    k_rescale_f16_to_f32<<<grid, 256, 0, (cudaStream_t) stream>>>(src_f16, row_scales, dst_f32, rows, cols, vec4);
     ck("rescale_f16_to_f32");
 }
 
